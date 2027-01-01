@@ -265,6 +265,71 @@ await check('2: one that is hidden in the middle of its trial is tried again', a
   await change('rgb(0, 70, 0)')
 })
 
+await check('a button stays with its agent when the list changes', async () => {
+  const src = await tab.outer(async () => {
+    const { open } = await import('/page.js')
+    window.probe = await open(document.querySelector('iframe.shown').src)
+    return probe.frame.src
+  })
+  const list = names => tab.outer(names => probe.tell([{ t: 'world', nodes: [], companion: null, agents: names.map(name => ({ target: name, node: 'n', name, status: 'idle', state: 'Idle', busy: false, turn: null })) }]), names)
+  await list(['anna', 'bruno'])
+  await tab.within(src, () => { window.held = document.querySelectorAll('#agents button')[1] })
+  await list(['carla', 'anna', 'bruno'])
+  const now = await tab.within(src, () => [held.textContent, held.isConnected, document.querySelectorAll('#agents button').length])
+  await tab.outer(() => probe.close())
+  is('the button', now[0].includes('bruno') && now[1], true)
+  is('buttons', now[2], 3)
+})
+/** Puts `text` into the box as if it were pasted, and presses Enter. */
+async function pastes(text) {
+  await empty()
+  await tab.inner(text => { const box = document.querySelector('textarea'); box.value = text; box.dispatchEvent(new InputEvent('input', { bubbles: true })) }, text)
+  await press('Enter')
+  await until('the box is empty', async () => await tab.box() === '')
+}
+const mine = word => tab.inner(word => [...document.querySelectorAll('.chat:not([hidden]) .user')].filter(row => row.innerText.includes(word)).length, word)
+await check('a message with half of a letter holds up none after it', async () => {
+  await pastes('broken \ud83e letter')
+  await pastes('goes after the broken one')
+  await until('the next one is there', async () => await mine('goes after the broken one') === 1)
+})
+await check('a message that is too long stays until it is dismissed', async () => {
+  const waits = () => tab.inner(() => document.getElementById('pending').innerText.includes('much too long'))
+  await pastes(`much too long ${'x'.repeat(310_000)}`)
+  await until('it is in sight', waits)
+  await pastes('goes after the long one')
+  await until('the next one is there', async () => await mine('goes after the long one') === 1)
+  is('it is in sight', await waits(), true)
+  await press('F5')
+  await sleep(700)
+  await until('it is in sight after F5', waits)
+  await tab.inner(() => [...document.querySelectorAll('#pending > *')].find(row => row.innerText.includes('much too long')).querySelector('button').click())
+  await until('it is gone', async () => !await waits())
+})
+await check('all that is typed while Rig comes back is there', async () => {
+  await empty()
+  const text = 'abcdefghij'.repeat(12)
+  await types('before ')
+  await rig('down')
+  const typing = browser.type(text, 25)
+  await sleep(800)
+  await rig('up')
+  await typing
+  await sleep(1500)
+  is('the box', await tab.box(), `before ${text}`)
+})
+await check('with no room left an older draft does not come back', async () => {
+  await empty()
+  await types('older')
+  await tab.outer(() => { let all = ''; for (let size = 1 << 20; size > 0;) try { localStorage.setItem('filler', all + 'x'.repeat(size)); all += 'x'.repeat(size) } catch { size >>= 1 } })
+  await types(' and newer')
+  await sleep(1500)
+  await press('F5')
+  await sleep(700)
+  is('the box', await until('the text is there', () => tab.box()), 'older and newer')
+  await tab.outer(() => localStorage.removeItem('filler'))
+})
+
 await check('3: what was offered is offered again after a restart, and typing goes on', async () => {
   await empty()
   await types('before ')
@@ -291,8 +356,9 @@ await check('4: a message goes out when the browser has no room left', async () 
   is('room', left, 'none')
   await types('is this lost')
   await press('Enter')
-  await until('it is answered', () => tab.inner(() => document.getElementById('log').innerText.includes('and more')))
-  is('how often it is there', await tab.inner(() => [...document.querySelectorAll('.chat:not([hidden]) .user')].filter(row => row.innerText.includes('is this lost')).length), 1)
+  await until('it is there', async () => await mine('is this lost') > 0)
+  await sleep(2000)
+  is('how often it is there', await mine('is this lost'), 1)
   await tab.outer(() => localStorage.removeItem('filler'))
 })
 
@@ -420,6 +486,19 @@ await check('5: an older tab neither sends nor keeps anything any more', async (
   await sleep(500)
   is('the text in the newer tab', await until('it is back', () => second.box()), 'newer')
   is('what the older one sent', await second.inner(() => document.body.innerText.includes('from the one before')), false)
+})
+
+await check('an older tab that was away does not take the place of the newer one', async () => {
+  const older = await browser.open(pathToFileURL(await rig('more')).href)
+  await until('it has the agent', () => older.inner(() => document.querySelectorAll('#agents button').length > 0))
+  // It loses Rig, and hears of nothing.
+  await older.outer(() => { window.real = fetch; window.fetch = () => Promise.reject(new TypeError('away')) })
+  const newer = await browser.open(pathToFileURL(await rig('more')).href)
+  await until('the newer one has the agent', () => newer.inner(() => document.querySelectorAll('#agents button').length > 0))
+  await older.outer(() => { window.fetch = real })
+  await sleep(5000)
+  is('the newer one', await newer.bar(), '')
+  is('the older one says so', (await older.bar()).includes('newer tab'), true)
 })
 
 await browser.close()

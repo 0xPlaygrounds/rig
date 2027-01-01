@@ -29,6 +29,11 @@ mod tests;
 const LONGEST: usize = 8 * 1024 * 1024;
 /// The most the page can keep with a conversation as its place.
 const PLACE: usize = 100;
+/// Room for the target of a request, before it is known.
+const TARGET: usize = 1024;
+/// The letters of a machine's id. A link names the machine by it, and not by its
+/// pairing, which is shorter.
+const ID: usize = 64;
 
 /// What a page can ask. `target` is a key that it was told. `Companion` has the
 /// fox and the voice talk to that agent.
@@ -57,8 +62,10 @@ pub enum Action {
     Show {
         target: String,
     },
+    /// `turn` is the one that the person saw, as [`Agent::turn`] has it.
     Stop {
         target: String,
+        turn: String,
     },
     Place {
         target: String,
@@ -98,6 +105,7 @@ pub enum Tell {
     },
     /// In place of all from `at` on, counted from the first row the page has.
     Rows {
+        target: String,
         at: usize,
         rows: Vec<Row>,
     },
@@ -118,6 +126,7 @@ pub enum Tell {
     },
     /// The messages that are not among the rows yet.
     Pending {
+        target: String,
         pending: Vec<Message>,
     },
     /// What came of the message `id` is known, so it need not be sent again.
@@ -145,6 +154,8 @@ pub struct Agent {
     pub status: String,
     pub state: &'static str,
     pub busy: bool,
+    /// The turn that runs, to stop it. Of an agent that is not read it is not known.
+    pub turn: Option<String>,
     /// Whether this may have changed since.
     pub old: bool,
 }
@@ -265,7 +276,8 @@ struct Session {
 /// The same with what is needed to send it again.
 struct Sent {
     id: String,
-    /// `None` for one that was never sent.
+    /// `None` for one that was never sent. Of an agent that is coming it is without
+    /// the target.
     request: Option<Request>,
     text: String,
     state: Sending,
@@ -320,6 +332,8 @@ struct View {
     row: Option<AgentRow>,
     /// It is not in the list any more, and stays for the person's own words.
     gone: bool,
+    /// Its machine has not said yet whether it has it. It is gone as well until then.
+    coming: bool,
     reader: Reader,
     /// What to ask for: what is new, older rows, and all of some, one by one.
     read: bool,
@@ -340,6 +354,7 @@ impl View {
             name,
             row: None,
             gone: false,
+            coming: false,
             read: false,
             older: false,
             whole: Vec::new(),
@@ -386,6 +401,19 @@ impl View {
         tells.extend(wanted.map(|it| no_whole(self.key.clone(), it.id)));
     }
 
+    /// The turn that runs, by a name that no other has, also after a restart.
+    fn turn(&self) -> Option<String> {
+        let (at, turn) = (self.reader.at()?, self.reader.turn()?);
+        Some(format!("{} {turn}", at.run))
+    }
+
+    fn tell_pending(&self) -> Tell {
+        Tell::Pending {
+            target: self.key.clone(),
+            pending: self.pending(),
+        }
+    }
+
     fn pending(&self) -> Vec<Message> {
         self.sent.iter().map(Sent::told).collect()
     }
@@ -414,6 +442,8 @@ impl View {
         let old = self.why.is_some() || session.is_some_and(|session| session.why.is_some());
         let row = self.row.as_ref().filter(|_| !self.gone);
         let (state, status) = match row.map(|row| (row.state, row.tool.as_ref())) {
+            None if self.coming && old => ("Unknown", "its machine is not reachable".to_owned()),
+            None if self.coming => ("Unknown", "not read yet".to_owned()),
             None if self.target.node.is_empty() => ("Unknown", "not there".to_owned()),
             None if self.gone => ("Unknown", "no longer there".to_owned()),
             None => ("Unknown", "not read yet".to_owned()),
@@ -443,6 +473,7 @@ impl View {
             .concat(),
             state,
             busy: self.reader.turn().is_some() || state == "Working",
+            turn: self.turn(),
             old,
         }
     }
@@ -459,6 +490,8 @@ pub struct Page {
     /// The words for agents that are not in the list yet.
     words: BTreeMap<String, Words>,
     commands: Vec<Request>,
+    /// The messages that were given out and have no answer yet.
+    under: Vec<Request>,
     tells: Vec<Tell>,
     world: Option<Tell>,
     companion: Option<Target>,
@@ -530,11 +563,60 @@ impl Page {
         sessions.find(|it| key.starts_with(&prefix(&it.node)))
     }
 
+    /// Whether the machine of the agent `key` can still say that it has it.
+    fn can_come(&self, key: &str) -> bool {
+        self.sessions.is_empty() || self.unlisted(key).is_some()
+    }
+
     /// Whether the agent `key` is none that is here, nor one that is about to be.
     fn is_lost(&self, key: &str) -> bool {
-        let coming = self.unlisted(key).is_some_and(|it| it.why.is_none());
+        let soon = self.unlisted(key).is_some_and(|it| it.why.is_none());
         let here = self.views.iter().any(|view| view.key == key);
-        is_key(key) && !self.sessions.is_empty() && !coming && !here
+        is_key(key) && !self.sessions.is_empty() && !soon && !here
+    }
+
+    /// Takes an agent in of which only the key is known, with the person's words.
+    fn take_in(&mut self, key: String) {
+        let words = self.words.remove(&key).unwrap_or_default();
+        let coming = self.can_come(&key);
+        self.views.push(View {
+            coming,
+            ..View::lost(key, words)
+        });
+    }
+
+    /// Ends the wait for the agents that do not come.
+    fn give_up(&mut self) {
+        let coming = self.views.iter().filter(|view| view.coming);
+        let keys: Vec<_> = coming.map(|view| view.key.clone()).collect();
+        for key in keys {
+            if self.can_come(&key) {
+                continue;
+            }
+            let is_shown = self.shown.as_ref() == Some(&key);
+            let Some(view) = self.views.iter_mut().find(|view| view.key == key) else {
+                continue;
+            };
+            view.coming = false;
+            let mut tells = Vec::new();
+            for sent in view.sent.iter_mut().filter(|sent| !sent.is_over()) {
+                let (state, why) = match sent.lost {
+                    true => (
+                        Sending::Unknown,
+                        "it may have arrived, and the agent is not there now",
+                    ),
+                    false => (Sending::Refused, "not sent, as the agent is not there"),
+                };
+                (sent.state, sent.why) = (state, Some(why.to_owned()));
+                (sent.lost, sent.request) = (false, None);
+                let id = sent.id.clone();
+                tells.push(Tell::Settled { id });
+            }
+            if is_shown {
+                tells.push(view.chat());
+            }
+            self.tells.extend(tells);
+        }
     }
 
     /// Shows who is not there and has words of the person, and drops the others that
@@ -542,9 +624,9 @@ impl Page {
     fn tidy(&mut self) {
         let gone = self.words.keys().filter(|key| self.is_lost(key));
         for key in gone.cloned().collect::<Vec<_>>() {
-            let words = self.words.remove(&key).unwrap_or_default();
-            self.views.push(View::lost(key, words));
+            self.take_in(key);
         }
+        self.give_up();
         let (shown, companion) = (&self.shown, &self.companion);
         self.views.retain(|view| {
             let own = !view.draft.is_empty() || !view.sent.is_empty();
@@ -605,7 +687,21 @@ impl Page {
 
     /// The requests to send now. Each needs its [`take`](Self::take).
     pub fn asks(&mut self) -> Vec<Request> {
-        let mut asks = take(&mut self.commands);
+        let mut asks = Vec::new();
+        for request in take(&mut self.commands) {
+            let mut under = self.under.iter();
+            // One that is sent at the same time could overtake the one before it.
+            match request.op {
+                Op::Submit { .. } if under.any(|it| it.target == request.target) => {
+                    self.commands.push(request);
+                }
+                Op::Submit { .. } => {
+                    self.under.push(request.clone());
+                    asks.push(request);
+                }
+                _ => asks.push(request),
+            }
+        }
         let shown = self.shown.clone();
         for session in &mut self.sessions {
             if session.under.is_some() || session.rests {
@@ -676,9 +772,15 @@ impl Page {
                 why: (session.why.clone()).or_else(|| views.find_map(|view| view.why.clone())),
             }
         });
-        let agents = self.views.iter().map(|view| {
-            let session = self.sessions.iter().find(|session| view.is_in(session));
-            view.agent(session)
+        let agents = self.views.iter().filter_map(|view| {
+            let mut sessions = self.sessions.iter();
+            let session = match view.coming {
+                true => self.unlisted(&view.key),
+                false => sessions.find(|session| view.is_in(session)),
+            };
+            // One that is about to be listed comes with its name.
+            let soon = view.coming && session.is_none_or(|session| session.why.is_none());
+            (!soon || !view.sent.is_empty()).then(|| view.agent(session))
         });
         Tell::World {
             nodes: nodes.collect(),
@@ -697,30 +799,24 @@ impl Page {
     }
 
     /// Does what the page asks. `id` is for a command: a new one, or that of a
-    /// message which may have been sent before. `false` if the page names an
-    /// agent it was not told of, which can still come. One that cannot is shown as
-    /// gone, with the person's words.
+    /// message which may have been sent before. `false` if the page names what can
+    /// be no agent, and then nothing is done. What is for an agent that is not
+    /// listed yet waits for it in sight.
     pub fn act(&mut self, action: Action, id: String) -> bool {
         let (Action::Prompt { target, .. }
         | Action::Dismiss { target, .. }
         | Action::Draft { target, .. }
         | Action::Show { target }
-        | Action::Stop { target }
+        | Action::Stop { target, .. }
         | Action::Place { target, .. }
         | Action::Older { target }
         | Action::Whole { target, .. }
         | Action::Companion { target }) = &action;
         let key = target.clone();
-        // It may have arrived there, which only that machine can say.
-        if let Action::Prompt { again: true, .. } = action
-            && self.unlisted(&key).is_some()
-        {
-            return false;
+        if is_key(&key) && self.view(&key).is_none() {
+            self.take_in(key.clone());
         }
-        if self.is_lost(&key) {
-            let words = self.words.remove(&key).unwrap_or_default();
-            self.views.push(View::lost(key.clone(), words));
-        }
+        let is_off = self.unlisted(&key).is_some_and(|it| it.why.is_some());
         let Some(view) = self.view(&key) else {
             return false;
         };
@@ -743,7 +839,13 @@ impl Page {
                 }
             }
             Action::Older { .. } => view.older = true,
-            Action::Companion { .. } if view.gone => {}
+            Action::Companion { .. } if view.gone => {
+                let text = "You still talk to the one before, as this agent is not there.";
+                self.tells.push(Tell::Notice {
+                    level: "error",
+                    text: text.to_owned(),
+                });
+            }
             Action::Companion { .. } => {
                 let (target, name) = (view.target.clone(), view.name.clone());
                 let mut sessions = self.sessions.iter();
@@ -760,11 +862,20 @@ impl Page {
                 }
                 _ => self.tells.push(no_whole(key, id)),
             },
-            Action::Stop { .. } => {
-                if let Some(turn) = view.reader.turn().filter(|_| !view.gone) {
+            Action::Stop { turn, .. } => {
+                let run = view.reader.at().filter(|_| !view.gone);
+                let named = turn
+                    .rsplit_once(' ')
+                    .filter(|(named, _)| run.is_some_and(|at| at.run == *named));
+                if let Some(turn) = named.and_then(|(_, turn)| turn.parse().ok()) {
                     let target = view.target.clone();
                     let op = Op::Cancel { id, turn };
                     self.commands.push(Request { target, op });
+                } else {
+                    self.tells.push(Tell::Notice {
+                        level: "error",
+                        text: "Not stopped: that turn is over already.".to_owned(),
+                    });
                 }
             }
             Action::Prompt {
@@ -777,8 +888,8 @@ impl Page {
                     return true;
                 }
                 // With the message, or a page that replaces this one would offer
-                // it again. Since an earlier try something else can be typed.
-                if !again {
+                // it again. Something else that is typed stays.
+                if view.draft == text {
                     view.draft.clear();
                 }
                 let op = Op::Submit {
@@ -790,12 +901,23 @@ impl Page {
                 let target = view.target.clone();
                 let request = Request { target, op };
                 let size = serde_json::to_vec(&request).map_or(usize::MAX, |it| it.len());
-                let refused = match (view.gone, size > MAX_REQUEST) {
+                let coming = view.coming;
+                let more = match coming {
+                    true => TARGET,
+                    false => ID.saturating_sub(request.target.node.len()),
+                };
+                let size = size.saturating_add(more);
+                let refused = match (view.gone && !coming, size > MAX_REQUEST) {
                     (true, _) => Some("not sent, as the agent is not there"),
                     (_, true) => Some("not sent, as it is too long"),
+                    _ if is_off && !again => Some("not sent, as its machine is not reachable"),
                     _ => None,
                 };
                 let (state, why) = match (refused, again) {
+                    (None, true) if coming => {
+                        let why = "it may have arrived before, and its machine has not answered";
+                        (Sending::Unknown, Some(why.to_owned()))
+                    }
                     (None, _) => (Sending::Sending, None),
                     (Some(why), false) => (Sending::Refused, Some(why.to_owned())),
                     (Some(why), true) => {
@@ -814,6 +936,7 @@ impl Page {
                 });
                 match refused {
                     Some(_) => self.tells.push(Tell::Settled { id }),
+                    None if coming => {}
                     None => self.commands.push(request),
                 }
                 self.tell_pending(&key);
@@ -826,8 +949,8 @@ impl Page {
         if self.shown.as_deref() == Some(key)
             && let Some(view) = self.view(key)
         {
-            let pending = view.pending();
-            self.tells.push(Tell::Pending { pending });
+            let told = view.tell_pending();
+            self.tells.push(told);
         }
     }
 
@@ -917,22 +1040,39 @@ impl Page {
             let key = key(&target);
             // Words for it can have been here first.
             let at = self.views.iter().position(|view| view.key == key);
-            let words = match at.map(|at| self.views.remove(at)) {
-                Some(View { draft, sent, .. }) => (draft, sent),
+            let (mut place, mut came) = (String::new(), false);
+            let mut words = match at.map(|at| self.views.remove(at)) {
+                Some(view) => {
+                    (place, came) = (view.place, view.coming);
+                    (view.draft, view.sent)
+                }
                 None => {
                     let words = self.words.remove(&key).unwrap_or_default();
                     let kept = words.kept.into_iter().map(Sent::kept);
                     (words.draft, kept.collect())
                 }
             };
+            // What waited for it goes now, and what may have arrived once all are here.
+            for sent in &mut words.1 {
+                let waits = !sent.lost && !sent.is_over();
+                if let Some(request) = &mut sent.request {
+                    request.target = target.clone();
+                    self.commands.extend(waits.then(|| request.clone()));
+                }
+            }
+            let is_shown = self.shown.as_ref() == Some(&key);
             self.views.push(View {
                 row: Some(row.clone()),
                 // One in sight is read at once.
-                read: self.shown.as_ref() == Some(&key),
+                read: is_shown,
+                place,
                 draft: words.0,
                 sent: words.1,
                 ..View::new(key, target, row.title)
             });
+            if let Some(view) = self.views.last().filter(|_| is_shown && came) {
+                self.tells.push(view.chat());
+            }
         }
         self.tidy();
         // The session can be reached, so what may be lost is told again.
@@ -953,6 +1093,9 @@ impl Page {
 
     /// Takes what came of a command.
     fn commanded(&mut self, asked: &Request, reply: Result<Reply, Lost>) {
+        if let Some(at) = self.under.iter().position(|it| it == asked) {
+            self.under.remove(at);
+        }
         if let Op::Cancel { .. } = asked.op {
             let text = match reply {
                 Ok(Reply::Accepted { .. }) => None,
@@ -1042,6 +1185,7 @@ fn read(view: &mut View, asked: &Request, reply: Result<Reply, Lost>) -> Vec<Tel
         }
         Some(Change::Nothing) => None,
         Some(Change::From(at)) => Some(Tell::Rows {
+            target: view.key.clone(),
             at,
             rows: view.reader.rows().get(at..).unwrap_or_default().to_vec(),
         }),
@@ -1049,9 +1193,7 @@ fn read(view: &mut View, asked: &Request, reply: Result<Reply, Lost>) -> Vec<Tel
     };
     let waited = view.sent.len();
     view.settle();
-    let pending = (view.sent.len() != waited).then(|| Tell::Pending {
-        pending: view.pending(),
-    });
+    let pending = (view.sent.len() != waited).then(|| view.tell_pending());
     told.into_iter().chain(pending).collect()
 }
 

@@ -38,9 +38,9 @@ export const traces = {
     { press: ['Talk'] },
     { sent: [{ t: 'companion', target: SERVER }] },
     ...type(SERVER, '$second'),
-    tell({ ...world, agents: [agents[0], agent(SERVER, 'den', { busy: true, status: 'working' })] }),
+    tell({ ...world, agents: [agents[0], agent(SERVER, 'den', { busy: true, status: 'working', turn: 'run 4' })] }),
     { press: ['Stop'] },
-    { sent: [{ t: 'stop', target: SERVER }] },
+    { sent: [{ t: 'stop', target: SERVER, turn: 'run 4' }] },
   ],
   // Who talks to nobody in particular is not told that this one cannot be reached.
   picked: [
@@ -69,6 +69,14 @@ export const traces = {
     tell({ ...world, agents: [agents[0], agent(SERVER, 'not paired', { state: 'Unknown', status: 'no longer there' })] }, chat(SERVER, [])),
     { hides: '$before' }, { box: '$half' }, { sent: [] },
   ],
+  // Words that no turn answered come back in a note, whole and with their lines.
+  note: [
+    tell(world, chat(SERVER, [{ kind: 'notice', id: 'n', cut: true, text: 'Not answered: $why. You wrote: $first\n  $second' }])),
+    { shows: '$first\n  $second' }, { shows: 'Shortened' },
+    { press: ['Shortened'] }, { sent: [{ t: 'whole', target: SERVER, id: 'n' }] },
+    tell({ t: 'whole', target: SERVER, id: 'n', row: { kind: 'notice', id: 'n', text: 'Not answered: $why. You wrote: $first\n  $second\n$third' } }),
+    { once: '$second\n$third' }, { hides: 'Shortened' }, { sent: [] },
+  ],
   // What did not arrive, or may not have, stays until it is dismissed.
   dismiss: [
     tell(world, chat(SERVER, [], { pending: [{ id: '1', text: '$way', state: 'sending', why: null }, { id: '2', text: '$lost', state: 'unknown', why: '$maybe' }] })),
@@ -76,12 +84,37 @@ export const traces = {
     { press: ['Dismiss'] },
     { sent: [{ t: 'dismiss', target: SERVER, id: '2' }] },
   ],
+  // Once another agent is chosen, all that is typed and pressed is for that one.
+  chosen: [
+    tell(world, chat(LAPTOP, [text('$laptop')])),
+    { shows: '$laptop' }, { press: ['den', 'main'] }, { write: '$quick' }, { enter: true },
+    { sent: [{ t: 'show', target: SERVER }, prompt(SERVER, '$quick')] }, { box: '' },
+  ],
+  // What Rig still says of the one before changes nothing in sight.
+  behind: [
+    tell(world, chat(LAPTOP, [text('$laptop')])),
+    { shows: '$laptop' }, { press: ['den', 'main'] }, { sent: [{ t: 'show', target: SERVER }] }, { write: '$typed' },
+    tell(chat(LAPTOP, [text('$late')]), { t: 'rows', target: LAPTOP, at: 0, rows: [text('$stray')] }, { t: 'pending', target: LAPTOP, pending: [{ text: '$other', state: 'sending', why: null }] }),
+    { hides: '$late' }, { hides: '$stray' }, { hides: '$other' }, { box: '$typed' },
+    tell(chat(SERVER, [text('$server')], { draft: '$older' })),
+    { shows: '$server' }, { box: '$older\n$typed' }, { drafted: { target: SERVER, text: '$older\n$typed' } }, { sent: [] },
+  ],
+  // Rig began anew and shows nobody yet.
+  anew: [
+    tell(world, chat(SERVER, [text('$before')])),
+    { shows: '$before' }, { write: '$half' },
+    tell({ ...world, agents: [] }, chat(null, [])),
+    { box: '$half' }, { write: '$more' },
+    tell(world, chat(SERVER, [text('$before')], { draft: '$half' })),
+    { box: '$half$more' }, { enter: true }, { sent: [prompt(SERVER, '$half$more')] },
+  ],
   draft: [
     tell(world, chat(SERVER, [text('$before')])),
     { write: '$half' },
     { drafted: { target: SERVER, text: '$half' } },
     tell(chat(SERVER, [text('$before'), text('$more')])), // told before the draft arrived
     { shows: '$more' }, { box: '$half' },
+    { press: ['burrow', 'main'] }, { sent: [{ t: 'show', target: LAPTOP }] },
     tell(chat(LAPTOP, [text('$laptop')])),
     { shows: '$laptop' }, { box: '' }, { sent: [] },
   ],
