@@ -1,3 +1,4 @@
+use super::store::SELF;
 use super::*;
 use crate::{Cursor, Op, Reject, Request};
 use iroh::{
@@ -51,7 +52,8 @@ fn serve(node: &PairedNode, lookup: &MemoryLookup) -> JoinHandle<()> {
 async fn linked(node: &PairedNode, name: &str) -> Result<Link> {
     Ok(timeout(DEADLINE * 3, async {
         loop {
-            if let Some(link) = node.link(name) {
+            let id = node.peers().into_iter().find(|(_, it)| it == name);
+            if let Some(link) = id.and_then(|(id, _)| node.link_to(&id)) {
                 return link;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -192,7 +194,7 @@ async fn invitations_are_single_use_expiring_and_names_cannot_be_rebound() -> Re
     ensure!(b.pair(&expired, ignore).await.is_err());
     let (declined, check) = a.invite()?;
     confirm(&a, &b, &declined, check, false).await?;
-    ensure!(!temp.path().join("a/key").exists() && !temp.path().join("b/key").exists());
+    ensure!(a.peers().is_empty() && b.peers().is_empty());
     let (code, check) = a.invite()?;
     let mut wrong = BASE64.decode(code.as_bytes())?;
     if let Some(last) = wrong.last_mut() {
@@ -317,7 +319,6 @@ fn reject_copied_corrupt_missing_or_exposed_keys() -> Result<()> {
     let a = temp.path().join("a");
     let b = temp.path().join("b");
     let (mut store, first) = Store::open(&a, Some("host"))?;
-    ensure!(!a.join("key").exists());
     let (mut other, second) = Store::open(&b, Some("peer"))?;
     store.enroll("peer".into(), second.public(), true)?;
     other.enroll("host".into(), first.public(), true)?;
@@ -327,26 +328,26 @@ fn reject_copied_corrupt_missing_or_exposed_keys() -> Result<()> {
 
     let status = PairedNode::status_stopped(&a)?;
     ensure!(status.contains("peer: disconnected, added ") && status.ends_with(" UTC"));
+    let (a_dir, a, b) = (a.clone(), a.join(SELF), b.join(SELF));
     let key = a.join("key");
     ensure!(fs::metadata(&a)?.mode() & 0o777 == 0o700);
     ensure!(fs::metadata(&key)?.mode() & 0o777 == 0o600);
     fs::set_permissions(&key, fs::Permissions::from_mode(0o644))?;
-    ensure!(Store::open(&a, None).is_err());
+    ensure!(Store::open(&a_dir, None).is_err());
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
     fs::copy(b.join("key"), &key)?;
-    ensure!(Store::open(&a, Some("host")).is_err());
+    ensure!(Store::open(&a_dir, Some("host")).is_err());
     fs::write(&key, b"corrupt")?;
-    ensure!(Store::open(&a, None).is_err());
+    ensure!(Store::open(&a_dir, None).is_err());
     fs::remove_file(&key)?;
-    ensure!(Store::open(&a, Some("host")).is_err());
+    ensure!(Store::open(&a_dir, Some("host")).is_err());
     std::os::unix::fs::symlink(b.join("key"), &key)?;
-    ensure!(Store::open(&a, None).is_err());
+    ensure!(Store::open(&a_dir, None).is_err());
     Ok(())
 }
 
 /// A machine that is paired with none is the same one after a restart, whatever
-/// else is in its folder, and can be paired then. What a start left half done is
-/// made anew.
+/// else is in its folder, and can be paired then.
 #[tokio::test]
 async fn an_identity_is_kept_before_anything_is_paired() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -354,7 +355,6 @@ async fn an_identity_is_kept_before_anything_is_paired() -> Result<()> {
     let lookup = MemoryLookup::new();
     let id = {
         let a = PairedNode::bind(&dir, Some("host"), loopback(&lookup)?).await?;
-        a.pairing.lock().store.keep()?;
         fs::write(dir.join("tab"), b"{}")?;
         fs::create_dir(dir.join("page-used"))?;
         let id = a.id();
@@ -370,17 +370,36 @@ async fn an_identity_is_kept_before_anything_is_paired() -> Result<()> {
     a.close().await;
     server.await?;
 
-    // The power went between the key and the rest.
-    let half = temp.path().join("half");
-    let (mut store, _) = Store::open(&half, Some("host"))?;
-    store.keep()?;
-    drop(store);
+    Ok(())
+}
+
+/// Only a folder that never had an identity gets one. With any file of it gone
+/// it is refused, and left as it is. What a first start left half done is no
+/// identity.
+#[test]
+fn a_damaged_identity_is_refused_and_a_half_made_one_is_made_again() -> Result<()> {
+    for lost in ["peers", "identity", "key"] {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("a");
+        drop(Store::open(&dir, Some("host"))?);
+        let files = dir.join(SELF);
+        fs::remove_file(files.join(lost))?;
+        let held = |name: &str| fs::read(files.join(name)).ok();
+        let before = ["key", "identity", "peers"].map(held);
+        let why = Store::open(&dir, Some("host")).err().context(lost)?;
+        ensure!(
+            why.to_string().contains("pair every machine again"),
+            "{why}"
+        );
+        ensure!(["key", "identity", "peers"].map(held) == before, "{lost}");
+    }
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("b");
+    drop(Store::open(&dir, Some("host"))?);
+    let half = dir.join("self.new");
+    fs::rename(dir.join(SELF), &half)?;
     fs::remove_file(half.join("peers"))?;
-    fs::remove_file(half.join("identity"))?;
-    ensure!(!Store::is_saved(&half));
-    let (mut store, key) = Store::open(&half, Some("host"))?;
-    store.keep()?;
-    drop(store);
-    ensure!(Store::open(&half, None)?.1.public() == key.public());
+    drop(Store::open(&dir, Some("host"))?);
+    ensure!(!half.exists() && Store::open(&dir, None).is_ok());
     Ok(())
 }

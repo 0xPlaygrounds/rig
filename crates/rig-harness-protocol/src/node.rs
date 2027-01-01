@@ -20,7 +20,7 @@ use crate::Home;
 
 /// The name `rig node` holds its Rig under.
 pub const HELD: &str = "node";
-/// The switch that tells a Rig that it is held.
+/// The option that tells a Rig that it is held, and by which start.
 pub const HELD_FLAG: &str = "held";
 
 /// The most bytes of one message.
@@ -30,9 +30,11 @@ const PATIENCE: Duration = Duration::from_secs(15 * 60);
 
 /// What a message is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Kind {
-    /// The request: `status`, `working`, `invite`, `pair`, `open` or
-    /// `unpair NAME`.
+    /// The request: `status`, `held`, `invite`, `pair`, `open` or `unpair NAME`.
+    /// `held` is answered with the start that holds the Rig and how many agents
+    /// work, and fails for a Rig that is not held.
     Ask,
     /// To be shown.
     Say,
@@ -48,14 +50,15 @@ pub enum Kind {
     Failed,
 }
 
-const KINDS: [(u8, Kind); 7] = [
-    (b'a', Kind::Ask),
-    (b's', Kind::Say),
-    (b'h', Kind::Secret),
-    (b'c', Kind::Confirm),
-    (b'r', Kind::Answer),
-    (b'd', Kind::Done),
-    (b'f', Kind::Failed),
+/// All of them, for the first byte of a message.
+const KINDS: [Kind; 7] = [
+    Kind::Ask,
+    Kind::Say,
+    Kind::Secret,
+    Kind::Confirm,
+    Kind::Answer,
+    Kind::Done,
+    Kind::Failed,
 ];
 
 impl Home {
@@ -105,8 +108,7 @@ impl Line {
         let size = u32::try_from(text.len()).ok();
         let size = size.filter(|_| text.len() <= LONGEST);
         let size = size.ok_or_else(|| Error::new(ErrorKind::InvalidInput, "too long"))?;
-        let tag = KINDS.iter().find(|(_, it)| *it == kind);
-        let mut message = vec![tag.map_or(b'f', |(tag, _)| *tag)];
+        let mut message = vec![kind as u8];
         message.extend(size.to_be_bytes());
         message.extend(text.as_bytes());
         self.0.write_all(&message)
@@ -121,8 +123,9 @@ impl Line {
         let broken = || Error::new(ErrorKind::InvalidData, "not understood");
         let mut tag = [0];
         self.0.read_exact(&mut tag)?;
-        let kind = KINDS.iter().find(|(it, _)| [*it] == tag);
-        let (_, kind) = kind.ok_or_else(broken)?;
+        let mut kinds = KINDS.into_iter();
+        let kind = kinds.find(|kind| [*kind as u8] == tag);
+        let kind = kind.ok_or_else(broken)?;
         let mut size = [0; 4];
         self.0.read_exact(&mut size)?;
         let size = usize::try_from(u32::from_be_bytes(size)).map_err(|_| broken())?;
@@ -132,7 +135,7 @@ impl Line {
         let mut text = vec![0; size];
         self.0.read_exact(&mut text)?;
         let text = String::from_utf8(text).map_err(|_| broken())?;
-        Ok((*kind, text))
+        Ok((kind, text))
     }
 }
 

@@ -13,6 +13,8 @@ use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
 const MAX_PEERS: usize = 16;
+/// The folder of the identity, beside what else the node keeps.
+pub(super) const SELF: &str = "self";
 
 pub(super) fn check_name(name: &str) -> Result<()> {
     ensure!(
@@ -57,6 +59,27 @@ fn save(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Makes an identity beside `dir` and puts it there once it is whole. So `dir`
+/// without one of its files was damaged later.
+fn create(dir: &Path, name: &str) -> Result<()> {
+    let beside = dir.with_extension("new");
+    if beside.symlink_metadata().is_ok() {
+        fs::remove_dir_all(&beside)?;
+    }
+    fs::DirBuilder::new().mode(0o700).create(&beside)?;
+    let key = SecretKey::generate();
+    let identity = Identity {
+        name: name.to_owned(),
+        id: key.public(),
+    };
+    save(&beside, "key", &*Zeroizing::new(key.to_bytes()))?;
+    save(&beside, "identity", &serde_json::to_vec(&identity)?)?;
+    save(&beside, "peers", b"[]")?;
+    fs::rename(&beside, dir)?;
+    File::open(dir.parent().context("no folder")?)?.sync_all()?;
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Identity {
@@ -75,7 +98,6 @@ pub(super) struct Pin {
 pub(super) struct Store {
     #[cfg(test)]
     pub fail_after_save: bool,
-    fresh: Option<SecretKey>,
     _lock: File,
     dir: PathBuf,
     identity: Identity,
@@ -83,6 +105,8 @@ pub(super) struct Store {
 }
 
 impl Store {
+    /// Opens the identity in `dir`. Where there is none yet it makes one called
+    /// `name`, whole or not at all.
     pub(super) fn open(dir: &Path, name: Option<&str>) -> Result<(Self, SecretKey)> {
         if let Some(name) = name {
             check_name(name)?;
@@ -93,35 +117,26 @@ impl Store {
         }
         let lock = private(dir, true)?;
         lock.try_lock().context("node directory in use")?;
+        let dir = &dir.join(SELF);
+        if let Some(name) = name
+            && matches!(dir.symlink_metadata(), Err(it) if it.kind() == ErrorKind::NotFound)
+        {
+            create(dir, name)?;
+        }
+        Self::read(dir, lock).with_context(|| {
+            format!(
+                "the identity of this machine in {} is damaged, and nothing was changed. Put \
+                 the folder back from a backup, or move it away and pair every machine again",
+                dir.display()
+            )
+        })
+    }
+
+    fn read(dir: &Path, lock: File) -> Result<(Self, SecretKey)> {
+        drop(private(dir, true)?);
         let key_path = dir.join("key");
         let identity_path = dir.join("identity");
         let peers_path = dir.join("peers");
-        // Never turn a missing or copied key into a new trusted identity. The
-        // peers are written last, so without them nobody was ever paired.
-        let absent = |path: &Path| {
-            let found = path.symlink_metadata();
-            matches!(found, Err(error) if error.kind() == ErrorKind::NotFound)
-        };
-        if absent(&peers_path) {
-            let name = name.context("initialize with invite or pair")?.to_owned();
-            let key = SecretKey::generate();
-            let identity = Identity {
-                name,
-                id: key.public(),
-            };
-            return Ok((
-                Self {
-                    #[cfg(test)]
-                    fail_after_save: false,
-                    fresh: Some(key.clone()),
-                    _lock: lock,
-                    dir: dir.into(),
-                    identity,
-                    peers: BTreeMap::new(),
-                },
-                key,
-            ));
-        }
         let mut file = private(&key_path, false)?;
         ensure!(file.metadata()?.len() == 32, "invalid node key");
         let mut bytes = Zeroizing::new([0; 32]);
@@ -136,10 +151,6 @@ impl Store {
             identity.id == key.public(),
             "node key and identity disagree"
         );
-        ensure!(
-            name.is_none_or(|n| n == identity.name),
-            "different local machine name"
-        );
         let entries: Vec<(String, Pin)> =
             serde_json::from_reader(private(&peers_path, false)?.take(8192))
                 .ok()
@@ -147,7 +158,6 @@ impl Store {
         let mut store = Self {
             #[cfg(test)]
             fail_after_save: false,
-            fresh: None,
             _lock: lock,
             dir: dir.into(),
             identity,
@@ -162,19 +172,6 @@ impl Store {
             ensure!(store.peers.insert(name, pin).is_none(), "duplicate peer");
         }
         Ok((store, key))
-    }
-
-    /// Whether `dir` has an identity that was saved whole.
-    pub(super) fn is_saved(dir: &Path) -> bool {
-        dir.join("peers").symlink_metadata().is_ok()
-    }
-
-    /// Saves a new identity before anything relies on it.
-    pub(super) fn keep(&mut self) -> Result<()> {
-        match self.fresh.is_some() {
-            true => self.commit(self.peers.clone()),
-            false => Ok(()),
-        }
     }
 
     pub(super) fn name(&self) -> &str {
@@ -227,10 +224,6 @@ impl Store {
 
     fn commit(&mut self, peers: BTreeMap<String, Pin>) -> Result<()> {
         let bytes = serde_json::to_vec(&peers.iter().collect::<Vec<_>>())?;
-        if let Some(key) = self.fresh.take() {
-            save(&self.dir, "key", &*Zeroizing::new(key.to_bytes()))?;
-            save(&self.dir, "identity", &serde_json::to_vec(&self.identity)?)?;
-        }
         save(&self.dir, "peers", &bytes)?;
         #[cfg(test)]
         ensure!(!self.fail_after_save, "simulated directory sync failure");

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
 readme = "README.md"
-publish = false
+repository = "https://github.com/0xPlaygrounds/rig"
 description = "An optional rig-harness plugin: a session's agents reached from the user's other machines."
 
 [lints]
@@ -13,6 +13,8 @@ workspace = true
 
 [features]
 default = ["host"]
+# `NodePlugin`, which answers without an identity or links of its own.
+test-utils = []
 # The plugin for the agent, with this machine's identity and links. Without it
 # the crate is what answers requests, whatever brings them.
 host = [
@@ -44,7 +46,8 @@ anyhow = { workspace = true }
 rig-basics = { path = "../rig-basics", default-features = false }
 rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }
 rig-memory = { path = "../../crates/rig-memory" }
-rig-nodes = { path = "../../crates/rig-nodes", features = ["network"] }
+rig-node = { path = ".", features = ["test-utils"] }
+rig-nodes = { path = "../../crates/rig-nodes", features = ["test-utils"] }
 rig-nodes-conformance = { path = "../../test-support/rig-nodes-conformance" }
 schemars = { workspace = true }
 tempfile = "3"

@@ -62,8 +62,8 @@ struct Access {
     write: Option<Arc<()>>,
 }
 
-/// The agents a request is about, and the right to each.
-type Rights = HashMap<String, Weak<()>>;
+/// The agents a request is about, by session and id, and the right to each.
+type Rights = HashMap<(String, String), Weak<()>>;
 
 fn stand(rights: &Rights) -> bool {
     rights.values().all(|right| right.strong_count() > 0)
@@ -113,14 +113,16 @@ impl Grants {
         let (asked, mut rights) = (&request.target, HashMap::new());
         if request.op == Op::List {
             let listed = targets.iter().filter(|(it, _)| it.node == asked.node);
-            rights.extend(listed.map(|(it, access)| (it.agent.clone(), &access.read)));
+            rights.extend(
+                listed.map(|(it, access)| ((it.session.clone(), it.agent.clone()), &access.read)),
+            );
         } else {
             let access = targets.get(asked)?;
             let right = match request.op.reads() {
                 true => &access.read,
                 false => access.write.as_ref()?,
             };
-            rights.insert(asked.agent.clone(), right);
+            rights.insert((asked.session.clone(), asked.agent.clone()), right);
         }
         let rights = rights.into_iter();
         let rights: Rights = rights
@@ -179,6 +181,7 @@ impl Node {
         }
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     /// Bind only IPv4 localhost, with neither discovery nor public relays.
     pub async fn loopback() -> Result<Self> {
         let endpoint = endpoint()
@@ -193,10 +196,12 @@ impl Node {
         self.endpoint.id().to_string()
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn address(&self) -> EndpointAddr {
         self.endpoint.addr()
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     /// Authenticate the owner identified by a trusted pairing address.
     pub async fn connect(&self, address: EndpointAddr) -> Result<Link> {
         let conn = timeout(DEADLINE, self.endpoint.connect(address, ALPN)).await??;
@@ -285,10 +290,13 @@ impl Node {
                                 let reads = pending.request.op.reads();
                                 let read = reads.then(|| pending.rights.clone());
                                 let mut reply = handler(pending).await;
-                                if let (Reply::Agents { agents, .. }, Some(rights)) =
+                                if let (Reply::Agents { session, agents }, Some(rights)) =
                                     (&mut reply, &read)
                                 {
-                                    agents.retain(|row| rights.contains_key(&row.agent));
+                                    agents.retain(|row| {
+                                        let of = (session.clone(), row.agent.clone());
+                                        rights.contains_key(&of)
+                                    });
                                 }
                                 (reply, read)
                             }

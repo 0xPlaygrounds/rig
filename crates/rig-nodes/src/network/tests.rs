@@ -554,6 +554,8 @@ async fn a_list_has_only_the_agents_that_may_be_read() -> Result<()> {
     };
     set(of("s", "a"));
     set(of("s", "b"));
+    // An agent of the same name in a session that cannot be listed here.
+    set(of("other", "c"));
     let rows = |agents: &[&str]| {
         let rows = agents.iter().map(|agent| AgentRow {
             agent: (*agent).into(),

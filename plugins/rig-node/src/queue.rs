@@ -68,6 +68,9 @@ impl Beat {
     }
 }
 
+/// A machine that was taken out, and who waits for what it had to be gone.
+pub(crate) type Removed = (String, oneshot::Sender<()>);
+
 /// Asks the session. Clones share one queue.
 #[derive(Clone)]
 pub struct Client {
@@ -75,21 +78,24 @@ pub struct Client {
     reads: Arc<Semaphore>,
     beat: Arc<Beat>,
     /// The machines whose waiting messages are to be dropped.
-    removed: Arc<Mutex<Vec<String>>>,
+    removed: Arc<Mutex<Vec<Removed>>>,
 }
 
 impl Client {
-    /// Has the session drop what the machine `peer` sent and no agent has begun,
-    /// before it takes anything more. First take its right to ask, which is the
-    /// transport's.
-    pub fn remove(&self, peer: impl Into<String>) {
+    /// Has the session drop what the machine `peer` sent. First take its right to
+    /// ask, which is the transport's. All that no agent has begun by the time the
+    /// session gets to this is dropped, and what an agent began goes on. The
+    /// answer comes once that is saved, and none if it cannot be.
+    pub fn remove(&self, peer: impl Into<String>) -> oneshot::Receiver<()> {
+        let (done, gone) = oneshot::channel();
         let mut removed = self.removed.lock().unwrap_or_else(PoisonError::into_inner);
-        removed.push(peer.into());
+        removed.push((peer.into(), done));
         drop(removed);
         self.beat.wake.wake();
+        gone
     }
 
-    pub(crate) fn removed(&self) -> Vec<String> {
+    pub(crate) fn removed(&self) -> Vec<Removed> {
         let mut removed = self.removed.lock().unwrap_or_else(PoisonError::into_inner);
         std::mem::take(&mut *removed)
     }

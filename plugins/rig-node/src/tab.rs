@@ -13,9 +13,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::net::{Ipv4Addr, TcpListener};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -26,6 +25,7 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures::stream;
 use hmac::{Hmac, KeyInit, Mac};
+use rig_harness::harness_protocol::fs::replace;
 use rig_nodes::{Action, Lost, Page, PairedNode, Reply, Tell};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -188,7 +188,7 @@ fn prefix(tell: &str, messages: &[Tell]) -> String {
 impl Inner {
     fn save(&self) -> std::io::Result<()> {
         let bytes = serde_json::to_vec(&self.kept)?;
-        private(&self.home.join("tab"), &bytes)
+        replace(&self.home.join("tab"), &bytes)
     }
 
     /// The proof that `who` has the key, for this address and both words.
@@ -269,7 +269,7 @@ impl Inner {
     /// Says what came of the version, for the agent that edits the page.
     fn verdict(&self, digest: &str, said: &str) {
         let file = self.home.join("page-verdict.txt");
-        let _ = private(&file, format!("{digest}\n{said}\n").as_bytes());
+        let _ = replace(&file, format!("{digest}\n{said}\n").as_bytes());
     }
 
     /// Keeps the version `wanted` for every tab from now on.
@@ -337,20 +337,6 @@ fn write(dir: &Path, files: &Files) -> std::io::Result<()> {
         fs::write(beside.join(name), bytes)?;
     }
     fs::rename(beside, dir)
-}
-
-/// Writes a file that only this user can read, whole or not at all.
-fn private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let beside = path.with_extension("new");
-    let _ = fs::remove_file(&beside);
-    let mut options = fs::File::options();
-    let mut file = options
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&beside)?;
-    file.write_all(bytes)?;
-    fs::rename(beside, path)
 }
 
 /// Where the file with the code goes: the user's own runtime directory, and on
@@ -448,7 +434,7 @@ impl Tab {
              <meta http-equiv=\"refresh\" content=\"0;url=http://{}/#code={secret}\">",
             inner.host
         );
-        private(&file, page.as_bytes())?;
+        replace(&file, page.as_bytes())?;
         inner.code = Some(Code {
             secret,
             until: Instant::now() + CODE,
@@ -791,4 +777,4 @@ fn say(tab: &Tab, body: &[u8]) -> Option<Value> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

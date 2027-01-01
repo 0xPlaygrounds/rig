@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
 readme = "README.md"
-publish = false
+repository = "https://github.com/0xPlaygrounds/rig"
 description = "What a client and a node that runs Rig agents say to each other, and the Iroh links it goes over."
 
 [lints]
@@ -14,6 +14,8 @@ workspace = true
 [features]
 # The links. Without it the crate is the protocol alone.
 network = ["dep:anyhow", "dep:iroh", "dep:tokio"]
+# Endpoints on loopback without an identity that stays, for tests.
+test-utils = ["network"]
 # An identity that stays, and the machines it was paired with. On Unix only.
 pairing = [
     "network", "dep:base64", "dep:bip39", "dep:getrandom", "dep:rustix", "dep:subtle",

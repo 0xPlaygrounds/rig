@@ -414,7 +414,7 @@ fn a_removed_machine_loses_what_it_has_waiting_and_no_more() {
         assert!(matches!(taken, Reply::Accepted { .. }));
     }
     let client = running.app.world().resource::<Node>().client();
-    client.remove("tablet");
+    drop(client.remove("tablet"));
     running.until("removal", |rows| {
         !rows.iter().any(|row| row.text == "from the tablet")
     });
@@ -627,7 +627,7 @@ fn a_waiting_message_keeps_its_receipt_and_its_sender_over_a_crash() {
     // The tablet goes only now.
     running.agent = first;
     let client = running.app.world().resource::<Node>().client();
-    client.remove("tablet");
+    drop(client.remove("tablet"));
     let rows = running.rows();
     let has = |rows: &[Row], text: &str| rows.iter().filter(|row| row.text == text).count();
     assert_eq!((has(&rows, &text), has(&rows, "from the tablet")), (1, 0));
@@ -1062,4 +1062,76 @@ fn a_stop_keeps_its_place_in_what_was_compacted() {
     assert!(after.pop().is_some_and(|row| row.kind == RowKind::Summary));
     let texts = |rows: &[Row]| rows.iter().map(|row| row.text.clone()).collect::<Vec<_>>();
     assert_eq!(texts(&after), texts(&before));
+}
+
+/// Who takes a machine out hears of it once what it had waiting is gone for good:
+/// it does not come back when the session ends right then and the machine is let
+/// in again.
+#[test]
+fn a_removal_is_confirmed_once_it_is_saved() {
+    let store = MemoryStore::default();
+    let (model, runs) = (calling("hang"), Runs::default());
+    let mut running = Running::start(&store, &model, &runs);
+    running.take(submit("1", "go"));
+    running.until("running call", |rows| {
+        statuses(rows) == [CallStatus::Running]
+    });
+    let waits = Op::Submit {
+        id: "2".into(),
+        text: "from the tablet".into(),
+        from: Origin::Person,
+        queue: true,
+    };
+    let taken = running.ask_as("tablet", waits);
+    assert!(matches!(taken, Reply::Accepted { .. }));
+    let mut gone = running.client().remove("tablet");
+    let empty = Err(oneshot::error::TryRecvError::Empty);
+    assert_eq!(gone.try_recv(), empty, "the session did nothing yet");
+    running.app.update();
+    assert_eq!(gone.try_recv(), Ok(()));
+    drop(running);
+    let mut running = Running::start(&store, &calling("work"), &runs);
+    let rows = running.rows();
+    assert!(
+        rows.iter().all(|row| row.text != "from the tablet"),
+        "{rows:#?}"
+    );
+}
+
+/// A fork has the compacted messages of its source: its readers see them, and a
+/// message among them is known by its receipt at once.
+#[test]
+fn a_fork_has_what_was_compacted_before_it() {
+    let (mut running, model) = Running::of("work");
+    running.take(submit("1", "go"));
+    running.says("finished");
+    let source = running.entity();
+    let conversation = running.app.world_mut().get_mut::<Conversation>(source);
+    let mut conversation = need(conversation, "no conversation");
+    let all = conversation.messages().to_vec();
+    assert!(apply_summary(&mut conversation, &all, "in short").is_some());
+    running.app.update();
+    let wanted = running.rows();
+    running.app.world_mut().spawn(ForkAgent::new(source, None));
+    let began = Instant::now();
+    let fork = loop {
+        running.app.update();
+        let world = running.app.world_mut();
+        let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
+        let fork = agents.iter(world).find(|(agent, _)| *agent != source);
+        if let Some((_, id)) = fork {
+            break id.0.clone();
+        }
+        assert!(began.elapsed() < Duration::from_secs(20), "no fork");
+    };
+    running.agent = fork;
+    let texts = |rows: &[Row]| rows.iter().map(|row| row.text.clone()).collect::<Vec<_>>();
+    assert_eq!(texts(&running.rows()), texts(&wanted));
+    let asked = model.requests().len();
+    running.take(submit("1", "go"));
+    running.app.update();
+    assert_eq!(
+        (texts(&running.rows()), model.requests().len()),
+        (texts(&wanted), asked)
+    );
 }

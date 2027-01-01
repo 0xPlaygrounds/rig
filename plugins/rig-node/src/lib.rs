@@ -5,13 +5,8 @@
 //!
 //! ```no_run
 //! use rig_harness::prelude::*;
-//! use rig_node::{Node, NodePlugin};
 //!
-//! let mut app = App::new();
-//! let paired = ["a laptop"];
-//! app.add_plugins(NodePlugin::new("this node", "this session", paired));
-//! app.finish();
-//! let client = app.world().resource::<Node>().client();
+//! App::new().add_plugins(rig_node::RigNodePlugin);
 //! ```
 
 #[cfg(all(unix, feature = "host"))]
@@ -36,6 +31,7 @@ use rig_harness::rig_core::conversation::{
 };
 use rig_harness::rig_core::tool::feedback::not_finished;
 use rig_harness::rig_core::tool::{ToolContext, ToolErrorKind, ToolOutput, content_hash};
+use rig_harness::rig_ecs::fork::AgentForked;
 use rig_harness::rig_ecs::session_log::{SessionLog, SessionStore};
 use rig_harness::rig_ecs::{Persist, WriteLogs};
 use rig_memory::{summarized_in_log, summary_in};
@@ -151,7 +147,11 @@ struct Replaced(BTreeMap<MessageId, Vec<Entry>>);
 
 /// The commands of this frame, answered once it is saved.
 #[derive(Resource, Default)]
-struct Waiting(Vec<(Entity, oneshot::Sender<Reply>)>);
+struct Waiting(
+    Vec<(Entity, oneshot::Sender<Reply>)>,
+    /// The machines whose messages were dropped.
+    Vec<oneshot::Sender<()>>,
+);
 
 /// This session, as other machines name it.
 #[derive(Resource)]
@@ -173,14 +173,17 @@ impl Node {
     }
 }
 
-/// Answers other machines. It needs the kernel's `AgentPlugin` and
+/// Answers requests without an identity or links of its own, for tests that bring
+/// them. It needs the kernel's `AgentPlugin` and
 /// `SessionLogPlugin`, and the harness's `ActivityPlugin`.
+#[cfg(any(test, feature = "test-utils"))]
 pub struct NodePlugin {
     node: String,
     session: String,
     known: Vec<String>,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl NodePlugin {
     /// For the session `session` of the machine `node`, by the names the
     /// targets of requests give them. `known` are the other machines that are
@@ -199,6 +202,7 @@ impl NodePlugin {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl Plugin for NodePlugin {
     fn build(&self, app: &mut App) {
         systems(app);
@@ -214,11 +218,12 @@ impl Plugin for NodePlugin {
 /// What a [`Node`] needs. Without one it does nothing.
 fn systems(app: &mut App) {
     app.add_observer(mark_ended)
+        .add_observer(fork_replaced)
         .init_resource::<Waiting>()
         .add_systems(
             PostStartup,
             (
-                read_replaced,
+                reopen_replaced,
                 forget_unknown.run_if(resource_exists::<Known>),
             ),
         )
@@ -250,7 +255,22 @@ fn join(app: &mut App, node: String, session: String, mut known: Vec<String>) ->
     client
 }
 
-/// Keeps what a compaction takes out of a conversation, for the readers.
+/// Reads what the summaries in the log of an agent stand for, for the readers and
+/// for the receipts of messages among it.
+fn read_replaced(
+    agent: Entity,
+    store: Option<&SessionStore>,
+    agents: &Query<&AgentId>,
+    commands: &mut Commands,
+) {
+    if let (Some(store), Ok(id)) = (store, agents.get(agent))
+        && let Ok(replaced) = summarized_in_log(&*store.0, &id.0)
+    {
+        commands.entity(agent).try_insert(Replaced(replaced));
+    }
+}
+
+/// Once the frame that compacted or replaced a conversation is in its log.
 fn keep_replaced(
     mut changed: MessageReader<ConversationChanged>,
     store: Option<Res<SessionStore>>,
@@ -259,32 +279,32 @@ fn keep_replaced(
 ) {
     for ConversationChanged { agent, change } in changed.read() {
         let compacts = summary_in(&change.change).is_some();
-        if !compacts && !matches!(change.change, Change::Reset { .. }) {
-            continue;
-        }
-        // The log has it, as this frame is written.
-        if let (Some(store), Ok(id)) = (&store, agents.get(*agent))
-            && let Ok(replaced) = summarized_in_log(&*store.0, &id.0)
-        {
-            commands.entity(*agent).try_insert(Replaced(replaced));
+        if compacts || matches!(change.change, Change::Reset { .. }) {
+            read_replaced(*agent, store.as_deref(), &agents, &mut commands);
         }
     }
 }
 
-/// The same of a session that was opened again.
-fn read_replaced(
+/// The same of the agents of a session that was opened again.
+fn reopen_replaced(
+    all: Query<Entity, With<AgentId>>,
     store: Option<Res<SessionStore>>,
-    agents: Query<(Entity, &AgentId)>,
+    agents: Query<&AgentId>,
     mut commands: Commands,
 ) {
-    let Some(store) = store else { return };
-    for (agent, id) in &agents {
-        if let Ok(replaced) = summarized_in_log(&*store.0, &id.0)
-            && !replaced.is_empty()
-        {
-            commands.entity(agent).try_insert(Replaced(replaced));
-        }
+    for agent in &all {
+        read_replaced(agent, store.as_deref(), &agents, &mut commands);
     }
+}
+
+/// The same of a fork, whose log has what its source had.
+fn fork_replaced(
+    forked: On<AgentForked>,
+    store: Option<Res<SessionStore>>,
+    agents: Query<&AgentId>,
+    mut commands: Commands,
+) {
+    read_replaced(forked.fork, store.as_deref(), &agents, &mut commands);
 }
 
 #[derive(SystemParam)]
@@ -582,10 +602,11 @@ fn forget_unknown(known: Res<Known>, mut unasked: Unasked, mut commands: Command
 }
 
 /// Drops what removed machines have waiting.
-fn forget(node: Res<Node>, mut unasked: Unasked) {
+fn forget(node: Res<Node>, mut unasked: Unasked, mut waiting: ResMut<Waiting>) {
     let removed = node.client.removed();
     if !removed.is_empty() {
-        unasked.forget(|peer| removed.iter().any(|removed| removed == peer));
+        unasked.forget(|peer| removed.iter().any(|(removed, _)| removed == peer));
+        waiting.1.extend(removed.into_iter().map(|(_, done)| done));
     }
 }
 
@@ -737,8 +758,8 @@ impl Agents<'_, '_> {
 
 /// Answers the commands of the frame, now that the log has them.
 fn confirm(mut waiting: ResMut<Waiting>, mut node: ResMut<Node>, log: Log, mut agents: Agents) {
-    if waiting.0.is_empty() {
-        return;
+    for done in waiting.1.drain(..).filter(|_| log.saves()) {
+        let _ = done.send(());
     }
     for (agent, reply) in waiting.0.drain(..) {
         let through = agents.view(agent, &mut node.last, |view| view.through);

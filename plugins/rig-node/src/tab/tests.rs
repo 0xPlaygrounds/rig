@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::process::{Command, Stdio};
 
@@ -8,14 +8,15 @@ use super::*;
 use crate::tests::{Running, Runs, calling, need};
 
 /// A session, and the tab of its machine. Nothing of it is the user's own.
-struct Seat {
-    store: MemoryStore,
-    running: Running,
-    tab: Tab,
-    dir: tempfile::TempDir,
+pub(crate) struct Seat {
+    pub(crate) store: MemoryStore,
+    pub(crate) node: PairedNode,
+    pub(crate) running: Running,
+    pub(crate) tab: Tab,
+    pub(crate) dir: tempfile::TempDir,
 }
 
-fn seat() -> Seat {
+pub(crate) fn seat() -> Seat {
     let dir = need(tempfile::tempdir().ok(), "no directory");
     let (model, runs) = (calling("work"), Runs::default());
     let store = MemoryStore::default();
@@ -26,10 +27,11 @@ fn seat() -> Seat {
     let client = running.called(&node.id());
     let runtime = running.runtime.handle();
     let reach = Reach::new(node.clone(), client, runtime.clone());
-    let tab = Tab::open(home, node, reach, runtime, Choice::default());
+    let tab = Tab::open(home, node.clone(), reach, runtime, Choice::default());
     let tab = need(tab.ok(), "no tab");
     Seat {
         store,
+        node,
         running,
         tab,
         dir,
@@ -374,7 +376,8 @@ fn an_edit_is_offered_once_it_rests_and_not_again_once_it_failed() {
     edit("whole");
     assert_eq!(offers(&mut inner), 0);
     assert_eq!((offers(&mut inner), offers(&mut inner)), (1, 0));
-    inner.refused.clone_from(&inner.offered);
+    let offered = inner.offered.clone();
+    inner.refused = offered;
     // A tab that is loaded anew is told again of what was offered, but not of this.
     inner.offered = None;
     assert_eq!((offers(&mut inner), offers(&mut inner)), (0, 0));
@@ -400,11 +403,12 @@ fn a_machine_that_was_never_paired_is_the_same_after_a_restart() {
     let id = node.node.clone();
     let Seat {
         store,
+        node,
         running,
         tab,
         dir,
     } = seat;
-    drop((running, tab));
+    drop((running, tab, node));
 
     let (model, runs) = (calling("work"), Runs::default());
     let mut running = Running::start(&store, &model, &runs);

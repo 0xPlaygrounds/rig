@@ -6,7 +6,7 @@
 use std::error::Error;
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rig_harness_protocol::launch::Launch;
 use rig_harness_protocol::node::{HELD, HELD_FLAG, Kind, Line};
@@ -16,7 +16,7 @@ use rig_workspaces::hold::{
     stop_session,
 };
 
-use crate::run::{ask_secret, refused};
+use crate::run::{self, ask_secret, refused};
 
 pub(crate) const USAGE: &str = "\
 Usage: rig node start [-r <id|name>] [--detached]
@@ -31,19 +31,20 @@ Usage: rig node start [-r <id|name>] [--detached]
   open      Show the agents in a tab of your browser. A tab that was open
             before ends.
   stop      End it. It asks first if agents are working; --yes does not ask.
-  status    Which process holds this machine's links, and the paired machines.
+  status    Which process has this machine's links, and the paired machines.
   invite    Let another machine in: it gets the code that this one shows.
   pair      Enter that code on the other machine.
   unpair    Take a machine out again, with all that it has waiting.
 ";
 
-/// How to turn the plugin on.
-const PLUGIN: &str = "this needs the node plugin. Turn it on with `rig plugin add \
-     rig_node::RigNodePlugin --crate rig-node`, then run this again";
+/// The plugin that has the links.
+const PLUGIN: &str = "rig_node::RigNodePlugin";
 /// How long the Rig has to stop its turns and save, before it is killed.
 const GRACE: Duration = Duration::from_secs(20);
-/// How often a Rig that starts is asked whether it is there.
+/// How often a Rig that starts is asked whether it is there, and how long. The
+/// first start builds it.
 const BEAT: Duration = Duration::from_millis(300);
+const START: Duration = Duration::from_secs(45 * 60);
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -55,13 +56,16 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode> {
         ["attach"] => show(&layout),
         ["stop"] => stop(launch, &home, &layout, false),
         ["stop", "--yes"] => stop(launch, &home, &layout, true),
-        ["status"] => ask(launch, &home, "status"),
+        ["status"] => ask(launch, &home, "status", &["machines"]),
         ["invite" | "pair"] if !launch.terminal => {
             Ok(refused("machines are paired at a terminal, by a person"))
         }
         ["open"] => open(&home),
-        [request @ ("invite" | "pair")] => ask(launch, &home, request),
-        ["unpair", name] => ask(launch, &home, &format!("unpair {name}")),
+        [request @ ("invite" | "pair")] => ask(launch, &home, request, &[]),
+        ["unpair", name] => {
+            let offline = ["machines", "unpair", name];
+            ask(launch, &home, &format!("unpair {name}"), &offline)
+        }
         _ => {
             eprint!("{USAGE}");
             Ok(ExitCode::from(rig_harness_protocol::REFUSED_EXIT_CODE))
@@ -91,11 +95,22 @@ fn start(launch: &Launch, home: &Home, layout: &HoldLayout, options: &[&str]) ->
     if is_held(layout)? {
         return Err("it runs already; `rig node attach` shows it".into());
     }
-    let plugins = config::chosen(home)?;
-    if !plugins.extra.iter().any(|extra| extra.krate == "rig-node") {
-        return Err(PLUGIN.into());
+    if !config::chosen(home)?
+        .on
+        .iter()
+        .any(|plugin| plugin == PLUGIN)
+    {
+        return Err(none().into());
     }
-    let mut args = vec![TERMINAL_OPTION.to_owned(), format!("--{HELD_FLAG}")];
+    // It would start without them, and only look as if it could be reached.
+    match held(home) {
+        Ok(_) => return Err("it runs already; `rig node attach` shows it".into()),
+        Err(why) if is_absent(&why) => {}
+        Err(why) => return Err(format!("{why}. Quit that one first, then run this again").into()),
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let by = format!("{}-{}", std::process::id(), now.as_nanos());
+    let mut args = vec![TERMINAL_OPTION.to_owned(), format!("--{HELD_FLAG}={by}")];
     if let Some(named) = resume {
         let id = home.find(named)?;
         let session = home.session(&id);
@@ -121,16 +136,53 @@ fn start(launch: &Launch, home: &Home, layout: &HoldLayout, options: &[&str]) ->
         return show(layout);
     }
     eprintln!("rig: starting; the first start can take minutes");
-    while status(home).is_err() {
-        if !is_held(layout)? {
-            return Err(
-                "it ended before it was ready; `rig node start` at a terminal shows why".into(),
-            );
+    let began = Instant::now();
+    loop {
+        match is_ready(home, &by) {
+            Ok(true) => break,
+            Ok(false) if !is_held(layout)? => {
+                let why = "it ended before it was ready; `rig node start` at a terminal shows why";
+                return Err(why.into());
+            }
+            Ok(false) if began.elapsed() < START => std::thread::sleep(BEAT),
+            Ok(false) => return Err("it is still not ready; `rig node attach` shows why".into()),
+            Err(why) => {
+                stop_session(layout, HELD, GRACE + Duration::from_secs(10))?;
+                return Err(format!("{why}, so what was started is stopped again").into());
+            }
         }
-        std::thread::sleep(BEAT);
     }
     println!("It runs. `rig node attach` shows it.");
     Ok(ExitCode::SUCCESS)
+}
+
+/// The start that holds the Rig with the links, and how many of its agents work.
+/// Fails for another Rig, with which one it is, and [`is_absent`] for none.
+fn held(home: &Home) -> std::io::Result<(String, usize)> {
+    let said = converse(home, "held", None)?;
+    let (by, working) = said.split_once(' ').unwrap_or_default();
+    let working = working.parse().map_err(std::io::Error::other)?;
+    Ok((by.to_owned(), working))
+}
+
+/// Whether the Rig of the start `by` has the links. Fails once another has.
+fn is_ready(home: &Home, by: &str) -> std::io::Result<bool> {
+    match held(home) {
+        Ok((it, _)) if it == by => Ok(true),
+        Ok(_) => Err(std::io::Error::other(
+            "another start of `rig node` came first",
+        )),
+        Err(why) if is_absent(&why) => Ok(false),
+        Err(why) => Err(why),
+    }
+}
+
+/// Whether no Rig has the links.
+fn is_absent(why: &std::io::Error) -> bool {
+    matches!(
+        why.kind(),
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused
+    )
 }
 
 /// Opens the tab by a private file, so that no command line has its code.
@@ -139,9 +191,9 @@ fn start(launch: &Launch, home: &Home, layout: &HoldLayout, options: &[&str]) ->
     reason = "the browser is the person's, and outlives this command"
 )]
 fn open(home: &Home) -> Result<ExitCode> {
-    let file = answer(home, "open").map_err(|why| match why.kind() {
-        ErrorKind::NotFound | ErrorKind::ConnectionRefused => none(),
-        _ => why.to_string(),
+    let file = converse(home, "open", None).map_err(|why| match is_absent(&why) {
+        true => none(),
+        false => why.to_string(),
     })?;
     let opener = if cfg!(target_os = "macos") {
         "open"
@@ -158,8 +210,8 @@ fn open(home: &Home) -> Result<ExitCode> {
 /// What to do when no Rig answers.
 fn none() -> String {
     format!(
-        "no rig on this machine holds its links. `rig node start` starts one, or start rig as \
-         usual; {PLUGIN}"
+        "no rig on this machine has the links to your others. `rig plugin enable {PLUGIN}` turns \
+         them on, if that is not done. Then start rig as usual, or with `rig node start`"
     )
 }
 
@@ -180,26 +232,12 @@ fn show(layout: &HoldLayout) -> Result<ExitCode> {
     }
 }
 
-/// What the Rig that holds the links answers to one question.
-fn answer(home: &Home, request: &str) -> std::io::Result<String> {
-    let mut line = Line::connect(home)?;
-    line.say(Kind::Ask, request)?;
-    match line.hear()? {
-        (Kind::Done, text) => Ok(text),
-        (_, text) => Err(std::io::Error::other(text)),
-    }
-}
-
-fn status(home: &Home) -> std::io::Result<String> {
-    answer(home, "status")
-}
-
 fn stop(launch: &Launch, home: &Home, layout: &HoldLayout, yes: bool) -> Result<ExitCode> {
     if !is_held(layout)? {
         return Err("no rig is held here".into());
     }
-    let working = answer(home, "working").ok();
-    let working = working.and_then(|count| count.parse::<usize>().ok());
+    // Another Rig that has the links says nothing of this one.
+    let working = held(home).ok().map(|(_, working)| working);
     let what = match working {
         Some(0) => None,
         Some(1) => Some("1 agent is working".to_owned()),
@@ -229,45 +267,51 @@ fn confirmed(question: &str) -> std::io::Result<bool> {
     Ok(answer.trim().eq_ignore_ascii_case("y"))
 }
 
-/// Has the Rig that holds the links do `request`, and the person answer what it
-/// wants to know.
-fn ask(launch: &Launch, home: &Home, request: &str) -> Result<ExitCode> {
-    let mut line = match Line::connect(home) {
-        Ok(line) => line,
-        Err(why)
-            if matches!(
-                why.kind(),
-                ErrorKind::NotFound | ErrorKind::ConnectionRefused
-            ) =>
-        {
-            return Err(none().into());
+/// Has the Rig that has the links do `request`, and the person answer what it
+/// wants to know. Where there is none, `offline` is a command of the plugin that
+/// does without one.
+fn ask(launch: &Launch, home: &Home, request: &str, offline: &[&str]) -> Result<ExitCode> {
+    match converse(home, request, Some(launch)) {
+        Ok(text) => {
+            println!("{text}");
+            Ok(ExitCode::SUCCESS)
         }
-        Err(why) => return Err(why.into()),
-    };
-    line.say(Kind::Ask, request)?;
-    loop {
-        match line.hear()? {
-            (Kind::Say, text) => println!("{text}"),
-            (Kind::Secret, text) => {
-                let secret = DescribedSecret {
-                    name: "not shown as you type".to_owned(),
-                    help: text,
-                };
-                let Some(answer) = ask_secret(launch, &secret)? else {
-                    return Ok(ExitCode::from(rig_harness_protocol::SIGNAL_EXIT_CODE));
-                };
-                line.say(Kind::Answer, &answer)?;
-            }
-            (Kind::Confirm, text) => {
-                let answer = if confirmed(&text)? { "y" } else { "n" };
-                line.say(Kind::Answer, answer)?;
-            }
-            (Kind::Done, text) => {
-                println!("{text}");
-                return Ok(ExitCode::SUCCESS);
-            }
-            (Kind::Failed, text) => return Err(text.into()),
-            (Kind::Ask | Kind::Answer, _) => return Err("the rig was not understood".into()),
+        Err(why) if !is_absent(&why) => Err(why.into()),
+        Err(_) if offline.is_empty() => Err(none().into()),
+        Err(_) if !config::chosen(home)?.on.iter().any(|it| it == PLUGIN) => Err(none().into()),
+        Err(_) => {
+            eprintln!("rig: no rig has the links now, so this is read from the disk");
+            run::run(launch.clone(), offline, false)
         }
     }
 }
+
+/// Says `request` to the Rig that has the links, and gives what it says in the
+/// end. What it asks meanwhile is for a person, if there is one at `launch`.
+fn converse(home: &Home, request: &str, launch: Option<&Launch>) -> std::io::Result<String> {
+    let other = |why: Box<dyn Error>| std::io::Error::other(why.to_string());
+    let mut line = Line::connect(home)?;
+    line.say(Kind::Ask, request)?;
+    loop {
+        match (line.hear()?, launch) {
+            ((Kind::Done, text), _) => return Ok(text),
+            ((Kind::Failed, text), _) => return Err(std::io::Error::other(text)),
+            ((Kind::Say, text), _) => println!("{text}"),
+            ((Kind::Secret, help), Some(launch)) => {
+                let name = "not shown as you type".to_owned();
+                let secret = DescribedSecret { name, help };
+                let answer = ask_secret(launch, &secret).map_err(other)?;
+                let answer = answer.ok_or_else(|| std::io::Error::other("stopped"))?;
+                line.say(Kind::Answer, &answer)?;
+            }
+            ((Kind::Confirm, text), Some(_)) => {
+                let answer = if confirmed(&text)? { "y" } else { "n" };
+                line.say(Kind::Answer, answer)?;
+            }
+            _ => return Err(std::io::Error::other("the rig was not understood")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

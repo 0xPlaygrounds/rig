@@ -20,6 +20,10 @@ use crate::{Client, join, systems};
 
 /// How long an invitation waits for the other machine.
 const INVITED: Duration = Duration::from_secs(600);
+/// How long the session has to drop what a machine had waiting.
+const DROPPED: Duration = Duration::from_secs(10);
+/// The command that reads and changes who is paired while no Rig runs.
+const MACHINES: &str = "machines";
 /// How long an exit waits until the other machines heard of it.
 const FAREWELL: Duration = Duration::from_secs(1);
 
@@ -43,27 +47,34 @@ impl Plugin for RigNodePlugin {
     fn build(&self, app: &mut App) {
         systems(app);
         companion::add(app);
-        app.add_flag(Flag::new(
-            HELD_FLAG,
-            "It runs in a terminal that `rig node` holds",
-        ))
-        .init_resource::<Working>()
-        .add_systems(
-            PreUpdate,
-            publish
-                .before(crate::answer)
-                .run_if(resource_exists::<Links>),
-        )
-        .add_systems(PostUpdate, count.after(ActivitySystems))
-        .add_systems(
-            Last,
-            leave
-                .in_set(OnAppExitSystems)
-                .run_if(on_message::<AppExit>.and(resource_exists::<Links>)),
-        );
+        let held = Flag::new(HELD_FLAG, "It runs in a terminal that `rig node` holds");
+        app.add_flag(held.value("ID"))
+            .add_front(Front::new(MACHINES).sessionless().on_command(
+                MACHINES,
+                "[unpair NAME]",
+                "The paired machines, while no rig runs",
+            ))
+            .init_resource::<Working>()
+            .add_systems(
+                PreUpdate,
+                publish
+                    .before(crate::answer)
+                    .run_if(resource_exists::<Links>),
+            )
+            .add_systems(PostUpdate, count.after(ActivitySystems))
+            .add_systems(
+                Last,
+                leave
+                    .in_set(OnAppExitSystems)
+                    .run_if(on_message::<AppExit>.and(resource_exists::<Links>)),
+            );
     }
 
     fn finish(&self, app: &mut App) {
+        if app.runs_front(MACHINES) {
+            app.add_systems(Startup, machines);
+            return;
+        }
         let world = app.world();
         let invoked = world.get_resource::<Invoked>();
         let (Some(invoked), None) = (invoked, std::env::var_os(env::DESCRIBE)) else {
@@ -73,9 +84,10 @@ impl Plugin for RigNodePlugin {
         if !invoked.interactive() {
             return;
         }
-        let held = invoked.args.has_flag(HELD_FLAG);
-        let notice = match open(app) {
-            Ok(()) if held => Notice::info(
+        let held = invoked.flag_value(HELD_FLAG).map(str::to_owned);
+        let is_held = held.is_some();
+        let notice = match open(app, held) {
+            Ok(()) if is_held => Notice::info(
                 None,
                 "This rig keeps running with no window open. Ctrl+\\ twice closes this view, \
                  and `rig node attach` shows it again.",
@@ -98,7 +110,7 @@ fn leave(links: Res<Links>, runtime: Res<TokioRuntime>) {
 }
 
 /// Takes the links and begins to answer, or says why not.
-fn open(app: &mut App) -> Result<()> {
+fn open(app: &mut App, held: Option<String>) -> Result<()> {
     let world = app.world();
     let home = RigHome::of(world);
     let session = world.get_resource::<SessionPaths>().and_then(|it| it.id());
@@ -125,7 +137,10 @@ fn open(app: &mut App) -> Result<()> {
             ));
         }
     };
-    let client = join(app, node.id(), session.clone(), node.known());
+    let client = {
+        let peers = node.peers().into_iter().map(|(id, _)| id);
+        join(app, node.id(), session.clone(), peers.collect())
+    };
     let served = client.clone();
     let serving = node.clone();
     runtime.spawn(async move {
@@ -149,10 +164,36 @@ fn open(app: &mut App) -> Result<()> {
         runtime,
         session,
         working,
+        held,
     };
     desk.open(&home).map_err(|why| {
         format!("`rig node` cannot speak with this rig: {why}. Your other machines reach it.")
     })
+}
+
+/// Says who is paired, or takes one out, where no Rig has the links.
+fn machines(home: Res<RigHome>, invoked: Option<Res<Invoked>>, mut commands: Commands) {
+    let words = invoked.as_ref().and_then(|invoked| invoked.command());
+    let words = words.map_or(&[][..], |(_, words)| words);
+    let dir = home.0.node();
+    let said = match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => PairedNode::status_stopped(&dir).map_err(text),
+        ["unpair", name] => PairedNode::unpair_stopped(&dir, name)
+            .map(|()| format!("{name} is out. What it has waiting is dropped as rig starts."))
+            .map_err(text),
+        _ => Err("usage: rig machines [unpair NAME]".to_owned()),
+    };
+    let reason = match said {
+        Ok(said) => {
+            println!("{said}");
+            ExitReason::Quit
+        }
+        Err(why) => {
+            eprintln!("error: {why}");
+            ExitReason::of(&AppExit::error())
+        }
+    };
+    commands.trigger(Exit(reason));
 }
 
 /// Whether the Rig that has the links answers.
@@ -201,6 +242,8 @@ struct Desk {
     runtime: Handle,
     session: String,
     working: Arc<AtomicUsize>,
+    /// The start that holds it, if one does.
+    held: Option<String>,
 }
 
 impl Desk {
@@ -238,7 +281,14 @@ impl Desk {
     fn answer(&self, request: &str, line: &mut Line) -> Result<String> {
         let working = self.working.load(Ordering::SeqCst);
         match request.split_once(' ').unwrap_or((request, "")) {
-            ("working", "") => Ok(working.to_string()),
+            ("held", "") => match &self.held {
+                Some(held) => Ok(format!("{held} {working}")),
+                None => Err(format!(
+                    "the rig with process {}, which `rig node` does not hold, has the links to \
+                     your other machines",
+                    std::process::id()
+                )),
+            },
             ("status", "") => Ok(format!(
                 "Process {} has the links, with the session {}. Agents at work: {working}.\n{}",
                 std::process::id(),
@@ -254,8 +304,15 @@ impl Desk {
             ("unpair", name) if !name.is_empty() => {
                 // Its rights first, then what it has waiting.
                 let id = self.node.unpair(name).map_err(text)?;
-                self.client.remove(id);
-                Ok(format!("{name} is out. What it had waiting is dropped."))
+                let gone = self.client.remove(id);
+                let gone = async { timeout(DROPPED, gone).await };
+                Ok(match self.runtime.block_on(gone) {
+                    Ok(Ok(())) => format!("{name} is out. What it had waiting is dropped."),
+                    _ => format!(
+                        "{name} is out. The session has not said yet that what {name} had waiting \
+                         is dropped. At the latest it is when rig starts again."
+                    ),
+                })
             }
             _ => Err(format!("this rig does not know `{request}`")),
         }
@@ -303,3 +360,6 @@ impl Desk {
 fn text(why: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> String {
     why.into().to_string()
 }
+
+#[cfg(test)]
+mod tests;

@@ -15199,6 +15199,7 @@ dependencies = [
  "rig-harness",
  "rig-harness-test-support",
  "rig-memory",
+ "rig-node",
  "rig-nodes",
  "rig-nodes-conformance",
  "rustix 1.1.4",

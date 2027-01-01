@@ -319,6 +319,11 @@ keyboard. A small fox in the corner shows it.";
                 "A small fox on your desktop for agent 33, the orchestrator: click her in any application to \
 write it one line, sent with the window you were in, and its answer shows beside her. Needs \
 the terminal view, and draws with the GPU. Adds agent 33.";
+            off rig_node::RigNodePlugin, "rig-node", "Your other machines",
+                ["linux", "macos"], None,
+                "Your other machines: pair them with `rig node invite` and `rig node pair`, and read, \
+write to and stop the agents of this one from any of them. `rig node start` keeps the agents going \
+with no window open, and `rig node open` shows all of them in a tab of your browser.";
         }
     };
 }

@@ -285,14 +285,11 @@ pub struct PairedNode {
 }
 
 impl PairedNode {
-    /// Opens the identity in `dir`, or makes one called `name` and saves it, so
-    /// that it is the same one after a restart, paired or not. Uses Iroh
-    /// discovery and relays. Never replaces broken identity files.
+    /// Opens the identity in `dir`, or makes one called `name` if there never was
+    /// one. It is the same one after a restart, paired or not. Uses Iroh
+    /// discovery and relays. A damaged one is refused.
     pub async fn open(dir: &Path, name: &str) -> Result<Self> {
-        let name = (!Store::is_saved(dir)).then_some(name);
-        let node = Self::bind(dir, name, Endpoint::builder(presets::N0)).await?;
-        node.pairing.lock().store.keep()?;
-        Ok(node)
+        Self::bind(dir, Some(name), Endpoint::builder(presets::N0)).await
     }
 
     async fn bind(dir: &Path, name: Option<&str>, builder: Builder) -> Result<Self> {
@@ -337,15 +334,9 @@ impl PairedNode {
 
     /// The link to the machine `id`, if there is one now.
     pub fn link_to(&self, id: &str) -> Option<Link> {
-        let mut peers = self.peers().into_iter();
-        let (_, name) = peers.find(|(peer, _)| peer == id)?;
-        self.link(&name)
-    }
-
-    /// The ids of the machines it is paired with.
-    pub fn known(&self) -> Vec<String> {
         let book = self.pairing.lock();
-        book.store.active().map(|id| id.to_string()).collect()
+        let conn = book.outgoing.get(&id.parse().ok()?)?;
+        conn.close_reason().is_none().then(|| Link(conn.clone()))
     }
 
     pub fn name(&self) -> String {
@@ -516,14 +507,6 @@ impl PairedNode {
             out.push_str(&format!("\n{name}: {state}, added {} UTC", pin.added));
         }
         out
-    }
-
-    /// Current link to the named pinned peer, if both nodes have admitted it.
-    pub fn link(&self, name: &str) -> Option<Link> {
-        let book = self.pairing.lock();
-        let id = book.store.peers.get(name)?.id;
-        let conn = book.outgoing.get(&id)?;
-        conn.close_reason().is_none().then(|| Link(conn.clone()))
     }
 
     async fn dial(&self, id: EndpointId) -> Result<()> {
