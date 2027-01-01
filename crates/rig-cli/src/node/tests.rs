@@ -1,13 +1,15 @@
 use std::os::unix::net::UnixListener;
 
+use rig_harness_protocol::fs;
+
 use super::*;
 use crate::test_launch;
 use crate::test_support::{TempHome, need_err, need_ok};
 
 /// A Rig that has the links of `home`, and answers `held` so, each time.
 fn links(home: &Home, kind: Kind, text: &'static str) {
-    let listener = (std::fs::create_dir_all(home.node()))
-        .and_then(|()| UnixListener::bind(home.node_socket()));
+    let listener =
+        (fs::create_dir_all(home.node())).and_then(|()| UnixListener::bind(home.node_socket()));
     let listener = need_ok!(listener);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -24,7 +26,7 @@ fn links(home: &Home, kind: Kind, text: &'static str) {
 fn with_plugin(name: &str) -> TempHome {
     let home = TempHome::new("rig-node", name);
     let on = format!("[plugins]\nenable = [\"{PLUGIN}\"]\n");
-    assert!(std::fs::write(home.settings(), on).is_ok());
+    assert!(fs::write(home.settings(), on).is_ok());
     home
 }
 

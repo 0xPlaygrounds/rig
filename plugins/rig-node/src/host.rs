@@ -66,7 +66,8 @@ impl Plugin for RigNodePlugin {
                 Last,
                 leave
                     .in_set(OnAppExitSystems)
-                    .run_if(on_message::<AppExit>.and(resource_exists::<Links>)),
+                    .run_if(on_message::<AppExit>)
+                    .run_if(resource_exists::<Links>),
             );
     }
 
