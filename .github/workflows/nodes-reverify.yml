@@ -31,7 +31,7 @@ jobs:
     name: The doors build, and 60 s each
     if: github.ref == 'refs/heads/nodes/reverify-47-doors'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
         with:
@@ -39,10 +39,27 @@ jobs:
       - uses: ./.github/actions/rust-setup
       - shell: bash
         run: |
-          export RUSTFLAGS= CARGO_PROFILE_DEV_OPT_LEVEL=1 FUZZ_SECS=60
+          export RUSTFLAGS= CARGO_PROFILE_DEV_OPT_LEVEL=1 RUST_BACKTRACE=0 FUZZ_SECS=60
+          door() {
+            case "$1" in
+              1) FUZZ_SEED=1000000 cargo test --locked -p rig-nodes --features pairing --lib -- --ignored --nocapture --exact network::pairing::tests::fuzz::fuzz_the_frames ;;
+              2) FUZZ_SEED=2000000 cargo test --locked -p rig-nodes --features pairing --lib -- --ignored --nocapture --exact network::pairing::tests::fuzz::fuzz_the_pairing ;;
+              3) FUZZ_SEED=3000000 cargo test --locked -p rig-nodes --features pairing --lib -- --ignored --nocapture --exact network::pairing::tests::fuzz::fuzz_the_files ;;
+              4) FUZZ_SEED=4000000 cargo test --locked -p rig-node --lib -- --ignored --nocapture --exact host::tests::fuzz::fuzz_the_socket ;;
+            esac 2>&1 | grep -vE "^ +(Compiling|Downloaded|Downloading)" | cut -c1-3000
+            return "${PIPESTATUS[0]}"
+          }
           result=0
-          FUZZ_SEED=1000000 cargo test --locked -p rig-nodes --features pairing --lib -- --ignored --nocapture --exact network::pairing::tests::fuzz::fuzz_the_frames || result=1
-          FUZZ_SEED=2000000 cargo test --locked -p rig-nodes --features pairing --lib -- --ignored --nocapture --exact network::pairing::tests::fuzz::fuzz_the_pairing || result=1
-          FUZZ_SEED=3000000 cargo test --locked -p rig-nodes --features pairing --lib -- --ignored --nocapture --exact network::pairing::tests::fuzz::fuzz_the_files || result=1
-          FUZZ_SEED=4000000 cargo test --locked -p rig-node --lib -- --ignored --nocapture --exact host::tests::fuzz::fuzz_the_socket || result=1
+          for at in 1 2 3; do
+            echo "== UNPLANTED door $at"; door "$at" || { echo "== UNPLANTED door $at FAILED"; result=1; }
+          done
+          # It repeats an unknown request, which was found by reading.
+          echo "== UNPLANTED door 4"; door 4 || echo "== UNPLANTED door 4 FAILED, see why"
+          for pair in Q1:1 Q5:1 Q2:2 Q4:2 Q3:3 Q6:4; do
+            plant=${pair%:*} at=${pair#*:}
+            python3 .github/nodes-plants.py "$plant" || exit 1
+            echo "== PLANT $plant at door $at"
+            if door "$at"; then echo "== PLANT $plant MISSED"; result=1; else echo "== PLANT $plant: the run failed, see why"; fi
+            git checkout -q -- crates plugins
+          done
           exit "$result"

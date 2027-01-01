@@ -3,9 +3,10 @@
 //! ends the Rig, that only a whole and exact request changes who is paired, and
 //! that a secret which was given is not said again.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::atomic::AtomicUsize as Count;
 
 use super::*;
@@ -50,6 +51,26 @@ fn heard(mut bytes: &[u8]) -> Vec<(u8, String)> {
     all
 }
 
+/// An identity in `dir` that is paired with a machine called `laptop`.
+fn paired(seat: &Seat, dir: &Path) -> PairedNode {
+    let runtime = &seat.running.runtime;
+    let open = |name: &str| {
+        let node = runtime.block_on(PairedNode::open(&dir.join(name), name));
+        need(node.ok(), "no node")
+    };
+    let (own, laptop) = (open("own"), open("other").id());
+    runtime.block_on(own.close());
+    drop(own);
+    let pin = serde_json::json!([["laptop", {
+        "id": laptop, "pairing": "p1", "added": "2027-01-01", "complete": true,
+    }]]);
+    let saved = fs::write(dir.join("own/self/peers"), pin.to_string());
+    assert!(saved.is_ok(), "{saved:?}");
+    let node = open("own");
+    assert_eq!(node.peers(), [("p1".to_owned(), "laptop".to_owned())]);
+    node
+}
+
 #[test]
 #[ignore = "it takes FUZZ_SECS"]
 fn fuzz_the_socket() {
@@ -60,14 +81,19 @@ fn fuzz_the_socket() {
     }));
     let seat = seat();
     let home = Home::at(seat.dir.path());
-    assert!(desk(&seat, Some("start-7")).open(&home).is_ok());
-    let (peers, id) = (seat.node.peers(), seat.node.id());
+    let node = paired(&seat, seat.dir.path());
+    let desk = Desk {
+        node: node.clone(),
+        ..desk(&seat, Some("start-7"))
+    };
+    assert!(desk.open(&home).is_ok());
+    let (peers, id) = (node.peers(), node.id());
     let (began, limit) = (
         std::time::Instant::now(),
         Duration::from_secs(env("FUZZ_SECS", 20)),
     );
     let mut dice = Dice(env("FUZZ_SEED", 4_000_001));
-    let (mut tries, mut answered, mut echoed) = (0_usize, 0_usize, 0_usize);
+    let (mut tries, mut answered, mut echoed, mut resets) = (0_usize, 0_usize, 0_usize, 0_usize);
     let secret = "Q7hVb2xkaGVyZXNhc2VjcmV0dGhhdG5vYm9keXNob3VsZHNlZWFnYWluAAAAAAAA";
     while began.elapsed() < limit {
         tries += 1;
@@ -76,6 +102,11 @@ fn fuzz_the_socket() {
             "held",
             "open",
             "unpair nobody",
+            "unpair l",
+            "unpair lapto",
+            "unpair LAPTOP",
+            "unpair laptop ",
+            "unpair laptop x",
             "unpair ",
             "unpair",
             "pair",
@@ -105,6 +136,10 @@ fn fuzz_the_socket() {
                 1 if at < text.len() => text[at] ^= 1 << dice.roll(8),
                 _ => text.truncate(at),
             }
+        }
+        // That one is right.
+        if text == b"unpair laptop" {
+            continue;
         }
         let size = match dice.roll(10) {
             0 => u32::MAX,
@@ -138,7 +173,10 @@ fn fuzz_the_socket() {
         let _ = stream.shutdown(Shutdown::Write);
         let mut said = Vec::new();
         let read = stream.read_to_end(&mut said);
-        assert!(read.is_ok(), "FAULT no end: {read:?} for {bytes:?}");
+        // It hangs up on what it does not understand, also if there is more to read.
+        let cut = matches!(&read, Err(why) if why.kind() == ErrorKind::ConnectionReset);
+        resets += usize::from(cut);
+        assert!(read.is_ok() || cut, "FAULT no end: {read:?} for {bytes:?}");
         let said = heard(&said);
         answered += usize::from(!said.is_empty());
         let all: Vec<_> = said.iter().map(|(_, text)| text.as_str()).collect();
@@ -148,14 +186,16 @@ fn fuzz_the_socket() {
                 println!("FAULT the code is said again: {all:?}");
             }
         }
-        assert_eq!(seat.node.peers(), peers, "FAULT the pairings changed");
-        assert_eq!(seat.node.id(), id, "FAULT another identity");
+        assert_eq!(node.peers(), peers, "FAULT the pairings changed");
+        assert_eq!(node.id(), id, "FAULT another identity");
         assert_eq!(PANICS.load(Ordering::SeqCst), 0, "FAULT a panic");
         if tries % 50 == 0 {
             assert_eq!(said_by(&home, "status"), Kind::Done);
         }
     }
-    println!("FUZZ socket: {tries} connections, {answered} answered, {echoed} said a code again");
+    println!(
+        "FUZZ socket: {tries} connections, {answered} answered, {resets} cut off, {echoed} said a code again"
+    );
     assert!(answered > 0, "it reached nothing");
     assert_eq!(echoed, 0, "FAULT a code is in an error");
 }
