@@ -133,7 +133,6 @@ impl Fox {
         .init_asset::<TextureAtlasLayout>()
         .add_message::<Ime>()
         .add_message::<Did>()
-        .add_message::<TalkKey>()
         .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
         .insert_resource(Shown(look(Mood::Resting)))
         .init_resource::<Told>()

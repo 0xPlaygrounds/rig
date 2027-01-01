@@ -112,6 +112,7 @@ struct Held {
 pub fn add(app: &mut App) {
     frame::add(app);
     app.init_resource::<Mouse>()
+        .add_message::<TalkKey>()
         .add_observer(appear)
         .add_observer(leave)
         .add_systems(
