@@ -1,0 +1,22 @@
+name: Voice close probe
+on:
+  push:
+    branches: [verify/voice-mic-close]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          alsa: 'true'
+          components: clippy
+      - run: cp Cargo.lock plugins/rig-voice/Cargo.lock
+      - run: cargo test --manifest-path plugins/rig-voice/Cargo.toml --lib -- --nocapture
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --manifest-path plugins/rig-voice/Cargo.toml --all-targets -- -D warnings
