@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        area: [session, owner, view, write, stop]
+        area: ['j07_j13', 'j19_j20', kB2, recovery, restart]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -29,9 +29,17 @@ jobs:
         with:
           alsa: 'true'
           nextest: 'true'
-      - run: bash verify/next/pairs.sh "${{ matrix.area }}"
+      - run: |
+          area="${{ matrix.area }}"
+          case "$area" in
+            recovery|restart) bash verify/next/extra.sh "$area" ;;
+            *)
+              sudo apt-get update
+              sudo apt-get install -y tmux sway wtype foot fonts-dejavu-core
+              bash verify/next/complete.sh "${area//_/|}" ;;
+          esac
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: witness-${{ matrix.area }}
+          name: complete-${{ matrix.area }}
           path: evidence/
