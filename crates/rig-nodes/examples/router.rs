@@ -200,7 +200,7 @@ impl Desk {
         } else if let Some(call) = v.get("call") {
             self.call(call.clone()).await?
         } else if v.get("status").is_some() {
-            json!({"id":self.node.id(),"peers":self.node.peers(),"pid":std::process::id()})
+            json!({"id":self.node.id(),"peers":self.node.peers(),"pid":std::process::id(),"outgoing":self.node.status()?})
         } else if let Some(name) = v.get("unpair").and_then(Value::as_str) {
             json!({"removed":self.node.unpair(name)?})
         } else if v.get("invite").is_some() {
@@ -254,6 +254,13 @@ async fn main() -> Result<()> {
     ensure!(env::var_os("GITHUB_ACTIONS").is_some(), "CI only");
     let dir = PathBuf::from(env::var_os("RIG_HOME").context("home")?).join("node");
     let name = env::var("CROSS_NAME")?;
+    if let Some(path) = env::var_os("CROSS_TRACE") {
+        tracing_subscriber::fmt()
+            .with_env_filter("iroh::socket::remote_map::remote_state=trace,iroh::_events=debug")
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(fs::File::create(path)?))
+            .init();
+    }
     let lookup = MemoryLookup::new();
     let port = env::var("CROSS_PORT")?.parse()?;
     let (node, address) = PairedNode::isolated(&dir, &name, port, lookup.clone()).await?;

@@ -149,9 +149,23 @@ def crossing():
     b.proc.kill()
     assert b.proc.wait(5)==-9
     b.env['CROSS_PORT']='42103'
+    mark=trace.stat().st_size
     b.start()
+    print('first read after address change',cli('Sessions',peer))
+    # Observe the original outbound redial without trying the reverse link yet.
+    threading.Event().wait(13)
+    print('outbound after one dial deadline',a.ask({'status':True})['outgoing'])
     recovered.last=None
-    wait(recovered,75)
+    try:
+        wait(recovered,75)
+    finally:
+        with trace.open() as f:
+            f.seek(mark)
+            for line in f:
+                if any(key in line for key in ('sending datagram to selected path',
+                        'sending datagram to all known paths','clearing selected_path',
+                        'iroh::_events::conn::closed','iroh::_events::path::selected')):
+                    print('alpha transport',line[:24],line.rstrip()[-225:])
     for s,target,label,_ in owners:
         if target[0]!=peer:
             continue
@@ -169,6 +183,8 @@ def crossing():
 model=ThreadingHTTPServer(('127.0.0.1',11434),Model)
 threading.Thread(target=model.serve_forever,daemon=True).start()
 a,b=Machine('alpha'),Machine('bravo')
+trace=a.home/'paths.txt'
+a.env['CROSS_TRACE']=str(trace)
 a.start(); b.start()
 try:
     with sync_playwright() as pw:

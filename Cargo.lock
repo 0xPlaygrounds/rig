@@ -15306,6 +15306,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tracing-subscriber",
  "uuid",
  "zeroize",
 ]
