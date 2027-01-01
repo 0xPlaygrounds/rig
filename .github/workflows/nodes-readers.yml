@@ -1,0 +1,56 @@
+name: Matched owner readers
+on:
+  push:
+    branches: [nodes/challenge-readers-paired]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  readers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [35516, 35517]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          path: projected
+          ref: 5a3274ce363750f7801534712b297e9864a07523
+          sparse-checkout: experiments/nodes/session/src
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53089518846
+          name: session-resolution
+          path: experiments/nodes/session
+      - name: Verify shared tree and run frozen pairs
+        working-directory: experiments/nodes/session
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = f69e8e01ede15fbc8cd207040b6cac4443c67a15
+          test "$(git rev-parse HEAD^^{tree})" = 60d6fee10c35f2c803d5e9ad763deed58bc927be
+          git diff --exit-code HEAD
+          git diff --exit-code HEAD^ HEAD -- :/ ':(top,exclude).github/workflows/nodes-readers.yml' ':(top,exclude)experiments/nodes/session/READERS.md' ':(top,exclude)experiments/nodes/session/readers.py' ':(top,exclude)experiments/nodes/session/src/tests.rs' ':(top,exclude)experiments/nodes/session/src/tests/readers.rs'
+          git log -2 --format='%H %T' > provenance.txt
+          git diff HEAD^ HEAD -- src/tests.rs >> provenance.txt
+          echo 'aad27ddd09ac88686812eeae359c54384b52c6d02fd0a092840084d3debc1267  Cargo.lock' | sha256sum --check
+          python3 readers.py ../../../projected/experiments/nodes/session/src/owner.rs ${{ matrix.seed }} > readers.jsonl 2> driver.log || { tail -100 driver.log; exit 1; }
+          git diff --exit-code HEAD
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: readers-${{ matrix.seed }}
+          path: |
+            experiments/nodes/session/readers.jsonl
+            experiments/nodes/session/driver.log
+            experiments/nodes/session/provenance.txt
+            experiments/nodes/session/Cargo.lock
