@@ -169,7 +169,8 @@ pub(crate) struct Pipeline {
     /// The recordings of which it is not known yet what came. Each ends in one
     /// [`Up::Heard`] or [`Up::Deaf`].
     open: usize,
-    /// 33's live call is back, and this closes once none of them is open.
+    /// 33's live call came back, and this closes once none of them is open, also if
+    /// the person goes on to another agent. Not any more once they record again.
     finishing: bool,
     /// 33's model call that streams, or the words a picked agent answers, the
     /// text so far and the sentences said.
@@ -208,6 +209,7 @@ impl Pipeline {
     pub(crate) fn press(&mut self) {
         self.recording = !self.recording;
         if self.recording {
+            self.finishing = false;
             self.hush();
             self.records += 1;
             self.open += 1;
@@ -445,7 +447,7 @@ pub(crate) fn turn(
     }
     pipeline.hush();
     (pipeline.aloud, pipeline.reply) = (false, None);
-    (pipeline.picked, pipeline.finishing) = (companion.clone(), false);
+    pipeline.picked = companion.clone();
     if settings.is_none_or(|settings| chosen(&wanted, &settings, &companion)) {
         return;
     }
