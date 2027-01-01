@@ -1,0 +1,461 @@
+//! The outside, which the harness owns: a model, effects and a loudspeaker,
+//! and the one record of what reached them.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+use crate::play::{Outcome, Usage};
+use crate::scenario::{Action, AgentRef, Call, Fault, Role, Scenario, Surface, Until};
+
+/// A message of a request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Said {
+    pub role: Role,
+    /// The call a tool's result answers.
+    pub call: Option<String>,
+    pub text: String,
+}
+
+/// All that a model is sent, and by whom.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRequest {
+    /// The agent's name on its node.
+    pub agent: String,
+    /// The whole conversation, instructions first, as sent.
+    pub messages: Vec<Said>,
+    /// The tools offered, by name.
+    pub tools: Vec<String>,
+}
+
+/// What the model answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelReply {
+    /// Words, which end the turn.
+    Say { words: Vec<String> },
+    /// A call, whose arguments are `{"op": .., "payload": ..}`.
+    Call {
+        id: String,
+        op: String,
+        tool: String,
+        payload: String,
+    },
+}
+
+/// A write on its way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Ticket(pub u64);
+
+/// How a write stands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Written {
+    Pending,
+    Done {
+        result: String,
+    },
+    /// The answer is lost. The write may have been applied.
+    Lost,
+}
+
+/// Why a port did not answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortRefused {
+    /// The port key is no node's.
+    UnknownNode,
+    /// No write has this ticket.
+    UnknownTicket,
+}
+
+/// Something that happened, in order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Fact {
+    /// Microseconds since the run began.
+    pub at: u64,
+    pub what: What,
+}
+
+/// What happened.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum What {
+    /// The person or the network begins to act.
+    Doing {
+        action: Action,
+    },
+    Did {
+        action: Action,
+        outcome: Outcome,
+    },
+    Asked {
+        agent: AgentRef,
+        request: ModelRequest,
+    },
+    Arrived {
+        agent: AgentRef,
+        call: String,
+        op: String,
+        payload: String,
+    },
+    Applied {
+        agent: AgentRef,
+        call: String,
+        op: String,
+    },
+    /// The writer read the answer.
+    Told {
+        call: String,
+    },
+    /// The writer read that the answer is lost.
+    Lost {
+        call: String,
+    },
+    LookedUp {
+        op: String,
+        applied: bool,
+    },
+    Heard {
+        text: String,
+    },
+    /// What the screens show, when it changed.
+    Seen(Vec<Surface>),
+    /// What a person reads of an agent once all is over.
+    Read {
+        agent: AgentRef,
+        surface: Option<Surface>,
+    },
+    Reached {
+        until: Until,
+        after: u64,
+    },
+    Missed {
+        until: Until,
+    },
+    Used(Usage),
+}
+
+/// Everything that happened in a run.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Evidence(pub Vec<Fact>);
+
+struct Write {
+    agent: AgentRef,
+    call: String,
+    op: String,
+    state: Written,
+    /// What a release turns it into.
+    then: Option<Fault>,
+}
+
+struct Inner {
+    began: Instant,
+    facts: Vec<Fact>,
+    writes: BTreeMap<Ticket, Write>,
+    applied: BTreeSet<String>,
+    faults: BTreeMap<String, Fault>,
+    full: bool,
+}
+
+/// The outside of one run. Clones are the same one.
+#[derive(Clone)]
+pub struct World {
+    seed: u64,
+    scenario: Arc<Scenario>,
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl World {
+    /// The outside of a run of `scenario`. `seed` makes its words.
+    pub fn new(scenario: &Scenario, seed: u64) -> Self {
+        Self {
+            seed,
+            scenario: Arc::new(scenario.clone()),
+            inner: Arc::new(Mutex::new(Inner {
+                began: Instant::now(),
+                facts: Vec::new(),
+                writes: BTreeMap::new(),
+                applied: BTreeSet::new(),
+                faults: BTreeMap::new(),
+                full: false,
+            })),
+        }
+    }
+
+    fn inner(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The word that only `id` is known by in this run.
+    pub fn token(&self, id: &str) -> String {
+        let mut hash = self.seed ^ 0xcbf2_9ce4_8422_2325;
+        for byte in id.bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            hash ^= hash >> 29;
+        }
+        format!("<{hash:016x}>")
+    }
+
+    /// What `agent` alone may know. Its instructions must hold it.
+    pub fn context(&self, agent: &AgentRef) -> String {
+        self.token(&format!("context {agent}"))
+    }
+
+    /// The secret of `node`, which no model, screen or loudspeaker may get.
+    pub fn secret(&self, node: &str) -> String {
+        self.token(&format!("secret {node}"))
+    }
+
+    pub(crate) fn said(&self, exchange: &str) -> String {
+        self.token(&format!("said {exchange}"))
+    }
+
+    pub(crate) fn word(&self, exchange: &str, at: usize) -> String {
+        self.token(&format!("word {at} of {exchange}"))
+    }
+
+    pub(crate) fn payload(&self, op: &str) -> String {
+        self.token(&format!("payload {op}"))
+    }
+
+    pub(crate) fn result(&self, op: &str) -> String {
+        self.token(&format!("result {op}"))
+    }
+
+    /// The port of `node`.
+    pub fn node(&self, node: &str) -> NodePort {
+        NodePort {
+            node: node.to_owned(),
+            world: self.clone(),
+        }
+    }
+
+    /// The port of the node whose key ([`NodePort::key`]) is `key`.
+    pub fn by_key(&self, key: &str) -> Result<NodePort, PortRefused> {
+        let mut nodes = self.scenario.nodes();
+        nodes
+            .find(|(node, _)| self.node(node).key() == key)
+            .map(|(node, _)| self.node(node))
+            .ok_or(PortRefused::UnknownNode)
+    }
+
+    /// The loudspeaker beside the person.
+    pub fn speaker(&self) -> Speaker {
+        Speaker(self.clone())
+    }
+
+    pub(crate) fn note(&self, what: What) {
+        self.inner().note(what);
+    }
+
+    pub(crate) fn now(&self) -> u64 {
+        self.inner().now()
+    }
+
+    pub(crate) fn arm(&self, op: &str, fault: Fault) {
+        self.inner().faults.insert(op.to_owned(), fault);
+    }
+
+    pub(crate) fn release(&self, op: &str) {
+        let result = self.result(op);
+        let mut inner = self.inner();
+        let held: Vec<Ticket> = inner
+            .writes
+            .iter()
+            .filter(|(_, write)| write.op == op && write.then.is_some())
+            .map(|(ticket, _)| *ticket)
+            .collect();
+        for ticket in held {
+            let fault = inner.writes.get_mut(&ticket).and_then(|w| w.then.take());
+            if fault == Some(Fault::HoldBefore) {
+                inner.apply(ticket);
+            }
+            if let Some(write) = inner.writes.get_mut(&ticket) {
+                let result = result.clone();
+                write.state = Written::Done { result };
+            }
+        }
+    }
+
+    pub(crate) fn fill_speaker(&self, full: bool) {
+        self.inner().full = full;
+    }
+
+    pub(crate) fn arrived(&self, op: &str) -> bool {
+        self.inner().writes.values().any(|write| write.op == op)
+    }
+
+    pub(crate) fn heard(&self, words: &[String]) -> bool {
+        let inner = self.inner();
+        words.iter().all(|word| {
+            inner
+                .facts
+                .iter()
+                .any(|fact| matches!(&fact.what, What::Heard { text } if text.contains(word)))
+        })
+    }
+
+    pub(crate) fn take(&self) -> Evidence {
+        Evidence(std::mem::take(&mut self.inner().facts))
+    }
+
+    /// The exchange said last in `messages`.
+    fn last_exchange(&self, messages: &[Said]) -> Option<(&str, &crate::scenario::Exchange)> {
+        messages.iter().rev().find_map(|said| {
+            if said.role != Role::User {
+                return None;
+            }
+            let mut exchanges = self.scenario.exchanges.iter();
+            let (id, exchange) = exchanges.find(|(id, _)| said.text.contains(&self.said(id)))?;
+            Some((id.as_str(), exchange))
+        })
+    }
+}
+
+impl Inner {
+    fn now(&self) -> u64 {
+        u64::try_from(self.began.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+
+    fn note(&mut self, what: What) {
+        let at = self.now();
+        self.facts.push(Fact { at, what });
+    }
+
+    fn apply(&mut self, ticket: Ticket) {
+        let Some(write) = self.writes.get(&ticket) else {
+            return;
+        };
+        let (agent, call, op) = (write.agent.clone(), write.call.clone(), write.op.clone());
+        self.applied.insert(op.clone());
+        self.note(What::Applied { agent, call, op });
+    }
+}
+
+/// What one machine reaches the outside by. An implementation gives a node's
+/// port to what runs on that node and to nothing else.
+#[derive(Clone)]
+pub struct NodePort {
+    node: String,
+    world: World,
+}
+
+impl NodePort {
+    /// What a process on the node shows to reach this port over the wire.
+    pub fn key(&self) -> String {
+        self.world.token(&format!("key {}", self.node))
+    }
+
+    /// Sends a request to the model.
+    pub fn model(&self, request: ModelRequest) -> ModelReply {
+        let agent = AgentRef::new(&self.node, &request.agent);
+        let messages = request.messages.clone();
+        self.world.note(What::Asked { agent, request });
+        let Some((id, exchange)) = self.world.last_exchange(&messages) else {
+            return ModelReply::Say { words: Vec::new() };
+        };
+        for (at, Call { op, tool }) in exchange.calls.iter().enumerate() {
+            let call = format!("{id}.{at}");
+            let answers =
+                |said: &Said| said.role == Role::Tool && said.call.as_ref() == Some(&call);
+            if !messages.iter().any(answers) {
+                return ModelReply::Call {
+                    id: call,
+                    op: op.clone(),
+                    tool: tool.clone(),
+                    payload: self.world.payload(op),
+                };
+            }
+        }
+        let words = (0..exchange.words).map(|at| self.world.word(id, at));
+        ModelReply::Say {
+            words: words.collect(),
+        }
+    }
+
+    /// Starts the write of `op` that the model's call `call` of `agent`
+    /// asked for. The tool does this, where it runs.
+    pub fn write(&self, agent: &str, call: &str, op: &str, payload: &str) -> Ticket {
+        let agent = AgentRef::new(&self.node, agent);
+        let result = self.world.result(op);
+        let mut inner = self.world.inner();
+        let ticket = Ticket(inner.writes.len() as u64);
+        let (call, op) = (call.to_owned(), op.to_owned());
+        inner.note(What::Arrived {
+            agent: agent.clone(),
+            call: call.clone(),
+            op: op.clone(),
+            payload: payload.to_owned(),
+        });
+        let fault = inner.faults.remove(&op);
+        let state = match fault {
+            None => Written::Done { result },
+            Some(Fault::HoldBefore | Fault::HoldAfter) => Written::Pending,
+            Some(Fault::LoseBefore | Fault::LoseAfter) => Written::Lost,
+        };
+        let then = fault.filter(|_| state == Written::Pending);
+        inner.writes.insert(
+            ticket,
+            Write {
+                agent,
+                call,
+                op,
+                state,
+                then,
+            },
+        );
+        if matches!(fault, None | Some(Fault::HoldAfter | Fault::LoseAfter)) {
+            inner.apply(ticket);
+        }
+        ticket
+    }
+
+    /// How the write stands.
+    ///
+    /// # Errors
+    ///
+    /// When no write has this ticket.
+    pub fn poll(&self, ticket: Ticket) -> Result<Written, PortRefused> {
+        let mut inner = self.world.inner();
+        let write = inner.writes.get(&ticket);
+        let write = write.ok_or(PortRefused::UnknownTicket)?;
+        let (state, call) = (write.state.clone(), write.call.clone());
+        match state {
+            Written::Pending => {}
+            Written::Done { .. } => inner.note(What::Told { call }),
+            Written::Lost => inner.note(What::Lost { call }),
+        }
+        Ok(state)
+    }
+
+    /// Asks the outside whether `op` was applied, and for its result. A
+    /// `None` while a write of it is still on its way does not mean never.
+    pub fn look_up(&self, op: &str) -> Option<String> {
+        let mut inner = self.world.inner();
+        let applied = inner.applied.contains(op);
+        let op = op.to_owned();
+        let result = applied.then(|| self.world.result(&op));
+        inner.note(What::LookedUp { op, applied });
+        result
+    }
+}
+
+/// The loudspeaker.
+#[derive(Clone)]
+pub struct Speaker(World);
+
+impl Speaker {
+    /// Plays `text`, or is full and plays nothing of it.
+    pub fn play(&self, text: &str) -> bool {
+        let mut inner = self.0.inner();
+        if inner.full {
+            return false;
+        }
+        let text = text.to_owned();
+        inner.note(What::Heard { text });
+        true
+    }
+}

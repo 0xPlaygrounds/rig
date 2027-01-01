@@ -14284,6 +14284,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rig-nodes-conformance"
+version = "0.0.0"
+dependencies = [
+ "bevy_ecs",
+ "futures",
+ "rig-basics",
+ "rig-core",
+ "rig-ecs",
+ "rig-harness",
+ "rig-memory",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rig-plugins"
 version = "0.48.0-rc.5"
 dependencies = [

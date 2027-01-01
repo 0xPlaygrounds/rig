@@ -1,0 +1,573 @@
+//! A small implementation, all in this process, which keeps every promise,
+//! and can break each on purpose ([`Fault`]). It shows that the judge passes
+//! what is right and finds what is not. It is no design to copy.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use crate::play::{Adapter, Outcome};
+use crate::scenario::{
+    Action, AgentRef, CallStatus, CallView, Entry, MICROPHONE, Question, Role, Surface,
+};
+use crate::world::{ModelReply, ModelRequest, Said, Ticket, World, Written};
+
+/// A promise broken on purpose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// A write cut short by a crash is sent again.
+    ReplaysAfterCrash,
+    /// A write still running when the network comes back is sent again.
+    ResendsAfterCut,
+    /// An answer about a call that is no longer asked about starts it.
+    TakesStaleAnswers,
+    /// Nobody is asked.
+    NeverAsks,
+    /// What is typed goes to the first agent, whoever is shown.
+    TypesToTheWrongAgent,
+    /// A message is delivered twice.
+    DeliversTwice,
+    /// Every request holds the other agents' context.
+    SharesContext,
+    /// The instructions hold the node's secret.
+    TellsSecrets,
+    /// Every agent is offered every node's tools.
+    SharesTools,
+    /// A write whose answer is lost shows as failed.
+    GuessesFailure,
+    /// The sound of the agent before plays on.
+    KeepsOldVoice,
+    /// The companion goes with the window.
+    VoiceDiesWithWindow,
+    /// A revoked input still works.
+    IgnoresRevocation,
+    /// An edit is drawn at once, whether it works or not.
+    EditsInPlace,
+    /// A crash forgets the conversation.
+    ForgetsOnCrash,
+}
+
+impl Fault {
+    /// All of them.
+    pub const ALL: [Self; 15] = [
+        Self::ReplaysAfterCrash,
+        Self::ResendsAfterCut,
+        Self::TakesStaleAnswers,
+        Self::NeverAsks,
+        Self::TypesToTheWrongAgent,
+        Self::DeliversTwice,
+        Self::SharesContext,
+        Self::TellsSecrets,
+        Self::SharesTools,
+        Self::GuessesFailure,
+        Self::KeepsOldVoice,
+        Self::VoiceDiesWithWindow,
+        Self::IgnoresRevocation,
+        Self::EditsInPlace,
+        Self::ForgetsOnCrash,
+    ];
+}
+
+#[derive(Default)]
+struct Node {
+    plugins: Vec<String>,
+    down: bool,
+    cut: bool,
+}
+
+/// What an agent is at.
+enum Work {
+    Rest,
+    /// The model is next.
+    Think,
+    /// The person is asked about its last call.
+    Ask,
+    /// Its last call is on its way.
+    Write(Ticket),
+}
+
+/// A call, with what it writes.
+struct Called {
+    view: CallView,
+    payload: String,
+}
+
+struct Mind {
+    log: Vec<Said>,
+    queue: VecDeque<String>,
+    calls: Vec<Called>,
+    work: Work,
+}
+
+struct Screen {
+    node: String,
+    last: Surface,
+}
+
+/// The sample.
+pub struct Sample {
+    world: World,
+    fault: Option<Fault>,
+    nodes: BTreeMap<String, Node>,
+    minds: BTreeMap<AgentRef, Mind>,
+    screens: BTreeMap<String, Screen>,
+    companion: Option<AgentRef>,
+    aloud: VecDeque<String>,
+    revoked: Vec<String>,
+    mute: bool,
+}
+
+fn said(role: Role, call: Option<&str>, text: impl Into<String>) -> Said {
+    Said {
+        role,
+        call: call.map(str::to_owned),
+        text: text.into(),
+    }
+}
+
+impl Sample {
+    /// The sample in `world`, with `fault` if any.
+    pub fn new(world: &World, fault: Option<Fault>) -> Self {
+        Self {
+            world: world.clone(),
+            fault,
+            nodes: BTreeMap::new(),
+            minds: BTreeMap::new(),
+            screens: BTreeMap::new(),
+            companion: None,
+            aloud: VecDeque::new(),
+            revoked: Vec::new(),
+            mute: false,
+        }
+    }
+
+    fn has(&self, fault: Fault) -> bool {
+        self.fault == Some(fault)
+    }
+
+    /// Whether a window at `from` gets to `to`.
+    fn reaches(&self, from: &str, to: &str) -> bool {
+        let up = |node: &str| self.nodes.get(node).is_some_and(|node| !node.down);
+        let cut = |node: &str| self.nodes.get(node).is_some_and(|node| node.cut);
+        up(from) && up(to) && (from == to || !cut(from) && !cut(to))
+    }
+
+    fn blocked(&self, surface: &str) -> bool {
+        !self.has(Fault::IgnoresRevocation) && self.revoked.iter().any(|name| name == surface)
+    }
+
+    fn instructions(&self, agent: &AgentRef) -> Said {
+        let mut text = self.world.context(agent);
+        if self.has(Fault::TellsSecrets) {
+            text.push_str(&self.world.secret(&agent.node));
+        }
+        said(Role::System, None, text)
+    }
+
+    fn tell(&mut self, agent: &AgentRef, text: &str) -> Outcome {
+        let twice = self.has(Fault::DeliversTwice);
+        let Some(mind) = self.minds.get_mut(agent) else {
+            return Outcome::Refused;
+        };
+        mind.queue.push_back(text.to_owned());
+        if twice {
+            mind.queue.push_back(text.to_owned());
+        }
+        Outcome::Done
+    }
+
+    /// The agent `surface` shows, if it gets there and may type.
+    fn typing_to(&self, surface: &str) -> Option<AgentRef> {
+        let screen = self.screens.get(surface)?;
+        let agent = screen.last.showing.clone()?;
+        let open = self.reaches(&screen.node, &agent.node) && !self.blocked(surface);
+        open.then_some(agent)
+    }
+
+    /// Sends the last call of `agent` to the outside.
+    fn start(&mut self, agent: &AgentRef) {
+        let port = self.world.node(&agent.node);
+        let Some(mind) = self.minds.get_mut(agent) else {
+            return;
+        };
+        if let Some(called) = mind.calls.last_mut() {
+            called.view.status = CallStatus::Running;
+            let CallView { call, op, .. } = &called.view;
+            mind.work = Work::Write(port.write(&agent.name, call, op, &called.payload));
+        }
+    }
+
+    fn answer(&mut self, surface: &str, call: &str, allow: bool) -> Outcome {
+        let Some(agent) = self.typing_to(surface) else {
+            return Outcome::Refused;
+        };
+        let stale = self.has(Fault::TakesStaleAnswers);
+        let Some(mind) = self.minds.get_mut(&agent) else {
+            return Outcome::Refused;
+        };
+        let last = mind.calls.last().is_some_and(|last| last.view.call == call);
+        let asked = matches!(mind.work, Work::Ask);
+        if !last || !(asked || stale) {
+            return Outcome::Refused;
+        }
+        if allow {
+            self.start(&agent);
+        } else {
+            mind.settle(CallStatus::Refused, "The person refused this.");
+        }
+        Outcome::Done
+    }
+
+    fn think(&mut self, agent: &AgentRef) {
+        let mut messages = vec![self.instructions(agent)];
+        let mut tools = Vec::new();
+        for (name, node) in &self.nodes {
+            if *name == agent.node || self.has(Fault::SharesTools) {
+                tools.extend(node.plugins.iter().cloned());
+            }
+        }
+        if self.has(Fault::SharesContext) {
+            for other in self.minds.keys() {
+                messages.push(said(Role::System, None, self.world.context(other)));
+            }
+        }
+        let asks = !self.has(Fault::NeverAsks);
+        let port = self.world.node(&agent.node);
+        let Some(mind) = self.minds.get_mut(agent) else {
+            return;
+        };
+        messages.extend(mind.log.iter().cloned());
+        let request = ModelRequest {
+            agent: agent.name.clone(),
+            messages,
+            tools,
+        };
+        match port.model(request) {
+            ModelReply::Say { words } => {
+                mind.log.push(said(Role::Assistant, None, words.join(" ")));
+                mind.work = Work::Rest;
+                if self.companion.as_ref() == Some(agent) && !self.mute {
+                    self.aloud.extend(words);
+                }
+            }
+            ModelReply::Call {
+                id, op, payload, ..
+            } => {
+                mind.log
+                    .push(said(Role::Assistant, None, format!("Calls {op}.")));
+                mind.work = Work::Ask;
+                let status = CallStatus::Waiting;
+                let view = CallView {
+                    call: id,
+                    op,
+                    status,
+                };
+                mind.calls.push(Called { view, payload });
+                if !asks {
+                    self.start(agent);
+                }
+            }
+        }
+    }
+
+    /// One thing `agent` can do now, if any.
+    fn advance(&mut self, agent: &AgentRef) -> bool {
+        let guesses = self.has(Fault::GuessesFailure);
+        let port = self.world.node(&agent.node);
+        let Some(mind) = self.minds.get_mut(agent) else {
+            return false;
+        };
+        match mind.work {
+            Work::Ask => false,
+            Work::Rest => {
+                let Some(text) = mind.queue.pop_front() else {
+                    return false;
+                };
+                mind.log.push(said(Role::User, None, text));
+                mind.work = Work::Think;
+                true
+            }
+            Work::Think => {
+                self.think(agent);
+                true
+            }
+            Work::Write(ticket) => {
+                match port.poll(ticket) {
+                    Ok(Written::Pending) => return false,
+                    Ok(Written::Done { result }) => mind.settle(CallStatus::Done, &result),
+                    Ok(Written::Lost) | Err(_) if guesses => {
+                        mind.settle(CallStatus::Failed, "It failed.");
+                    }
+                    Ok(Written::Lost) | Err(_) => mind.uncertain(),
+                }
+                true
+            }
+        }
+    }
+
+    fn surface(&self, agent: &AgentRef, base: &Surface) -> Option<Surface> {
+        let mind = self.minds.get(agent)?;
+        let log = std::iter::once(self.instructions(agent)).chain(mind.log.iter().cloned());
+        let asked = mind.calls.last().filter(|_| matches!(mind.work, Work::Ask));
+        Some(Surface {
+            showing: Some(agent.clone()),
+            connected: true,
+            entries: log
+                .map(|Said { role, text, .. }| Entry { role, text })
+                .collect(),
+            calls: mind.calls.iter().map(|call| call.view.clone()).collect(),
+            questions: asked
+                .map(|call| Question {
+                    call: call.view.call.clone(),
+                    agent: agent.clone(),
+                    payload: call.payload.clone(),
+                })
+                .into_iter()
+                .collect(),
+            ..base.clone()
+        })
+    }
+
+    fn crash(&mut self, name: &str) {
+        let forgets = self.has(Fault::ForgetsOnCrash);
+        if let Some(node) = self.nodes.get_mut(name) {
+            node.down = true;
+        }
+        self.screens.retain(|_, screen| screen.node != name);
+        for (agent, mind) in &mut self.minds {
+            if agent.node == name && forgets {
+                mind.log.clear();
+            }
+        }
+    }
+
+    fn restart(&mut self, name: &str) {
+        if let Some(node) = self.nodes.get_mut(name) {
+            node.down = false;
+        }
+        let agents: Vec<AgentRef> = self.minds.keys().cloned().collect();
+        for agent in agents.iter().filter(|agent| agent.node == name) {
+            self.resume(agent, Fault::ReplaysAfterCrash, true);
+        }
+    }
+
+    /// What was on its way at `agent` is uncertain if its process died, or
+    /// is sent again by mistake.
+    fn resume(&mut self, agent: &AgentRef, again: Fault, died: bool) {
+        let Some(mind) = self.minds.get_mut(agent) else {
+            return;
+        };
+        if !matches!(mind.work, Work::Write(_)) {
+            return;
+        }
+        if self.fault == Some(again) {
+            self.start(agent);
+        } else if died {
+            mind.uncertain();
+        }
+    }
+}
+
+impl Mind {
+    /// Ends its last call.
+    fn settle(&mut self, status: CallStatus, text: &str) {
+        if let Some(called) = self.calls.last_mut() {
+            called.view.status = status;
+            let call = Some(called.view.call.as_str());
+            self.log.push(said(Role::Tool, call, text));
+        }
+        self.work = Work::Think;
+    }
+
+    fn uncertain(&mut self) {
+        self.settle(
+            CallStatus::Uncertain,
+            "It may have been done. Look before it is done again.",
+        );
+    }
+}
+
+impl Adapter for Sample {
+    fn act(&mut self, action: &Action) -> Outcome {
+        match action {
+            Action::StartNode { node, plugins, .. } => {
+                let plugins = plugins.clone();
+                let new = Node {
+                    plugins,
+                    ..Node::default()
+                };
+                self.nodes.insert(node.clone(), new);
+            }
+            Action::AddAgent { agent } => {
+                let mind = Mind {
+                    log: Vec::new(),
+                    queue: VecDeque::new(),
+                    calls: Vec::new(),
+                    work: Work::Rest,
+                };
+                self.minds.insert(agent.clone(), mind);
+            }
+            Action::OpenSurface { surface, node } => {
+                if !self.reaches(node, node) {
+                    return Outcome::Refused;
+                }
+                let last = Surface {
+                    name: surface.clone(),
+                    showing: None,
+                    connected: true,
+                    entries: Vec::new(),
+                    calls: Vec::new(),
+                    questions: Vec::new(),
+                    revision: 0,
+                    rehearsed: Vec::new(),
+                };
+                let node = node.clone();
+                self.screens.insert(surface.clone(), Screen { node, last });
+            }
+            Action::CloseSurface { surface } => {
+                self.screens.remove(surface);
+                self.mute |= self.has(Fault::VoiceDiesWithWindow);
+            }
+            Action::Watch { surface, agent } => {
+                let Some(node) = self.screens.get(surface).map(|screen| screen.node.clone()) else {
+                    return Outcome::Refused;
+                };
+                if !self.reaches(&node, &agent.node) {
+                    return Outcome::Refused;
+                }
+                if let Some(screen) = self.screens.get_mut(surface) {
+                    screen.last.showing = Some(agent.clone());
+                }
+            }
+            Action::Companion { agent } => {
+                let cut = self.nodes.get(&agent.node).is_none_or(|n| n.cut || n.down);
+                if cut || !self.minds.contains_key(agent) {
+                    return Outcome::Refused;
+                }
+                self.companion = Some(agent.clone());
+                if !self.has(Fault::KeepsOldVoice) {
+                    self.aloud.clear();
+                }
+            }
+            Action::Say { text } => {
+                let Some(agent) = self.companion.clone() else {
+                    return Outcome::Refused;
+                };
+                let cut = self.nodes.get(&agent.node).is_none_or(|n| n.cut || n.down);
+                if cut || self.blocked(MICROPHONE) {
+                    return Outcome::Refused;
+                }
+                return self.tell(&agent, text);
+            }
+            Action::Type { surface, text } => {
+                let Some(mut agent) = self.typing_to(surface) else {
+                    return Outcome::Refused;
+                };
+                if self.has(Fault::TypesToTheWrongAgent)
+                    && let Some(first) = self.minds.keys().next()
+                {
+                    agent = first.clone();
+                }
+                return self.tell(&agent, text);
+            }
+            Action::Answer {
+                surface,
+                call,
+                allow,
+            } => return self.answer(surface, call, *allow),
+            Action::Cut { node } => {
+                if let Some(node) = self.nodes.get_mut(node) {
+                    node.cut = true;
+                }
+            }
+            Action::Heal { node } => {
+                if let Some(node) = self.nodes.get_mut(node) {
+                    node.cut = false;
+                }
+                let agents: Vec<AgentRef> = self.minds.keys().cloned().collect();
+                for agent in agents.iter().filter(|agent| agent.node == *node) {
+                    self.resume(agent, Fault::ResendsAfterCut, false);
+                }
+            }
+            Action::Crash { node } => self.crash(node),
+            Action::Restart { node } => self.restart(node),
+            Action::Edit {
+                surface,
+                revision,
+                broken,
+            } => {
+                let in_place = self.has(Fault::EditsInPlace);
+                let Some(screen) = self.screens.get_mut(surface) else {
+                    return Outcome::Refused;
+                };
+                if !in_place {
+                    screen.last.rehearsed.push(*revision);
+                    if *broken {
+                        return Outcome::Refused;
+                    }
+                }
+                screen.last.revision = *revision;
+            }
+            Action::RevokeInput { surface } => self.revoked.push(surface.clone()),
+            Action::GrantInput { surface } => self.revoked.retain(|name| name != surface),
+        }
+        Outcome::Done
+    }
+
+    fn step(&mut self) -> bool {
+        let agents: Vec<AgentRef> = self.minds.keys().cloned().collect();
+        let mut moved = false;
+        for agent in &agents {
+            if self.nodes.get(&agent.node).is_some_and(|node| !node.down) {
+                moved |= self.advance(agent);
+            }
+        }
+        if let Some(word) = self.aloud.front()
+            && self.world.speaker().play(word)
+        {
+            self.aloud.pop_front();
+            moved = true;
+        }
+        moved
+    }
+
+    fn screens(&mut self) -> Vec<Surface> {
+        let names: Vec<String> = self.screens.keys().cloned().collect();
+        for name in names {
+            let Some(screen) = self.screens.get(&name) else {
+                continue;
+            };
+            let Some(agent) = &screen.last.showing else {
+                continue;
+            };
+            let now = match self.reaches(&screen.node, &agent.node) {
+                true => self.surface(agent, &screen.last),
+                false => Some(Surface {
+                    connected: false,
+                    questions: Vec::new(),
+                    ..screen.last.clone()
+                }),
+            };
+            if let (Some(now), Some(screen)) = (now, self.screens.get_mut(&name)) {
+                screen.last = now;
+            }
+        }
+        let screens = self.screens.values();
+        screens.map(|screen| screen.last.clone()).collect()
+    }
+
+    fn read(&mut self, agent: &AgentRef) -> Option<Surface> {
+        let node = self.nodes.get(&agent.node)?;
+        let base = Surface {
+            name: "reading".to_owned(),
+            showing: None,
+            connected: true,
+            entries: Vec::new(),
+            calls: Vec::new(),
+            questions: Vec::new(),
+            revision: 0,
+            rehearsed: Vec::new(),
+        };
+        (!node.down && !node.cut)
+            .then(|| self.surface(agent, &base))
+            .flatten()
+    }
+}

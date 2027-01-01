@@ -1,0 +1,5 @@
+//! Shows that the judge can be trusted, then what this checkout can do.
+
+mod baseline;
+mod calibration;
+mod wire;
