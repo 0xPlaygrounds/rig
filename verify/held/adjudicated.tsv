@@ -1,0 +1,42 @@
+hA1	caught	holder integration:500 second holder expected AlreadyHeld got Ok(0), also duplicate CLI launch
+hA2	survived	real:227 no Rig; ordinary node already stopped, no test for admitting the wrong holder
+hA3	survived	real:227 no Rig; no default home owner present
+hA4	caught	holder integration:482 stale socket blocks readiness, corrected error conversion
+hA5R	survived	real:227 no Rig; no enclosing home owner present
+hA6	caught	real:221 unresponsive none instead of not answering
+hA7	caught	holder integration:718 rebound socket missing on connect
+hB1	caught	real:286 held launcher accepted session still open by ordinary resumed Rig 3/3; CLI:1387/2259 warning and missing cwd update are not evidence of double ownership
+hB2	caught	CLI:2188 resuming a locked session must fail
+hB3	survived	no named selection against a newer saved session
+hB4	survived	no unresolved resume checked for fresh launch
+hB5	survived	real passed, same cwd; protocol:851 group listing flake 1/3 unrelated to cwd
+hB6	survived	reload tests never try the session lock after restarting the agent
+hB7R	caught	CLI:2232 free session refused on second claim as open in another Rig
+hC1	caught	real:216-217 blocked build already running; no launcher still waiting
+hC2	caught	real:286 successful nonterminal start despite locked session; other run already ready
+hC3	caught	holder integration:1075 accepted malformed readiness reply at EOF
+hC4	caught	real:214 both starts exited, loser AlreadyHeld and winner exit 129 while build blocked, no holder left
+hC5	caught	holder integration:1093 holder committed without ACK
+hC6	survived	initial connection failure not exercised
+hC7	survived	no graphical display in the held story
+hD1	caught	holder integration:1042 still-here received Exit(129) instead of response
+hD2	caught	holder integration:280 missing WINCH:30 90 and missing ratatui repaint
+hD3	caught	holder integration:1036 attach terminated with status 131 instead of detach
+hD4	survived	real passed; holder integration:430 replayed ready caused DONE_BURST, no duplicate effect assertion
+hD5	survived	4 MiB paste then gesture misses prefix in same read
+hD6	caught	holder integration:430 fast client lost burst progress while slow reader blocked pump
+hD7	survived	no input for a replacement through a disconnected view
+hE1	caught	real:234 late yes stopped replacement; isolated 3/3
+hE2	caught	real:237 nonterminal stop refused assertion failed; isolated 3/3
+hE3	survived	no empty confirmation answer
+hE4	survived	isolated real passed; real:245 wrong PTY after hE6, not creditable
+hE5	caught	holder integration:756 early Ok instead of timeout while live
+hE6	caught	holder integration:681 foreground job survived stop
+hE7R	survived	isolated real passed; real:245 wrong PTY after hE6, not creditable
+hF1	survived	no repeat observed in original story after output loss
+hF2	caught	ECS restore/tests.rs:916 wait marked Not run: the session restarted.
+hF3	caught	ECS laws pinned 0 Steer Pass(1) Queue Exit, accepted m3 appeared zero times
+hF4	caught	ECS restore/tests.rs:2159 titled late twice instead of once after another restart
+hF5	caught	ECS integration/kernel_only.rs:206 restored conversation missing What is 2 + 3?
+hF6	caught	ECS turn/tests.rs:935 missing was stopped before it finished
+hF7	caught	ECS restore/tests.rs:762 changing call touched after failed write
