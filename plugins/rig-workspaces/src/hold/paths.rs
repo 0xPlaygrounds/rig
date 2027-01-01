@@ -98,6 +98,10 @@ impl HoldLayout {
         self
     }
 
+    pub(crate) fn is_launcher(&self) -> bool {
+        self.directory == "held"
+    }
+
     /// Construct a layout from the process environment (`RIG_HOME` or `~/.rig`).
     ///
     /// # Errors

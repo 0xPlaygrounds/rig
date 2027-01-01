@@ -66,7 +66,7 @@ mod unix {
                 libc::cfmakeraw(&mut raw);
             }
             // SAFETY: `tcsetattr` applies `raw` to valid TTY `fd`.
-            if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &raw) } == -1 {
+            if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } == -1 {
                 return Err(io::Error::last_os_error());
             }
             Ok(Some(Self {
@@ -90,7 +90,7 @@ mod unix {
             }
             // SAFETY: restores the saved `termios` on the original TTY fd.
             unsafe {
-                libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.orig);
+                libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
             }
         }
     }
@@ -118,7 +118,7 @@ mod unix {
     pub fn attach(layout: &HoldLayout, name: &str) -> Result<AttachOutcome, HoldError> {
         validate_name(name)?;
         let sock_path = layout.socket_path(name)?;
-        let mut stream = UnixStream::connect(&sock_path).map_err(|err| {
+        let stream = UnixStream::connect(&sock_path).map_err(|err| {
             if matches!(
                 err.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
@@ -128,6 +128,18 @@ mod unix {
                 HoldError::Io(err)
             }
         })?;
+        present(stream, layout.is_launcher())
+    }
+
+    /// Presents the initial Rig view on its existing launch connection.
+    ///
+    /// # Errors
+    /// Returns transport and terminal errors as for [`attach`].
+    pub fn initial(stream: UnixStream) -> Result<AttachOutcome, HoldError> {
+        present(stream, true)
+    }
+
+    fn present(mut stream: UnixStream, launcher: bool) -> Result<AttachOutcome, HoldError> {
         stream.set_nonblocking(true)?;
 
         let stdin_fd = io::stdin().as_raw_fd();
@@ -146,11 +158,22 @@ mod unix {
         let mut out_queue = VecDeque::from(encode_resize(cols, rows));
 
         let mut decoder = FrameDecoder::new();
-        let mut filter = DetachFilter::new();
+        let mut filter = if launcher {
+            DetachFilter::reserved()
+        } else {
+            DetachFilter::new()
+        };
+        let mut waiting = launcher.then(|| Instant::now() + Duration::from_millis(750));
+        let mut modes = 0;
         let mut stdin_eof = false;
         let mut input = Input::Open;
         let mut deadline = None;
         let mut stdout = io::stdout();
+        if launcher {
+            // Ask for bracketed input before the user can paste into the first frame.
+            stdout.write_all(b"\x1b[?1049h\x1b[?2004h")?;
+            stdout.flush()?;
+        }
 
         loop {
             if terminate.load(Ordering::SeqCst) {
@@ -167,11 +190,15 @@ mod unix {
                 )
                 .into());
             }
-            if input == Input::Open
-                && let Some(byte) = filter.flush_expired(now)
-            {
-                out_queue.extend(data_header(1));
-                out_queue.push_back(byte);
+            if input == Input::Open {
+                let expired = filter.flush_expired(now);
+                if !expired.is_empty() {
+                    out_queue.extend(data_header(expired.len()));
+                    out_queue.extend(expired);
+                }
+            }
+            if waiting.is_some_and(|end| now >= end) {
+                waiting = None;
             }
             if !out_queue.is_empty() {
                 let pending = out_queue.len();
@@ -199,7 +226,8 @@ mod unix {
                 }
             }
 
-            let read_stdin = input == Input::Open && !stdin_eof && out_queue.is_empty();
+            let read_stdin =
+                waiting.is_none() && input == Input::Open && !stdin_eof && out_queue.is_empty();
             let mut fds = [
                 slot(Some(signals.fd()), true, false),
                 slot(Some(stream.as_raw_fd()), true, !out_queue.is_empty()),
@@ -215,6 +243,7 @@ mod unix {
             let timeout = filter_timeout
                 .into_iter()
                 .chain(write_timeout)
+                .chain(waiting.map(|end| end.saturating_duration_since(now)))
                 .min()
                 .map(|d| d.max(Duration::from_millis(1)));
             if !wait(&mut fds, timeout)? {
@@ -244,11 +273,25 @@ mod unix {
                 while let Some(frame) = decoder.next_server_frame().map_err(HoldError::Protocol)? {
                     match frame {
                         ServerFrame::Output(bytes) => {
+                            if waiting.is_some() {
+                                const READY: &[u8] = b"\x1b[?1006h";
+                                for &byte in &bytes {
+                                    modes = if READY.get(modes) == Some(&byte) {
+                                        modes + 1
+                                    } else {
+                                        usize::from(byte == 27)
+                                    };
+                                    if modes == READY.len() {
+                                        waiting = None;
+                                        break;
+                                    }
+                                }
+                            }
                             stdout.write_all(&bytes)?;
                             stdout.flush()?;
                         }
                         ServerFrame::Exit(code) => {
-                            if let Some(guard) = &mut raw_guard {
+                            if !launcher && let Some(guard) = &mut raw_guard {
                                 guard.program_exited_cleanly();
                             }
                             return Ok(AttachOutcome::Exited(code));
@@ -311,7 +354,7 @@ mod unix {
 }
 
 #[cfg(unix)]
-pub use unix::attach;
+pub use unix::{attach, initial};
 
 /// Attach the current terminal to the held session `name`.
 ///

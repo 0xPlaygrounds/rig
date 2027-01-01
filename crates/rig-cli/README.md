@@ -41,8 +41,13 @@ At a terminal, start shows Rig. Otherwise it waits for Rig to signal ready.
 
 Press `Ctrl+\` twice in a second to detach, or close the terminal. The agents
 keep running. Return with `rig node attach`, or `ssh -t <machine> rig node attach`
-from another machine. Views share a terminal, including input and size. This
-is the terminal interface, not `--window`. `/reload` works as usual.
+from another machine with `rig` on the remote shell's `PATH`. All views can
+type and resize. Only the newest answers terminal queries. This is the terminal
+interface, not `--window`. `/reload` works as usual.
+
+Closing a view is not the same as logging out. A system with `KillUserProcesses`
+can end Rig at logout. To keep working after logout, use a persistent user
+service with lingering enabled, or ask your administrator about the policy.
 `rig node stop` asks before stopping even if the agents seem idle. Without a
 terminal use `rig node stop --yes`.
 

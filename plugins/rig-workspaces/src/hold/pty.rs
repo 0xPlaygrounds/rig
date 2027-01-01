@@ -176,6 +176,10 @@ mod unix {
             }
         }
 
+        pub(crate) fn repaint(&self) {
+            let _ = process::kill_process_group(Pid::from_child(&self.child), Signal::WINCH);
+        }
+
         pub(crate) fn hang_up(&self) {
             self.signal(&[Signal::HUP, Signal::CONT]);
         }

@@ -66,7 +66,7 @@ fn expired_ctrl_backslash_flushes_and_second_starts_new_window() {
         FilterOutcome::Forward(Vec::new())
     );
     let t1 = t0 + DETACH_WINDOW;
-    assert_eq!(filter.flush_expired(t1), Some(DETACH_BYTE));
+    assert_eq!(filter.flush_expired(t1), [DETACH_BYTE]);
     assert_eq!(filter.next_timeout(t1), None);
 
     // Feed after window elapsed without explicit flush first.
@@ -90,13 +90,19 @@ fn enhanced_detach_counts_presses_not_repeats_or_releases_at_any_split() {
         let (first, rest) = keys.split_at(split);
         let mut filter = DetachFilter::new();
         let now = Instant::now();
-        let FilterOutcome::Forward(mut prefix) = filter.feed(first, now) else {
-            panic!("early detach at {split}");
-        };
-        let FilterOutcome::Detach(last) = filter.feed(rest, now) else {
-            panic!("missed detach at {split}");
-        };
-        prefix.extend(last);
-        assert_eq!(prefix, b"abc");
+        let before = filter.feed(first, now);
+        let after = filter.feed(rest, now);
+        assert!(
+            matches!(before, FilterOutcome::Forward(_)),
+            "early detach at {split}"
+        );
+        assert!(
+            matches!(after, FilterOutcome::Detach(_)),
+            "missed detach at {split}"
+        );
+        if let (FilterOutcome::Forward(mut prefix), FilterOutcome::Detach(last)) = (before, after) {
+            prefix.extend(last);
+            assert_eq!(prefix, b"abc");
+        }
     }
 }

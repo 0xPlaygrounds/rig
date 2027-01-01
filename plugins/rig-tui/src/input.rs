@@ -283,6 +283,7 @@ pub(crate) fn receive_events(
     input: Res<TerminalInput>,
     mut events: ResMut<PendingInput>,
     #[cfg(unix)] mut tui: Option<ResMut<super::terminal::Tui>>,
+    #[cfg(unix)] mut redraw: MessageWriter<super::panel::RequestRedraw>,
 ) {
     let mut read = input.events.try_iter().peekable();
     if read.peek().is_some() {
@@ -292,6 +293,11 @@ pub(crate) fn receive_events(
                 && let Some(tui) = tui.as_deref_mut()
             {
                 tui.refresh_input();
+                // A resize also announces a new view with no previous frame.
+                if let Err(failure) = tui.terminal.clear() {
+                    error!("could not clear terminal: {failure}");
+                }
+                redraw.write(super::panel::RequestRedraw);
             }
         });
         events.0.extend(read.map(KeyInput::Event));
