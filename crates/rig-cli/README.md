@@ -33,6 +33,23 @@ it stays on the terminal. Use `rig --terminal` to
 stay in that terminal, for example over SSH with display forwarding.
 Piped input alone does not open a window.
 
+`rig node start` runs one Rig per `RIG_HOME` in a held terminal. Use
+`rig node start -r <id-or-name>` to resume a saved session in its working
+folder. An ordinary Rig and a held Rig cannot both open the same session.
+At a terminal, start shows Rig. Otherwise it waits for Rig to signal ready.
+`rig node status` says `none`, `starting`, `running`, `stopping` or `not answering`.
+
+Press `Ctrl+\` twice in a second to detach, or close the terminal. The agents
+keep running. Return with `rig node attach`, or `ssh -t <machine> rig node attach`
+from another machine. Views share a terminal, including input and size. This
+is the terminal interface, not `--window`. `/reload` works as usual.
+`rig node stop` asks before stopping even if the agents seem idle. Without a
+terminal use `rig node stop --yes`.
+
+Only closing the view is covered. A crash stops work as it would in ordinary
+Rig. Resume a saved session explicitly and check what a tool did before
+asking for it again.
+
 `rig help` lists the commands, `rig plugin --help` the plugin commands, and
 `rig help-agents` how a script drives rig headless. The
 [agent guide](https://github.com/0xPlaygrounds/rig/blob/main/docs/agent.md)

@@ -120,6 +120,10 @@ mod unix {
             })
         }
 
+        pub(crate) fn leader(&self) -> u32 {
+            self.child.id()
+        }
+
         /// Raw file descriptor of the non-blocking PTY master.
         pub(crate) fn master_fd(&self) -> RawFd {
             self.master.as_raw_fd()

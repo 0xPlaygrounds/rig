@@ -80,6 +80,7 @@ pub fn resolve_rig_home() -> Result<PathBuf, HoldError> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HoldLayout {
     rig_home: PathBuf,
+    directory: &'static str,
 }
 
 impl HoldLayout {
@@ -87,7 +88,14 @@ impl HoldLayout {
     pub fn new(rig_home: impl Into<PathBuf>) -> Self {
         Self {
             rig_home: rig_home.into(),
+            directory: "hold",
         }
+    }
+
+    /// Keep the launcher's held terminal separate from user-named workspaces.
+    pub fn launcher(mut self) -> Self {
+        self.directory = "held";
+        self
     }
 
     /// Construct a layout from the process environment (`RIG_HOME` or `~/.rig`).
@@ -104,12 +112,12 @@ impl HoldLayout {
         &self.rig_home
     }
 
-    /// `$RIG_HOME/hold` for sockets and locks (mode `0700`).
+    /// The private directory for sockets and locks (`hold` or `held`, mode `0700`).
     pub fn hold_dir(&self) -> PathBuf {
-        self.rig_home.join("hold")
+        self.rig_home.join(self.directory)
     }
 
-    /// `$RIG_HOME/hold/term-<name>.sock`.
+    /// `term-<name>.sock` in the private directory.
     ///
     /// # Errors
     ///
@@ -121,7 +129,7 @@ impl HoldLayout {
             .join(format!("{SOCKET_PREFIX}{name}{SOCKET_SUFFIX}")))
     }
 
-    /// `$RIG_HOME/hold/<name>.lock`.
+    /// `<name>.lock` in the private directory.
     ///
     /// # Errors
     ///
@@ -131,7 +139,7 @@ impl HoldLayout {
         Ok(self.hold_dir().join(format!("{name}.lock")))
     }
 
-    /// Control socket `$RIG_HOME/hold/<name>.ctl`.
+    /// Control socket `<name>.ctl` in the private directory.
     ///
     /// # Errors
     ///
@@ -141,7 +149,7 @@ impl HoldLayout {
         Ok(self.hold_dir().join(format!("{name}.ctl")))
     }
 
-    /// Create `$RIG_HOME` if needed and enforce mode `0700` on its `hold/` directory.
+    /// Create `$RIG_HOME` if needed and enforce mode `0700` on the socket directory.
     ///
     /// # Errors
     ///

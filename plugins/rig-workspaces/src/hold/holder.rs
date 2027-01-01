@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// The first argument of a program that [`start_detached`] runs as a holder. It
-/// then has to call [`cli::main`](crate::hold::cli::main).
+/// must call the matching entry point in [`cli`](crate::hold::cli).
 pub const READY_FLAG: &str = "--notify-ready-v2";
 
 /// Default maximum queued outbound bytes per client before eviction (256 KiB).
@@ -537,6 +537,8 @@ mod unix {
             let stop = control_fds.iter().any(|p| p.revents != 0)
                 && control.serve(
                     &admin,
+                    pty.leader(),
+                    !matches!(phase, Running),
                     clients.iter().any(|c| c.state == ClientState::Attached),
                 );
             if matches!(phase, Running) && (stop || stop_requested.load(Ordering::SeqCst)) {

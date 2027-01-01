@@ -19,7 +19,9 @@ jobs:
           alsa: 'true'
       - run: cargo build --locked -p rig -p rig-workspaces --no-default-features --features rig/cli --bins
       - run: cargo test --locked -p rig-workspaces --no-default-features --test integration
+      - run: cargo test --locked -p rig-cli -p rig-harness-protocol --lib
       - name: Real held Rig
+        if: ${{ !cancelled() }}
         run: |
           command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
           export LAB=$(mktemp -d /tmp/h.XXXXXXXX)
@@ -30,3 +32,6 @@ jobs:
             TERM=tmux-256color LANG=C.UTF-8 RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="$LAB/cargo" \
             CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_OPT_LEVEL=0 RUSTFLAGS="$RUSTFLAGS" \
             CARGO_INCREMENTAL=0 python3 -u scripts/held.py
+      - name: Check affected crates
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p rig-cli -p rig-workspaces -p rig-harness-protocol --no-default-features --all-targets -- -D warnings
