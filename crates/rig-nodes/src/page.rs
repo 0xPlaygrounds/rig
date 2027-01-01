@@ -181,6 +181,16 @@ fn why(reject: &Reject) -> &'static str {
     }
 }
 
+/// For who wants all of a row of an agent that cannot be read any more.
+fn no_whole(target: String, id: String) -> Tell {
+    Tell::Whole {
+        target,
+        id,
+        row: None,
+        why: Some("no longer there".to_owned()),
+    }
+}
+
 fn list(node: &str) -> Request {
     let target = Target {
         node: node.to_owned(),
@@ -247,10 +257,10 @@ struct View {
     /// It is not in the list any more, and stays for the person's own words.
     gone: bool,
     reader: Reader,
-    /// What to ask for: what is new, older rows, and all of one.
+    /// What to ask for: what is new, older rows, and all of some, one by one.
     read: bool,
     older: bool,
-    whole: Option<Whole>,
+    whole: Vec<Whole>,
     draft: String,
     place: String,
     sent: Vec<Sent>,
@@ -436,7 +446,7 @@ impl Page {
                     target: view.target.clone(),
                     op,
                 };
-                let whole = view.whole.as_ref().map(|whole| {
+                let whole = view.whole.first().map(|whole| {
                     op(Op::Whole {
                         at: whole.at.clone(),
                         row: whole.id.clone(),
@@ -551,15 +561,12 @@ impl Page {
             }
             Action::Whole { id, .. } => match view.reader.at().cloned() {
                 Some(at) if !view.gone => {
-                    let text = String::new();
-                    view.whole = Some(Whole { id, at, text });
+                    if !view.whole.iter().any(|it| it.id == id) {
+                        let text = String::new();
+                        view.whole.push(Whole { id, at, text });
+                    }
                 }
-                _ => self.tells.push(Tell::Whole {
-                    target: key,
-                    id,
-                    row: None,
-                    why: Some("no longer there".to_owned()),
-                }),
+                _ => self.tells.push(no_whole(key, id)),
             },
             Action::Stop { .. } => {
                 if let Some(turn) = view.reader.turn().filter(|_| !view.gone) {
@@ -655,7 +662,10 @@ impl Page {
             Op::Older { .. } => older(view, asked, reply),
             _ => whole(view, asked, reply),
         };
-        self.tells.extend(told.into_iter().filter(|_| shown));
+        // Those name their agent, and somebody waits for them there.
+        let named = |tell: &Tell| matches!(tell, Tell::Older { .. } | Tell::Whole { .. });
+        self.tells
+            .extend(told.into_iter().filter(|tell| shown || named(tell)));
     }
 
     /// Takes the list of the agents of the machine `node`.
@@ -691,7 +701,11 @@ impl Page {
                 // Nothing that was read of it stays.
                 view.reader = Reader::new(view.target.clone());
                 (view.gone, view.row, view.why) = (true, None, None);
-                (view.older, view.whole) = (false, None);
+                view.older = false;
+                let wanted = take(&mut view.whole).into_iter();
+                let key = &view.key;
+                self.tells
+                    .extend(wanted.map(|it| no_whole(key.clone(), it.id)));
                 if self.shown.as_ref() == Some(&view.key) {
                     self.tells.push(view.chat());
                 }
@@ -719,7 +733,7 @@ impl Page {
                 gone: false,
                 read: false,
                 older: false,
-                whole: None,
+                whole: Vec::new(),
                 place: String::new(),
                 sent: Vec::new(),
                 why: None,
@@ -872,16 +886,17 @@ fn whole(view: &mut View, asked: &Request, reply: Result<Reply, Lost>) -> Vec<Te
     let Op::Whole { at, row, from } = &asked.op else {
         return Vec::new();
     };
-    // Another can be wanted by now.
-    let fits = |it: &mut Whole| it.id == *row && it.at == *at && it.text.len() == *from;
-    let Some(mut part) = view.whole.take_if(fits) else {
+    // It may be there no more, or wanted anew.
+    let fits = |it: &Whole| it.id == *row && it.at == *at && it.text.len() == *from;
+    let Some(found) = view.whole.iter().position(fits) else {
         return Vec::new();
     };
+    let mut part = view.whole.remove(found);
     let row = match reply {
         Ok(Reply::Part { text, more }) => {
             part.text.push_str(&text);
             if more && !text.is_empty() && part.text.len() <= LONGEST {
-                view.whole = Some(part);
+                view.whole.insert(0, part);
                 return Vec::new();
             }
             let row: Option<Row> = serde_json::from_str(&part.text).ok();

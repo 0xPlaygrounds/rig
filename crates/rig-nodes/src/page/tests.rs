@@ -250,6 +250,55 @@ fn a_whole_row_comes_in_parts_or_not_at_all() {
     }
 }
 
+/// Each button that says so waits for its own answer, also when the person
+/// looks at another agent meanwhile.
+#[test]
+fn every_row_that_is_wanted_whole_is_answered() {
+    let want = |page: &mut Page, id: &str| {
+        let (target, id) = (key(&target("a")), id.to_owned());
+        assert!(page.act(Action::Whole { target, id }, String::new()));
+    };
+    let part = |id: &str| Reply::Part {
+        text: serde_json::to_string(&rows(&[id]).pop()).unwrap_or_default(),
+        more: false,
+    };
+    let told = |page: &mut Page| {
+        let tells = page.tells().into_iter();
+        let whole = tells.filter_map(|tell| match tell {
+            Tell::Whole { id, row, .. } => Some((id, row.is_some())),
+            _ => None,
+        });
+        whole.collect::<Vec<_>>()
+    };
+    let mut page = page();
+    for id in ["c", "d", "c"] {
+        want(&mut page, id);
+    }
+    answer(&mut page, part("c"));
+    answer(&mut page, part("d"));
+    assert_eq!(
+        told(&mut page),
+        [("c".to_owned(), true), ("d".to_owned(), true)]
+    );
+
+    want(&mut page, "c");
+    let asked = asked(&mut page);
+    show(&mut page, "b");
+    page.take(&asked, Ok(part("c")));
+    assert_eq!(told(&mut page), [("c".to_owned(), true)]);
+
+    show(&mut page, "a");
+    want(&mut page, "c");
+    want(&mut page, "d");
+    page.round();
+    answer(&mut page, delta(10, 4, &[]));
+    answer(&mut page, listed(&["b"]));
+    assert_eq!(
+        told(&mut page),
+        [("c".to_owned(), false), ("d".to_owned(), false)]
+    );
+}
+
 #[test]
 fn a_lost_message_is_told_again_as_the_same() {
     let mut page = page();
