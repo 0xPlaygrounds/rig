@@ -47,8 +47,11 @@ def main(first,count,shards,shard):
             rule,index,detail=play(steps)
             family=FAMILIES[seed%len(FAMILIES)]
             record=dict(seed=seed,family=family,steps=steps,index=index,rule=rule,detail=detail)
-            if rule not in ('pass','invalid','driver') and rule not in seen:
-                seen.add(rule)
+            signature=(family,rule)
+            if steps[index][1]=='part':
+                signature+=(steps[index][2],)
+            if rule not in ('pass','invalid','driver') and signature not in seen:
+                seen.add(signature)
                 record['replays']=[play(steps) for _ in range(2)]
                 if all(trial[0]==rule for trial in record['replays']):
                     small=shrink(steps[:index+1],lambda candidate:play(candidate)[0]==rule)

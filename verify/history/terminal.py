@@ -113,6 +113,7 @@ class Terminal:
         self.pid=0
         self.events=path/'events'
         self.events.touch()
+        self.event_offset=0
         for number,name in enumerate(('oak','elm'),1):
             session=self.home/'sessions'/str(number)
             session.mkdir(parents=True)
@@ -155,9 +156,9 @@ class Terminal:
 
     def event(self, name, exclude=0):
         def lookup():
-            for line in reversed(self.events.read_text().splitlines()):
+            for line in reversed(self.events.read_bytes()[self.event_offset:].decode().splitlines()):
                 phase,pid,session,run,cwd=line.split('\t')
-                if phase==name and int(pid)!=exclude:
+                if phase==name and int(pid)!=exclude and (name=='enter' or int(pid)==self.pid):
                     return int(pid),session,Path(run),Path(cwd)
         found=await_(lookup)
         if not found:
@@ -194,6 +195,9 @@ class Terminal:
             return
         check('agent-survives',True,live(self.pid))
         self.expect(self.m.status)
+        agents={int(line.split('\t')[1]) for line in self.events.read_text().splitlines()
+                if line.startswith('enter\t')}
+        check('live-writer', {self.pid}, {pid for pid in agents if live(pid)})
         lock=self.home/'sessions'/self.m.writer/'launcher.lock'
         with lock.open('a') as f:
             try:
@@ -211,6 +215,7 @@ class Terminal:
 
     def start(self, attached, target, gate, race=False):
         self.old_pid=self.pid
+        self.event_offset=self.events.stat().st_size
         session={'oak':'1','elm':'2'}.get(target,target)
         self.m.start(session)
         self.gate=gate
@@ -424,6 +429,7 @@ class Terminal:
             n,delay=args
             (self.lab/'before-ready').touch()
             self.old_pid=self.pid
+            self.event_offset=self.events.stat().st_size
             self.m.ready=False
             (self.lab/'action').write_text('reload')
             self.born(self.old_pid)
@@ -449,6 +455,7 @@ class Terminal:
                 replacement.replace(self.rig)
                 action='reload'
             self.old_pid=self.pid
+            self.event_offset=self.events.stat().st_size
             self.m.ready=False
             temp=self.lab/'next'
             temp.write_text(action)
