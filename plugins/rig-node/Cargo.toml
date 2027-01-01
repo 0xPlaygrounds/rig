@@ -11,6 +11,12 @@ description = "An optional rig-harness plugin: a session's agents reached from t
 [lints]
 workspace = true
 
+[features]
+default = ["host"]
+# The plugin for the agent, with this machine's identity and links. Without it
+# the crate is what answers requests, whatever brings them.
+host = ["dep:rustix", "rig-nodes/pairing", "tokio/rt"]
+
 [dependencies]
 bevy_ecs = { workspace = true }
 rig-harness = { path = "../../crates/rig-harness", version = "0.48.0" }
@@ -20,6 +26,9 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time"] }
 uuid = { workspace = true, features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["system"], optional = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }

@@ -14,6 +14,8 @@
 //! let client = app.world().resource::<Node>().client();
 //! ```
 
+#[cfg(all(unix, feature = "host"))]
+mod host;
 mod list;
 mod queue;
 mod rows;
@@ -37,6 +39,8 @@ use rig_nodes::{Cursor, Op, Origin, Reject, Reply, Request, Row};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
+#[cfg(all(unix, feature = "host"))]
+pub use host::RigNodePlugin;
 use list::listed;
 pub use queue::{Admit, Client};
 use queue::{Asked, PLACES, queue};
@@ -183,40 +187,63 @@ impl NodePlugin {
         session: impl Into<String>,
         known: impl IntoIterator<Item = T>,
     ) -> Self {
-        let node = node.into();
-        let known = known.into_iter().map(Into::into);
         Self {
-            known: known.chain([node.clone()]).collect(),
+            node: node.into(),
             session: session.into(),
-            node,
+            known: known.into_iter().map(Into::into).collect(),
         }
     }
 }
 
 impl Plugin for NodePlugin {
     fn build(&self, app: &mut App) {
-        let known = Known(self.known.clone());
-        app.insert_resource(known)
-            .add_observer(mark_ended)
-            .init_resource::<Waiting>()
-            .add_systems(PostStartup, (read_replaced, forget_unknown))
-            .add_systems(PreUpdate, (forget, answer).chain())
-            .add_systems(Persist, (keep_replaced, confirm).chain().after(WriteLogs));
+        systems(app);
     }
 
     /// Once the app has the wake of its loop.
     fn finish(&self, app: &mut App) {
-        let wake = app.world_mut().get_resource_or_init::<Wake>().clone();
-        let (client, asked) = queue(wake);
-        app.insert_resource(Node {
-            node: self.node.clone(),
-            session: self.session.clone(),
-            client,
-            asked: Mutex::new(asked),
-            run: uuid::Uuid::new_v4().to_string(),
-            last: 0,
-        });
+        let (node, session) = (self.node.clone(), self.session.clone());
+        join(app, node, session, self.known.clone());
     }
+}
+
+/// What a [`Node`] needs. Without one it does nothing.
+fn systems(app: &mut App) {
+    app.add_observer(mark_ended)
+        .init_resource::<Waiting>()
+        .add_systems(
+            PostStartup,
+            (
+                read_replaced,
+                forget_unknown.run_if(resource_exists::<Known>),
+            ),
+        )
+        .add_systems(
+            PreUpdate,
+            (forget, answer).chain().run_if(resource_exists::<Node>),
+        )
+        .add_systems(
+            Persist,
+            (keep_replaced, confirm.run_if(resource_exists::<Node>))
+                .chain()
+                .after(WriteLogs),
+        );
+}
+
+/// Answers as `node` from now on. `known` are the other machines that are let in.
+fn join(app: &mut App, node: String, session: String, mut known: Vec<String>) -> Client {
+    known.push(node.clone());
+    let wake = app.world_mut().get_resource_or_init::<Wake>().clone();
+    let (client, asked) = queue(wake);
+    app.insert_resource(Known(known)).insert_resource(Node {
+        node,
+        session,
+        client: client.clone(),
+        asked: Mutex::new(asked),
+        run: uuid::Uuid::new_v4().to_string(),
+        last: 0,
+    });
+    client
 }
 
 /// Keeps what a compaction takes out of a conversation, for the readers.

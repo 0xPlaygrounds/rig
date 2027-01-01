@@ -14776,6 +14776,7 @@ dependencies = [
  "ctrlc",
  "libc",
  "rig-harness-protocol",
+ "rig-workspaces",
  "socket2 0.6.3",
 ]
 
@@ -15196,6 +15197,7 @@ dependencies = [
  "rig-memory",
  "rig-nodes",
  "rig-nodes-conformance",
+ "rustix 1.1.4",
  "schemars 1.2.1",
  "serde",
  "serde_json",

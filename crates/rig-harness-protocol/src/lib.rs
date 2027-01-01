@@ -12,6 +12,8 @@ pub mod end;
 pub mod fake_agent;
 pub mod fs;
 pub mod launch;
+#[cfg(unix)]
+pub mod node;
 
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
@@ -1787,7 +1789,8 @@ pub const UPDATE_SAYS: &str = "rig update: ";
 pub const BUILD_SAYS: &str = "rig build: ";
 
 /// The launcher's own first words, which no plugin's command may take.
-pub const RESERVED_COMMANDS: &[&str] = &["build", "update", "plugin", "help", "help-agents"];
+pub const RESERVED_COMMANDS: &[&str] =
+    &["build", "update", "plugin", "node", "help", "help-agents"];
 
 /// The command line that runs the launcher's own `command`, given in
 /// place of an agent's command, with `arguments` after it: `rig`, the command
@@ -1795,7 +1798,7 @@ pub const RESERVED_COMMANDS: &[&str] = &["build", "update", "plugin", "help", "h
 /// word, `help` one, the others none; options before it are dropped.
 fn launcher_command_line(command: &str, arguments: &[String]) -> String {
     let takes = match command {
-        "plugin" => arguments.len(),
+        "plugin" | "node" => arguments.len(),
         "help" => 1,
         _ => 0,
     };

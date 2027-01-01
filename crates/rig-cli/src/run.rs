@@ -1287,7 +1287,10 @@ impl Drop for TypeAhead {
 /// and the mode is given back, echo included, whatever the answer. After a
 /// signal it writes nothing more: the terminal may be closed or paused, and
 /// the launcher's closing output is bounded ([`stop::bounded`]).
-fn ask_secret(launch: &Launch, secret: &DescribedSecret) -> Result<Option<String>, Box<dyn Error>> {
+pub(crate) fn ask_secret(
+    launch: &Launch,
+    secret: &DescribedSecret,
+) -> Result<Option<String>, Box<dyn Error>> {
     let mut stderr = std::io::stderr();
     write!(stderr, "{} ({}): ", secret.help, secret.name)?;
     stderr.flush()?;

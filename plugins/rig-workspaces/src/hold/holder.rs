@@ -10,7 +10,9 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub(crate) const READY_FLAG: &str = "--notify-ready-v2";
+/// The first argument of a program that [`start_detached`] runs as a holder. It
+/// then has to call [`cli::main`](crate::hold::cli::main).
+pub const READY_FLAG: &str = "--notify-ready-v2";
 
 /// Default maximum queued outbound bytes per client before eviction (256 KiB).
 pub const DEFAULT_CLIENT_QUEUE_LIMIT: usize = 256 * 1024;

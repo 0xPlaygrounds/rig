@@ -322,6 +322,12 @@ impl PairedNode {
         self.node.id()
     }
 
+    /// The ids of the machines it is paired with.
+    pub fn known(&self) -> Vec<String> {
+        let book = self.pairing.lock();
+        book.store.active().map(|id| id.to_string()).collect()
+    }
+
     pub fn name(&self) -> String {
         self.pairing.lock().store.name().to_owned()
     }
@@ -421,7 +427,8 @@ impl PairedNode {
     }
 
     /// Revoke the local pin, queued requests and all live links in both directions.
-    pub fn unpair(&self, name: &str) -> Result<()> {
+    /// Returns its id.
+    pub fn unpair(&self, name: &str) -> Result<String> {
         let mut book = self.pairing.lock();
         ensure!(!book.stopped, STOP);
         ensure!(book.store.peers.contains_key(name), "unknown peer");
@@ -443,7 +450,7 @@ impl PairedNode {
                 conn.close(1u32.into(), b"unpaired");
             }
         }
-        Ok(())
+        Ok(id.to_string())
     }
 
     /// Remove a pin while the service is stopped. Never starts networking.

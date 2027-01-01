@@ -23,6 +23,8 @@
 
 mod build;
 mod locks;
+#[cfg(unix)]
+mod node;
 mod plugin;
 mod project;
 mod run;
@@ -61,7 +63,8 @@ pub(crate) const COMMIT: &str = env!("RIG_COMMIT");
 
 const USAGE: &str = "\
 Usage: rig [-r <id|name>] [options] [-p prompt…] | rig [options] <command> [args…]
-       | rig build | rig update [main|rc] | rig plugin <command> | rig help [command]
+       | rig build | rig update [main|rc] | rig plugin <command>
+       | rig node <command> | rig help [command]
 
 Headless, for scripts and agents: `rig -p \"task\"` answers and exits,
 `rig -p --json \"task\"` writes JSON lines, `rig --json` takes requests on
@@ -81,6 +84,8 @@ stdin; `rig help-agents` says how.
                          It says the command first. In the agent, /update.
                          `main` gets the repository's main first, and `rc` the
                          newest release, candidates among them.
+  rig node <command>     Keep rig running with no window open, and reach it from
+                         your other machines. `rig help node` says more.
   rig help [command]     This text, or what a command does.
   rig help-agents        How a script or another agent drives rig headless,
                          over its stdin and stdout (-p, --json).
@@ -129,6 +134,14 @@ const AGENTS: &str = include_str!("help-agents.txt");
 /// Runs the `rig` command on this process's arguments and environment, and
 /// returns its exit code; every failure is printed to stderr first.
 pub fn main() -> ExitCode {
+    // `rig node start` runs this program again to hold the terminal.
+    #[cfg(unix)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|word| word == rig_workspaces::hold::holder::READY_FLAG)
+    {
+        return rig_workspaces::hold::cli::main();
+    }
     let mut launch = match Launch::from_process() {
         Ok(launch) => launch,
         Err(failure) => {
@@ -159,6 +172,10 @@ pub fn main() -> ExitCode {
             None => return run::refused("`rig update` takes `main`, `rc` or nothing"),
         },
         ["plugin", command @ ..] => plugin::run(&launch, command),
+        #[cfg(unix)]
+        ["node", command @ ..] => node::run(&launch, command),
+        #[cfg(not(unix))]
+        ["node", ..] => return run::refused("`rig node` needs Linux or macOS"),
         ["help" | "--help" | "-h"] => {
             print!(
                 "{USAGE}{PLUGIN_USAGE}{SESSION}{INVOCATION_USAGE}{}{ENVIRONMENT}",
@@ -213,6 +230,8 @@ fn help(home: &Home, command: &str) -> ExitCode {
         "build" | "help" | "update" => print!("{USAGE}"),
         "help-agents" => print!("{AGENTS}"),
         "plugin" => print!("{PLUGIN_USAGE}"),
+        #[cfg(unix)]
+        "node" => print!("{}", node::USAGE),
         command => {
             let report = last_report(home).unwrap_or_default();
             let Some(info) = report.command(command) else {
