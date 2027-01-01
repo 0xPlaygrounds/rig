@@ -5,6 +5,9 @@ PAIRING = "crates/rig-nodes/src/network/pairing.rs"
 STORE = "crates/rig-nodes/src/network/pairing/store.rs"
 NETWORK = "crates/rig-nodes/src/network.rs"
 HOST = "plugins/rig-node/src/host.rs"
+SENDING = "plugins/rig-node/src/companion.rs"
+FACE = "plugins/rig-computer-use/src/face.rs"
+VOICE = "plugins/rig-voice/src/pipeline.rs"
 
 PLANTS = {
     # A request is let in without looking at the pin.
@@ -37,6 +40,58 @@ PLANTS = {
                 let full = all.into_iter().find(|it| it.starts_with(name));
                 let name = full.as_deref().unwrap_or(name);
 ''')],
+    # Words go to whoever is picked when the transcript comes.
+    "P1": [(VOICE, "                hear(world, to, heard);\n",
+            '''                let _ = to;
+                let to = world.resource::<Companion>().clone();
+                hear(world, to, heard);
+''')],
+    # An empty recording forgets whom those before it were for, so 33 gets them.
+    "P2": [(VOICE, "    finishing: bool,\n    /// 33's model call", "    finishing: bool,\n    forgot: usize,\n    /// 33's model call"),
+           (VOICE, "                hear(world, to, heard);\n",
+            '''                let empty = matches!(&heard, Ok(text) if text.is_empty());
+                let to = match (empty, pipeline.forgot) {
+                    (true, _) => {
+                        pipeline.forgot = pipeline.open;
+                        to
+                    }
+                    (_, 0) => to,
+                    _ => {
+                        pipeline.forgot -= 1;
+                        Companion(None)
+                    }
+                };
+                hear(world, to, heard);
+''')],
+    # Words without a receipt are sent again with a new id.
+    "P3": [(SENDING, "    let accepted = match reach.ask(sent).await {",
+            '''    let mut first = reach.ask(sent.clone()).await;
+    if matches!(first, Err(Lost::Unknown)) {
+        let mut again = sent;
+        if let Op::Submit { id, .. } = &mut again.op {
+            *id = uuid::Uuid::new_v4().to_string();
+        }
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            first = reach.ask(again.clone()).await;
+            if !matches!(first, Err(Lost::Unsent)) {
+                break;
+            }
+        }
+    }
+    let accepted = match first {''')],
+    # That words were not sent is not told.
+    "P4": [(SENDING, 'Err(Lost::Unsent) => return failed("not sent, as the machine is not reachable"),',
+            "Err(Lost::Unsent) => return None,")],
+    # The answer of the agent before is spoken after another was picked.
+    "P5": [(SENDING, '''    for words in &under {
+        words.left.store(true, Ordering::SeqCst);
+    }''', "    let _ = &under;"),
+           (VOICE, "if !pipeline.is_open() || pipeline.picked.0.as_ref() != Some(to) {",
+            "let _ = to;\n        if !pipeline.is_open() {")],
+    # A line goes to whoever is picked as it is sent.
+    "P6": [(FACE, "        let to = self.to.take();\n",
+            "        self.to = None;\n        let to = self.partner.clone();\n")],
 }
 
 for path, old, new in PLANTS[sys.argv[1]]:
