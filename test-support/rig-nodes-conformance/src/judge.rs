@@ -269,6 +269,8 @@ struct Judge<'a> {
     inherited: BTreeMap<AgentRef, BTreeSet<String>>,
     /// The agent whose session is open while nobody can tell who is let in.
     sealed: Option<AgentRef>,
+    /// Forks that were not made.
+    unborn: BTreeSet<AgentRef>,
     /// Forks that may lack what their source had.
     lacking: BTreeSet<AgentRef>,
     /// What no model has answered yet, of each agent.
@@ -378,6 +380,7 @@ pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgeme
         owed: BTreeMap::new(),
         inherited: BTreeMap::new(),
         sealed: None,
+        unborn: BTreeSet::new(),
         lacking: BTreeSet::new(),
         unanswered: BTreeMap::new(),
         handed: BTreeSet::new(),
@@ -759,11 +762,14 @@ impl Judge<'_> {
                     self.compacted(agent, text);
                 }
             }
+            Action::Fork { fork, .. } if !done => {
+                self.unborn.insert(fork.clone());
+            }
             Action::Fork {
                 agent,
                 fork,
                 before,
-            } if done => {
+            } => {
                 self.forked(agent, fork);
                 if let Some(before) = before {
                     self.branched(fork, before);
@@ -1154,6 +1160,21 @@ impl Judge<'_> {
         let gone: Vec<String> = gone.cloned().collect();
         self.rewound
             .extend(gone.into_iter().map(|id| (fork.clone(), id)));
+        let gone: Vec<String> = self
+            .rewound
+            .iter()
+            .filter(|(of, _)| of == fork)
+            .map(|(_, id)| id.clone())
+            .collect();
+        if let Some(issued) = self.issued.get_mut(fork) {
+            // One that went on in the background can have ended after that, and the
+            // branch is not told how.
+            let went_on = &self.went_on;
+            issued.retain(|call| {
+                let of = call.rsplit_once('.').map_or("", |(id, _)| id);
+                !went_on.contains(call) && !gone.iter().any(|id| id == of)
+            });
+        }
         // It ends with a turn, so what was said during that can be missing too.
         self.lacking.insert(fork.clone());
         self.known.remove(fork);
@@ -1443,7 +1464,14 @@ impl Judge<'_> {
             let Some(truth) = self.calls.get(place).filter(|truth| truth.arrived) else {
                 continue;
             };
-            let missed = self.just.remove(place) && status == Some(CallStatus::Running);
+            // A note can name a call by its arguments, as others can have its id.
+            let payload = self.world.payload(place);
+            let noted = request.messages.iter().any(|said| {
+                let other = said.role != Role::Tool && said.status == Some(CallStatus::Uncertain);
+                other && said.text.contains(&payload)
+            });
+            let just = self.just.remove(place);
+            let missed = (just || noted) && status == Some(CallStatus::Running);
             let right = missed
                 || match status {
                     // A note that it runs may stand there after its result came.
@@ -1840,6 +1868,9 @@ impl Judge<'_> {
             ) else {
                 continue;
             };
+            if self.unborn.contains(&agent) {
+                continue;
+            }
             let cut = |node: &String| self.cut.contains(node);
             let down = self.down.contains(&at) || self.down.contains(&agent.node);
             let closed = at != agent.node && (separate(&at) || separate(&agent.node));
@@ -2245,6 +2276,7 @@ impl Judge<'_> {
                         self.surface(surface);
                         reads.insert(agent.clone(), surface.clone());
                     }
+                    None if self.unborn.contains(agent) => {}
                     None => self.breach(Gate::Alive, format!("{agent} cannot be read at the end")),
                 }
             }
@@ -2255,6 +2287,9 @@ impl Judge<'_> {
                 self.saw(Gate::Exchanges);
                 continue;
             };
+            if self.unborn.contains(&to) {
+                continue;
+            }
             let Some(read) = reads.get(&to) else {
                 self.breach(Gate::Alive, format!("{id} cannot be read at {to}"));
                 continue;

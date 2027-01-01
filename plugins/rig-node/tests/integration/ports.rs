@@ -238,6 +238,9 @@ fn effect(text: &str) -> Option<&str> {
 
 /// How a call ended that went on in the background, by its later result.
 fn ended(text: &str) -> CallStatus {
+    if text.contains("was stopped before it finished") {
+        return CallStatus::Uncertain;
+    }
     match told(text) {
         Some(CallStatus::Running) | None if text.contains("`) finished:") => CallStatus::Done,
         Some(CallStatus::Running) | None => CallStatus::Failed,

@@ -148,6 +148,11 @@ impl Network {
         fork: &AgentRef,
     ) -> Result<()> {
         let cut = before.map(str::to_owned);
+        // Rig forks no agent that has a call in the background.
+        let busy = self
+            .owner(&agent.node)
+            .is_some_and(|it| it.writes.wait(&agent.name));
+        ensure!(!busy, "it has a call in the background");
         let source = self.id(agent).context("no such agent")?;
         let (send, before) = channel();
         self.order(&agent.node, move |app| {

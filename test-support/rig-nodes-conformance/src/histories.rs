@@ -764,6 +764,11 @@ impl Maker {
                     said.fails = true;
                 }
                 self.types(kind, view, &id, false);
+                // It is given back, so it is not among what was said.
+                let agent = self.whose(view);
+                if let Some(mind) = self.minds.get_mut(agent) {
+                    mind.said.retain(|said| *said != id);
+                }
             }
             Kind::Steer | Kind::Queue => {
                 let all = self.windows(held);
@@ -1047,7 +1052,8 @@ impl Maker {
                 let fork = AgentRef::new(&at.node, "f");
                 let to = fork.clone();
                 let before = match self.chance(50) {
-                    true => self.pick(said),
+                    // There has to be something before it.
+                    true => self.pick(said.into_iter().skip(1).collect()),
                     false => None,
                 };
                 let act = Action::Fork {
