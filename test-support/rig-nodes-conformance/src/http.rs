@@ -11,13 +11,13 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::scenario::{AgentRef, CallStatus, Role};
-use crate::world::{ModelReply, ModelRequest, Said, World};
+use crate::world::{HELPER, ModelReply, ModelRequest, Said, World};
 
 /// The longest request taken.
 const LONGEST: u64 = 64 * 1024 * 1024;
 
 /// The product's tool that stands for the tool of a story.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Tool {
     /// The story's name of it, which is its plugin's.
     pub plugin: String,
@@ -25,6 +25,71 @@ pub struct Tool {
     pub name: String,
     /// Its arguments for an operation and its payload.
     pub arguments: fn(&str, &str) -> Value,
+}
+
+impl Tool {
+    /// The shell, which runs `nodes-port write` for the plugin's tool.
+    pub fn shell(plugin: &str) -> Self {
+        Self {
+            plugin: plugin.to_owned(),
+            name: "shell".to_owned(),
+            arguments: |op, payload| {
+                let quoted = |word: &str| format!("'{}'", word.replace('\'', r"'\''"));
+                let (op, payload) = (quoted(op), quoted(payload));
+                json!({"command": format!("nodes-port write {op} {payload}")})
+            },
+        }
+    }
+
+    /// A tool the product has in any case, for a plugin no model calls.
+    pub fn idle(plugin: &str, name: &str) -> Self {
+        Self {
+            plugin: plugin.to_owned(),
+            name: name.to_owned(),
+            arguments: |op, payload| json!({"op": op, "payload": payload}),
+        }
+    }
+}
+
+/// The model of a story to real programs, by its name there.
+pub const MODEL: &str = "qwen3";
+
+/// All that real programs ask: the model and the ports of one run.
+#[derive(Clone)]
+pub struct Service {
+    world: World,
+    model: SocketAddr,
+    ports: SocketAddr,
+}
+
+impl Service {
+    /// Serves `world` on loopback until the process ends.
+    ///
+    /// # Errors
+    ///
+    /// When no loopback port can be opened.
+    pub fn start(world: &World, tools: Vec<Tool>) -> io::Result<Self> {
+        Ok(Self {
+            world: world.clone(),
+            model: serve(world, tools, told_by_rig)?,
+            ports: crate::wire::serve(world)?,
+        })
+    }
+
+    /// `LLAMACPP_API_BASE_URL` for Rig on `node`. The model is
+    /// `llamacpp/` and [`MODEL`].
+    pub fn model_url(&self, node: &str) -> String {
+        base_url(self.model, &self.world.node(node).key())
+    }
+
+    /// What `nodes-port` needs in its environment on `node`. Give it to no
+    /// other. The program has to be in `PATH` too.
+    pub fn environment(&self, node: &str) -> [(&'static str, String); 2] {
+        [
+            ("NODES_PORT", self.ports.to_string()),
+            ("NODES_KEY", self.world.node(node).key()),
+        ]
+    }
 }
 
 /// What the text of a tool's result tells a model of the call, in Rig's words.
@@ -96,12 +161,27 @@ fn answer(
     let port = world.by_key(key.unwrap_or_default());
     let (status, kind, body) = match (port, String::from_utf8(body)) {
         _ if path.ends_with("/models") => {
-            let list = json!({"object": "list", "data": [{"id": "m", "object": "model"}]});
+            let list = json!({"object": "list", "data": [{"id": MODEL, "object": "model"}]});
             ("200 OK", "application/json", list.to_string())
+        }
+        _ if path.ends_with("/props") => {
+            let props = json!({"default_generation_settings": {"n_ctx": 1_000_000}});
+            ("200 OK", "application/json", props.to_string())
         }
         (Ok(port), Ok(raw)) => match read(world, tools, told, port.name(), raw) {
             Some((request, stream)) => {
-                let (kind, body) = write(tools, port.model(request), stream);
+                let (raw, all) = (request.raw.clone(), request.messages.clone());
+                let helped = port.help(&raw, &all);
+                let reply = match helped {
+                    // The agent's own, and it is judged as any.
+                    Some(call @ ModelReply::Call { .. }) => {
+                        port.model(request);
+                        call
+                    }
+                    Some(says) => says,
+                    None => port.model(request),
+                };
+                let (kind, body) = write(tools, reply, stream);
                 ("200 OK", kind, body)
             }
             None => (
@@ -185,10 +265,16 @@ fn read(
             status,
         });
     }
+    let mut nodes = world.scenario().nodes();
+    let own_plugins = nodes.find(|(name, _)| *name == node);
+    let own_plugins = own_plugins.map(|(_, plugins)| plugins).unwrap_or_default();
     let offered = body.get("tools").and_then(Value::as_array);
     let offered = offered.into_iter().flatten().filter_map(|tool| {
         let name = tool.get("function")?.get("name")?.as_str()?;
-        let plugin = tools.iter().find(|tool| tool.name == name);
+        // Two machines can have one tool, for a plugin of each.
+        let plugin = tools
+            .iter()
+            .find(|tool| tool.name == name && own_plugins.contains(&tool.plugin));
         Some(plugin.map_or(name, |tool| tool.plugin.as_str()).to_owned())
     });
     let offered = offered.collect();
@@ -216,10 +302,15 @@ fn write(tools: &[Tool], reply: ModelReply, stream: bool) -> (&'static str, Stri
             payload,
         } => {
             let known = tools.iter().find(|known| known.plugin == tool);
-            let arguments = known.map_or_else(
-                || json!({"op": op, "payload": payload}),
-                |known| (known.arguments)(&op, &payload),
+            let helper = (tool == HELPER).then(
+                || json!({"description": "Check release details", "prompt": op, "tools": []}),
             );
+            let arguments = helper.unwrap_or_else(|| {
+                known.map_or_else(
+                    || json!({"op": op, "payload": payload}),
+                    |known| (known.arguments)(&op, &payload),
+                )
+            });
             let name = known.map_or(tool, |known| known.name.clone());
             let call = json!({"index": 0, "id": id, "type": "function",
                 "function": {"name": name, "arguments": arguments.to_string()}});
@@ -233,7 +324,7 @@ fn write(tools: &[Tool], reply: ModelReply, stream: bool) -> (&'static str, Stri
     let kind = if stream { ".chunk" } else { "" };
     let choice = json!({"index": 0, part: message.take(), "finish_reason": finish});
     let all = json!({"id": "c", "object": format!("chat.completion{kind}"), "created": 0,
-        "model": "m", "choices": [choice],
+        "model": MODEL, "choices": [choice],
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}});
     match stream {
         true => (
