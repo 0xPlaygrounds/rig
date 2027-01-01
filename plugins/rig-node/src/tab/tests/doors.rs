@@ -616,6 +616,11 @@ impl Known {
             _ if ask.whole => Due::Yes,
             _ => Due::Any,
         };
+        // A greeting is for anybody at this address, and what else is in it is not read.
+        let way = match route {
+            "/hello" if !ask.whole && ask.method == "POST" => Due::Any,
+            _ => way,
+        };
         host.min(from).min(way).min(body)
     }
 
@@ -685,11 +690,11 @@ impl Known {
                 }
             }
             "/prove" => {
-                let word = ask.field("word");
+                let (word, other) = (ask.field("word"), ask.field("other"));
                 let at = self
                     .waiting
                     .iter()
-                    .position(|it| Some(&it.0) == word.as_ref());
+                    .position(|it| Some(&it.0) == word.as_ref() && Some(&it.1) == other.as_ref());
                 if let Some((word, other, theirs, _)) = at.map(|at| self.waiting.remove(at)) {
                     self.used.push((word, other, theirs));
                 }
