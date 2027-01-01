@@ -300,6 +300,26 @@ fn every_row_that_is_wanted_whole_is_answered() {
 }
 
 #[test]
+fn a_lost_read_shows_reconnection_until_the_machine_answers() {
+    let mut page = page();
+    let notice = |page: &Page| match page.world() {
+        Tell::World { nodes, .. } => nodes.into_iter().find_map(|node| node.why),
+        _ => None,
+    };
+    page.round();
+    let read = asked(&mut page);
+    page.take(&read, Err(Lost::Unknown));
+    assert_eq!(
+        notice(&page).as_deref(),
+        Some("not reachable, reconnecting")
+    );
+    assert_eq!(shown(&mut page).1, ["c", "d"]);
+    show(&mut page, "b");
+    next(&mut page, snapshot(1, 0, &["back"]));
+    assert_eq!(notice(&page), None);
+}
+
+#[test]
 fn a_lost_message_is_told_again_as_the_same() {
     let mut page = page();
     prompt(&mut page, "1", "hello");

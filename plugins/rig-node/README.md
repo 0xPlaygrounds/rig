@@ -77,6 +77,9 @@ machines speak and how much, but not what.
 - **"The identity of this machine is damaged":** Rig changed nothing. Put
   `$RIG_HOME/node/self` back from a backup, or move it away and pair every machine
   again.
+- **The page says "reconnecting":** Rig dials that machine again by itself. After
+  one of them slept this can take about 20 seconds, sometimes longer. What the page
+  shows of it can be out of date until then.
 - **The tab says that it is not connected:** run `rig node open` again.
 
 `rig help node` lists every command. How an agent can change the page is in

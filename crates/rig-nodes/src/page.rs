@@ -647,6 +647,10 @@ impl Page {
         if matches!(reply, Ok(Reply::Rejected(Reject::Busy))) {
             return;
         }
+        // A lost link belongs to the machine, even if the person switches agents.
+        if reply.is_err() {
+            session.why = Some("not reachable, reconnecting".to_owned());
+        }
         if asked.op == Op::List {
             session.list = false;
             let node = session.node.clone();
@@ -682,7 +686,7 @@ impl Page {
             Ok(Reply::Rejected(Reject::Denied)) => (Some(Vec::new()), Some("not allowed")),
             Ok(Reply::Rejected(reject)) => (None, Some(why(&reject))),
             Ok(_) => (None, Some("not understood")),
-            Err(_) => (None, Some("not reachable")),
+            Err(_) => return,
         };
         here.why = problem.map(str::to_owned);
         let session = here.session.clone();
@@ -832,7 +836,7 @@ fn read(view: &mut View, asked: &Request, reply: Result<Reply, Lost>) -> Vec<Tel
     view.read = false;
     view.why = match &reply {
         Ok(Reply::Rejected(reject)) => Some(why(reject).to_owned()),
-        Err(_) => Some("not reachable".to_owned()),
+        Err(_) => return Vec::new(),
         Ok(_) => None,
     };
     let (Ok(reply), None) = (reply, &view.why) else {
