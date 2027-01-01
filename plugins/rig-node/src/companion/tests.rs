@@ -3,6 +3,7 @@ use std::sync::atomic::AtomicUsize;
 use rig_harness::rig_core::Model;
 use rig_harness::rig_core::completion::Message;
 use rig_harness_test_support::{MemoryStore, app_on, first_agent, reply};
+use rig_nodes::{Grant, Grants, Node as Endpoint, Pending};
 
 use super::*;
 use crate::tests::{Running, Runs, need};
@@ -178,6 +179,135 @@ fn late_words_still_go_to_their_agent_and_say_only_that_they_failed() {
     let why = seat.came_of(words);
     assert!(matches!(why, Some(Answer::Failed(_))), "{why:?}");
     assert_eq!(seat.heard("to nobody"), 0);
+}
+
+/// A session of its own, with its machine's end of the links.
+struct Machine {
+    running: Running,
+    endpoint: Endpoint,
+    agent: Entity,
+    target: Target,
+}
+
+fn machine(answers: &[&str]) -> Machine {
+    let model = Model::from_stream_turns(answers.iter().map(|text| reply(text)));
+    let mut running = Running::start(&MemoryStore::default(), &model, &Runs::default());
+    let endpoint = running.runtime.block_on(Endpoint::loopback());
+    let endpoint = need(endpoint.ok(), "no endpoint");
+    running.called(&endpoint.id());
+    let world = running.app.world_mut();
+    let agent = need(first_agent(world), "no agent");
+    let target = Target {
+        node: endpoint.id(),
+        session: "session".to_owned(),
+        agent: need(world.get::<AgentId>(agent), "no id").0.clone(),
+    };
+    Machine {
+        running,
+        endpoint,
+        agent,
+        target,
+    }
+}
+
+impl Machine {
+    fn heard(&self) -> String {
+        let conversation = self.running.app.world().get::<Conversation>(self.agent);
+        format!("{:?}", conversation.map(|it| it.messages()))
+    }
+}
+
+/// Two sessions and a real link between their machines, on this one.
+#[test]
+fn words_cross_a_link_once_and_each_agent_hears_only_its_own() {
+    let mut laptop = machine(&["laptop says", "laptop says more"]);
+    let mut server = machine(&["server says", "server says more"]);
+    // The server lets the laptop in.
+    let (grants, client) = (Grants::default(), server.running.client());
+    grants.set(Grant {
+        peer: laptop.endpoint.id(),
+        target: server.target.clone(),
+        write: true,
+    });
+    let serving = server.endpoint.clone();
+    server.running.runtime.spawn(async move {
+        let handler = move |pending: Pending| {
+            let client = client.clone();
+            let reads = pending.request().op.reads();
+            async move { client.ask(reads, Box::new(|| pending.accept())).await }
+        };
+        serving.serve(grants, handler).await;
+    });
+    let linked = laptop.endpoint.connect(server.endpoint.address());
+    let link = need(laptop.running.runtime.block_on(linked).ok(), "no link");
+    let linked = Arc::new(Mutex::new(Some(link)));
+    let (links, id) = (linked.clone(), server.endpoint.id());
+    let link_to = move |node: &str| links.lock().ok()?.clone().filter(|_| node == id);
+    let client = laptop.running.client();
+    let runtime = laptop.running.runtime.handle().clone();
+    let reach = Reach::over(laptop.endpoint.id(), client, runtime, link_to);
+    add(&mut laptop.running.app);
+    laptop.running.app.insert_resource(reach);
+
+    let mut say = |to: &Target, text: &str, turn: Option<&Target>| {
+        let partner = |it: &Target| Partner {
+            node: it.node.clone(),
+            session: it.session.clone(),
+            agent: it.agent.clone(),
+            name: "its name".to_owned(),
+        };
+        let app = &mut laptop.running.app;
+        app.insert_resource(Companion(Some(partner(to))));
+        app.update();
+        let (to, text) = (partner(to), text.to_owned());
+        let words = app.world_mut().spawn(Words { to, text }).id();
+        app.update();
+        if let Some(turn) = turn {
+            app.insert_resource(Companion(Some(partner(turn))));
+        }
+        let began = Instant::now();
+        loop {
+            laptop.running.app.update();
+            server.running.app.update();
+            let answer = laptop.running.app.world().get::<Answer>(words);
+            if answer.is_none_or(Answer::is_over) {
+                return answer.cloned();
+            }
+            assert!(began.elapsed() < Duration::from_secs(20), "no end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let (here, there) = (laptop.target.clone(), server.target.clone());
+    assert_eq!(say(&there, "first for server", None), said("server says"));
+    assert_eq!(say(&here, "first for laptop", None), said("laptop says"));
+    // The person turns away while it is on its way.
+    assert_eq!(say(&there, "last for server", Some(&here)), None);
+    // Without the link nothing is sent, and it is not sent later.
+    let link = linked.lock().ok().and_then(|mut link| link.take());
+    let why = say(&there, "never", None);
+    assert!(
+        matches!(&why, Some(Answer::Failed(why)) if why.contains("not reachable")),
+        "{why:?}"
+    );
+    if let Ok(mut linked) = linked.lock() {
+        *linked = link;
+    }
+    assert_eq!(
+        say(&here, "last for laptop", None),
+        said("laptop says more")
+    );
+
+    let (heard, other) = (server.heard(), laptop.heard());
+    for (text, here) in [
+        ("first for server", &heard),
+        ("last for server", &heard),
+        ("first for laptop", &other),
+        ("last for laptop", &other),
+    ] {
+        assert_eq!(here.matches(text).count(), 1, "{text}: {here}");
+    }
+    assert!(!heard.contains("for laptop") && !other.contains("for server"));
+    assert!(!heard.contains("never") && !other.contains("never"));
 }
 
 #[test]

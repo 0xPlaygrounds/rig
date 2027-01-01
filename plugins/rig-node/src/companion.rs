@@ -10,7 +10,7 @@ use rig_harness::companion::{Companion, Partner, Reply as Answer, Words};
 use rig_harness::prelude::*;
 use rig_harness::roster::ORCHESTRATOR_ID;
 use rig_nodes::{
-    Lost, Op, Origin, PairedNode, Reader, Reject, Reply, Request, Row, RowKind, Target,
+    Link, Lost, Op, Origin, PairedNode, Reader, Reject, Reply, Request, Row, RowKind, Target,
 };
 use tokio::runtime::Handle;
 
@@ -34,13 +34,24 @@ pub(crate) struct Reach {
 impl Reach {
     /// Over the links of `node`, and here through `client`.
     pub(crate) fn new(node: PairedNode, client: Client, runtime: Handle) -> Self {
+        Self::over(node.id(), client, runtime, move |id| node.link_to(id))
+    }
+
+    /// The same for the machine `own`, whose links `link_to` finds.
+    fn over(
+        own: String,
+        client: Client,
+        runtime: Handle,
+        link_to: impl Fn(&str) -> Option<Link> + Send + Sync + 'static,
+    ) -> Self {
         let ask = move |request: Request| -> Asking {
-            let (node, client) = (node.clone(), client.clone());
+            let (own, client) = (own.clone(), client.clone());
+            let link = link_to(&request.target.node);
             Box::pin(async move {
-                if request.target.node == node.id() {
-                    return Ok(client.request(node.id(), request).await);
+                if request.target.node == own {
+                    return Ok(client.request(own, request).await);
                 }
-                let link = node.link_to(&request.target.node).ok_or(Lost::Unsent)?;
+                let link = link.ok_or(Lost::Unsent)?;
                 link.request(request).await.map_err(|_| Lost::Unknown)
             })
         };
@@ -48,6 +59,11 @@ impl Reach {
             ask: Arc::new(ask),
             runtime,
         }
+    }
+
+    /// Asks once.
+    pub(crate) async fn ask(&self, request: Request) -> Result<Reply, Lost> {
+        (self.ask)(request).await
     }
 }
 
