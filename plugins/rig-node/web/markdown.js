@@ -28,6 +28,8 @@ const BITS = ['`', '``', '`x ', '``` x ', '**', '**x ', '***', '*', '[', '[x', '
 /** What is wrong, or null. */
 export function wrong() {
   for (const [source, wanted] of Object.entries(MARKS)) if (drawn(source) !== wanted) return `${JSON.stringify(source)} is ${drawn(source)}, not ${wanted}`
+  const long = Array.from({ length: 1203 }, (_, i) => `line ${i}`).join('\n')
+  if (drawn(`\`\`\`\n${long}\n\`\`\``).replaceAll(/<\/?(pre|code|div)? ?|>/g, '') !== long) return 'a long block of code is not what it was'
   // Each alone and after each other one, and with an end that fits none of them.
   const all = BITS.flatMap(one => ['', ...BITS].map(other => [one, other]))
   for (const [one, other] of all) for (const source of [`${other.repeat(one ? 20_000 / (other.length || 1) : 0)}${one.repeat(40_000 / one.length)}\u2028 end`, `${one}${other}`.repeat(40_000 / (one.length + other.length))]) {

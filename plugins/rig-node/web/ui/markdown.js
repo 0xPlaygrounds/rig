@@ -7,6 +7,14 @@ export const element = (tag, props = {}, ...children) => {
   return node
 }
 
+const LINES = 500
+/** A text whose lines stay as they are, in boxes of some hundred lines. Once a word in a box is written from right to left, Firefox takes longer for each line break the more there are in it. */
+export function lined(text) {
+  const lines = text.split('\n')
+  if (lines.length <= LINES) return [text]
+  return Array.from({ length: Math.ceil(lines.length / LINES) }, (_, i) => element('div', { textContent: lines.slice(i * LINES, (i + 1) * LINES).join('\n') + ((i + 1) * LINES < lines.length ? '\n' : '') }))
+}
+
 /** Where `what` comes next, from a place on. The places asked for only grow, so all the answers together read the text once: a text can hold anything, and must not keep the page busy. */
 function next(text, what) {
   let found = -1
@@ -76,7 +84,7 @@ function draw(block) {
   const lines = block.split('\n')
   if (/^ *(```|~~~)/.test(block)) {
     const closed = lines.length > 1 && /^ *(```|~~~)/.test(lines.at(-1))
-    return element('pre', {}, element('code', { textContent: lines.slice(1, closed ? -1 : undefined).join('\n') }))
+    return element('pre', {}, element('code', {}, ...lined(lines.slice(1, closed ? -1 : undefined).join('\n'))))
   }
   const heading = /^(#{1,4}) +/.exec(lines[0])
   if (heading && lines.length === 1) return element(`h${heading[1].length}`, {}, ...inline(block.slice(heading[0].length)))
