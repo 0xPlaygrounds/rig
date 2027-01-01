@@ -13,6 +13,10 @@ repository = "https://github.com/0xPlaygrounds/rig"
 [lints]
 workspace = true
 
+[features]
+# A door for the random schedules of rig-voice. Not for the product.
+trial = []
+
 [dependencies]
 rig-harness = { path = "../../crates/rig-harness", version = "0.48.0", default-features = false }
 

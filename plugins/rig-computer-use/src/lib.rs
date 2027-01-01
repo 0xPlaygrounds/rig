@@ -52,6 +52,8 @@ mod virtual_desktop;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use computer::COMPUTER_TOOL;
+#[cfg(feature = "trial")]
+pub use face::trial;
 #[cfg(target_os = "linux")]
 use linux as system;
 #[cfg(target_os = "macos")]

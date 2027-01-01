@@ -1,0 +1,29 @@
+# Temporary: the random schedules of the companion. Not for the product.
+name: Nodes reverify
+on:
+  push:
+    branches: [nodes/reverify-47-check, nodes/reverify-47-plants, nodes/reverify-47-run]
+permissions:
+  contents: read
+concurrency:
+  group: nodes-reverify-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  first:
+    name: It builds, and the first schedules
+    if: github.ref == 'refs/heads/nodes/reverify-47-check'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          alsa: "true"
+      - shell: bash
+        run: |
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev || exit 1
+          export RUSTFLAGS= CARGO_PROFILE_DEV_OPT_LEVEL=1
+          cp Cargo.lock plugins/rig-voice/Cargo.lock
+          TRIAL_FROM=1 TRIAL_COUNT=150 TRIAL_THREADS=6 cargo test --manifest-path plugins/rig-voice/Cargo.toml --target-dir target/voice --lib -- --ignored --nocapture whoever_is_picked
