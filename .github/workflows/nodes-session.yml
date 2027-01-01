@@ -31,10 +31,17 @@ jobs:
           cp src/owner.rs "$RUNNER_TEMP/front.rs"
           cp ../../../projected/experiments/nodes/session/src/owner.rs "$RUNNER_TEMP/projected.rs"
           cargo generate-lockfile
+          sha256sum Cargo.lock
+          seed=$RANDOM
+          order=(front projected)
+          if (( seed % 2 )); then order=(projected front); fi
+          echo "run=$GITHUB_RUN_ID base=$GITHUB_SHA order_seed=$seed order=${order[*]} scenario_seed=1"
           result=0
-          for arm in $(printf '%s\n' front projected | shuf); do
+          for arm in "${order[@]}"; do
             echo "::group::$arm"
             cp "$RUNNER_TEMP/$arm.rs" src/owner.rs
+            git hash-object src/owner.rs
+            git diff --name-only HEAD
             cargo test --locked --lib -- --nocapture --test-threads=1 || result=1
             cargo test --locked --test integration -- --nocapture --test-threads=1 || result=1
             cargo run --locked --example crossing || result=1
