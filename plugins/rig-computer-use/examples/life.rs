@@ -67,7 +67,7 @@ fn main() -> AppExit {
             .get::<Conversation>(agent)
             .into_iter()
             .flat_map(|all| all.entries())
-            .filter_map(|e| match e.message.as_ref() {
+            .filter_map(|e| match e.message {
                 rig_core::completion::Message::Assistant(reply) => Some(reply.text()),
                 _ => None,
             })
