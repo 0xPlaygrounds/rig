@@ -32,11 +32,11 @@ export const trial = {
     { enter: true },
     { sent: [prompt(SERVER, '$half')] }, { box: '' },
     // The link goes in the middle of a turn. The page says so and repeats nothing.
-    tell({ ...world, nodes: gone, agents: [agents[0], agent(SERVER, 'den', { status: 'working', state: 'Working', busy: true })] },
+    tell({ ...world, nodes: gone, agents: [agents[0], agent(SERVER, 'den', { status: 'working', state: 'Working', busy: true, turn: 'run 4' })] },
       { t: 'pending', pending: [{ text: '$half', state: 'unknown', why: '$maybe' }] }),
     { shows: '$gone' }, { shows: '$maybe' },
     { press: ['Stop'] },
-    { sent: [{ t: 'stop', target: SERVER }] },
+    { sent: [{ t: 'stop', target: SERVER, turn: 'run 4' }] },
     tell(world, { t: 'pending', pending: [] }, { t: 'rows', at: 1, rows: [user('$half'), text('$result')] }),
     { once: '$result' }, { hides: '$more' }, { sent: [] },
   ],

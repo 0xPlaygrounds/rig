@@ -7,18 +7,44 @@ export const element = (tag, props = {}, ...children) => {
   return node
 }
 
-const INLINE = /(`+)(.+?)\1|\*\*(.+?)\*\*|\[([^\]]+)\]\((https?:[^\s)]+)\)/g
+/** Where `what` comes next, from a place on. The places asked for only grow, so all the answers together read the text once: a text can hold anything, and must not keep the page busy. */
+function next(text, what) {
+  let found = -1
+  return at => {
+    if (found < at) { what.lastIndex = at; found = what.exec(text)?.index ?? Infinity }
+    return found
+  }
+}
 
-function inline(text) {
+/** `code`, **weight** and [links](https://a.b), each on one line but for the words of a link. Code ends with as many marks as it began with. */
+function inline(text, weighs = true) {
+  const [line, weight, close, stop] = [/\n/g, /\*\*/g, /\]/g, /[\s)]/g].map(what => next(text, what))
+  /** The places of the marks of code, by how many there are in a row. */
+  const marks = new Map()
+  for (const { 0: { length }, index } of text.matchAll(/`+/g)) { if (!marks.has(length)) marks.set(length, { passed: 0, places: [] }); marks.get(length).places.push(index) }
   const nodes = []
   let at = 0
-  for (const match of text.matchAll(INLINE)) {
-    const [whole, , code, bold, label, link] = match
-    nodes.push(text.slice(at, match.index))
-    if (code !== undefined) nodes.push(element('code', { textContent: code }))
-    else if (bold !== undefined) nodes.push(element('strong', {}, ...inline(bold)))
-    else nodes.push(element('a', { title: link, textContent: `${label} (${link})` }))
-    at = match.index + whole.length
+  const put = (from, to, node) => { nodes.push(text.slice(at, from), node); at = to }
+  const begins = /`+|\*\*|\[/g
+  for (let match; (match = begins.exec(text));) {
+    const { 0: mark, index } = match
+    const from = index + mark.length
+    if (mark[0] === '`') {
+      const same = marks.get(mark.length)
+      while (same.places[same.passed] <= index) same.passed++
+      const end = same.places[same.passed] ?? Infinity
+      if (end < line(index)) put(index, end + mark.length, element('code', { textContent: text.slice(from, end) }))
+    } else if (mark === '**' && weighs) {
+      const end = weight(from + 1)
+      if (end < line(index)) put(index, end + 2, element('strong', {}, ...inline(text.slice(from, end), false)))
+    } else if (mark === '[') {
+      const label = close(from)
+      const address = label + 2
+      if (label === from || text[label + 1] !== '(' || !/^https?:[^\s)]/.test(text.slice(address, address + 7))) continue
+      const end = stop(address)
+      if (text[end] === ')') { const link = text.slice(address, end); put(index, end + 1, element('a', { title: link, textContent: `${text.slice(from, label)} (${link})` })) }
+    }
+    if (at > index) begins.lastIndex = at
   }
   nodes.push(text.slice(at))
   return nodes
@@ -52,8 +78,8 @@ function draw(block) {
     const closed = lines.length > 1 && /^ *(```|~~~)/.test(lines.at(-1))
     return element('pre', {}, element('code', { textContent: lines.slice(1, closed ? -1 : undefined).join('\n') }))
   }
-  const heading = /^(#{1,4}) +(.*)$/.exec(lines[0])
-  if (heading && lines.length === 1) return element(`h${heading[1].length}`, {}, ...inline(heading[2]))
+  const heading = /^(#{1,4}) +/.exec(lines[0])
+  if (heading && lines.length === 1) return element(`h${heading[1].length}`, {}, ...inline(block.slice(heading[0].length)))
   if (/^ *([-*+]|\d+[.)]) /.test(lines[0])) {
     const items = block.split(/\n(?= *(?:[-*+]|\d+[.)]) )/)
     const list = element(/^ *\d/.test(lines[0]) ? 'ol' : 'ul')

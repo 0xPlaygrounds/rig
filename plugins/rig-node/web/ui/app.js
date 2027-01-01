@@ -103,12 +103,12 @@ function wholeOf({ id }) {
   return button
 }
 
-/** Shows the conversation of `chat`, and draws what is not as it was. */
-function turnTo({ target, rows, first }) {
+/** Shows what is here of the conversation `whose`. */
+function lookAt(whose) {
   if (view) view.node.hidden = true
-  view = views.get(target) ?? fresh()
-  views.delete(target)
-  views.set(target, view)
+  view = views.get(whose) ?? fresh()
+  views.delete(whose)
+  views.set(whose, view)
   view.node.hidden = false
   if (views.size > KEPT) {
     const [oldest, { node }] = views.entries().next().value
@@ -116,6 +116,12 @@ function turnTo({ target, rows, first }) {
     node.remove()
     views.delete(oldest)
   }
+  offerOlder()
+}
+
+/** Shows the conversation of `chat`, and draws what is not as it was. */
+function turnTo({ target, rows, first }) {
+  lookAt(target)
   let same = 0
   while (same < rows.length && view.seen[same] === JSON.stringify(rows[same])) same++
   put(same, rows.slice(same))
@@ -190,18 +196,46 @@ sizes.observe(log)
 
 // --- what Rig says
 
-/** The agent asked for last, until it is shown: who presses a key twice goes two on. */
-let wanted = null
-const show = next => { if (next) { look(); keep(); wanted = next.target; rig.send({ t: 'show', target: next.target }) } }
+/** Until Rig told the conversation in sight for the first time since it was chosen. What is typed meanwhile goes behind the draft there is. */
+let opening = true
+/** From now on all that is typed and pressed is for `next`, whatever Rig still says of the one before. */
+function show(next) {
+  if (!next || next.target === target) return
+  look()
+  keep()
+  target = next.target
+  opening = true
+  input.value = ''
+  lookAt(target)
+  place = ''
+  hear.pending({ target, pending: [] })
+  mark()
+  go()
+  rig.send({ t: 'show', target })
+}
+/** Puts the draft that there was before what is typed already. */
+function join(draft) {
+  const typed = input.value
+  if (!typed) { input.value = draft; return }
+  const at = input.selectionStart + (draft && draft.length + 1)
+  input.value = [draft, typed].filter(Boolean).join('\n')
+  input.setSelectionRange(at, at)
+  rig.send({ t: 'draft', target, text: input.value })
+}
 
 /** Says which agent is shown, and offers to stop it while it works. */
+let [busy, turn] = [false, null]
 function mark() {
-  for (const [i, button] of [...$('agents').children].entries()) button.setAttribute('aria-current', agents[i].target === target)
-  const { busy, state } = agents.find(agent => agent.target === target) ?? {}
+  for (const [key, button] of buttons) button.setAttribute('aria-current', key === target)
+  const { state, ...agent } = agents.find(agent => agent.target === target) ?? {}
+  ;[busy, turn] = [agent.busy, agent.turn ?? null]
   $('talk').hidden = target === null || target === fox || state === 'Unknown'
-  $('stop').hidden = !busy
+  $('stop').hidden = turn === null
   input.placeholder = busy ? 'Enter: say it now. Tab: after this turn.' : ''
 }
+
+/** By agent. A button is of one agent for good, so that a list that changes under a finger picks nobody else. */
+const buttons = new Map()
 
 const hear = {
   world({ nodes, agents: now, companion }) {
@@ -214,17 +248,17 @@ const hear = {
       node.remove()
       views.delete(key)
     }
-    // The buttons stay, or a click that began on one would end on another.
     const bar = $('agents')
-    while (bar.children.length > agents.length) bar.lastChild.remove()
-    while (bar.children.length < agents.length) {
-      const button = Object.assign(document.createElement('button'), { type: 'button' })
-      button.append(row('name', ''), row('status', ''))
-      bar.append(button)
-    }
+    for (const [key, button] of buttons) if (!agents.some(agent => agent.target === key)) { button.remove(); buttons.delete(key) }
     for (const [i, agent] of agents.entries()) {
+      if (!buttons.has(agent.target)) {
+        const button = Object.assign(document.createElement('button'), { type: 'button' })
+        button.append(row('name', ''), row('status', ''))
+        buttons.set(agent.target, button)
+      }
       const words = [`${agent.node} / ${agent.name}${agent.target === fox ? ' (fox)' : ''}`, agent.status]
-      const button = bar.children[i]
+      const button = buttons.get(agent.target)
+      if (bar.children[i] !== button) bar.insertBefore(button, bar.children[i] ?? null)
       for (const [j, text] of words.entries()) if (button.children[j].textContent !== text) button.children[j].textContent = text
       button.title = words.join(', ')
       button.dataset.state = agent.state
@@ -235,18 +269,18 @@ const hear = {
     mark()
   },
   chat(chat) {
-    const moved = chat.target !== target
-    if (moved) keep()
-    // The same conversation told again must not undo what was typed meanwhile.
-    if (chat.target !== target) input.value = chat.draft
+    // It is of one that was in sight before, or Rig began anew and shows nobody yet.
+    if (chat.target === null || (target ?? chat.target) !== chat.target) return
     target = chat.target
-    if (wanted === target) wanted = null
+    // The same conversation told again must not undo what was typed meanwhile.
+    if (opening) join(chat.draft)
     turnTo(chat)
-    if (moved) place = chat.place
+    if (opening) place = chat.place
+    opening = false
     hear.pending(chat)
     mark()
   },
-  rows({ at, rows }) { put(at, rows) },
+  rows({ target: whose = target, at, rows }) { if (whose === target) put(at, rows) },
   /** Rows above those of a conversation, which need not be the one in sight any more. */
   older({ target: whose, first, rows }) {
     const its = views.get(whose)
@@ -264,7 +298,7 @@ const hear = {
     if (told) node.replaceWith(rowOf({ ...told, cut: false }))
     else Object.assign(node.querySelector('.whole') ?? {}, { textContent: `Shortened. ${why} Show all of it` })
   },
-  pending({ pending }) { $('pending').replaceChildren(...pending.map(waits)) },
+  pending({ target: whose = target, pending }) { if (whose === target) $('pending').replaceChildren(...pending.map(waits)) },
   notice({ text }) {
     const note = row('', text)
     $('notices').append(note)
@@ -274,10 +308,10 @@ const hear = {
 
 // --- what the person does
 
-input.oninput = () => rig.send({ t: 'draft', target, text: input.value })
+input.oninput = () => { if (target !== null) rig.send({ t: 'draft', target, text: input.value, ...opening && { joins: true } }) }
 input.onkeydown = event => {
   // As in the terminal: Enter says it now, and Tab once the turn is over. Without a turn, Tab goes on to the next control.
-  const later = event.key === 'Tab' && input.value.trim() !== '' && !$('stop').hidden
+  const later = event.key === 'Tab' && input.value.trim() !== '' && busy
   if (event.key !== 'Enter' && !later || event.shiftKey || event.isComposing) return
   event.preventDefault()
   const text = input.value
@@ -290,7 +324,10 @@ input.onkeydown = event => {
   go()
 }
 $('talk').onclick = () => rig.send({ t: 'companion', target })
-$('stop').onclick = () => rig.send({ t: 'stop', target })
+/** The turn that ran as the button went down. By the time it is up another can have begun. */
+let pressed = null
+$('stop').onpointerdown = () => { pressed = { target, turn } }
+$('stop').onclick = () => { const now = pressed ?? { target, turn }; pressed = null; rig.send({ t: 'stop', ...now }) }
 // Alt with an arrow is the agent before or after, with a digit one of the first nine.
 addEventListener('keydown', event => {
   if (!event.altKey || event.isComposing) return
@@ -298,7 +335,7 @@ addEventListener('keydown', event => {
   const digit = /^Digit([1-9])$/.exec(event.code)?.[1]
   if (!step && !digit) return
   event.preventDefault()
-  const at = agents.findIndex(agent => agent.target === (wanted ?? target))
+  const at = agents.findIndex(agent => agent.target === target)
   show(agents[digit ? digit - 1 : (at + step + agents.length) % agents.length])
 })
 

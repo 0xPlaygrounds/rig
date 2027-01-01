@@ -8,13 +8,23 @@ import { rehearse, sleep } from './play.js'
 import { trial } from './trial.js'
 
 const kept = (name, none) => { try { return JSON.parse(localStorage.getItem(name)) ?? none } catch { return none } }
-/** Keeps it over a reload. Where there is no room it is still in use here, and said to Rig. */
-const keep = (name, value) => { try { localStorage.setItem(name, JSON.stringify(value)) } catch (error) { console.error(error) } }
+/** Keeps it over a reload. Where there is no room it is still in use here, and said to Rig. What was kept before goes even so: it would come back as if it were new. */
+function keep(name, value) {
+  for (const last of [false, true]) try { return localStorage.setItem(name, JSON.stringify(value)) } catch (error) { if (last) console.error(error); localStorage.removeItem(name) }
+}
+/** Half of a pair of letters is none, and nobody but JavaScript can read it. */
+const clean = said => Object.fromEntries(Object.entries(said).map(([name, value]) => [name, typeof value === 'string' ? value.toWellFormed() : value]))
 
 /** What was typed and not sent, by agent. */
-const drafts = kept('drafts', {})
+const drafts = clean(kept('drafts', {}))
+/** What was typed to an agent before the page had the draft there was. It goes behind that one. */
+const begun = clean(kept('begun', {}))
+/** The page that has all of `begun` in sight still, and puts it there itself. */
+let begunIn = null
 /** Messages that Rig has not settled: { id, action, said }, in order. `said`: Rig may have it. */
-let unsettled = kept('unsettled', [])
+let unsettled = kept('unsettled', []).map(one => ({ ...one, action: clean(one.action) }))
+/** Messages that Rig never took, until the person dismisses them: { id, target, text, why }. */
+let refused = kept('refused', [])
 /** The agent that is shown. */
 let target = kept('target', null)
 
@@ -34,8 +44,9 @@ async function proof(key, who, word, other) {
   const secret = await crypto.subtle.importKey('raw', bytes(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
   return hex(await crypto.subtle.sign('HMAC', secret, bytes([who, location.host, word, other].map(part => `${part}\0`).join(''))))
 }
-const post = async (path, body, headers) => {
-  const answer = await fetch(path, { method: 'POST', headers, body: JSON.stringify(body) })
+const ask = (path, body, headers) => fetch(path, { method: 'POST', headers, body: JSON.stringify(body) })
+const post = async (...asked) => {
+  const answer = await ask(...asked)
   return answer.ok ? answer.json() : null
 }
 
@@ -53,22 +64,32 @@ async function say(...messages) {
   queue.push(...messages)
   if (sending) return
   sending = true
-  try { while (queue.length && token) if (!await post('say', queue.splice(0, 2), { 'x-rig-token': token })) token = null } catch { token = null }
+  try { while (queue.length && token) await give(queue.splice(0, 2)) } catch { token = null }
   ;[queue.length, sending] = [0, false]
   // Without the key to speak there is no use in listening. What may still come is that another tab is in use.
   if (!token) setTimeout(line => line?.abort(), 500, line)
+}
+/** Gives Rig some messages. One that it cannot read is refused, and holds up no other. */
+async function give(messages) {
+  const answer = await ask('say', messages, { 'x-rig-token': token })
+  if (answer.ok) return refuse((await answer.json()).refused ?? [])
+  if (answer.status === 403) token = null
+  else if (messages.length > 1) for (const one of messages) { if (token) await give([one]) }
+  else refuse([messages[0].act?.id])
 }
 const act = (action, id = crypto.randomUUID()) => say({ act: { id, action } })
 
 /** Lets each side prove itself. Resolves to why not, or null. */
 async function greet() {
-  const key = localStorage.getItem('key')
+  // Its own. What is kept for all tabs is that of the newest one, which an older one must not use.
+  const newest = localStorage.getItem('key')
+  const key = sessionStorage.getItem('key') ?? newest
   if (!key) return 'lost'
   const word = hex(crypto.getRandomValues(new Uint8Array(32)))
   const theirs = await post('hello', { word })
   if (!theirs) return 'lost'
   // First they, or a program that took this address would learn something.
-  if (theirs.proof !== await proof(key, 'rig', word, theirs.other)) return 'stranger'
+  if (theirs.proof !== await proof(key, 'rig', word, theirs.other)) return newest && theirs.proof === await proof(newest, 'rig', word, theirs.other) ? 'older' : 'stranger'
   const let_in = await post('prove', { word, other: theirs.other, proof: await proof(key, 'tab', word, theirs.other) })
   if (!let_in) return 'lost'
   token = let_in.token
@@ -109,37 +130,80 @@ async function tell(messages) {
 function ours(messages) {
   for (const message of messages) {
     if (message.t === 'settled') { unsettled = unsettled.filter(({ id }) => id !== message.id); keep('unsettled', unsettled) }
+    if (message.t === 'pending' && message.target === target) message.pending = waiting(message.pending)
     if (message.t !== 'chat' || !message.target) continue
-    target = message.target
-    keep('target', target)
-    const draft = drafts[target]
-    if (draft !== undefined && draft !== message.draft) { message.draft = draft; if (draft.length <= MOST) act({ t: 'draft', target, text: draft }) }
+    if (target === null) { target = message.target; keep('target', target) }
+    if (message.target === target) message.pending = waiting(message.pending)
+    const whose = message.target
+    let draft = drafts[whose] ?? message.draft
+    if (begun[whose] !== undefined && !(live && begunIn === live)) {
+      draft = [draft, begun[whose]].filter(Boolean).join('\n')
+      delete begun[whose]
+      keep('begun', begun)
+      drafts[whose] = draft
+      keep('drafts', drafts)
+    }
+    if (draft !== message.draft) { message.draft = draft; if (draft.length <= MOST) act({ t: 'draft', target: whose, text: draft }) }
   }
-  return messages.filter(({ t }) => t !== 'settled')
+  // Rig that began anew shows nobody until it is asked to.
+  return messages.filter(({ t, target: whose }) => t !== 'settled' && !(t === 'chat' && whose === null && target !== null))
+}
+
+/** What Rig said last of the messages on their way to the agent in sight. */
+let pending = []
+/** The same, and those that Rig never took. */
+function waiting(now) {
+  pending = now
+  return [...pending, ...refused.filter(one => one.target === target).map(({ id, text, why }) => ({ id, text, state: 'refused', why }))]
+}
+const tellPending = () => tell([{ t: 'pending', target, pending: waiting(pending) }])
+/** Keeps a message in sight that Rig does not take. */
+function refuse(ids, why = 'not sent, as it cannot be read') {
+  const these = unsettled.filter(({ id }) => ids.includes(id))
+  if (!these.length) return
+  unsettled = unsettled.filter(({ id }) => !ids.includes(id))
+  keep('unsettled', unsettled)
+  refused.push(...these.map(({ id, action }) => ({ id, target: action.target, text: String(action.text), why })))
+  keep('refused', refused)
+  tellPending()
 }
 
 /** What a page asks for goes to Rig, and what must not be lost stays here. */
-function asked(action) {
+function asked(said) {
+  const action = clean(said)
   const id = crypto.randomUUID()
-  if (action.t === 'draft') { drafts[action.target] = action.text; keep('drafts', drafts) }
-  if (action.text?.length > MOST) {
-    if (action.t === 'prompt') tell([{ t: 'pending', pending: [{ text: action.text, state: 'refused', why: 'not sent, as it is too long' }] }])
-    return
+  if (action.t === 'show') { target = action.target; keep('target', target); pending = [] }
+  if (action.t === 'dismiss' && refused.some(one => one.id === action.id)) {
+    refused = refused.filter(one => one.id !== action.id)
+    keep('refused', refused)
+    return tellPending()
   }
-  if (action.t === 'prompt') {
-    drafts[action.target] = ''
+  if (action.t === 'draft' && action.joins) {
+    begun[action.target] = action.text
+    begunIn = live
+    return keep('begun', begun)
+  }
+  if (action.t === 'draft' || action.t === 'prompt') {
+    if (begun[action.target] !== undefined) { delete begun[action.target]; keep('begun', begun) }
+    // A message ends the draft that it was, and no other.
+    if (action.t === 'draft') drafts[action.target] = action.text
+    else if (drafts[action.target] === action.text) drafts[action.target] = ''
     keep('drafts', drafts)
-    unsettled.push({ id, action, said: token !== null })
-    keep('unsettled', unsettled)
-    if (!token) away()
   }
-  act(action, id)
+  const long = action.text?.length > MOST
+  if (action.t === 'prompt') {
+    unsettled.push({ id, action, said: token !== null && !long })
+    keep('unsettled', unsettled)
+    if (long) refuse([id], 'not sent, as it is too long')
+    else if (!token) away()
+  }
+  if (!long) act(action, id)
 }
 
 /** Shows the messages that wait for Rig. */
 function away() {
-  const pending = unsettled.filter(({ action }) => action.target === target).map(({ action }) => ({ text: action.text, state: 'unknown', why: 'Rig is restarting' }))
-  tell([{ t: 'pending', pending }])
+  pending = unsettled.filter(({ action }) => action.target === target).map(({ action }) => ({ text: action.text, state: 'unknown', why: 'Rig is restarting' }))
+  tellPending()
 }
 
 async function listen() {
@@ -203,11 +267,11 @@ async function first(messages) {
 
 /** Loads the tab anew with another version. What was typed, the cursor and the place are there again after it. */
 async function change(version) {
-  if (!token) return // Rig is away, and the button stays
   const cursor = await live?.ask('cursor').catch(() => null) // one that hangs does not say
-  if (cursor) sessionStorage.setItem('cursor', JSON.stringify(cursor))
+  try { if (cursor) sessionStorage.setItem('cursor', JSON.stringify(cursor)) } catch (error) { console.error(error) }
   await sleep(300) // the page says where one reads once one rests
-  while (sending) await sleep(10)
+  // Not until all is said that the page asks for: it may never end. What the person wrote is kept here.
+  for (const end = performance.now() + 5000; !token && performance.now() < end;) await sleep(50)
   const answer = token && await post('say', [{ use: version.digest }], { 'x-rig-token': token }).catch(() => null)
   if (answer && !answer.failed) return location.reload()
   sessionStorage.removeItem('cursor')
@@ -273,14 +337,16 @@ const code = new URLSearchParams(location.hash.slice(1)).get('code')
 history.replaceState(null, '', location.pathname)
 if (code) {
   const given = await post('enter', { code }).catch(() => null)
-  if (given) localStorage.setItem('key', given.key)
+  if (given) for (const kept of [sessionStorage, localStorage]) try { kept.setItem('key', given.key) } catch (error) { console.error(error) }
 }
 const OVER = {
+  older: 'Rig moved to a newer tab.',
   lost: 'This tab is not connected any more. Run `rig node open` to open Rig again.',
   stranger: 'Something else than Rig answers at this address. Nothing was sent to it. Run `rig node open`.',
 }
 for (let wait = 200; !moved;) {
   const why = await greet().catch(() => 'away')
+  if (why === 'older') hear.moved()
   if (OVER[why]) { note(OVER[why]); break }
   if (why === null) { wait = 200; await listen().catch(() => {}) }
   token = null

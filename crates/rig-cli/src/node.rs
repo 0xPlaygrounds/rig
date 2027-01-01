@@ -73,9 +73,25 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
     }
 }
 
+/// The process that holds the Rig, if one does.
+fn holder(layout: &HoldLayout) -> Result<Option<u32>, Box<dyn Error>> {
+    let held = list_sessions(layout)?.into_iter();
+    let mut held = held.filter(|session| session.name == HELD);
+    Ok(held.next().map(|session| session.pid))
+}
+
 fn is_held(layout: &HoldLayout) -> Result<bool, Box<dyn Error>> {
-    let held = list_sessions(layout)?;
-    Ok(held.iter().any(|session| session.name == HELD))
+    Ok(holder(layout)?.is_some())
+}
+
+/// Stops the Rig that the process `own` holds, and no other that has come since. Whether
+/// it still held it.
+fn stop_own(layout: &HoldLayout, own: u32) -> Result<bool, Box<dyn Error>> {
+    let holds = holder(layout)? == Some(own);
+    if holds {
+        stop_session(layout, HELD, GRACE + Duration::from_secs(10))?;
+    }
+    Ok(holds)
 }
 
 fn start(
@@ -136,7 +152,7 @@ fn start(
     let args = args.into_iter().map(Into::into).collect();
     let mut config = HolderConfig::new(HELD, &program, args);
     config.stop_grace = GRACE;
-    start_detached(layout, &config, &program)?;
+    let own = start_detached(layout, &config, &program)?.id();
     if launch.terminal && std::io::stdout().is_terminal() && !detached {
         return show(layout);
     }
@@ -145,14 +161,14 @@ fn start(
     loop {
         match is_ready(home, &by) {
             Ok(true) => break,
-            Ok(false) if !is_held(layout)? => {
+            Ok(false) if holder(layout)? != Some(own) => {
                 let why = "it ended before it was ready; `rig node start` at a terminal shows why";
                 return Err(why.into());
             }
             Ok(false) if began.elapsed() < START => std::thread::sleep(BEAT),
             Ok(false) => return Err("it is still not ready; `rig node attach` shows why".into()),
             Err(why) => {
-                stop_session(layout, HELD, GRACE + Duration::from_secs(10))?;
+                stop_own(layout, own)?;
                 return Err(format!("{why}, so what was started is stopped again").into());
             }
         }
@@ -243,9 +259,7 @@ fn stop(
     layout: &HoldLayout,
     yes: bool,
 ) -> Result<ExitCode, Box<dyn Error>> {
-    if !is_held(layout)? {
-        return Err("no rig is held here".into());
-    }
+    let own = holder(layout)?.ok_or("no rig is held here")?;
     // Another Rig that has the links says nothing of this one.
     let working = held(home).ok().map(|(_, working)| working);
     let what = match working {
@@ -263,7 +277,11 @@ fn stop(
             return Ok(ExitCode::SUCCESS);
         }
     }
-    stop_session(layout, HELD, GRACE + Duration::from_secs(10))?;
+    if !stop_own(layout, own)? {
+        return Err(
+            "it ended by itself meanwhile. What `rig node status` shows now came later".into(),
+        );
+    }
     println!("It is stopped.");
     Ok(ExitCode::SUCCESS)
 }

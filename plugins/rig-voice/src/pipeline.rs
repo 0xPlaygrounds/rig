@@ -123,7 +123,8 @@ enum Down {
 }
 
 enum Up {
-    Doing(Doing),
+    /// And while it records, whom the recording is for.
+    Doing(Doing, Option<Companion>),
     /// What was said in a recording, or why that is not known, and to whom.
     Heard(Companion, Result<String, String>),
     /// The microphone does not record, in the recording of this number.
@@ -163,10 +164,13 @@ pub(crate) struct Pipeline {
     aloud: bool,
     /// Who is picked now. A recording has its own, from when it began.
     picked: Companion,
+    /// Whom the recording that runs is for.
+    pub(crate) hears: Option<Companion>,
     /// The recordings of which it is not known yet what came. Each ends in one
     /// [`Up::Heard`] or [`Up::Deaf`].
     open: usize,
-    /// 33's live call is back, and this closes once none of them is open.
+    /// 33's live call came back, and this closes once none of them is open, also if
+    /// the person goes on to another agent. Not any more once they record again.
     finishing: bool,
     /// 33's model call that streams, or the words a picked agent answers, the
     /// text so far and the sentences said.
@@ -205,6 +209,7 @@ impl Pipeline {
     pub(crate) fn press(&mut self) {
         self.recording = !self.recording;
         if self.recording {
+            self.finishing = false;
             self.hush();
             self.records += 1;
             self.open += 1;
@@ -409,7 +414,10 @@ fn pump(world: &mut World) {
         .unwrap_or_default();
     for up in ups {
         match up {
-            Up::Doing(doing) => world.resource_mut::<Pipeline>().doing = doing,
+            Up::Doing(doing, hears) => {
+                let mut pipeline = world.resource_mut::<Pipeline>();
+                (pipeline.doing, pipeline.hears) = (doing, hears);
+            }
             Up::Heard(to, heard) => {
                 let mut pipeline = world.resource_mut::<Pipeline>();
                 pipeline.open = pipeline.open.saturating_sub(1);
@@ -439,7 +447,7 @@ pub(crate) fn turn(
     }
     pipeline.hush();
     (pipeline.aloud, pipeline.reply) = (false, None);
-    (pipeline.picked, pipeline.finishing) = (companion.clone(), false);
+    pipeline.picked = companion.clone();
     if settings.is_none_or(|settings| chosen(&wanted, &settings, &companion)) {
         return;
     }
@@ -567,7 +575,7 @@ fn read_partner(
                 notices.write(Notice::error(shown.0, why));
                 continue;
             }
-            Reply::Waiting => continue,
+            Reply::Waiting | Reply::Delayed(_) => continue,
         };
         if !pipeline.is_open() || pipeline.picked.0.as_ref() != Some(to) {
             continue;
@@ -648,7 +656,8 @@ impl Worker {
                 _ => Doing::Nothing,
             };
             if std::mem::replace(&mut told, doing) != doing {
-                (self.tell)(Up::Doing(doing));
+                let hears = recording.as_ref().map(|it| it.to.clone());
+                (self.tell)(Up::Doing(doing, hears));
             }
             let sounding = async {
                 match &mut speech {

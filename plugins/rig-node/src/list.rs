@@ -4,7 +4,7 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::conversation::{Conversation, TurnEnd};
 use rig_nodes::{AgentRow, AgentState};
 
-use crate::rows::{Ended, ends, is_said, kept};
+use crate::rows::{is_said, kept, loses_a_call};
 
 /// The most of a name that is sent.
 const LONGEST: usize = 256;
@@ -26,13 +26,11 @@ fn ended(conversation: &Conversation) -> AgentState {
         None => return AgentState::Uncertain,
     };
     let start = conversation.start_of(turn.start);
-    let entries = conversation.entries().skip(start);
-    let next = conversation.entries().skip(start + 1);
-    let lost = entries.zip(next).any(|(reply, next)| {
-        let ends = ends(reply.id, reply.message, next.facts);
-        ends.contains(&Some(Ended::Uncertain))
-    });
-    if lost { AgentState::Uncertain } else { state }
+    if loses_a_call(conversation, start) {
+        AgentState::Uncertain
+    } else {
+        state
+    }
 }
 
 /// Whether someone's message is at the end of `conversation` that no turn took.
@@ -43,12 +41,13 @@ fn keeps(conversation: &Conversation) -> bool {
     })
 }
 
-/// The row of the agent `id`.
+/// The row of the agent `id`. `waits` says that it has something in its inbox that goes
+/// along with its next turn.
 pub(crate) fn listed(
     id: &AgentId,
     (title, name): (Option<&AgentTitle>, Option<&Name>),
     activity: &Activity,
-    conversation: &Conversation,
+    (conversation, waits): (&Conversation, bool),
     coming: Option<&str>,
 ) -> AgentRow {
     let title = title
@@ -65,7 +64,7 @@ pub(crate) fn listed(
     AgentRow {
         agent: id.0.clone(),
         title: short(title.or(name.map(Name::as_str)).unwrap_or(&id.0)),
-        kept: state != AgentState::Working && keeps(conversation),
+        kept: state != AgentState::Working && (waits || keeps(conversation)),
         state,
         tool: coming.or(tool.map(|tool| tool.name.as_str())).map(short),
     }

@@ -20,8 +20,8 @@ mod tab;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 
 use bevy_ecs::system::SystemParam;
 use rig_harness::ask::TypedElsewhere;
@@ -34,16 +34,16 @@ use rig_harness::rig_core::tool::{ToolContext, ToolErrorKind, ToolOutput, conten
 use rig_harness::rig_ecs::fork::AgentForked;
 use rig_harness::rig_ecs::session_log::{SessionLog, SessionStore};
 use rig_harness::rig_ecs::{Persist, WriteLogs};
-use rig_memory::{Session, SessionError, summarized_in_log, summary_in};
-use rig_nodes::{Cursor, Op, Origin, PairedNode, Reject, Reply, Request, Row};
+use rig_memory::{summarized_in_log, summary_in};
+use rig_nodes::{Cursor, Op, Origin, Reject, Reply, Request, Row, RowKind};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 pub use host::RigNodePlugin;
 use list::listed;
 pub use queue::Client;
-use queue::{Asked, PLACES, Removed, queue};
-use rows::{Ended, Live, UNCERTAIN, first_change, newest, rows};
+use queue::{Asked, PLACES, Senders, queue};
+use rows::{Ended, Live, UNCERTAIN, first_change, newest, rows, status, unanswered};
 
 /// The kind of the aside that keeps a command that was taken.
 const TAKEN: &str = "rig.taken";
@@ -53,37 +53,45 @@ const PART: usize = 192 * 1024;
 /// How many changes back a reader can be and still get only those.
 const KEPT_CHANGES: usize = 256;
 
-/// Saves of a call without a result of its own whether it ran, as [`Ended`]. The
-/// result of one that was cut off while it ran, by a stop, a restart, a timeout
-/// or a lost network, says that its effect is uncertain. Rig and the tools only
-/// say that it may have partly run.
+/// Saves of a call without a result of its own whether it ran, as [`Ended`]. Once
+/// it began, only an answer of the tool itself says that it failed. After anything
+/// else, such as a stop, a restart, a timeout or a server that went, nobody knows
+/// what it did, and the result says so. What a restart brought back is known.
 fn mark_ended(
     answered: On<Add<Outcome>>,
     mut calls: Query<
         (
             &mut Outcome,
             Option<&Published>,
-            Has<Started>,
-            Has<Interrupted>,
+            Option<&Footprint>,
+            (Has<Settled>, Has<Started>, Has<Interrupted>, Has<Restored>),
         ),
         With<ToolRequest>,
     >,
     mut commands: Commands,
 ) {
-    let Ok((mut outcome, published, started, interrupted)) = calls.get_mut(answered.entity) else {
+    let Ok((mut outcome, published, footprint, state)) = calls.get_mut(answered.entity) else {
         return;
     };
+    let (settled, started, interrupted, restored) = state;
     let result = outcome.tool_result();
+    if settled || result.is_success() {
+        return;
+    }
+    // A tool that only reads has no mark that it began.
+    let reads = footprint.is_some_and(|footprint| footprint.0.reads_only());
+    let began = started || interrupted || restored && reads;
     let cut = [
         ToolErrorKind::Cancelled,
         ToolErrorKind::Timeout,
         ToolErrorKind::Network,
+        ToolErrorKind::Provider,
     ];
-    let ended = match started || interrupted {
-        _ if result.is_success() => return,
-        false => Ended::Refused,
-        true if cut.iter().any(|kind| result.is_error_kind(*kind)) => Ended::Uncertain,
-        true => return,
+    let cut = outcome.0.is_err() || cut.iter().any(|kind| result.is_error_kind(*kind));
+    let ended = match (began, cut) {
+        (false, _) => Ended::Refused,
+        (true, true) => Ended::Uncertain,
+        (true, false) => return,
     };
     let facts = published.map(|published| published.0.clone());
     let mut facts = ToolContext::new().with_result_context(facts.unwrap_or_default());
@@ -207,24 +215,14 @@ fn systems(app: &mut App) {
     app.add_observer(mark_ended)
         .add_observer(fork_replaced)
         .init_resource::<Waiting>()
-        .add_systems(
-            PostStartup,
-            (
-                reopen_replaced,
-                come_back,
-                forget_unknown.run_if(resource_exists::<Known>),
-            ),
-        )
+        .add_systems(PostStartup, (reopen_replaced, come_back))
         .add_systems(
             PreUpdate,
-            (forget, answer).chain().run_if(resource_exists::<Node>),
-        )
-        .add_systems(
-            AgentPass,
-            look_again
-                .after(GateSystems::After)
-                .before(GateSystems::Fallback)
-                .run_if(resource_exists::<Apart>),
+            (
+                forget.run_if(resource_exists::<Senders>),
+                answer.run_if(resource_exists::<Node>),
+            )
+                .chain(),
         )
         .add_systems(
             Persist,
@@ -239,8 +237,9 @@ fn systems(app: &mut App) {
 fn join(app: &mut App, node: String, session: String, mut known: Vec<String>) -> Client {
     known.push(node.clone());
     let wake = app.world_mut().get_resource_or_init::<Wake>().clone();
-    let (client, asked) = queue(wake);
-    app.insert_resource(Known(known)).insert_resource(Node {
+    let (client, asked) = queue(wake, known);
+    let_in(app, client.senders());
+    app.insert_resource(Node {
         node,
         session,
         client: client.clone(),
@@ -364,7 +363,6 @@ impl Agents<'_, '_> {
         let partials = calls.into_iter().flat_map(Calls::iter);
         let partials = partials.filter_map(|call| self.partials.get(call).ok());
         let mut live = Live {
-            idle: active.is_none(),
             partial: partials.map(|partial| partial.text.as_str()).collect(),
             ..Live::default()
         };
@@ -373,8 +371,9 @@ impl Agents<'_, '_> {
         {
             let outcome = outcome.map(|outcome| {
                 let result = outcome.tool_result();
-                let ended = published.and_then(|published| Ended::of(&published.0));
-                (!result.is_success(), ended, result.output().render())
+                let facts = published.map(|published| &published.0);
+                let status = status(!result.is_success(), facts);
+                (status, result.output().render())
             });
             live.calls.push((at.at(), started, outcome));
         }
@@ -384,7 +383,11 @@ impl Agents<'_, '_> {
             if !decision.is_decided() {
                 let text = message.joined_text();
                 let (id, author) = (effect.id().as_u64(), message.author.clone());
-                live.waiting.push((id, author, text));
+                let kind = match active.is_none() && goes_along(message) {
+                    true => RowKind::Kept,
+                    false => RowKind::Waiting,
+                };
+                live.waiting.push((id, author, text, kind));
             }
         }
         live.waiting.sort_by_key(|(id, ..)| *id);
@@ -548,61 +551,21 @@ impl Log<'_> {
     }
 }
 
-/// The machines that were let in as the session started.
-#[derive(Resource)]
-struct Known(Vec<String>);
-
-/// The folder of the node, in a session without the links: another Rig can take a
-/// machine out at any time, and only what is saved there says so.
-#[derive(Resource)]
-struct Apart(PathBuf);
-
 /// Has the session go on without the links, by what is saved in the folder `dir` of
-/// the node. It does not open if that cannot be read and it has something of
-/// another machine, as nobody knows whether that may still go to a model.
+/// the node. While that cannot be read, what other machines sent waits.
 fn go_on_apart(app: &mut App, dir: PathBuf) {
-    let why = match PairedNode::known(&dir) {
-        Ok(known) => {
-            app.insert_resource(Known(known.unwrap_or_default()))
-                .insert_resource(Apart(dir));
-            return;
-        }
-        Err(why) => why,
-    };
-    let refused = match has_others(app.world()) {
-        Ok(false) => return,
-        Ok(true) => format!(
-            "this session has messages of your other machines that wait, and which machines \
-             are paired cannot be read: {why:#}. Nothing is lost. Repair that file, or move \
-             the folder it is in away: then no machine is paired any more, and what still \
-             waits from them, or from your page in a browser, is dropped"
-        ),
-        Err(unread) => format!(
-            "which machines are paired cannot be read: {why:#}, and neither can what waits in \
-             this session: {unread}. Nothing is lost. Try it again, or repair the first"
-        ),
-    };
-    app.refuse_run(refused);
-    // What its end would write stays out of the session too.
-    app.insert_resource(SessionLog::default());
+    let_in(app, Senders::Saved(dir));
 }
 
-/// Whether the saved session has something of another machine that waits.
-fn has_others(world: &World) -> Result<bool, SessionError> {
-    let Some(store) = world.get_resource::<SessionStore>() else {
-        return Ok(false);
+/// Has each turn ask `senders` before it takes what a machine sent.
+fn let_in(app: &mut App, senders: Senders) {
+    let asked = senders.clone();
+    let may = move |author: &Author| {
+        let peer = sender(Some(author))?;
+        Some(asked.may(peer) == Some(true))
     };
-    let session = Session::read(&*store.0)?;
-    Ok(session.agents.iter().any(|agent| {
-        let conversation = &agent.conversation;
-        let mut inbox = conversation.asides().filter_map(|(_, aside)| {
-            let waits = aside.kind.starts_with("rig.inbox");
-            waits.then(|| aside.read::<Incoming>(&aside.kind))?
-        });
-        !agent.retired
-            && (inbox.any(|message| sender(Some(&message.author)).is_some())
-                || unasked(conversation).any(|at| sender(conversation.author(at)).is_some()))
-    }))
+    app.insert_resource(InboxGate(Arc::new(may)))
+        .insert_resource(senders);
 }
 
 /// A command was taken before the first answer, so there is something to come
@@ -620,86 +583,36 @@ fn sent(author: Option<&Author>) -> Option<(&str, &str)> {
     request.0.strip_prefix("node ")?.split_once(' ')
 }
 
+/// Whether `message` starts no turn and waits for one, as the kernel has it with what
+/// a restart or a failed turn left.
+fn goes_along(message: &Incoming) -> bool {
+    message.mode == DeliveryMode::Inform
+}
+
 /// The machine that sent a message, if one did.
 fn sender(author: Option<&Author>) -> Option<&str> {
     sent(author).map(|(peer, _)| peer)
 }
 
-/// What no model was asked yet.
-#[derive(SystemParam)]
-struct Unasked<'w, 's> {
-    messages: Query<'w, 's, (Entity, &'static Incoming), (Without<Outcome>, Without<Settled>)>,
-    idle: Query<'w, 's, &'static mut Conversation, (With<Agent>, Without<ActiveTurn>)>,
-    commands: Commands<'w, 's>,
-}
-
-impl Unasked<'_, '_> {
-    /// Drops what the machines that are `gone` sent.
-    fn forget(&mut self, gone: impl Fn(&str) -> bool) {
-        let gone = |author: Option<&Author>| sender(author).is_some_and(&gone);
-        for (message, sent) in &self.messages {
-            if gone(Some(&sent.author)) {
-                // The copy that is kept for a restart goes with it.
-                self.commands.entity(message).try_despawn();
-            }
-        }
-        // After a restart an idle agent has what waited at the end of its
-        // conversation, for its next turn.
-        for mut conversation in &mut self.idle {
-            let halt = conversation.halted();
-            for at in unasked(&conversation).rev() {
-                if gone(conversation.author(at)) {
-                    conversation.splice(at..at + 1, Vec::new(), Author::plugin("rig-node"));
-                    if let Some(halt) = halt {
-                        conversation.halt(halt);
-                    }
-                }
-            }
+/// Drops what machines have waiting that were taken out. No turn would take it, so
+/// this only clears up. Who takes one out hears of it once that is saved.
+fn forget(
+    senders: Res<Senders>,
+    node: Option<Res<Node>>,
+    messages: Query<(Entity, &Incoming), (Without<Outcome>, Without<Settled>)>,
+    mut waiting: ResMut<Waiting>,
+    mut commands: Commands,
+) {
+    // Taken first: what comes after this look is for the next frame.
+    let removed = node.map_or_else(Vec::new, |node| node.client.removed());
+    for (message, sent) in &messages {
+        let peer = sender(Some(&sent.author));
+        if peer.is_some_and(|peer| senders.may(peer) == Some(false)) {
+            // The copy that is kept for a restart goes with it.
+            commands.entity(message).try_despawn();
         }
     }
-
-    /// Whether anything of another machine waits.
-    fn waits(&self) -> bool {
-        let mut messages = self.messages.iter();
-        messages.any(|(_, sent)| sender(Some(&sent.author)).is_some())
-            || self.idle.iter().any(|conversation| {
-                unasked(conversation).any(|at| sender(conversation.author(at)).is_some())
-            })
-    }
-}
-
-/// The places in `conversation` that its agent's next turn begins with.
-fn unasked(conversation: &Saved) -> std::ops::Range<usize> {
-    conversation.start_of(conversation.turn_start())..conversation.messages().len()
-}
-
-/// Drops what is left from an earlier run of a machine that is not known any
-/// more. It runs before the first pass of the agents.
-fn forget_unknown(known: Res<Known>, mut unasked: Unasked, mut commands: Commands) {
-    unasked.forget(|peer| !known.0.iter().any(|known| known == peer));
-    commands.remove_resource::<Known>();
-}
-
-/// The same in a session without the links, in each pass before the kernel takes a
-/// message, as long as one waits. A removal replaces the file whole, so one that
-/// cannot be read now says nothing new.
-fn look_again(place: Res<Apart>, mut unasked: Unasked) {
-    if unasked.waits()
-        && let Ok(Some(known)) = PairedNode::known(&place.0)
-    {
-        unasked.forget(|peer| !known.iter().any(|known| known == peer));
-    }
-}
-
-/// Drops what removed machines have waiting.
-fn forget(node: Res<Node>, mut unasked: Unasked, mut waiting: ResMut<Waiting>) {
-    let removed = node.client.removed();
-    if !removed.is_empty() {
-        unasked.forget(|peer| removed.iter().any(|Removed(removed, _)| removed == peer));
-        waiting
-            .1
-            .extend(removed.into_iter().map(|Removed(_, done)| done));
-    }
+    waiting.1.extend(removed);
 }
 
 /// That no agent begins before the sources of tools are in or failed.
@@ -746,6 +659,7 @@ fn say_coming(coming: Coming, mut notices: MessageWriter<Notice>, mut said: Loca
 /// Answers what was asked since the last frame, at most as much as can wait.
 fn answer(
     mut node: ResMut<Node>,
+    senders: Res<Senders>,
     mut agents: Agents,
     mut waiting: ResMut<Waiting>,
     log: Log,
@@ -766,11 +680,20 @@ fn answer(
                 continue;
             }
         };
+        senders.let_in(&peer);
         if target.node == node.node && op == Op::List {
             let sources = coming.names();
             let rows = agents.agents.iter();
-            let rows = rows.map(|(_, id, conversation, _, _, _, names, activity)| {
-                listed(id, names, activity, conversation, sources.as_deref())
+            let rows = rows.map(|(agent, id, conversation, _, _, _, names, activity)| {
+                let mut waits = agents.messages.iter();
+                let waits = waits.any(|(_, message, of, ..)| of.0 == agent && goes_along(message));
+                listed(
+                    id,
+                    names,
+                    activity,
+                    (conversation, waits),
+                    sources.as_deref(),
+                )
             });
             let mut rows: Vec<_> = rows.collect();
             rows.drain(..newest(&rows));
@@ -839,6 +762,7 @@ impl Agents<'_, '_> {
             let mut replaced = replaced.iter().flat_map(|it| it.0.values().flatten());
             let here = matches!(op, Op::Cancel { .. })
                 || conversation.entries().any(|entry| sent(entry.author))
+                || unanswered(&conversation).any(|(_, author, _)| sent(Some(author)))
                 || replaced.any(|entry| sent(entry.author.as_ref()))
                 || (self.messages.iter())
                     .any(|(_, message, of, ..)| of.0 == agent && sent(Some(&message.author)));

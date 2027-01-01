@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use rig_harness::companion::Companion;
 use rig_harness::harness_protocol::node::{HELD_FLAG, Kind, Line};
 use rig_harness::harness_protocol::{Home, env};
 use rig_harness::prelude::*;
@@ -53,6 +54,11 @@ impl Plugin for RigNodePlugin {
                 "The paired machines, while no rig runs",
             ))
             .init_resource::<Working>()
+            .add_command(
+                "talk-to-33",
+                "Have the fox and the voice talk to agent 33 of this rig again",
+                |_: In<NoArgs>, mut companion: ResMut<Companion>| companion.0 = None,
+            )
             .add_systems(
                 PreUpdate,
                 publish
@@ -316,9 +322,14 @@ impl Desk {
             ("invite", "") => self.invite(line),
             ("pair", "") => self.pair(line),
             ("unpair", name) if !name.is_empty() => {
-                // Its rights first, then what it has waiting.
-                let id = self.node.unpair(name).map_err(text)?;
-                let gone = self.client.remove(id);
+                // What it has waiting first, in memory: the rest can fail or wait.
+                let mut peers = self.node.peers().into_iter();
+                let peer = peers.find(|(_, known)| known == name);
+                let gone = peer.map(|(id, _)| self.client.remove(id));
+                self.node.unpair(name).map_err(text)?;
+                let Some(gone) = gone else {
+                    return Ok(format!("{name} is out."));
+                };
                 let gone = async { timeout(DROPPED, gone).await };
                 Ok(match self.runtime.block_on(gone) {
                     Ok(Ok(())) => format!("{name} is out. What it had waiting is dropped."),
@@ -328,7 +339,8 @@ impl Desk {
                     ),
                 })
             }
-            _ => Err(format!("this rig does not know `{request}`")),
+            // Not which: a pairing code can be in it.
+            _ => Err("this rig does not know that request".to_owned()),
         }
     }
 

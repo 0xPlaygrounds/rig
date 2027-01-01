@@ -1083,7 +1083,7 @@ impl Intercept for Disconnected {
             return serve::AfterServe::Keep;
         }
         let why = format!("server `{}` disconnected", self.server);
-        let result = ToolResult::failed(ToolExecutionError::other(why));
+        let result = ToolResult::failed(ToolExecutionError::network(why));
         serve::AfterServe::Replace(Ok(Answer::ToolResult { result }))
     }
 }

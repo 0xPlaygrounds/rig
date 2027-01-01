@@ -33,6 +33,8 @@ pub(super) struct Fault(
     Arc<Mutex<Option<(&'static str, Cut)>>>,
     /// Whether the next syncs fail.
     Arc<AtomicBool>,
+    /// How a sync of a folder fails.
+    Arc<Mutex<Option<io::ErrorKind>>>,
 );
 
 impl Fault {
@@ -40,7 +42,12 @@ impl Fault {
         *self.0.lock().expect("fault") = Some((name, cut));
     }
 
-    pub(super) fn sync(&self, _: &Path) -> io::Result<()> {
+    pub(super) fn sync(&self, path: &Path) -> io::Result<()> {
+        if path.is_dir()
+            && let Some(kind) = *self.2.lock().expect("fault")
+        {
+            return Err(kind.into());
+        }
         match self.1.load(Ordering::SeqCst) {
             true => Err(io::Error::other("the disk did not take it")),
             false => Ok(()),
@@ -563,6 +570,26 @@ fn a_sync_keeps_everything_written_before_it() {
     store.append_log("child", held, b"{}\n").expect("append");
     let unsynced = store.unsynced();
     assert_eq!(unsynced.get(&dir.join("logs/child.jsonl")), Some(&held));
+}
+
+/// Some file systems have no sync for a folder. That is no failure, or a tool
+/// could never start there. One that failed is.
+#[test]
+fn a_folder_that_cannot_be_synced_stops_nothing() {
+    for (kind, goes_on) in [
+        (io::ErrorKind::Unsupported, true),
+        (io::ErrorKind::InvalidInput, true),
+        (io::ErrorKind::Other, false),
+    ] {
+        let dir = scratch("no-folder-sync");
+        let (store, fault, writer) = running(&dir);
+        *fault.2.lock().expect("fault") = Some(kind);
+        let mut said = Conversation::from_messages([Message::user("go")]);
+        writer.save("main", &mut said);
+        assert_eq!(writer.sync().is_ok(), goes_on, "{kind}");
+        assert_eq!(writer.is_live(), goes_on, "{kind}");
+        assert_eq!(store.unsynced().is_empty(), goes_on, "{kind}");
+    }
 }
 
 #[test]

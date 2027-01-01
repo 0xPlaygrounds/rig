@@ -42,7 +42,7 @@ use bevy_ecs::system::SystemParam;
 use rig_core::catalog::closest_name;
 use rig_ecs::StopTurnsOnExit;
 use rig_ecs::agent::{RunTools, TurnOf};
-use rig_ecs::inbox::Incoming;
+use rig_ecs::inbox::{DeliveryMode, Incoming};
 use rig_ecs::nudge::NudgePlugin;
 use rig_ecs::restore::{CarryOn, Restored};
 use rig_ecs::retry::RetryPolicy;
@@ -126,7 +126,7 @@ pub struct Work<'w, 's> {
     /// as a file watch.
     running: Query<'w, 's, &'static Running>,
     /// Messages on their way to an agent, such as the prompt itself.
-    messages: Query<'w, 's, (), (With<Incoming>, Without<Settled>)>,
+    messages: Query<'w, 's, (&'static Incoming, Has<Started>, Has<Outcome>), Without<Settled>>,
     /// Effects not started yet, such as one held at Gate, or answered and
     /// not settled, such as one held for review; not an exit, nor a
     /// restored call, which is its turn's.
@@ -153,7 +153,10 @@ impl Work<'_, '_> {
     /// work.
     pub fn idle(&self) -> bool {
         self.turns.is_empty()
-            && self.messages.is_empty()
+            // One that only goes along with the next turn is no work.
+            && self.messages.iter().all(|(message, accepted, answered)| {
+                accepted && !answered && message.mode == DeliveryMode::Inform
+            })
             && self.held.is_empty()
             && self.background.is_empty()
             && self.running.iter().all(Running::is_stream)

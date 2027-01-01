@@ -165,7 +165,7 @@ fn a_title_is_told_as_a_name_in_one_line() {
 fn she_shows_that_she_listens_whatever_else_goes_on() {
     let (mut face, fox) = hers();
     let worn = fox.take(&|| false).ok();
-    face.listening = true;
+    face.listening = Some(Companion(None));
     let look = face.look();
     assert_eq!((look.mood, look.hears), (Mood::Listening, false));
     drop(worn);
@@ -196,20 +196,26 @@ fn she_says_whom_the_words_are_for_while_the_person_speaks_or_writes() {
     let (mut face, fox) = hers();
     face.partner = partner("main on server");
     assert_eq!(face.look().said, None);
-    face.listen(true);
-    assert_eq!(face.look().said.as_deref(), Some("To main on server"));
-    // What is said goes to whom it was begun for, and so does this.
-    face.partner = partner("other");
-    face.listen(true);
+    face.listening = Some(Companion(partner("main on server")));
     assert_eq!(face.look().said.as_deref(), Some("To main on server"));
     // Also while an agent has the computer.
     let worn = fox.take(&|| false).ok();
     assert_eq!(face.look().said.as_deref(), Some("To main on server"));
     drop(worn);
-    face.listen(false);
-    face.listen(true);
-    assert_eq!(face.look().said.as_deref(), Some("To other"));
-    face.listen(false);
+    // The recording says whom it is for, and not who is picked by then, as
+    // when the microphone took its time to open.
+    face.partner = partner("other");
+    assert_eq!(face.look().said.as_deref(), Some("To main on server"));
+    face.partner = None;
+    let ask = Entity::from_raw_u32(7);
+    face.asks = ask.map(|ask| (ask, "Deploy?".to_owned()));
+    let said = face.look().said.unwrap_or_default();
+    assert!(!said.contains("Deploy?"), "no answer to 33: {said}");
+    face.asks = None;
+    face.listening = Some(Companion(None));
+    face.partner = partner("other");
+    assert_eq!(face.look().said, None, "it is for 33");
+    face.listening = None;
     face.partner = partner("main on server");
     face.open(None, None);
     assert!(face.look().other, "nor is it written to 33");
@@ -321,7 +327,7 @@ fn a_question_of_33_waits_while_another_agent_is_picked() {
     let (mut face, _) = hers();
     let asks = || Entity::from_raw_u32(7).map(|ask| (ask, "Deploy?".to_owned()));
     face.partner = partner("a");
-    face.ask(asks());
+    face.asks = asks();
     assert_eq!(face.look().said.as_deref(), Some(WAITS));
     // What the person writes below it is for the picked agent, and no answer.
     face.open(None, None);
@@ -329,6 +335,32 @@ fn a_question_of_33_waits_while_another_agent_is_picked() {
     let wrote = face.close(Some("yes".to_owned()));
     assert_eq!(wrote.map(|wrote| wrote.to), Some(partner("a")));
     face.partner = None;
-    face.ask(asks());
+    face.asks = asks();
+    assert_eq!(face.look().said.as_deref(), Some("Deploy?"));
+}
+
+/// Whatever is picked by then, what is written in the open line goes to another.
+#[test]
+fn a_question_of_33_is_not_beside_a_line_for_another_agent() {
+    let (mut face, _) = hers();
+    let asks = || Entity::from_raw_u32(7).map(|ask| (ask, "Deploy?".to_owned()));
+    face.partner = partner("a");
+    face.asks = asks();
+    face.open(None, None);
+    face.partner = None;
+    face.asks = asks();
+    let said = face.look().said.unwrap_or_default();
+    assert!(
+        said.starts_with("To a") && !said.contains("Deploy?"),
+        "{said}"
+    );
+    // It is there once the line is gone.
+    assert!(face.close(Some("yes".to_owned())).is_some());
+    face.asks = asks();
+    assert_eq!(face.look().said.as_deref(), Some("Deploy?"));
+    // And the other way round: a line for 33 stays with its question.
+    face.open(None, None);
+    face.partner = partner("a");
+    face.asks = asks();
     assert_eq!(face.look().said.as_deref(), Some("Deploy?"));
 }

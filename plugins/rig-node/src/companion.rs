@@ -1,5 +1,8 @@
 //! Sends what the person says to a picked agent, once, and follows its answer.
 
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -20,6 +23,10 @@ const SOON: Duration = Duration::from_millis(150);
 const LATE: Duration = Duration::from_millis(400);
 /// How long nothing may come of words that arrived before the person is told.
 const PATIENCE: Duration = Duration::from_secs(10);
+
+/// The most that words take as JSON to go to another machine: what a request
+/// may have, less what else is in it.
+const LONGEST: usize = 63 * 1024;
 
 /// How the agents of this machine and of the others are asked.
 #[derive(Resource, Clone)]
@@ -184,6 +191,7 @@ fn send(
     new: Query<(Entity, &Words), Without<Under>>,
     old: Query<(Entity, &Answer, &Under)>,
     reach: Option<Res<Reach>>,
+    home: Option<Res<RigHome>>,
     companion: Res<Companion>,
     line: Res<Line>,
     wake: Res<Wake>,
@@ -204,15 +212,35 @@ fn send(
             let _ = tell.send((entity, answer));
             wake.wake();
         };
+        let file = home.as_ref().map(|home| home.0.node().join("not-sent.txt"));
         let Some(reach) = &reach else {
-            let why = "not sent, as another rig on this machine has the links";
-            tell(Some(Answer::Failed(why.to_owned())));
+            let why = "another rig on this machine has the links";
+            tell(Some(unsent(file.as_deref(), &words.text, why)));
             continue;
         };
+        let size = serde_json::to_string(&words.text).map_or(usize::MAX, |it| it.len());
+        if words.to.node != reach.own && size > LONGEST {
+            let why = "it is too long for another machine";
+            tell(Some(unsent(file.as_deref(), &words.text, why)));
+            continue;
+        }
         let (reach, to, text) = (Reach::clone(reach), target(&words.to), words.text.clone());
         let runtime = reach.runtime.clone();
-        runtime.spawn(async move { tell(carry(&reach, to, text, &left, &tell).await) });
+        runtime.spawn(async move { tell(carry(&reach, to, text, file, &left, &tell).await) });
     }
+}
+
+/// Words that were not sent, and why. They are kept in `file`, as the person can
+/// have said them and have them nowhere else.
+fn unsent(file: Option<&Path>, text: &str, why: &str) -> Answer {
+    let mut options = std::fs::File::options();
+    options.create(true).append(true).mode(0o600);
+    let kept = file.filter(|file| {
+        let file = options.open(file);
+        file.is_ok_and(|mut file| writeln!(file, "{text}").is_ok())
+    });
+    let kept = kept.map_or_else(String::new, |file| format!(". It is in {}", file.display()));
+    Answer::Failed(format!("not sent, as {why}{kept}"))
 }
 
 /// Sends `text` and follows the answer until it is whole. None if the person
@@ -221,14 +249,16 @@ async fn carry(
     reach: &Reach,
     target: Target,
     text: String,
+    file: Option<PathBuf>,
     left: &AtomicBool,
     tell: &(impl Fn(Option<Answer>) + Sync),
 ) -> Option<Answer> {
     let failed = |why: &str| Some(Answer::Failed(why.to_owned()));
+    let unsent = |why: &str| Some(unsent(file.as_deref(), &text, why));
     let id = uuid::Uuid::new_v4().to_string();
     let op = Op::Submit {
         id: id.clone(),
-        text,
+        text: text.clone(),
         from: Origin::Person,
         queue: false,
     };
@@ -243,16 +273,18 @@ async fn carry(
         Ok(Reply::Rejected(Reject::Uncertain)) | Err(Lost::Unknown) => {
             return failed("it is not known whether that arrived. Look there before you repeat it");
         }
-        Err(Lost::Unsent) => return failed("not sent, as the machine is not reachable"),
-        Ok(Reply::Rejected(Reject::Missing)) => return failed("not sent, as it is closed"),
-        Ok(Reply::Rejected(Reject::Denied)) => return failed("not sent, as it is not allowed"),
-        Ok(Reply::Rejected(Reject::Busy)) => return failed("not sent, as it has too much to do"),
-        Ok(_) => return failed("not sent, as it did not take that in"),
+        Err(Lost::Unsent) => return unsent("the machine is not reachable"),
+        Ok(Reply::Rejected(Reject::Missing)) => return unsent("it is closed"),
+        Ok(Reply::Rejected(Reject::Denied)) => return unsent("it is not allowed"),
+        Ok(Reply::Rejected(Reject::Busy)) => return unsent("it has too much to do"),
+        Ok(_) => return unsent("it did not take that in"),
     };
     let mut reader = Reader::new(target);
     let (mut pause, mut good, mut so_far) = (SOON, Instant::now(), String::new());
     // Its turn was seen to run.
     let mut ran = false;
+    // Since when it is at something else, until the person is told.
+    let mut waits = Some(Instant::now());
     let mut older = None;
     while !left.load(Ordering::SeqCst) {
         let asked = older.take().unwrap_or_else(|| reader.next());
@@ -282,6 +314,16 @@ async fn carry(
                             continue;
                         }
                         "it took that in, and what came of it is not found here. Look there"
+                    }
+                    // A turn goes on before it, or hangs.
+                    Found::Waits if works => {
+                        if waits.take_if(|it| it.elapsed() > reach.patience).is_some() {
+                            let why = "it took that in, and is still at something else. Look there";
+                            tell(Some(Answer::Delayed(why.to_owned())));
+                        }
+                        tokio::time::sleep(pause).await;
+                        pause = pause.saturating_mul(2).min(LATE);
+                        continue;
                     }
                     Found::Waits => "it took that in, and has not begun with it. Look there",
                     Found::Nothing if ran && !works => {
@@ -330,13 +372,18 @@ fn answer(rows: &[Row], id: &str, works: bool) -> Found {
     let mut rows = rows
         .iter()
         .skip_while(|row| row.sent.as_deref() != Some(id));
-    match rows.next().map(|row| row.kind) {
-        None => return Found::Nowhere,
-        Some(RowKind::Waiting) => return Found::Waits,
-        Some(RowKind::Kept) => {
+    let Some(mine) = rows.next() else {
+        return Found::Nowhere;
+    };
+    match mine.kind {
+        RowKind::Waiting => return Found::Waits,
+        RowKind::Kept => {
             return failed("it began anew, and takes that in with your next message");
         }
-        Some(_) => {}
+        // Its turn failed, and this note gives the message back. Only its first
+        // line says why.
+        RowKind::Notice => return failed(mine.text.lines().next().unwrap_or_default()),
+        _ => {}
     }
     let (mut said, mut notice, mut next) = (Vec::new(), None, false);
     for row in rows {

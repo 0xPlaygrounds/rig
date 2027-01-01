@@ -9,7 +9,9 @@ use rig_harness::activity::ActivityPlugin;
 use rig_harness::ask::AskPlugin;
 use rig_harness::rig_core::Model;
 use rig_harness::rig_core::completion::Message;
+use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
 use rig_harness::rig_core::test_utils::{MockRuntime, MockScript};
+use rig_harness::rig_core::tool::ExitStatus;
 use rig_harness_test_support::{MemoryStore, app_on, calls, connect, first_agent, reply};
 use rig_memory::{DirStore, apply_summary};
 use rig_nodes::{Action, AgentState, CallStatus, Page, Reader, RowKind, Target, Tell};
@@ -18,9 +20,10 @@ use tokio::runtime::Runtime;
 
 use super::*;
 
+mod faults;
 mod killed;
 mod load;
-mod ordinary;
+pub(crate) mod ordinary;
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct Args {
@@ -68,6 +71,28 @@ fn ran(
         }
         "late" => ToolResult::failed(ToolExecutionError::timeout("took too long")),
         "lose" => lost(),
+        // Its server went, and it ended without an answer.
+        "serve" => ToolResult::failed(ToolExecutionError::provider("the server closed")),
+        "crash" => {
+            if let Ok(mut decision) = decisions.get_mut(call.call) {
+                let report = ErrorReport::new(ErrorKind::Internal, "it panicked");
+                decision.decide(Decider::plugin("test"), Err(report));
+            }
+            return;
+        }
+        // A process that it ran ended so, which its text and a fact say, as with `shell`.
+        "exit 0" | "exit 1" | "signal" | "time" => {
+            let status = match call.args.how.as_str() {
+                "signal" => ExitStatus::Signaled,
+                "time" => ExitStatus::TimedOut,
+                code => ExitStatus::Exited(i32::from(code.ends_with('1'))),
+            };
+            let mut facts = ToolContext::new();
+            assert!(facts.insert_result(status).is_ok());
+            let facts = Published(facts.into_result_context());
+            commands.entity(call.call).insert(facts);
+            ToolResult::success(ToolOutput::text("its output"))
+        }
         "hang" => {
             commands.entity(call.call).insert(Hangs);
             return;
@@ -176,7 +201,7 @@ impl Running {
     }
 
     /// The same with `plugin` for the machines.
-    fn boot_as(
+    pub(crate) fn boot_as(
         (mut app, wakes): (App, Wakes<()>),
         model: &Model<MockScript, MockRuntime>,
         runs: &Runs,
@@ -192,7 +217,15 @@ impl Running {
         ))
         .insert_resource(runs.clone())
         .add_systems(Update, let_go.before(AgentLoop))
-        .add_open_tool("act", "Acts.", ToolOptions::default(), ran);
+        .add_open_tool("act", "Acts.", ToolOptions::default(), ran)
+        .add_open_tool(
+            "look",
+            "Only looks.",
+            ToolOptions {
+                footprint: Some(Touches::Reads(Scope::Anything)),
+            },
+            ran,
+        );
         app.finish();
         app.cleanup();
         app.update();
@@ -1219,4 +1252,76 @@ fn no_agent_begins_before_its_tools_are_there() {
     running.says("finished");
     assert!(requests(&model) > 0);
     assert_eq!(state(&mut running), Some((AgentState::Done, None)));
+}
+
+/// The same number of another run is another place.
+#[test]
+fn equal_positions_in_different_runs_require_a_snapshot() {
+    let view = View {
+        changes: VecDeque::from([(1, 0)]),
+        through: 1,
+        ..Default::default()
+    };
+    let old = Cursor {
+        run: "old".into(),
+        at: 1,
+    };
+    let answer = since(&view, "new", Some(old));
+    assert!(matches!(answer, Reply::Snapshot { .. }), "{answer:?}");
+}
+
+/// What has no result and nothing that runs it is not said to have failed.
+#[test]
+fn a_tool_without_a_result_or_live_work_is_uncertain() {
+    let (mut running, _) = Running::of("hang");
+    running.take(submit("1", "go"));
+    running.until("running call", |rows| {
+        statuses(rows) == [CallStatus::Running]
+    });
+    let agent = running.entity();
+    let conversation = need(running.app.world().get::<Conversation>(agent), "no agent");
+    let history = rows(conversation, &BTreeMap::new(), &Live::default(), None);
+    assert_eq!(statuses(&history), [CallStatus::Uncertain]);
+}
+
+/// Each machine that was taken out by then loses what it has waiting, and not only one.
+#[test]
+fn two_removals_before_one_frame_drop_all_waiting_messages() {
+    let (mut running, _) = Running::of("hang");
+    running.take(submit("1", "go"));
+    running.until("running call", |rows| {
+        statuses(rows) == [CallStatus::Running]
+    });
+    for peer in ["tablet", "laptop"] {
+        let message = Op::Submit {
+            id: "2".into(),
+            text: peer.into(),
+            from: Origin::Person,
+            queue: true,
+        };
+        assert!(matches!(
+            running.ask_as(peer, message),
+            Reply::Accepted { .. }
+        ));
+    }
+    let client = running.client();
+    drop(client.remove("tablet"));
+    drop(client.remove("laptop"));
+    let rows = running.rows();
+    assert!(!rows.iter().any(|row| row.kind == RowKind::Waiting));
+}
+
+/// A turn that has no end was cut off.
+#[test]
+fn an_open_turn_without_live_work_has_an_unknown_outcome() {
+    let mut conversation = Saved::from_messages([Message::user("go")]);
+    conversation.open_turn();
+    let row = listed(
+        &AgentId::default(),
+        (None, None),
+        &Activity::default(),
+        (&conversation, false),
+        None,
+    );
+    assert_eq!(row.state, AgentState::Uncertain);
 }

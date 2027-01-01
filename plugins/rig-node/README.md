@@ -60,6 +60,37 @@ Machines speak directly where they can, and otherwise through the public relays 
 Iroh. All of it is encrypted from one machine to the other. A relay can see which
 machines speak and how much, but not what.
 
+## Talk to one of them
+
+The [fox](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-computer-use/README.md#the-fox)
+and the [voice](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-voice/README.md)
+are for agent 33 until you pick another agent, on any of your machines. In the
+browser, choose it and click "Talk to this one". "(fox)" is then next to its name.
+
+- **What you say goes to whoever was picked as you began**, also if you pick another
+  while you speak. What you type to the fox goes to whoever was picked as the line
+  opened. While you do either she says "To", the agent and its machine.
+- You hear and see its answer to what you said. Once you pick another agent, nothing
+  more of it is spoken.
+- **Hold the talk key or the fox while you speak**, or tap the key before and after.
+  The microphone is closed in between. Your speech is transcribed first, as
+  [without a live model](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-voice/README.md#without-a-live-model),
+  which needs an OpenAI key or speech services of your own.
+- **To go back to 33, pick it the same way.** It is called "orchestrator". Or type
+  `/talk-to-33` in Rig, which also works where the page does not show that Rig. Its live
+  call stays closed until you press the key. If you pick another agent during a call,
+  words that you were just saying may not have reached 33.
+- If 33 asks you something meanwhile, the fox says so. You answer it once you picked
+  33 again.
+- **If your words cannot be sent, she says so** and does not send them later. They are
+  in `$RIG_HOME/node/not-sent.txt`, which you can delete. If several fail at once she
+  shows only the last, and the file has them all. If she does not know whether
+  they arrived, look there before you say them again.
+- An agent that cannot be reached stays picked, also after a restart. Nothing goes to
+  33 in its place.
+- When Rig ends or restarts, words that were not sent yet can be lost without a word.
+  Wait until they are in the conversation.
+
 ## After a crash or a power cut
 
 - **Nothing starts by itself.** Run `rig node start -r <id or name>` again.
@@ -93,11 +124,14 @@ machines speak and how much, but not what.
   one first.
 - **"The identity of this machine is damaged":** Rig changed nothing. Put
   `$RIG_HOME/node/self` back from a backup, or move it away and pair every machine
-  again. Until then a session with messages of other machines that wait does not open.
+  again. Until then what other machines sent and no agent began waits.
 - **The page says "reconnecting":** Rig keeps dialing that machine by itself. After
   one of them slept this often takes about 20 seconds, and can take longer. It cannot
   get there while that machine sleeps, is offline or runs no Rig. What the page shows
   of it can be out of date until then.
+- **"Not answered":** the model failed for good, as with a login that has expired. The
+  message is out of the conversation and never goes out by itself. Its full text stands
+  there, so that you can send it again.
 - **An agent "begins once … is ready or failed":** Rig waits for the MCP servers, for
   each at most 30 seconds unless you set it otherwise. An agent then begins also if
   one failed, without its tools. A Rig started with plain `rig` does not wait.

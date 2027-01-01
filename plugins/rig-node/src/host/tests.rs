@@ -1,6 +1,11 @@
 use super::*;
 use crate::tab::tests::{Seat, seat};
-use crate::tests::need;
+use crate::tests::ordinary::Paired;
+use crate::tests::{Running, Runs, need};
+use rig_harness::companion::Partner;
+use rig_harness::rig_core::Model;
+use rig_harness::rig_core::completion::Message;
+use rig_harness_test_support::{MemoryStore, app_on, first_agent, reply};
 
 fn desk(seat: &Seat, held: Option<&str>) -> Desk {
     Desk {
@@ -39,4 +44,80 @@ fn only_the_rig_that_is_held_says_so() {
         }
         assert_eq!(said(&home, "status").0, Kind::Done);
     }
+}
+
+/// An agent elsewhere was picked, and this Rig has no links, so nobody can pick again
+/// on the page. The command goes back to agent 33 all the same, and for good.
+#[test]
+fn the_command_goes_back_to_33_without_the_links() {
+    let store = MemoryStore::default();
+    let start = || {
+        let model = Model::from_stream_turns([reply("here")]);
+        Running::boot_as(app_on(&store), &model, &Runs::default(), RigNodePlugin)
+    };
+    let picked = |running: &Running| running.app.world().resource::<Companion>().0.clone();
+    let elsewhere = Partner {
+        node: "server".to_owned(),
+        ..Partner::default()
+    };
+    let mut running = start();
+    let agent = need(first_agent(running.app.world_mut()), "no agent");
+    let conversation = running.app.world_mut().get_mut::<Conversation>(agent);
+    let typed = Message::user("something, so that the session is kept");
+    need(conversation, "no conversation").push(typed);
+    (running.app).insert_resource(Companion(Some(elsewhere.clone())));
+    running.app.update();
+    running.app.update();
+    drop(running);
+
+    let mut running = start();
+    assert!(!running.app.world().contains_resource::<Links>());
+    assert_eq!(picked(&running), Some(elsewhere));
+    let agent = need(first_agent(running.app.world_mut()), "no agent");
+    let back = RunCommand::new(agent, "talk-to-33".to_owned());
+    running.app.world_mut().trigger(back);
+    running.app.update();
+    running.app.update();
+    assert_eq!(picked(&running), None);
+    drop(running);
+    assert_eq!(picked(&start()), None, "it is forgotten as Rig restarts");
+}
+
+/// A code that is given in the wrong place is in no answer.
+#[test]
+fn a_request_that_is_not_known_is_not_said_again() {
+    let seat = seat();
+    let home = Home::at(seat.dir.path());
+    assert!(desk(&seat, None).open(&home).is_ok());
+    for request in ["pair SECRETCODE", "SECRETCODE", "invite SECRETCODE"] {
+        let (kind, text) = said(&home, request);
+        assert_eq!(kind, Kind::Failed, "{text}");
+        assert!(!text.contains("SECRETCODE"), "{text}");
+    }
+}
+
+/// Who is paired cannot be saved, so the command says that it failed. Still nothing that
+/// the machine has waiting is taken from then on.
+#[test]
+fn a_machine_is_out_though_that_cannot_be_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    let (seat, paired) = (seat(), Paired::new());
+    let home = Home::at(seat.dir.path());
+    let desk = Desk {
+        node: paired.open("home"),
+        ..desk(&seat, None)
+    };
+    assert!(desk.open(&home).is_ok());
+    let own = paired.home().join("self");
+    let may_write = |mode| {
+        let mode = fs::Permissions::from_mode(mode);
+        assert!(fs::set_permissions(&own, mode).is_ok());
+    };
+    may_write(0o500);
+    let (kind, text) = said(&home, "unpair tablet");
+    may_write(0o700);
+    assert_eq!(kind, Kind::Failed, "{text}");
+    let senders = seat.running.client().senders();
+    let may = ["laptop", "tablet"].map(|peer| senders.may(peer));
+    assert_eq!(may, [Some(true), Some(false)]);
 }

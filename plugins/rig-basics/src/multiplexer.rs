@@ -340,11 +340,15 @@ pub fn close(world: &mut World, number: usize) -> Result<(), String> {
     }
     // A just-sent prompt may not have started a turn yet. A typed close
     // command itself is already decided at the command gate.
-    let mut pending = world.query_filtered::<(&ForAgent, &Decision), (Without<Outcome>, Without<Settled>, Without<SupersededBy>)>();
+    let mut pending = world.query_filtered::<(&ForAgent, &Decision, Option<&Incoming>, Has<Started>), (Without<Outcome>, Without<Settled>, Without<SupersededBy>)>();
     if busy_roots(world).contains(&agent)
         || pending
             .iter(world)
-            .any(|(of, decision)| !decision.is_decided() && root(world, of.0) == Some(agent))
+            .any(|(of, decision, message, accepted)| {
+                // One that only goes along with the next turn is no work.
+                let waits = accepted && message.is_some_and(|it| it.mode == DeliveryMode::Inform);
+                !waits && !decision.is_decided() && root(world, of.0) == Some(agent)
+            })
     {
         return Err(format!(
             "Closing agent {number} would interrupt work in its tree. Wait for it to finish or stop agent {number} first, then close it."

@@ -2,7 +2,10 @@ use std::sync::atomic::AtomicUsize;
 
 use rig_harness::rig_core::Model;
 use rig_harness::rig_core::completion::Message;
-use rig_harness_test_support::{MemoryStore, app_on, first_agent, reply};
+use rig_harness::rig_core::test_utils::{MockError, MockRuntime, MockScript, MockStreamEvent};
+use rig_harness_test_support::{
+    MemoryStore, app_on, first_agent, hold_turn_calls, reply, scratch_home,
+};
 use rig_nodes::{Grant, Grants, Node as Endpoint, Pending};
 
 use super::*;
@@ -17,7 +20,12 @@ struct Machine {
 }
 
 fn machine(answers: &[&str]) -> Machine {
-    let model = Model::from_stream_turns(answers.iter().map(|text| reply(text)));
+    machine_with(Model::from_stream_turns(
+        answers.iter().map(|text| reply(text)),
+    ))
+}
+
+fn machine_with(model: Model<MockScript, MockRuntime>) -> Machine {
     let mut running = Running::start(&MemoryStore::default(), &model, &Runs::default());
     let endpoint = running.runtime.block_on(Endpoint::loopback());
     let endpoint = need(endpoint.ok(), "no endpoint");
@@ -130,7 +138,10 @@ struct Seat {
 }
 
 fn seat(answers: &[&str]) -> Seat {
-    let mut server = machine(answers);
+    seat_at(machine(answers))
+}
+
+fn seat_at(mut server: Machine) -> Seat {
     let laptop = server.running.runtime.block_on(Endpoint::loopback());
     let (laptop, way) = (need(laptop.ok(), "no endpoint"), Way::default());
     server.lets_in(&laptop, &way);
@@ -326,14 +337,71 @@ fn words_cross_a_link_once_and_each_agent_hears_only_its_own() {
     assert!(!heard.contains("never") && !other.contains("never"));
 }
 
+/// Nothing of them leaves, so nobody has to wonder whether they arrived.
+#[test]
+fn words_too_long_for_a_link_are_not_sent_and_are_kept() {
+    let mut seat = seat(&["an answer"]);
+    let home = scratch_home("companion-too-long");
+    assert!(std::fs::create_dir_all(home.node()).is_ok());
+    seat.running.app.insert_resource(RigHome(home.clone()));
+    let long = format!("begin {} end", "é\n".repeat(30_000));
+    let words = seat.say(&long);
+    let why = seat.came_of(words);
+    let Some(Answer::Failed(why)) = why else {
+        return assert!(why.is_none(), "{why:?}");
+    };
+    assert!(why.contains("not sent, as it is too long"), "{why}");
+    assert_eq!(seat.way.submits.load(Ordering::SeqCst), 0);
+    let kept = std::fs::read_to_string(home.node().join("not-sent.txt"));
+    assert!(kept.is_ok_and(|kept| kept.contains(&long)));
+    // As much as fits goes, as ever.
+    let words = seat.say(&"x".repeat(60_000));
+    assert_eq!(seat.came_of(words), said("an answer"));
+}
+
+/// The agent took the words in, and a turn that hangs keeps it from beginning.
+#[test]
+fn words_that_wait_behind_a_turn_that_hangs_are_told_of() {
+    let mut seat = seat(&["an answer"]);
+    let app = &mut seat.running.app;
+    app.add_systems(AgentPass, hold_turn_calls.in_set(Stage::Gate));
+    seat.say("first");
+    let agent = seat.agent;
+    seat.until("turn", |world| world.get::<ActiveTurn>(agent).is_some());
+    let words = seat.say("second");
+    seat.until("word of them", |world| {
+        world.get::<Answer>(words) != Some(&Answer::Waiting)
+    });
+    let told = seat.running.app.world().get::<Answer>(words);
+    assert!(
+        matches!(told, Some(Answer::Delayed(why)) if why.contains("still at something else")),
+        "{told:?}"
+    );
+}
+
 #[test]
 fn without_links_nothing_is_sent_and_the_person_is_told() {
     let mut seat = seat(&["an answer"]);
+    let home = scratch_home("companion-not-sent");
+    assert!(std::fs::create_dir_all(home.node()).is_ok());
+    seat.running.app.insert_resource(RigHome(home.clone()));
+    // The link is gone, and then there is nothing to send it with at all.
+    if let Ok(mut linked) = seat.way.linked.lock() {
+        *linked = None;
+    }
+    let words = seat.say("over no link");
+    let why = seat.came_of(words);
+    assert!(
+        matches!(&why, Some(Answer::Failed(why)) if why.contains("not reachable. It is in")),
+        "{why:?}"
+    );
     seat.running.app.world_mut().remove_resource::<Reach>();
     let words = seat.say("hello");
     let why = seat.came_of(words);
     assert!(matches!(why, Some(Answer::Failed(_))), "{why:?}");
     assert_eq!(seat.heard("hello"), 0);
+    let kept = std::fs::read_to_string(home.node().join("not-sent.txt"));
+    assert_eq!(kept.ok().as_deref(), Some("over no link\nhello\n"));
 }
 
 #[test]
@@ -438,6 +506,19 @@ fn an_answer_ends_with_its_turn_or_where_somebody_else_speaks() {
     let rows = [mine, (Notice, "failed"), (User, "b"), (Agent, "not it")];
     assert!(fails(of(false, &rows)));
     assert!(fails(of(false, &[(Kept, "mine")])));
+    // It failed before an answer, and a note has the place of the message.
+    let note = Row {
+        kind: Notice,
+        text: "Not answered: no model.\nYou wrote: mine".to_owned(),
+        ..row(User, "mine")
+    };
+    let why = Found::End(Answer::Failed("Not answered: no model.".to_owned()));
+    let later = [row(User, "next"), row(Agent, "not it")];
+    for works in [false, true] {
+        assert_eq!(answer(std::slice::from_ref(&note), "it", works), why);
+        let rows: Vec<_> = [note.clone()].into_iter().chain(later.clone()).collect();
+        assert_eq!(answer(&rows, "it", works), why);
+    }
 }
 
 /// Says something, and has the rows that are read of it changed by `edit` once
@@ -523,4 +604,57 @@ fn what_never_comes_is_given_up_with_words() {
             "{answer:?}"
         );
     }
+}
+
+/// The turn failed for good, so nothing else comes.
+#[test]
+fn words_that_are_given_back_in_a_note_end_with_its_first_line() {
+    let answer = edited(|reply| match reply {
+        Reply::Snapshot {
+            through,
+            turn,
+            first,
+            mut rows,
+        } => {
+            rows.retain(|row| row.sent.is_some());
+            for row in &mut rows {
+                row.kind = RowKind::Notice;
+                row.text = format!("Not answered: no model.\nYou wrote: {}", row.text);
+            }
+            Reply::Snapshot {
+                through,
+                turn,
+                first,
+                rows,
+            }
+        }
+        other => other,
+    });
+    let why = Answer::Failed("Not answered: no model.".to_owned());
+    assert_eq!(answer, Some(why));
+}
+
+/// The model really fails, and the agent is at another machine. The fox has the
+/// reason at once and not the words, which go to no model later.
+#[test]
+fn a_model_that_fails_is_told_of_with_its_reason() {
+    let fails = vec![MockStreamEvent::Error(MockError::request(
+        "this model is gone",
+    ))];
+    let model = Model::from_stream_turns([fails, reply("an answer")]);
+    let mut seat = seat_at(machine_with(model));
+    let words = seat.say("the first words");
+    let why = seat.came_of(words);
+    let why = match &why {
+        Some(Answer::Failed(why)) => why.as_str(),
+        _ => "",
+    };
+    assert!(
+        why.starts_with("Not answered: ") && why.contains("this model is gone"),
+        "{why}"
+    );
+    assert!(!why.contains("the first words"), "{why}");
+    let words = seat.say("the next words");
+    assert_eq!(seat.came_of(words), said("an answer"));
+    assert_eq!(seat.heard("the first words"), 0);
 }

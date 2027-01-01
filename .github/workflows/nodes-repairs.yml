@@ -1,0 +1,56 @@
+# Temporary: the smallest cases of the faults that readers found.
+name: Nodes repairs
+on:
+  push:
+    branches: [nodes/repairs-check]
+permissions:
+  contents: read
+concurrency:
+  group: nodes-repairs-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  faults:
+    name: The faults by their smallest cases
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/rust-setup
+        with:
+          nextest: "true"
+          alsa: "true"
+          components: clippy
+      - name: Test, each in its own process
+        shell: bash
+        run: |
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev || exit 1
+          result=0
+          lint=$RUSTFLAGS
+          export RUSTFLAGS=
+          cargo nextest run --locked --no-fail-fast --retries 0 -p rig-memory -p rig-ecs -p rig-nodes -p rig-node -p rig-harness -p rig-cli -p rig-tui -p rig-tools -p rig-basics -p rig-mcp-client --features rig-memory/fs,rig-nodes/pairing || result=1
+          cargo nextest run --locked --no-fail-fast --retries 0 -p rig-core --lib -E 'test(/^conversation::/)' || result=1
+          node plugins/rig-node/web/run.js || result=1
+          for plugin in rig-voice rig-computer-use; do
+            if grep -q "plugins/$plugin" <(sed -n '/^exclude/,/]/p' Cargo.toml); then
+              cp Cargo.lock "plugins/$plugin/Cargo.lock"
+              where=(--manifest-path "plugins/$plugin/Cargo.toml" --target-dir "target/$plugin")
+            else
+              where=(--locked -p "$plugin")
+            fi
+            cargo nextest run --no-fail-fast --retries 0 "${where[@]}" || result=1
+            RUSTFLAGS=$lint cargo clippy --no-deps --all-targets "${where[@]}" || result=1
+          done
+          exit "$result"
+      - name: The huge places, before they are refused
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set +e
+          export RUSTFLAGS=
+          git checkout -q d4a31c62c03cc42a4c675f8381976a782f89d551 -- crates/rig-nodes/src/reader.rs
+          cargo nextest run --color never --locked --no-fail-fast --retries 0 -p rig-nodes --lib -E 'test(no_row_can_have)' > out.txt 2>&1
+          cat out.txt
+          grep -q '3 tests run: 0 passed, 3 failed' out.txt

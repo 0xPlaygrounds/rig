@@ -230,6 +230,10 @@ pub fn io_error(path: &str, error: io::Error) -> ToolExecutionError {
     match error.kind() {
         ErrorKind::NotFound => ToolExecutionError::not_found(message),
         ErrorKind::PermissionDenied => ToolExecutionError::permission_denied(message),
+        // The connection to another machine went, so nobody knows how far it came there.
+        ErrorKind::NotConnected | ErrorKind::ConnectionAborted => {
+            ToolExecutionError::cancelled(message)
+        }
         _ => ToolExecutionError::other(message),
     }
 }

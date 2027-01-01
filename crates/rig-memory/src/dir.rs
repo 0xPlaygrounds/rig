@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::{Files, LogWriteError, SessionError, Store, check_log_name, check_name};
@@ -44,6 +44,8 @@ pub struct DirStore {
     /// The files written since they were synced, each with the length it is
     /// sure to have after a power cut: 0 for one whose name may be lost too.
     unsynced: Arc<Mutex<BTreeMap<PathBuf, u64>>>,
+    /// Whether it was said that the file system cannot sync all of it.
+    said: Arc<AtomicBool>,
     #[cfg(test)]
     fault: Option<tests::Fault>,
 }
@@ -111,6 +113,7 @@ impl DirStore {
             files: DirFiles::new(dir.join(FILES)),
             dir,
             unsynced: Arc::default(),
+            said: Arc::default(),
             #[cfg(test)]
             fault: None,
         })
@@ -138,10 +141,46 @@ impl DirStore {
         self.unsynced.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Syncs `path`, unless its file system has no such thing.
+    fn sync_one(&self, path: &Path, sync: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        #[cfg(test)]
+        let sync = || {
+            self.fault
+                .as_ref()
+                .map_or(Ok(()), |it| it.sync(path))
+                .and_then(|()| sync())
+        };
+        match sync() {
+            Err(error) if has_no_sync(&error) => {
+                if !self.said.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        "the file system cannot sync {}, so a power cut may lose the last \
+                         moments of this session: {error}",
+                        path.display()
+                    );
+                }
+                Ok(())
+            }
+            synced => synced,
+        }
+    }
+
     fn log(&self, name: &str) -> io::Result<PathBuf> {
         check_log_name(name)?;
         Ok(self.dir.join(LOGS).join(format!("{name}{LOG}")))
     }
+}
+
+/// Whether `error` says that there is no sync for a file or a folder there, and
+/// not that one failed.
+fn has_no_sync(error: &io::Error) -> bool {
+    // "Not a typewriter" and "not supported" on macOS, which have no kind.
+    let code = error.raw_os_error();
+    let code = code.is_some_and(|code| code == 25 || cfg!(target_vendor = "apple") && code == 45);
+    code || matches!(
+        error.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+    )
 }
 
 fn refuse_part(name: &str) -> io::Result<()> {
@@ -382,17 +421,15 @@ impl Store for DirStore {
     }
 
     /// Syncs every file written since the last time, and then once each folder
-    /// that has a new name. After a failure all of them stay to be synced.
+    /// that has a new name. After a failure all of them stay to be synced. What
+    /// the file system has no sync for is left to it, as on some network shares
+    /// and in some containers, and that is logged once.
     fn sync(&self) -> io::Result<()> {
         let mut unsynced = self.dirty();
         let mut folders = BTreeSet::new();
         for (path, kept) in unsynced.iter() {
-            #[cfg(test)]
-            if let Some(fault) = &self.fault {
-                fault.sync(path)?;
-            }
             match OpenOptions::new().append(true).open(path) {
-                Ok(open) => open.sync_all()?,
+                Ok(open) => self.sync_one(path, || open.sync_all())?,
                 // It was removed since.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
@@ -406,7 +443,15 @@ impl Store for DirStore {
         }
         for folder in folders {
             let named = !folder.as_os_str().is_empty();
-            File::open(if named { folder } else { Path::new(".") })?.sync_all()?;
+            let at = if named { folder } else { Path::new(".") };
+            match File::open(at) {
+                Ok(open) => self.sync_one(at, || open.sync_all())?,
+                // One may write in a folder above that one may not read.
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    self.sync_one(at, || Err(io::ErrorKind::Unsupported.into()))?;
+                }
+                Err(error) => return Err(error),
+            }
         }
         unsynced.clear();
         Ok(())

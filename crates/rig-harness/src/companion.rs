@@ -37,6 +37,13 @@ pub struct Partner {
 #[reflect(Resource, Saved, Default)]
 pub struct Companion(pub Option<Partner>);
 
+impl Companion {
+    /// Whether nobody else is picked.
+    pub fn is_33(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
 /// What the person said or wrote to a picked agent. They are for `to`, whoever
 /// is picked by now.
 #[derive(Component, Clone, Debug, PartialEq, Eq)]
@@ -52,6 +59,8 @@ pub struct Words {
 pub enum Reply {
     #[default]
     Waiting,
+    /// Nothing yet, for longer than usual, and why. It goes on.
+    Delayed(String),
     /// The answer so far. It only grows.
     Saying(String),
     /// The whole answer.

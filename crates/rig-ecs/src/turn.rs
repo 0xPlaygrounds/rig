@@ -42,7 +42,8 @@ use rig_core::completion::{
 };
 use rig_core::conversation::pairing::close_pending_with;
 use rig_core::conversation::{
-    Author, AuthorKind, CallRef, Entry, Halt, MessageId, StopCause, TurnEnd, is_attachment_text,
+    Aside, Author, AuthorKind, CallRef, Entry, Halt, MessageId, Note, StopCause, TurnEnd,
+    is_attachment_text,
 };
 use rig_core::effect::{self, EffectId, EffectKind, Family};
 use rig_core::error::{ErrorKind, ErrorReport};
@@ -53,10 +54,11 @@ use rig_core::now_ms;
 use rig_core::serve::{Reply, stream_truncated};
 use rig_core::streaming::{Item, Part, Relayed, StreamEvent};
 use rig_core::tool::{
-    CancelReason, ToolErrorKind, ToolExecutionError, ToolResult, ToolResultContext, Touches,
-    feedback,
+    CancelReason, ContextValue, ToolContext, ToolErrorKind, ToolExecutionError, ToolResult,
+    ToolResultContext, Touches, feedback,
 };
 use rig_memory::Anchor;
+use serde::{Deserialize, Serialize};
 use web_time::Instant;
 
 use super::agent::{
@@ -68,7 +70,7 @@ use super::inbox::{Attachment, DeliveryMode, Inboxes, Incoming, MessagePart, Una
 use super::model::{CacheSetting, Connection, ReasoningSetting};
 use super::prompt::{self, PromptSection, SectionOf};
 use super::requests::Requests;
-use super::restore::{CarryOn, Interrupted, KeptFacts, Restored, commit_results, mark_calls};
+use super::restore::{CarryOn, Interrupted, Restored, commit_results, mark_calls};
 use super::retry::{RetryPolicy, Verdict};
 use super::session_log::{SessionLog, save_conversation};
 #[cfg(doc)]
@@ -463,11 +465,14 @@ fn way_on(taken: bool) -> &'static str {
 /// user stopped a request; failed replies among them go too, and the
 /// results that reply asked for stay, wherever they are, with any notes an
 /// earlier version wrote on cleared outputs beside them. A titled user's message, such as a chat bridge's or a skill's,
-/// goes without coming back; an agent's or a plugin's keeps its place. A
+/// goes without coming back; an agent's or a plugin's keeps its place. In place of
+/// one that the user sent from elsewhere ([`Author::request`]) is a [`Note`] with its
+/// text and `why`. It is put first: cut off between, the log has the words twice and
+/// not never, and a restart finishes it. A
 /// text is what the conversation holds, after Prepare, its text blocks
 /// joined; what is not text, such as an image or a file attached, does
 /// not come back.
-fn take_unanswered(conversation: &mut Conversation) -> Option<Vec<String>> {
+fn take_unanswered(conversation: &mut Conversation, why: &str) -> Option<Vec<String>> {
     // A reply that failed, or that the token limit cut off before it
     // answered, which a restored session may hold.
     let failed = |message: &Message| {
@@ -481,15 +486,20 @@ fn take_unanswered(conversation: &mut Conversation) -> Option<Vec<String>> {
             || matches!(entry.message, Message::Assistant(_)) && !failed(entry.message)
     });
     let from = settled.as_ref().map_or(0, |settled| settled.index + 1);
+    let settled_id = settled.as_ref().map(|settled| settled.id);
     // The results that reply asked for stay with it, wherever they are.
     let owed: Vec<&CallId> = match settled.map(|settled| settled.message) {
         Some(Message::Assistant(reply)) => reply.tool_calls().map(|call| &call.id).collect(),
         _ => Vec::new(),
     };
     let (mut taken, mut texts, mut kept) = (false, Vec::new(), Vec::new());
+    let mut notes = Vec::new();
+    // A note stands under an entry that stays.
+    let mut above = settled_id;
     // Whether anything is left out, such as a stored failed reply.
     let mut changed = false;
     for entry in conversation.entries().skip(from) {
+        let elsewhere = entry.author.filter(|author| author.request.is_some());
         let users = entry
             .author
             .is_none_or(|author| author.kind == AuthorKind::User);
@@ -498,6 +508,7 @@ fn take_unanswered(conversation: &mut Conversation) -> Option<Vec<String>> {
                 changed = true;
             } else {
                 kept.extend(conversation.entry(entry.index));
+                above = Some(entry.id);
             }
             continue;
         };
@@ -528,13 +539,25 @@ fn take_unanswered(conversation: &mut Conversation) -> Option<Vec<String>> {
             && let Some(mut entry) = conversation.entry(entry.index)
         {
             entry.message = Arc::new(Message::User { content: results });
+            above = entry.id;
             kept.push(entry);
         }
-        if !text.is_empty() && entry.is_users_own() {
-            texts.push(text.join("\n\n"));
+        if text.is_empty() {
+            continue;
+        }
+        let text = text.join("\n\n");
+        if let Some(author) = elsewhere {
+            let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+            let title = format!("Not answered: {}.", why.trim_end_matches(['.', '?', '!']));
+            notes.push(Note::new(title, text).aside(author.clone(), above));
+        } else if entry.is_users_own() {
+            texts.push(text);
         }
     }
     if changed {
+        for note in notes {
+            conversation.add_aside(note);
+        }
         conversation.restore(from.., kept, Author::rig());
     }
     taken.then_some(texts)
@@ -840,7 +863,7 @@ impl Stopper<'_, '_> {
             //    save it, and notify views before calls settle.
             let results =
                 tool_results_entry(slots.iter().map(|&(ref original, ref asked, entity)| {
-                    let kept = facts(world.get(entity), world.get(entity));
+                    let kept = world.get::<Published>(entity).map(Published::kept);
                     let outcome = world.get::<Outcome>(entity);
                     let outcome = outcome.map(|outcome| Cow::Borrowed(&**outcome));
                     (original, asked, kept, outcome)
@@ -1035,11 +1058,11 @@ fn tool_results_entry<'a, 'o>(
 /// Project each winner exactly once per original slot, retaining its facts.
 fn reply_results<'a>(
     slots: impl IntoIterator<Item = ReplySlot<'a>>,
-    mut answer: impl FnMut(&ReplySlot<'a>) -> Option<Cow<'a, Resolution>>,
+    mut answer: impl FnMut(&ReplySlot<'a>) -> Option<(Cow<'a, Resolution>, Option<ToolResultContext>)>,
 ) -> Option<Entry> {
     tool_results_entry(slots.into_iter().map(|slot| {
-        let kept = facts(slot.call.published, slot.call.kept);
-        (slot.original, slot.asked, kept, answer(&slot))
+        let (answer, facts) = answer(&slot).unzip();
+        (slot.original, slot.asked, facts.flatten(), answer)
     }))
 }
 
@@ -1145,7 +1168,8 @@ fn log_answered_results(
                 .as_deref()
                 .filter(|_| !call.settled)
                 .and_then(|filter| (filter.0)(outcome));
-            Some(reviewed.map_or(Cow::Borrowed(outcome), Cow::Owned))
+            let kept = call.published.map(Published::kept);
+            Some((reviewed.map_or(Cow::Borrowed(outcome), Cow::Owned), kept))
         });
         if let Ok(mut conversation) = agents.get_mut(agent)
             && let Some(results) = results
@@ -2022,7 +2046,6 @@ pub(crate) struct ReplyCall {
     outcome: Option<&'static Outcome>,
     if_stopped: Option<&'static IfStopped>,
     published: Option<&'static Published>,
-    kept: Option<&'static KeptFacts>,
     successor: Option<&'static SupersededBy>,
     footprint: Option<&'static Footprint>,
     settled: Has<Settled>,
@@ -2039,13 +2062,6 @@ struct ReplySlot<'a> {
     original: &'a OriginalCall,
     asked: &'a ToolRequest,
     call: ReplyCallItem<'a, 'a>,
-}
-
-/// Freshly published facts take precedence over a restored mark, even when empty.
-fn facts(published: Option<&Published>, kept: Option<&KeptFacts>) -> Option<ToolResultContext> {
-    published
-        .map(Published::kept)
-        .or_else(|| kept.map(|kept| kept.0.clone()))
 }
 
 /// The calls of the reply `reply` among `calls`, in the reply's order:
@@ -2192,6 +2208,8 @@ pub struct Detached {
     reply: EffectId,
     first: EffectId,
     others: Vec<EffectId>,
+    /// Where the conversation has each call that it answers.
+    places: Vec<CallRef>,
     stopped: bool,
 }
 
@@ -2201,12 +2219,13 @@ impl Detached {
         self.agent
     }
 
-    fn new(agent: Entity, reply: EffectId, first: EffectId) -> Self {
+    fn new(agent: Entity, reply: EffectId, (first, at): (EffectId, CallRef)) -> Self {
         Self {
             agent,
             reply,
             first,
             others: Vec::new(),
+            places: vec![at],
             stopped: false,
         }
     }
@@ -2228,6 +2247,7 @@ impl Detached {
             }
             prior.others.push(self.first);
             prior.others.extend(self.others);
+            prior.places.extend(self.places);
             prior.stopped |= self.stopped;
         } else {
             winner.insert(self);
@@ -2312,6 +2332,45 @@ fn stop_detached(world: &mut World, calls: Vec<Entity>, cause: &StopCause) {
     }
 }
 
+/// Saved with a result that only says that its call goes on in the background: where
+/// the conversation has the call. How it ended is an [`Aside`] of its own, as its result
+/// comes later. Without one, and with no such call, nobody knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct InBackground(pub CallRef);
+
+impl ContextValue for InBackground {
+    const KEY: &'static str = "rig.background";
+}
+
+/// How a call in the background ended.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BackgroundEnd {
+    call: CallRef,
+    /// Whether its result is an error, or there is none.
+    pub failed: bool,
+    /// What it published.
+    #[serde(default, skip_serializing_if = "ToolResultContext::is_empty")]
+    pub facts: ToolResultContext,
+}
+
+impl InBackground {
+    fn fact(self) -> Option<ToolResultContext> {
+        let mut facts = ToolContext::new();
+        facts.insert_result(self).ok()?;
+        Some(facts.into_result_context())
+    }
+
+    /// How each call in the background of `conversation` ended that did.
+    pub fn ends(
+        conversation: &rig_core::conversation::Conversation,
+    ) -> HashMap<CallRef, BackgroundEnd> {
+        let ends = conversation.asides();
+        let ends = ends.filter_map(|(_, aside)| aside.read::<BackgroundEnd>(Self::KEY));
+        ends.map(|end| (end.call, end)).collect()
+    }
+}
+
 /// What the model reads in place of the result of a call that is detached.
 fn receipt(effect: EffectId, started: bool) -> Resolution {
     let status = if started {
@@ -2379,6 +2438,8 @@ pub(crate) fn report_detached(
             Some(_) => "finished",
             None => "ended",
         };
+        let failed = result.as_ref().is_none_or(|result| !result.is_success());
+        let facts = world.get::<Published>(call).map(Published::kept);
         let name = request.map_or("tool", |request| request.call.function.name.as_str());
         let ids = std::iter::once(detached.first)
             .chain(detached.others)
@@ -2414,6 +2475,19 @@ pub(crate) fn report_detached(
             ForAgent(detached.agent),
             BackgroundResult(detached.agent),
         ));
+        if let Some(mut conversation) = world.get_mut::<Conversation>(detached.agent) {
+            let last = conversation.entries().next_back().map(|entry| entry.id);
+            for call in detached.places {
+                let end = BackgroundEnd {
+                    call,
+                    failed,
+                    facts: facts.clone().unwrap_or_default(),
+                };
+                let value = serde_json::to_value(end).unwrap_or_default();
+                let end = Aside::new(InBackground::KEY, Author::rig(), value);
+                conversation.add_aside(end.after(last));
+            }
+        }
     }
 }
 
@@ -2504,7 +2578,7 @@ pub(crate) fn commit_replies(
                 .filter_map(|slot| {
                     let outcome = slot.call.outcome?;
                     let answer = move || {
-                        let kept = facts(slot.call.published, slot.call.kept);
+                        let kept = slot.call.published.map(Published::kept);
                         (outcome.tool_result(), kept.unwrap_or_default())
                     };
                     Some((agent, slot.original, Some(answer)))
@@ -2519,21 +2593,25 @@ pub(crate) fn commit_replies(
         let results = reply_results(calls, |slot| {
             let call = &slot.call;
             if !call.settled {
-                let (id, entity) = (slot.id, call.entity);
+                let (id, at, entity) = (slot.id, slot.original.at, call.entity);
                 commands.queue(move |world: &mut World| {
-                    Detached::new(agent, reply, id).attach(world, entity)
+                    Detached::new(agent, reply, (id, at)).attach(world, entity)
                 });
-                return Some(Cow::Owned(receipt(id, call.started)));
+                return Some((
+                    Cow::Owned(receipt(id, call.started)),
+                    InBackground(at).fact(),
+                ));
             }
             // A stop override is not a result of interrupting a still-running batch.
             let stopped = call.if_stopped.filter(|_| !unfinished).map(|s| &s.0);
             let outcome = call.outcome.map(|outcome| &**outcome);
-            Some(match outcome.or(stopped) {
+            let answer = match outcome.or(stopped) {
                 Some(outcome) => Cow::Borrowed(outcome),
                 None => Cow::Owned(Resolution::from(ToolResult::failed(
                     ToolExecutionError::other("the call had no result"),
                 ))),
-            })
+            };
+            Some((answer, call.published.map(Published::kept)))
         });
         if let Some(results) = results {
             commit_results(&mut conversation, results);
@@ -2587,7 +2665,7 @@ pub(crate) fn end_turns(
         }
         if let TurnOutcome::Failed(failure) = outcome {
             if !failure.keeps_prompt() {
-                let taken = take_unanswered(&mut conversation);
+                let taken = take_unanswered(&mut conversation, failure.why());
                 notices.write(Notice::error(agent, failure_notice(failure.why())));
                 match taken {
                     Some(texts) if !texts.is_empty() => {

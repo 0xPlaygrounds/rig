@@ -1,16 +1,16 @@
 //! A conversation as rows, as the terminal at the machine shows it. They are
 //! made from the conversation itself, so there is no second record of it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rig_harness::prelude::*;
 use rig_harness::rig_core::conversation::pairing::answered_by;
 use rig_harness::rig_core::conversation::{
-    Author, AuthorKind, CallRef, Conversation, Entry, Halt, MessageId, ResultFacts, TurnEnd,
-    attached_file, unattached,
+    AsideId, Author, AuthorKind, CallRef, Conversation, Entry, Halt, MessageId, Note, ResultFacts,
+    TurnEnd, attached_file, unattached,
 };
 use rig_harness::rig_core::message::{AssistantContent, Message, ToolResult, UserContent};
-use rig_harness::rig_core::tool::{ContextValue, ToolResultContext};
+use rig_harness::rig_core::tool::{ContextValue, ExitStatus, ToolResultContext};
 use rig_memory::{ordered_history, summary_author, summary_body};
 use rig_nodes::{Call, CallStatus, Row, RowKind};
 use serde::{Deserialize, Serialize};
@@ -43,15 +43,13 @@ fn fit(text: &str, whole: bool) -> (String, bool) {
 /// What is not in the conversation yet.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Live {
-    /// No turn runs.
-    pub(crate) idle: bool,
     /// The calls of the last reply: whether each started, and what came of it
     /// if its results are not in yet.
-    pub(crate) calls: Vec<(CallRef, bool, Option<(bool, Option<Ended>, String)>)>,
+    pub(crate) calls: Vec<(CallRef, bool, Option<(CallStatus, String)>)>,
     /// What the reply on its way has so far.
     pub(crate) partial: String,
     /// The messages the agent has not taken, each with an id of its own.
-    pub(crate) waiting: Vec<(u64, Author, String)>,
+    pub(crate) waiting: Vec<(u64, Author, String, RowKind)>,
 }
 
 /// What the text of a call's result does not say for a program to read. It is
@@ -70,25 +68,38 @@ impl ContextValue for Ended {
 }
 
 impl Ended {
-    pub(crate) fn of(facts: &ToolResultContext) -> Option<Self> {
+    fn of(facts: &ToolResultContext) -> Option<Self> {
         facts.get().ok().flatten()
     }
 }
 
 /// What is known of the calls of `reply`, whose id is `id` and whose results
-/// the entry with `facts` has.
-pub(crate) fn ends(id: MessageId, reply: &Message, facts: &ResultFacts) -> Vec<Option<Ended>> {
+/// the entry with `facts` has: what each published, if anything.
+fn published<'a>(
+    id: MessageId,
+    reply: &Message,
+    facts: &'a ResultFacts,
+) -> Vec<Option<&'a ToolResultContext>> {
     let Message::Assistant(reply) = reply else {
         return Vec::new();
     };
     let calls = (0..).zip(reply.tool_calls());
     let calls = calls.map(|(index, call)| (CallRef { reply: id, index }, &call.id));
-    let facts = facts.of(calls).into_iter();
-    facts.map(|facts| facts.and_then(Ended::of)).collect()
+    facts.of(calls)
+}
+
+/// What was sent from elsewhere and never answered, as its turn failed: who sent it,
+/// and the note that is in its place.
+pub(crate) fn unanswered(
+    conversation: &Conversation,
+) -> impl Iterator<Item = (AsideId, &Author, Note)> {
+    let asides = conversation.asides();
+    let sent = asides.filter(|(_, aside)| sent(Some(&aside.author)).is_some());
+    sent.filter_map(|(id, aside)| Some((id, &aside.author, Note::of(aside)?)))
 }
 
 /// Where the messages begin in `conversation` that no turn took, as those that a
-/// restart brought back to an agent without a turn.
+/// restart brought back.
 pub(crate) fn kept(conversation: &Conversation) -> Option<usize> {
     let halted = conversation.halted() == Some(Halt::Kept);
     halted.then(|| conversation.start_of(conversation.turn_start()))
@@ -103,13 +114,92 @@ pub(crate) fn is_said(message: &Message, author: Option<&Author>) -> bool {
     content.iter().any(text) && author.is_none_or(|author| author.kind != AuthorKind::Rig)
 }
 
-fn status(failed: bool, ended: Option<Ended>) -> CallStatus {
-    match (failed, ended) {
-        (false, _) => CallStatus::Done,
-        (true, Some(Ended::Uncertain)) => CallStatus::Uncertain,
-        (true, Some(Ended::Refused)) => CallStatus::Refused,
-        (true, None) => CallStatus::Failed,
+/// How a call ended, by what is known of it: what Rig itself saved, then how the tool
+/// says that its process ended, and only then whether its result is an error. A process
+/// that something cut off can have done anything before.
+pub(crate) fn status(failed: bool, facts: Option<&ToolResultContext>) -> CallStatus {
+    let exit = facts.and_then(|facts| facts.get::<ExitStatus>().ok().flatten());
+    match (facts.and_then(Ended::of), exit) {
+        (Some(Ended::Refused), _) => CallStatus::Refused,
+        (Some(Ended::Uncertain), _)
+        | (None, Some(ExitStatus::TimedOut | ExitStatus::Signaled | ExitStatus::Killed)) => {
+            CallStatus::Uncertain
+        }
+        (None, Some(exit)) if !exit.success() => CallStatus::Failed,
+        _ if failed => CallStatus::Failed,
+        _ => CallStatus::Done,
     }
+}
+
+/// What a conversation says of its calls beside their results.
+struct Ends {
+    /// Those that a stop cut off.
+    cut: BTreeSet<CallRef>,
+    background: HashMap<CallRef, BackgroundEnd>,
+}
+
+impl Ends {
+    fn of(conversation: &Conversation) -> Self {
+        let cut = conversation.turns().filter_map(|(_, turn)| match turn.end {
+            Some(TurnEnd::Stopped { calls, .. }) => Some(calls),
+            _ => None,
+        });
+        Self {
+            cut: cut.flatten().collect(),
+            background: InBackground::ends(conversation),
+        }
+    }
+
+    /// Whether `result` only says that its call goes on in the background. Before that
+    /// was saved with it, only its text said so.
+    fn is_receipt(result: &ToolResult, facts: Option<&ToolResultContext>) -> bool {
+        facts.is_some_and(|facts| facts.get::<InBackground>().is_ok_and(|it| it.is_some()))
+            || result_text(result).starts_with("Not finished yet. This call ")
+    }
+
+    /// How the call at `at` ended, whose saved result is `result`. Without a word of it
+    /// nobody knows that of one that was cut off, or that went on in the background.
+    fn status(
+        &self,
+        at: Option<CallRef>,
+        result: &ToolResult,
+        facts: Option<&ToolResultContext>,
+    ) -> CallStatus {
+        let detached = facts.and_then(|facts| facts.get::<InBackground>().ok().flatten());
+        let end = detached.and_then(|InBackground(call)| self.background.get(&call));
+        if let Some(end) = end {
+            return status(end.failed, Some(&end.facts));
+        }
+        let said = facts.and_then(Ended::of).is_some();
+        let cut = !said && at.is_some_and(|at| self.cut.contains(&at));
+        if cut || Self::is_receipt(result, facts) {
+            return CallStatus::Uncertain;
+        }
+        status(result.is_error, facts)
+    }
+}
+
+/// Whether nobody knows what came of a call in `conversation` from the place `start` on.
+pub(crate) fn loses_a_call(conversation: &Conversation, start: usize) -> bool {
+    let ends = Ends::of(conversation);
+    let entries = conversation.entries().skip(start);
+    let next = conversation.entries().skip(start + 1);
+    entries.zip(next).any(|(entry, next)| {
+        let Message::Assistant(reply) = entry.message else {
+            return false;
+        };
+        let facts = published(entry.id, entry.message, next.facts);
+        let results = next.message.results().map(|result| (&result.call, result));
+        let results = answered_by(reply.tool_calls().map(|call| &call.id), results);
+        let mut calls = (0..).zip(results.into_iter().zip(facts));
+        calls.any(|(index, (result, facts))| {
+            let at = CallRef {
+                reply: entry.id,
+                index,
+            };
+            result.is_some_and(|it| ends.status(Some(at), it, facts) == CallStatus::Uncertain)
+        })
+    })
 }
 
 fn result_text(result: &ToolResult) -> String {
@@ -120,6 +210,7 @@ fn result_text(result: &ToolResult) -> String {
 struct Rows<'a> {
     rows: Vec<Row>,
     live: &'a Live,
+    ends: Ends,
     /// Whether no turn took the entry that is read now.
     kept: bool,
     /// The row that is not to be cut.
@@ -163,10 +254,10 @@ impl Rows<'_> {
             Message::System { .. } => {}
             Message::User { content } => self.user(&name, content, author),
             Message::Assistant(reply) => {
-                let ends = id
+                let facts = id
                     .zip(next)
-                    .map(|(id, (_, facts))| ends(id, message, facts));
-                let mut ends = ends.unwrap_or_default().into_iter();
+                    .map(|(id, (_, facts))| published(id, message, facts));
+                let mut facts = facts.unwrap_or_default().into_iter();
                 let results = next.into_iter().flat_map(|(next, _)| next.results());
                 let results = results.map(|result| (&result.call, result));
                 let calls = reply.tool_calls().map(|call| &call.id);
@@ -186,7 +277,7 @@ impl Rows<'_> {
                                 format!("{name}/{place}"),
                                 at,
                                 call,
-                                (results.next().flatten(), ends.next().flatten()),
+                                (results.next().flatten(), facts.next().flatten()),
                             );
                             place += 1;
                         }
@@ -245,16 +336,23 @@ impl Rows<'_> {
         id: String,
         at: Option<CallRef>,
         call: &ToolCall,
-        (result, ended): (Option<&ToolResult>, Option<Ended>),
+        (result, facts): (Option<&ToolResult>, Option<&ToolResultContext>),
     ) {
         let live = at.and_then(|at| self.live.calls.iter().find(|(place, ..)| *place == at));
         let (status, text) = match (result, live) {
             // It goes on in the background, and its result only says so.
-            (Some(result), Some((_, true, None))) => (CallStatus::Running, result_text(result)),
-            (Some(result), _) => (status(result.is_error, ended), result_text(result)),
-            (None, Some((_, _, Some((failed, ended, text))))) => {
-                (status(*failed, *ended), text.clone())
+            (Some(result), Some((_, started, None))) => {
+                let status = match started {
+                    true => CallStatus::Running,
+                    false => CallStatus::Waiting,
+                };
+                (status, result_text(result))
             }
+            (Some(result), Some((_, _, Some((status, _))))) if Ends::is_receipt(result, facts) => {
+                (*status, result_text(result))
+            }
+            (Some(result), _) => (self.ends.status(at, result, facts), result_text(result)),
+            (None, Some((_, _, Some((status, text))))) => (*status, text.clone()),
             (None, Some((_, true, None))) => (CallStatus::Running, String::new()),
             (None, Some((_, false, None))) => (CallStatus::Waiting, String::new()),
             // Nothing runs it, and nothing says what came of it.
@@ -291,25 +389,45 @@ pub(crate) fn rows(
     let mut all = Rows {
         rows: Vec::new(),
         live,
+        ends: Ends::of(conversation),
         kept: false,
         whole,
     };
     // A turn that ended without an answer says so below its last entry, which
     // is where the next one begins.
-    let turns: Vec<_> = conversation.turns().map(|(_, turn)| turn).collect();
+    // So does what it was asked from elsewhere, which is out of the conversation.
+    let mut notes = unanswered(conversation).peekable();
+    let turns: Vec<_> = conversation.turns().collect();
     let mut ends = Vec::new();
-    for (at, turn) in turns.iter().enumerate() {
+    for (at, (_, turn)) in turns.iter().enumerate() {
+        let (below, until) = turns
+            .get(at + 1)
+            .map(|(id, next)| (next.start, *id))
+            .unzip();
+        let count = ends.len();
+        while let Some((id, author, note)) =
+            notes.next_if(|(id, ..)| until.is_none_or(|until| *id < until))
+        {
+            let who = match author.kind {
+                AuthorKind::User => "You".to_owned(),
+                _ => author.label(),
+            };
+            let text = format!("{}\n{who} wrote: {}", note.title, note.text);
+            ends.push((below, format!("note {id}"), text, Some(author)));
+        }
+        if ends.len() > count {
+            continue;
+        }
         let text = match &turn.end {
             Some(TurnEnd::Failed { why, .. }) => format!("The turn failed: {why}"),
             Some(TurnEnd::Stopped { by: Some(by), .. }) => format!("Stopped: {by}."),
             Some(TurnEnd::Stopped { by: None, .. }) => "Stopped.".to_owned(),
             _ => continue,
         };
-        let below = turns.get(at + 1).map(|next| next.start);
-        ends.push((below, format!("turn {}", turn.index), text));
+        ends.push((below, format!("turn {}", turn.index), text, None));
     }
     let mut ends = ends.into_iter().peekable();
-    let kept = kept(conversation).filter(|_| live.idle);
+    let kept = kept(conversation);
     let kept = kept
         .into_iter()
         .flat_map(|from| conversation.entries().skip(from));
@@ -318,10 +436,11 @@ pub(crate) fn rows(
     for (at, entry) in entries.iter().enumerate() {
         // A summary is newer than what follows it, so no turn begins there.
         let began = entry.id.filter(|_| entry.summary.is_none());
-        while let Some((_, id, text)) =
+        while let Some((_, id, text, author)) =
             ends.next_if(|(below, ..)| began.zip(*below).is_some_and(|(id, below)| below <= id))
         {
             all.push(id, RowKind::Notice, &text, None);
+            all.sent(author);
         }
         // The stop's notice says it.
         if entry.first && !entry.stop {
@@ -331,13 +450,14 @@ pub(crate) fn rows(
             all.entry(entry.id, entry.message, entry.author, next);
         }
     }
-    for (_, id, text) in ends {
+    for (_, id, text, author) in ends {
         all.push(id, RowKind::Notice, &text, None);
+        all.sent(author);
     }
     all.push("live".to_owned(), RowKind::Agent, &live.partial, None);
-    for (id, author, text) in &live.waiting {
+    for (id, author, text, kind) in &live.waiting {
         let by = (author.kind != AuthorKind::User).then(|| author.label());
-        all.push(format!("waiting {id}"), RowKind::Waiting, text, by);
+        all.push(format!("waiting {id}"), *kind, text, by);
         all.sent(Some(author));
     }
     all.rows

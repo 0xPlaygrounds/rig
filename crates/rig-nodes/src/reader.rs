@@ -76,12 +76,12 @@ impl Reader {
     }
 
     /// Takes the reply to `asked`, and says what it changed. `None` leaves all
-    /// as it was.
+    /// as it was, as for a reply whose places are no numbers of rows.
     pub fn take(&mut self, asked: &Request, reply: Reply) -> Option<Change> {
         match reply {
             Reply::Older { first, mut rows } if self.older().as_ref() == Some(asked) => {
                 let above = rows.len();
-                if above == 0 || first + above != self.first {
+                if above == 0 || first.checked_add(above) != Some(self.first) {
                     return None;
                 }
                 rows.append(&mut self.rows);
@@ -94,6 +94,7 @@ impl Reader {
                 first,
                 rows,
             } if *asked == self.next() => {
+                first.checked_add(rows.len())?;
                 (self.at, self.turn) = (Some(through), turn);
                 (self.first, self.rows) = (first, rows);
                 Some(Change::All)
@@ -106,7 +107,10 @@ impl Reader {
             } if *asked == self.next() => {
                 let have = self.at.as_ref();
                 let on = have.is_some_and(|have| have.run == through.run && have.at <= through.at);
-                if !on || at > self.first + self.rows.len() {
+                at.checked_add(rows.len())?;
+                // Fits, as each reply that was taken did.
+                let end = self.first.saturating_add(self.rows.len());
+                if !on || at > end {
                     return None;
                 }
                 let change = match at.checked_sub(self.first) {

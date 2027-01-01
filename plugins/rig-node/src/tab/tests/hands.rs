@@ -1,5 +1,7 @@
 //! The tab under real keys and clicks, in the Firefox that is installed.
 
+use rig_harness::rig_core::Model;
+use rig_harness_test_support::{calls, reply};
 use tokio::runtime::Runtime;
 
 use super::*;
@@ -29,7 +31,11 @@ fn open(home: &Path, node: &PairedNode, reach: &Reach) -> (Runtime, Tab) {
 fn the_tab_works_under_the_hands_of_a_person() {
     let dir = need(tempfile::tempdir().ok(), "no directory");
     let home = dir.path().join("node");
-    let (model, runs) = (calling("work"), Runs::default());
+    // More than is asked, as a message that gets no answer leaves the conversation.
+    let work = calls("same", "act", json!({"how": "work"}));
+    let answers = ["finished"].into_iter().chain(["and more"; 60]);
+    let model = Model::from_stream_turns([work].into_iter().chain(answers.map(reply)));
+    let runs = Runs::default();
     let store = MemoryStore::default();
     let mut running = Running::start(&store, &model, &runs);
     let node = running.runtime.block_on(PairedNode::open(&home, "test"));

@@ -117,6 +117,7 @@ impl Drop for Code {
 }
 
 struct Inner {
+    node: PairedNode,
     /// `127.0.0.1` and the port.
     host: String,
     home: PathBuf,
@@ -137,8 +138,8 @@ struct Inner {
     refused: Option<String>,
     page: Page,
     choice: Choice,
-    /// What named an agent that is not in the list yet.
-    late: Vec<(String, Action)>,
+    /// What the person is told of this start, each time a page is loaded.
+    notice: Option<String>,
     /// What came of messages, which the tab is not told of yet.
     settled: Vec<Tell>,
 }
@@ -349,10 +350,16 @@ impl Inner {
         new.map_or(Ok(()), |new| fs::rename(new, &used))
     }
 
-    fn act(&mut self, id: String, action: Action) {
-        if !self.page.act(action.clone(), id.clone()) && self.late.len() < 256 {
-            self.late.push((id, action));
-        }
+    /// Whether the page could ask for that.
+    fn act(&mut self, id: String, action: Action) -> bool {
+        self.page.act(action, id)
+    }
+
+    /// Says which machines there are now. What was read of any other goes.
+    fn machines(&mut self) {
+        let mut machines = vec![(self.node.id(), self.node.name())];
+        machines.extend(self.node.peers());
+        self.page.machines(machines);
     }
 }
 
@@ -425,9 +432,26 @@ impl Tab {
         runtime: &Handle,
         choice: Choice,
     ) -> std::io::Result<Self> {
-        let kept = fs::read(home.join("tab")).ok();
-        let kept = kept.and_then(|bytes| serde_json::from_slice::<Kept>(&bytes).ok());
-        let mut kept = kept.unwrap_or_default();
+        let file = home.join("tab");
+        let mut notice = None;
+        let mut kept = match fs::read(&file) {
+            Ok(bytes) => match serde_json::from_slice::<Kept>(&bytes) {
+                Ok(kept) => kept,
+                // It can have words of the person.
+                Err(why) => {
+                    let aside = home.join("tab.damaged");
+                    fs::rename(&file, &aside)?;
+                    notice = Some(format!(
+                        "What was typed before this start could not be read ({why}). The file is \
+                         kept as {}.",
+                        aside.display()
+                    ));
+                    Kept::default()
+                }
+            },
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => Kept::default(),
+            Err(why) => return Err(why),
+        };
         // The same address as before, so that the tab finds it again.
         let bind = |port| TcpListener::bind((Ipv4Addr::LOCALHOST, port));
         let listener = bind(kept.port).or_else(|_| bind(0))?;
@@ -436,6 +460,7 @@ impl Tab {
         let mut page = Page::default();
         page.remember(kept.words.clone());
         let inner = Inner {
+            node,
             host: format!("127.0.0.1:{}", kept.port),
             home,
             kept,
@@ -449,7 +474,7 @@ impl Tab {
             refused: None,
             page,
             choice,
-            late: Vec::new(),
+            notice,
             settled: Vec::new(),
         };
         inner.save()?;
@@ -463,7 +488,7 @@ impl Tab {
                 let _ = axum::serve(listener, router).await;
             }
         });
-        runtime.spawn(tab.clone().run(node, reach));
+        runtime.spawn(tab.clone().run(reach));
         Ok(tab)
     }
 
@@ -511,19 +536,16 @@ impl Tab {
     }
 
     /// Asks for what is new while a tab listens, and tells it.
-    async fn run(self, node: PairedNode, reach: Reach) {
+    async fn run(self, reach: Reach) {
         let mut round = tokio::time::interval(ROUND);
         round.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                _ = round.tick() => self.round(&node),
+                _ = round.tick() => self.round(),
                 () = self.stirred.notified() => {}
             }
             let asks = {
                 let mut inner = self.lock();
-                for (id, action) in std::mem::take(&mut inner.late) {
-                    inner.act(id, action);
-                }
                 let asks = match &inner.news {
                     Some(_) => inner.page.asks(),
                     None => Vec::new(),
@@ -554,7 +576,7 @@ impl Tab {
         self.stirred.notify_one();
     }
 
-    fn round(&self, node: &PairedNode) {
+    fn round(&self) {
         self.keep();
         let mut inner = self.lock();
         if inner
@@ -572,9 +594,7 @@ impl Tab {
             inner.news = None;
             return;
         }
-        let mut machines = vec![(node.id(), node.name())];
-        machines.extend(node.peers());
-        inner.page.machines(machines);
+        inner.machines();
         inner.page.round();
         let _ = inner.offer();
     }
@@ -644,7 +664,10 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
         "/enter" => enter(&tab, &body),
         "/hello" => hello(&tab, &body),
         "/prove" => prove(&tab, &body),
-        "/say" => say(&tab, &head.headers, &body),
+        "/say" => match say(&tab, &head.headers, &body) {
+            Ok(answer) => Some(answer),
+            Err(status) => return no(status, "Not allowed, or not understood"),
+        },
         _ => return no(StatusCode::NOT_FOUND, "There is no such file"),
     };
     answer.map_or_else(
@@ -800,7 +823,13 @@ fn news(tab: &Tab, headers: &HeaderMap) -> Response {
     }
     inner.news = Some(send);
     let _ = inner.pages();
-    let all = inner.page.all();
+    // A machine can have been taken out while no tab was open.
+    inner.machines();
+    let mut all = inner.page.all();
+    all.extend(inner.notice.clone().map(|text| Tell::Notice {
+        level: "error",
+        text,
+    }));
     inner.say(prefix("all", &all));
     let _ = inner.offer();
     drop(inner);
@@ -813,19 +842,22 @@ fn news(tab: &Tab, headers: &HeaderMap) -> Response {
     alone(reply("application/x-ndjson", "default-src 'none'", body))
 }
 
-fn say(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Option<Value> {
-    let said: Vec<Said> = serde_json::from_slice(body).ok()?;
+/// Takes what the tab says, and names the actions among it that are none. A tab
+/// without the token is told so, and not that its words cannot be read.
+fn say(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, StatusCode> {
     let mut inner = tab.lock();
     if !allowed(&inner, headers) {
-        return None;
+        return Err(StatusCode::FORBIDDEN);
     }
-    let mut failed = None;
+    let said: Vec<Said> = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let (mut failed, mut refused) = (None, Vec::new());
     for said in said {
         match said {
             // A page that was edited can ask for what there is not.
             Said::Act { id, action } => {
-                if let Ok(action) = serde_json::from_value(action) {
-                    inner.act(id, action);
+                let action = serde_json::from_value(action).ok();
+                if !action.is_some_and(|action| inner.act(id.clone(), action)) {
+                    refused.push(id);
                 }
             }
             Said::All => {
@@ -852,7 +884,7 @@ fn say(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Option<Value> {
     }
     drop(inner);
     tab.stirred.notify_one();
-    Some(json!({"failed": failed}))
+    Ok(json!({"failed": failed, "refused": refused}))
 }
 
 #[cfg(test)]

@@ -178,3 +178,45 @@ fn a_session_that_restarted_gives_it_anew_wherever_it_counts() {
         assert_eq!(reader.rows(), rows(&["a"]));
     }
 }
+
+/// Another machine can send any number. One that no row can have is refused, and
+/// what is here stays.
+#[test]
+fn a_full_reply_at_places_that_no_row_can_have_is_refused() {
+    let mut reader = Reader::new(target("a"));
+    let asked = reader.next();
+    for first in [usize::MAX, usize::MAX - 1] {
+        let all = snapshot("run", 10, first, &["c", "d"]);
+        assert_eq!(reader.take(&asked, all), None, "{first}");
+    }
+    assert_eq!(reader.at(), None);
+}
+
+#[test]
+fn older_rows_at_places_that_no_row_can_have_are_refused() {
+    let mut reader = reader();
+    let asked = reader.older();
+    assert!(asked.is_some());
+    for first in [usize::MAX, usize::MAX - 1] {
+        let rows = rows(&["a", "b"]);
+        let above = Reply::Older { first, rows };
+        let taken = asked.as_ref().and_then(|asked| reader.take(asked, above));
+        assert_eq!(taken, None, "{first}");
+    }
+    assert_eq!((reader.first(), reader.rows().len()), (2, 3));
+}
+
+#[test]
+fn a_change_at_places_that_no_row_can_have_is_refused() {
+    let mut reader = Reader::new(target("a"));
+    let asked = reader.next();
+    // The last place that there is.
+    let end = snapshot("run", 10, usize::MAX - 1, &["c"]);
+    assert_eq!(reader.take(&asked, end), Some(Change::All));
+    for at in [usize::MAX, usize::MAX - 1] {
+        let asked = reader.next();
+        let more = delta(11, at, &["d", "e"]);
+        assert_eq!(reader.take(&asked, more), None, "{at}");
+    }
+    assert_eq!(reader.rows(), rows(&["c"]));
+}
