@@ -5,6 +5,7 @@ use std::sync::Arc;
 use super::*;
 use crate::audio::{Device, Shared};
 use crate::pipeline::Devices;
+use rig_harness::companion::{Companion, Partner, Reply, Words};
 use rig_harness::rig_core::http_client::{
     Bytes, DynHttpClient, Error, HttpClientExt, Request, RequestBody, Response, ResponseBody,
 };
@@ -99,7 +100,7 @@ fn talk(name: &str, heard: &'static str, stt: Value, tts: Value) -> Talk {
         ..VoiceSettings::default()
     })
     .init_resource::<VoiceTuning>()
-    .add_systems(Update, reconcile);
+    .add_systems(Update, reconcile.after(crate::pipeline::turn));
     collect::<Notice>(&mut app);
     app.world_mut().resource_mut::<VoiceWanted>().open = true;
     app.update();
@@ -482,4 +483,117 @@ fn a_held_key_sends_when_it_is_up_and_a_tap_records_until_the_next() {
     assert!(after(TalkKey::Up(later(2_100))), "tapped");
     assert!(!after(TalkKey::Down(later(9_000))));
     assert!(!after(TalkKey::Up(later(9_900))), "this press ended it");
+}
+
+fn partner(name: &str) -> Partner {
+    let name = name.to_owned();
+    Partner {
+        agent: name.clone(),
+        name,
+        ..Partner::default()
+    }
+}
+
+impl Talk {
+    fn pick(&mut self, name: Option<&str>) {
+        self.app.insert_resource(Companion(name.map(partner)));
+        self.app.update();
+    }
+
+    /// The words that wait for an answer, once there are as many as `count`.
+    fn words(&mut self, count: usize) -> Vec<(Entity, String)> {
+        for _ in 0..300 {
+            let world = self.app.world_mut();
+            let mut words = world.query::<(Entity, &Words)>();
+            let words = words.iter(world).map(|(at, it)| (at, it.to.agent.clone()));
+            let words: Vec<_> = words.collect();
+            if words.len() >= count {
+                return words;
+            }
+            self.app.update();
+            self.wakes.recv_timeout(Duration::from_millis(100)).ok();
+        }
+        panic!("no words");
+    }
+
+    fn answers(&mut self, words: Entity, reply: Reply) {
+        self.app.world_mut().entity_mut(words).insert(reply);
+        self.app.update();
+    }
+}
+
+#[test]
+fn a_picked_agent_gets_the_words_and_its_answer_is_spoken() {
+    let mut talk = talk("pipeline-picked", "how is it", json!({}), json!({}));
+    talk.pick(Some("a"));
+    talk.speak();
+    let words = talk.words(1);
+    let [(words, to)] = words.as_slice() else {
+        panic!("{words:?}");
+    };
+    assert_eq!(to, "a");
+    // 33 hears nothing of it, and its own answers are not spoken.
+    assert_eq!(talk.said(), "");
+    let typed = Deliver::new(talk.me, "typed words", DeliveryMode::Steer);
+    talk.app.world_mut().trigger(typed);
+    let me = talk.me;
+    talk.until(|world| tools::conversation(world, me).len() == 2);
+    talk.answers(*words, Reply::Saying("It is **green**. All".into()));
+    talk.says(&["It is green."]);
+    talk.answers(*words, Reply::Said("It is **green**. All of it".into()));
+    talk.says(&["It is green.", "All of it"]);
+}
+
+/// Whoever is picked by then: the person spoke to the one before.
+#[test]
+fn what_is_still_being_heard_goes_to_whom_the_person_began_to_speak_to() {
+    let mut talk = talk("pipeline-turned", "how is it", json!({}), json!({}));
+    talk.pick(Some("a"));
+    talk.press();
+    talk.until(|world| world.resource::<Pipeline>().doing == Doing::Recording);
+    talk.pick(Some("b"));
+    talk.press();
+    let first = talk.words(1);
+    assert_eq!(first.iter().map(|(_, to)| to).collect::<Vec<_>>(), ["a"]);
+    talk.speak();
+    let to: Vec<_> = talk.words(2).into_iter().map(|(_, to)| to).collect();
+    assert!(to.contains(&"b".to_owned()), "{to:?}");
+    assert_eq!(talk.said(), "");
+}
+
+#[test]
+fn turning_away_stops_the_speech_and_the_rest_is_not_said() {
+    let mut talk = talk("pipeline-away", "how is it", json!({}), json!({}));
+    talk.pick(Some("a"));
+    talk.speak();
+    let words = talk.words(1);
+    let (words, _) = words.first().expect("words");
+    talk.answers(*words, Reply::Saying("One. Two".into()));
+    talk.says(&["One."]);
+    talk.until(|world| world.resource::<Pipeline>().doing == Doing::Speaking);
+    talk.pick(Some("b"));
+    // The speaker never plays what it holds, so only this ends it.
+    talk.until(|world| world.resource::<Pipeline>().doing == Doing::Nothing);
+    talk.answers(*words, Reply::Said("One. Two".into()));
+    assert_eq!(talk.spoken(), ["One."]);
+}
+
+/// 33's live call listens all the time, so going back to it must not open it.
+#[test]
+fn back_at_33_with_a_live_model_the_microphone_waits_for_the_key() {
+    let mut talk = talk("pipeline-back", "how is it", json!({}), json!({}));
+    talk.pick(Some("a"));
+    talk.app
+        .world_mut()
+        .resource_mut::<VoiceSettings>()
+        .provider = None;
+    talk.press();
+    talk.until(|world| world.resource::<Pipeline>().doing == Doing::Recording);
+    talk.pick(None);
+    talk.app.update();
+    let world = talk.app.world();
+    assert!(!world.resource::<VoiceWanted>().open);
+    assert!(world.resource::<Live>().session.is_none());
+    assert!(!world.resource::<Pipeline>().is_open());
+    assert!(talk.notices().contains("may not reach a"));
 }

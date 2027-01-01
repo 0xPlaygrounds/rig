@@ -7,7 +7,7 @@
 //! runs while voice is on ([`Down`] in, [`Up`] out). A device is open only
 //! while it records or plays.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::pending;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
@@ -17,6 +17,7 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::future::LocalBoxFuture;
 use futures::stream::FuturesOrdered;
 use futures::{FutureExt, StreamExt};
+use rig_harness::companion::{Companion, Partner, Reply, Words};
 use rig_harness::prelude::*;
 use rig_harness::rig_core::Model;
 use rig_harness::rig_core::audio_generation::{AudioEncoding, AudioGenerationRequest};
@@ -92,10 +93,15 @@ pub(crate) fn named(name: &str) -> Option<&'static str> {
     name.eq_ignore_ascii_case(NAME).then_some(NAME)
 }
 
-/// Whether this is the provider to use.
-pub(crate) fn chosen(wanted: &VoiceWanted, settings: &VoiceSettings) -> bool {
+/// Whether this is the provider to use. It always is for an agent the person
+/// picked.
+pub(crate) fn chosen(
+    wanted: &VoiceWanted,
+    settings: &VoiceSettings,
+    companion: &Companion,
+) -> bool {
     let provider = wanted.provider.as_deref().or(settings.provider.as_deref());
-    provider.and_then(named).is_some()
+    companion.0.is_some() || provider.and_then(named).is_some()
 }
 
 /// What the thread is at.
@@ -118,7 +124,8 @@ enum Down {
 
 enum Up {
     Doing(Doing),
-    Heard(String),
+    /// What was said in the recording of this number.
+    Heard(u32, String),
     /// The microphone does not record, in the recording of this number.
     Deaf(u32, String),
     Problem(String),
@@ -154,7 +161,12 @@ pub(crate) struct Pipeline {
     mute: bool,
     /// Whether the user's last message to 33 was spoken.
     aloud: bool,
-    /// 33's model call that streams, the text so far and the sentences said.
+    /// The agent the person picked in place of 33.
+    partner: Option<Partner>,
+    /// Whom the recordings are for that began with one picked.
+    to: BTreeMap<u32, Partner>,
+    /// 33's model call that streams, or the words a picked agent answers, the
+    /// text so far and the sentences said.
     reply: Option<(Entity, String, usize)>,
 }
 
@@ -192,6 +204,8 @@ impl Pipeline {
         if self.recording {
             self.hush();
             self.records += 1;
+            let partner = self.partner.clone().map(|it| (self.records, it));
+            self.to.extend(partner);
             self.send(Down::Record(self.records));
         } else {
             self.send(Down::Transcribe);
@@ -223,8 +237,9 @@ pub(crate) fn install(app: &mut App) {
         .add_observer(on_delivered)
         .add_observer(on_stop)
         .add_observer(on_retry)
-        .add_systems(Update, pump.before(AgentLoop))
-        .add_systems(PostUpdate, read_aloud);
+        .init_resource::<Companion>()
+        .add_systems(Update, (turn, pump).chain().before(AgentLoop))
+        .add_systems(PostUpdate, (read_aloud, read_partner).chain());
 }
 
 /// Opens the pipeline to 33, `me`, unless it is open.
@@ -290,11 +305,12 @@ pub(crate) fn close(world: &mut World) {
         return;
     }
     let mut pipeline = world.resource_mut::<Pipeline>();
-    let aloud = pipeline.aloud;
+    let (aloud, partner) = (pipeline.aloud, pipeline.partner.take());
     let closed = std::mem::replace(
         &mut *pipeline,
         Pipeline {
             aloud,
+            partner,
             ..Pipeline::default()
         },
     );
@@ -385,7 +401,7 @@ fn pump(world: &mut World) {
     for up in ups {
         match up {
             Up::Doing(doing) => world.resource_mut::<Pipeline>().doing = doing,
-            Up::Heard(text) => hear(world, text.trim()),
+            Up::Heard(number, text) => hear(world, number, text.trim()),
             Up::Deaf(number, why) => {
                 let mut pipeline = world.resource_mut::<Pipeline>();
                 pipeline.recording &= pipeline.records != number;
@@ -396,11 +412,48 @@ fn pump(world: &mut World) {
     }
 }
 
-/// Sends 33 what was heard, as the user's own message.
-fn hear(world: &mut World, text: &str) {
+/// Turns to the agent the person picked. What is said stops, and what is being
+/// heard is still for the agent before.
+pub(crate) fn turn(
+    companion: Res<Companion>,
+    shown: Res<ShownAgent>,
+    settings: Option<Res<VoiceSettings>>,
+    mut wanted: ResMut<VoiceWanted>,
+    mut pipeline: ResMut<Pipeline>,
+    mut notices: MessageWriter<Notice>,
+) {
+    if pipeline.partner == companion.0 {
+        return;
+    }
+    pipeline.hush();
+    (pipeline.aloud, pipeline.reply) = (false, None);
+    let before = std::mem::replace(&mut pipeline.partner, companion.0.clone());
+    if settings.is_none_or(|settings| chosen(&wanted, &settings, &companion)) {
+        return;
+    }
+    // 33 has a live call, which would listen from here on. That waits for the
+    // key. What is not sent yet goes with the pipeline.
+    wanted.open = false;
+    if let Some(before) = before
+        && matches!(pipeline.doing, Doing::Recording | Doing::Transcribing)
+    {
+        let why = format!("Voice: what you said last may not reach {}.", before.name);
+        notices.write(Notice::warn(shown.0, why));
+    }
+}
+
+/// Sends what was heard, as the user's own message, to whom they spoke as they
+/// began.
+fn hear(world: &mut World, number: u32, text: &str) {
+    let mut pipeline = world.resource_mut::<Pipeline>();
+    let later = pipeline.to.split_off(&(number + 1));
+    let to = std::mem::replace(&mut pipeline.to, later).remove(&number);
     if text.is_empty() {
         let agent = world.resource::<ShownAgent>().0;
         world.write_message(Notice::info(agent, "Voice: heard nothing."));
+    } else if let Some(to) = to {
+        let text = text.to_owned();
+        world.spawn((Words { to, text }, Spoken));
     } else if let Some(me) = orchestrator::find(world) {
         // Not a slash command, whatever was heard.
         let mut message = Incoming::new(text, DeliveryMode::Steer);
@@ -452,6 +505,9 @@ fn read_aloud(
     ids: Query<&AgentId>,
     mut pipeline: ResMut<Pipeline>,
 ) {
+    if pipeline.partner.is_some() {
+        return deltas.clear();
+    }
     for StreamDelta { effect, event, .. } in deltas.read() {
         let ours = calls.get(*effect).is_ok_and(|(of, _)| is_33(&ids, of.0));
         if !ours || !pipeline.is_open() {
@@ -480,6 +536,37 @@ fn read_aloud(
     };
     let done = calls.get(*call).map_or(true, |(_, settled)| settled);
     say(&mut pipeline, done);
+}
+
+/// The same with the answer of a picked agent to what the person said.
+fn read_partner(
+    replies: Query<(Entity, &Words, &Reply), (Changed<Reply>, With<Spoken>)>,
+    shown: Res<ShownAgent>,
+    mut pipeline: ResMut<Pipeline>,
+    mut notices: MessageWriter<Notice>,
+) {
+    for (words, Words { to, .. }, reply) in &replies {
+        let (text, done) = match reply {
+            Reply::Saying(text) => (text, false),
+            Reply::Said(text) => (text, true),
+            Reply::Failed(why) => {
+                let why = format!("Voice: {}: {why}.", to.name);
+                notices.write(Notice::error(shown.0, why));
+                continue;
+            }
+            Reply::Waiting => continue,
+        };
+        if !pipeline.is_open() || pipeline.partner.as_ref() != Some(to) {
+            continue;
+        }
+        let said = match pipeline.reply.take() {
+            Some((of, _, said)) if of == words => said,
+            _ if pipeline.mute || pipeline.recording => SILENT,
+            _ => 0,
+        };
+        pipeline.reply = Some((words, text.clone(), said));
+        say(&mut pipeline, done);
+    }
 }
 
 /// Has the sentences of the reply said that were not yet.
@@ -530,7 +617,8 @@ impl Worker {
     /// Works until the other side is dropped.
     async fn run(self, mut downs: UnboundedReceiver<Down>) {
         let mut recording = None::<Recording>;
-        let mut heard = FuturesOrdered::<LocalBoxFuture<'static, Result<String, String>>>::new();
+        let mut heard =
+            FuturesOrdered::<LocalBoxFuture<'static, Result<(u32, String), String>>>::new();
         // The speech that sounds, and where its next sentences go.
         let mut speech = None::<(
             UnboundedSender<String>,
@@ -575,8 +663,9 @@ impl Worker {
                         // What it took before a failure is still sent.
                         let _ = recording.take();
                         let samples = audio::resample(&recording.samples, recording.rate, RATE);
+                        let number = recording.number;
                         if samples.is_empty() {
-                            (self.tell)(Up::Heard(String::new()));
+                            (self.tell)(Up::Heard(number, String::new()));
                             continue;
                         }
                         let request = TranscriptionRequest::new(audio::wav(&samples, RATE))
@@ -586,7 +675,7 @@ impl Worker {
                         heard.push_back(async move {
                             match tokio::time::timeout(PATIENCE, call).await {
                                 Ok(answer) => answer
-                                    .map(|answer| answer.text)
+                                    .map(|answer| (number, answer.text))
                                     .map_err(|error| failure(&hears, &error)),
                                 Err(_) => Err(failure(&hears, &"no answer in a minute")),
                             }
@@ -604,7 +693,7 @@ impl Worker {
                     Some(Down::Hush) => speech = None,
                 },
                 Some(text) = heard.next(), if !heard.is_empty() => {
-                    (self.tell)(text.map_or_else(Up::Problem, Up::Heard));
+                    (self.tell)(text.map_or_else(Up::Problem, |(number, text)| Up::Heard(number, text)));
                 }
                 spoken = sounding => {
                     speech = None;

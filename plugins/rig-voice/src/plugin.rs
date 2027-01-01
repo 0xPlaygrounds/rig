@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Instant;
 
+use rig_harness::companion::Companion;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::conversation::unattached;
 use rig_harness::rig_ecs::prompt::system_prompt;
@@ -232,7 +233,8 @@ impl Plugin for VoicePlugin {
         app.add_setting::<VoiceSettings>("voice")
             .register_type::<VoiceWanted>()
             .register_type::<VoiceTuning>()
-            .register_type::<Unwritten>();
+            .register_type::<Unwritten>()
+            .init_resource::<Companion>();
         rig_harness::load::<OrchestratorPlugin>(app, "rig-basics", "");
     }
 
@@ -259,6 +261,7 @@ impl Plugin for VoicePlugin {
                 Update,
                 (follow_key, reconcile)
                     .chain()
+                    .after(pipeline::turn)
                     .after(tell_changes)
                     .before(rig_tui::ChoiceSystems),
             )
@@ -299,11 +302,12 @@ fn connect(app: &mut App) {
 fn follow_key(
     mut keys: MessageReader<TalkKey>,
     settings: Res<VoiceSettings>,
+    companion: Res<Companion>,
     mut wanted: ResMut<VoiceWanted>,
     mut pipeline: ResMut<Pipeline>,
 ) {
     for &key in keys.read() {
-        if pipeline::chosen(&wanted, &settings) {
+        if pipeline::chosen(&wanted, &settings, &companion) {
             wanted.open |= matches!(key, TalkKey::Down(_));
             pipeline.follow(key);
         } else if matches!(key, TalkKey::Down(_)) {
@@ -385,16 +389,19 @@ fn reconcile(world: &mut World) {
     let wanted = world.resource::<VoiceWanted>().clone();
     let settings = world.resource::<VoiceSettings>().clone();
     let settings = world.resource::<VoiceTuning>().over(settings);
-    let piped = pipeline::chosen(&wanted, &settings);
+    let piped = pipeline::chosen(&wanted, &settings, world.resource::<Companion>());
     if !piped || !wanted.open {
         pipeline::close(world);
     }
     let named = wanted.provider.as_deref().or(settings.provider.as_deref());
-    let provider = named.map_or(Ok(Provider::OpenAi), |name| {
-        Provider::named(name).ok_or_else(|| {
+    let provider = match named {
+        // A live model speaks as 33 alone.
+        _ if piped => Err(String::new()),
+        None => Ok(Provider::OpenAi),
+        Some(name) => Provider::named(name).ok_or_else(|| {
             format!("no provider is called `{name}`; use openai, gemini, xai or pipeline")
-        })
-    });
+        }),
+    };
     let running = world
         .resource::<Live>()
         .session
