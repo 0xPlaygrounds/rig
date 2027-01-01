@@ -91,6 +91,23 @@ PLANTS = {
     # A line goes to whoever is picked as it is sent.
     "P6": [(FACE, "        let to = std::mem::take(&mut self.to);\n",
             "        self.to = Companion::default();\n        let to = self.picked.clone();\n")],
+    # The fox names who is picked, and not whom the recording is for.
+    "P7": [("plugins/rig-voice/src/plugin.rs", "let recording = pipeline.hears.clone();",
+            "let recording = pipeline.hears.as_ref().map(|_| pipeline.picked.clone());")],
+    # The same of a line.
+    "P8": [(FACE, "            (true, _) => &self.to,\n", "            (true, _) => &self.picked,\n")],
+    # Who is picked is forgotten in a restart.
+    "P9": [("crates/rig-harness/src/companion.rs", "#[reflect(Resource, Saved, Default)]\n", "#[reflect(Resource, Default)]\n")],
+    # What a removed machine had waiting is not dropped.
+    "P10": [("plugins/rig-node/src/lib.rs", "unasked.forget(|peer| removed.iter().any(|Removed(removed, _)| removed == peer));",
+             "unasked.forget(|_| false);")],
+    # Words that were not sent are not kept.
+    "P11": [(SENDING, "    let kept = file.filter(|file| {\n", "    let kept = file.filter(|_| false).filter(|file| {\n")],
+    # A question of 33 is shown beside a line for another agent.
+    "P12": [(FACE, "let asks = asks.filter(|_| to.is_none()).map(|(_, asks)| asks);",
+             "let asks = asks.filter(|_| self.picked.is_33()).map(|(_, asks)| asks);")],
+    # An empty recording is not told.
+    "P13": [(VOICE, 'world.write_message(Notice::info(agent, "Voice: heard nothing."));', "let _ = agent;")],
 }
 
 # The product before a change of partner was counted and took effect in one place.

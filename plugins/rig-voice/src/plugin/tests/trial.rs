@@ -530,6 +530,9 @@ fn laptop(net: &Net, store: &MemoryStore, run: usize, live: bool, now: &Now) -> 
                 .after(pipeline::turn)
                 .after(AgentLoop),
         );
+    // It tells the fox whom the microphone is open to.
+    app.init_resource::<AppStatus>()
+        .add_systems(PostUpdate, show);
     collect::<Notice>(&mut app);
     fox::add(&mut app);
     app.finish();
@@ -654,6 +657,8 @@ struct Said {
     ends: Ends,
     /// It may be lost without a word (?1, ?2, ?3).
     excused: bool,
+    /// Its pairing was over before B had it, so it must not come (M15).
+    never: bool,
 }
 
 struct Trial<'a> {
@@ -683,6 +688,8 @@ struct Trial<'a> {
     left: bool,
     /// For how many looks in a row she named another than the words are for.
     misnamed: usize,
+    /// How often a name was looked at, in speech and in writing.
+    looks: [usize; 2],
     quiet_since: Instant,
     // What was seen.
     told: Vec<String>,
@@ -729,6 +736,7 @@ impl<'a> Trial<'a> {
             questions: 0,
             left: false,
             misnamed: 0,
+            looks: [0; 2],
             quiet_since: Instant::now(),
             told: Vec::new(),
             notices: Vec::new(),
@@ -763,6 +771,7 @@ impl<'a> Trial<'a> {
             epoch: self.epoch(),
             ends,
             excused: false,
+            never: false,
         };
         self.said.push(said);
         self.said.len() - 1
@@ -813,6 +822,9 @@ impl<'a> Trial<'a> {
         };
         let about = about.and_then(|at| self.said.get(at).cloned());
         let named = said.lines().next().and_then(|it| it.strip_prefix("To "));
+        if let Some(about) = &about {
+            self.looks[usize::from(about.how == How::Typed)] += 1;
+        }
         let wanted = about.as_ref().filter(|it| it.to != Who::Boss);
         let wanted = wanted.map(|it| it.to.name());
         self.misnamed = match &about {
@@ -1197,6 +1209,7 @@ impl<'a> Trial<'a> {
         // What waited there is dropped (?2). What an agent has begun with stays.
         let there = self.heard_by(Who::B);
         for said in self.said.iter_mut().filter(|it| it.to == Who::B) {
+            said.never |= said.pairing == pairing && !there.contains_key(&said.word);
             said.excused |= !there.contains_key(&said.word)
                 && said.pairing == pairing
                 && locked(&self.net.way).accepted.contains(&said.word);
@@ -1367,6 +1380,9 @@ impl<'a> Trial<'a> {
         self.questions = 0;
         self.frames(4);
         self.keep();
+        let [speech, line] = self.looks;
+        *self.counts.entry("looks at a name in speech").or_default() += speech;
+        *self.counts.entry("looks at a name in a line").or_default() += line;
         self.judge();
         if !self.wrong.is_empty() {
             let waits = self.waits_at_b();
@@ -1435,6 +1451,12 @@ impl<'a> Trial<'a> {
                 }
             }
             let there = of(*to).unwrap_or_default() > 0;
+            if said.never && there {
+                self.breaks("M15", format!("{said:?} came after its pairing was over"));
+            }
+            if said.never && !there {
+                self.count_one("over before B had it");
+            }
             let heard_words = matches!(said.ends, Ends::Heard(_));
             if said.excused && !there && heard_words && said.how != How::Live {
                 self.count_one("lost as allowed (?1, ?2, ?3)");
