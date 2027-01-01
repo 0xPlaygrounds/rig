@@ -25,6 +25,7 @@ fn what_is_written_goes_with_the_window_it_was_written_from() {
     assert!(face.look().line);
     let wrote = face.close(Some("unsubscribe me".to_owned()));
     let expected = Wrote {
+        to: None,
         text: "unsubscribe me".to_owned(),
         window: Some(window("News")),
     };
@@ -195,14 +196,23 @@ fn she_says_whom_the_words_are_for_while_the_person_speaks_or_writes() {
     let (mut face, fox) = hers();
     face.partner = partner("main on server");
     assert_eq!(face.look().said, None);
-    face.listening = true;
+    face.listen(true);
+    assert_eq!(face.look().said.as_deref(), Some("To main on server"));
+    // What is said goes to whom it was begun for, and so does this.
+    face.partner = partner("other");
+    face.listen(true);
     assert_eq!(face.look().said.as_deref(), Some("To main on server"));
     // Also while an agent has the computer.
     let worn = fox.take(&|| false).ok();
     assert_eq!(face.look().said.as_deref(), Some("To main on server"));
     drop(worn);
-    face.listening = false;
+    face.listen(false);
+    face.listen(true);
+    assert_eq!(face.look().said.as_deref(), Some("To other"));
+    face.listen(false);
+    face.partner = partner("main on server");
     face.open(None, None);
+    assert!(face.look().other, "nor is it written to 33");
     // The line stays with whom it was opened for.
     face.partner = partner("other");
     assert_eq!(face.look().said.as_deref(), Some("To main on server"));
@@ -227,6 +237,57 @@ fn what_is_written_goes_to_whom_the_line_was_opened_for() {
         text: "/clear".to_owned(),
     };
     assert_eq!(sent, [expected]);
+    assert_eq!(world.query::<&Incoming>().iter(world).count(), 0);
+}
+
+/// A tap opens the next line before the keys are back from the last one, and another agent is picked
+/// by then.
+#[test]
+fn a_line_that_is_not_sent_yet_keeps_its_agent_when_the_next_one_opens() {
+    bevy_tasks::IoTaskPool::get_or_init(bevy_tasks::TaskPool::new);
+    let mut app = told(partner("a"));
+    app.add_message::<Did>()
+        .insert_resource(Wake::new(|| {}))
+        .add_systems(Update, be_told.after(turn).before(hand_on));
+    let focused = Surface {
+        focused: true,
+        ..Surface::default()
+    };
+    app.world_mut().spawn((focused, FoxWindow));
+    let write = |app: &mut App, text: &str| {
+        let mut face = app.world_mut().resource_mut::<Face>();
+        face.open(None, None);
+        let wrote = face.close(Some(text.to_owned()));
+        face.sending = wrote.map(|wrote| (wrote, Instant::now() + BACK));
+    };
+    write(&mut app, "for a");
+    let this = std::env::current_exe().and_then(File::open).ok();
+    let mut face = app.world_mut().resource_mut::<Face>();
+    face.pinning = this.map(|file| IoTaskPool::get().spawn(async move { Some((None, file)) }));
+    app.insert_resource(Companion(partner("b")));
+    let began = Instant::now();
+    while app.world().resource::<Face>().line.is_none() {
+        assert!(began.elapsed() < BACK * 10, "the next line never opens");
+        app.update();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(began.elapsed() >= BACK / 2, "it waits for the last one");
+    let mut face = app.world_mut().resource_mut::<Face>();
+    let wrote = face.close(Some("for b".to_owned()));
+    face.sending = wrote.map(|wrote| (wrote, Instant::now()));
+    app.update();
+    let world = app.world_mut();
+    let mut words = world.query::<&Words>();
+    let sent = words.iter(world);
+    let mut sent: Vec<_> = sent
+        .map(|it| (it.text.clone(), it.to.name.clone()))
+        .collect();
+    sent.sort();
+    let expected = [("for a", "a"), ("for b", "b")];
+    assert_eq!(
+        sent,
+        expected.map(|(text, to)| (text.to_owned(), to.to_owned()))
+    );
     assert_eq!(world.query::<&Incoming>().iter(world).count(), 0);
 }
 
@@ -265,8 +326,8 @@ fn a_question_of_33_waits_while_another_agent_is_picked() {
     // What the person writes below it is for the picked agent, and no answer.
     face.open(None, None);
     assert_eq!(face.look().said, Some(format!("To a\n\n{WAITS}")));
-    assert!(face.close(Some("yes".to_owned())).is_some());
-    assert_eq!(face.to, partner("a"));
+    let wrote = face.close(Some("yes".to_owned()));
+    assert_eq!(wrote.map(|wrote| wrote.to), Some(partner("a")));
     face.partner = None;
     face.ask(asks());
     assert_eq!(face.look().said.as_deref(), Some("Deploy?"));

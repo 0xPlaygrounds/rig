@@ -138,6 +138,8 @@ impl Drop for Worn {
 /// What the person wrote, and the window that was in front of them as they began.
 #[derive(Debug, PartialEq, Eq)]
 struct Wrote {
+    /// The agent the line was opened for, when another than 33.
+    to: Option<Partner>,
     text: String,
     window: Option<Window>,
 }
@@ -179,6 +181,8 @@ pub struct Face {
     partner: Option<Partner>,
     /// Whom the line is for: who was picked as it opened.
     to: Option<Partner>,
+    /// Whom the person talks to: who was picked as they began.
+    hears: Option<Partner>,
 }
 
 impl Face {
@@ -202,6 +206,7 @@ impl Face {
             here: false,
             partner: None,
             to: None,
+            hears: None,
         }
     }
 
@@ -225,6 +230,14 @@ impl Face {
         }
     }
 
+    /// Takes whether the person talks.
+    fn listen(&mut self, listening: bool) {
+        if listening && !self.listening {
+            self.hears = self.partner.clone();
+        }
+        self.listening = listening;
+    }
+
     /// Takes the question of agent 33 that is open.
     fn ask(&mut self, asks: Option<(Entity, String)>) {
         self.asks_33 = asks.is_some() && self.partner.is_some();
@@ -242,7 +255,8 @@ impl Face {
             fox.0.changed.notify_all();
         }
         let text = wrote.filter(|text| !text.trim().is_empty())?;
-        Some(Wrote { text, window })
+        let to = self.to.take();
+        Some(Wrote { to, text, window })
     }
 
     /// What there is to see.
@@ -255,8 +269,8 @@ impl Face {
             .as_ref()
             .filter(|(ask, _)| Some(*ask) != self.left);
         let said = asks.map(|(_, asks)| asks).or(self.said.as_ref());
-        // Whoever changed who is picked, the person sees it before they speak.
-        let to = if line { &self.to } else { &self.partner };
+        // Whoever is picked by now, these words go to whom they were begun for.
+        let to = if line { &self.to } else { &self.hears };
         let to = to.as_ref().filter(|_| line || self.listening);
         let to = to.map(|to| format!("To {}", one_line(&to.name)));
         let names = to.is_some();
@@ -275,6 +289,7 @@ impl Face {
             hears: hears(mood),
             number: self.number.filter(|_| worn.is_some()),
             line,
+            other: line && self.to.is_some(),
             // Nothing in the way of an agent that has the computer.
             said: said.filter(|_| line || mood.is_none() || names),
         }
@@ -340,6 +355,7 @@ pub fn add(app: &mut App, host: Host) {
         hears: true,
         number: None,
         line: false,
+        other: false,
         said: None,
     };
     app.insert_resource(Face::new(host))
@@ -503,7 +519,12 @@ fn be_told(mut told: MessageReader<Did>, wake: Res<Wake>, mut face: ResMut<Face>
             }
         }
     }
-    if let Some(found) = face.pinning.as_mut().and_then(check_ready) {
+    // The next line waits until the last one is sent, which takes a moment.
+    if face.sending.is_some() {
+        if face.pinning.is_some() {
+            wake.wake();
+        }
+    } else if let Some(found) = face.pinning.as_mut().and_then(check_ready) {
         face.pinning = None;
         // None while an agent of any Rig has the computer.
         if let Some((window, only)) = found {
@@ -522,10 +543,10 @@ fn hand_on(
 ) {
     let focused = windows.iter().any(|window| window.focused);
     let ready = |(_, until): &mut (Wrote, Instant)| !focused || *until <= Instant::now();
-    let Some((Wrote { text, window }, _)) = face.sending.take_if(ready) else {
+    let Some((Wrote { to, text, window }, _)) = face.sending.take_if(ready) else {
         return;
     };
-    if let Some(to) = face.to.take() {
+    if let Some(to) = to {
         commands.spawn(Words { to, text });
         return;
     }
@@ -623,7 +644,7 @@ fn show(
     mut face: ResMut<Face>,
     mut shown: ResMut<Shown>,
 ) {
-    face.listening = listening.0;
+    face.listen(listening.0);
     let works =
         |(id, activity): (&AgentId, &Activity)| *id == *ORCHESTRATOR_ID && activity.status.works();
     let waits = |partner: &Partner| {

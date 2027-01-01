@@ -46,6 +46,8 @@ pub struct Look {
     pub number: Option<usize>,
     /// The line to type in is open beside her, and has the keys.
     pub line: bool,
+    /// It is for another agent than 33, which is named above it.
+    pub other: bool,
     /// What she says beside her, as markdown.
     pub said: Option<String>,
 }
