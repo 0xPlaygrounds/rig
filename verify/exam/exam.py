@@ -5,7 +5,7 @@ sys.path.insert(0, os.environ['FIXTURE'])
 import terminal
 
 from run import play, generate, family_of
-FIRST, COUNT = 910000, 216
+FIRST, COUNT = int(os.environ.get('FIRST', 910000)), 216
 mode, name, clean, out = sys.argv[1:5]
 NO = ('pass', 'invalid', 'driver')
 

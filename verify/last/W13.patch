@@ -1,0 +1,10 @@
+--- a/crates/rig-harness/src/host/launcher.rs
++++ b/crates/rig-harness/src/host/launcher.rs
+@@ -210,7 +210,6 @@
+             && let Err(failure) = run.0.say_screen()
+         {
+             warn!("could not mark the screen taken, retrying: {failure}");
+-            app.insert_resource(RetryScreen);
+         }
+     }
+ }

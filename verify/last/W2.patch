@@ -1,0 +1,10 @@
+--- a/plugins/rig-tui/src/window.rs
++++ b/plugins/rig-tui/src/window.rs
+@@ -105,7 +105,6 @@
+ fn main_window(window: Window) -> impl Bundle {
+     (
+         window,
+-        RigWindow,
+         PrimaryWindow,
+         bevy::window::RawHandleWrapperHolder(Default::default()),
+     )

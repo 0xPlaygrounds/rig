@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/detach.rs
++++ b/plugins/rig-workspaces/src/hold/detach.rs
+@@ -74,7 +74,7 @@
+ 
+     fn finish(&mut self, out: &mut Vec<u8>) {
+         self.single(out);
+-        if !self.reserve || self.escape == [27] || !incomplete(&self.escape) {
++        if !self.escape.is_empty() {
+             out.append(&mut self.escape);
+         }
+         self.escape.clear();

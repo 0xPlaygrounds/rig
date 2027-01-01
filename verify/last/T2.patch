@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/holder.rs
++++ b/plugins/rig-workspaces/src/hold/holder.rs
+@@ -208,7 +208,7 @@
+         config: &HolderConfig,
+         executable: &Path,
+     ) -> Result<Child, HoldError> {
+-        start_linked(layout, config, Command::new(executable)).map(|(child, _)| child)
++        start_linked(&layout.clone().launcher(), config, Command::new(executable)).map(|(child, _)| child)
+     }
+ 
+     /// Starts a holder and retains the launch channel for the initial view.

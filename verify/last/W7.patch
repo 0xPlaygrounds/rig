@@ -1,0 +1,11 @@
+--- a/plugins/rig-tui/src/window/resident.rs
++++ b/plugins/rig-tui/src/window/resident.rs
+@@ -39,7 +39,7 @@
+     .add_systems(First, reveal);
+     if hidden == [1] {
+         app.add_systems(PostStartup, |mut commands: Commands| {
+-            commands.trigger(WindowPresence::Closed)
++            let _ = &mut commands;
+         });
+         return Ok(None);
+     }

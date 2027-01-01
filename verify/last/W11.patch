@@ -1,0 +1,12 @@
+--- a/plugins/rig-voice/src/pipeline.rs
++++ b/plugins/rig-voice/src/pipeline.rs
+@@ -592,9 +592,6 @@
+                         // A key release, a new recording or voice off can overtake device discovery.
+                         let microphone = (self.devices.microphone)();
+                         let wanted = self.wanted.lock().unwrap_or_else(|e| e.into_inner());
+-                        if *wanted != Some(number) {
+-                            continue;
+-                        }
+                         let started = microphone.and_then(|mic| mic.start().map(|()| mic));
+                         drop(wanted);
+                         match started {

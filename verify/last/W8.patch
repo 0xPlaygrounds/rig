@@ -1,0 +1,15 @@
+--- a/crates/rig-cli/src/run.rs
++++ b/crates/rig-cli/src/run.rs
+@@ -280,12 +280,6 @@
+     fn keep_preference(self, args: &mut Vec<OsString>) {
+         if self.keeps_terminal {
+             let at = usize::from(args.first().is_some_and(|arg| arg == "--safe"));
+-            #[cfg(unix)]
+-            let at = at
+-                + usize::from(
+-                    args.get(at)
+-                        .is_some_and(|arg| arg == crate::node::UNATTENDED),
+-                );
+             args.insert(at, TERMINAL_OPTION.into());
+         }
+     }

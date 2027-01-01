@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -221,7 +221,7 @@
+                 eprintln!("Window Rig on {display:?}. End with `rig node stop`.");
+             }
+             let window = held.desktop.is_some();
+-            if (window || held.input_enabled) && ready(&home.run(held.leader), window) {
++            if ready(&home.run(held.leader), window) {
+                 "running"
+             } else {
+                 "starting"

@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/run.rs
++++ b/crates/rig-cli/src/run.rs
+@@ -1577,7 +1577,7 @@
+ #[cfg(unix)]
+ impl Running {
+     fn require_window(&mut self, carry: &mut Carry) -> Result<(), Box<dyn Error>> {
+-        while !supports_window(&self.current.description) {
++        while !supports_window(&self.current.description) && carry.session.is_none() {
+             self.current = self.previous.take().ok_or(WINDOW_REQUIRED)?;
+             carry.notice = Some(
+                 "The new build cannot keep a window running. Keeping the previous build.".into(),

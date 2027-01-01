@@ -1,0 +1,10 @@
+--- a/plugins/rig-voice/src/engine.rs
++++ b/plugins/rig-voice/src/engine.rs
+@@ -781,7 +781,6 @@
+                 let _ = session.control(now, LiveControl::Close);
+             }
+             if stopping {
+-                io.microphone = None;
+             }
+             let playing = io.playing();
+             let mut samples = io.frame(input_rate, frame_len)?;

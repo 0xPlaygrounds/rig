@@ -1,0 +1,10 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -37,7 +37,6 @@
+     fn drop(&mut self) {
+         // SAFETY: this only discards pending input on this command's own terminal.
+         unsafe {
+-            libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+         }
+     }
+ }

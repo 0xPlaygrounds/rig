@@ -1,0 +1,11 @@
+--- a/plugins/rig-voice/src/plugin.rs
++++ b/plugins/rig-voice/src/plugin.rs
+@@ -411,8 +411,6 @@
+         world.get_resource::<WindowPresence>(),
+         Some(WindowPresence::Closed)
+     ) {
+-        world.resource_mut::<VoiceWanted>().open = false;
+-        return;
+     }
+     let wanted = world.resource::<VoiceWanted>().clone();
+     let settings = world.resource::<VoiceSettings>().clone();

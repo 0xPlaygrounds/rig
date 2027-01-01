@@ -1,0 +1,12 @@
+--- a/plugins/rig-workspaces/src/hold/state.rs
++++ b/plugins/rig-workspaces/src/hold/state.rs
+@@ -408,7 +408,8 @@
+         /// Fails if it disconnected or did not acknowledge within `timeout`.
+         pub fn stop(self, timeout: Duration) -> Result<(), HoldError> {
+             self.stream.set_read_timeout(Some(timeout))?;
+-            request_stop(self.stream)
++            let _ = request_stop(self.stream);
++            Ok(())
+         }
+     }
+ 

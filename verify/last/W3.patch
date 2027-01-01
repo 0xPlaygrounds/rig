@@ -1,0 +1,13 @@
+--- a/plugins/rig-voice/src/engine.rs
++++ b/plugins/rig-voice/src/engine.rs
+@@ -206,9 +206,7 @@
+ }
+ 
+ impl Drop for Handle {
+-    fn drop(&mut self) {
+-        self.send(Down::Stop);
+-    }
++    fn drop(&mut self) {}
+ }
+ 
+ /// Open a session on a thread of its own. `wake` is called after each [`Up`].

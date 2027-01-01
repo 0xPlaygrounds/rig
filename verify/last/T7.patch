@@ -1,0 +1,10 @@
+--- a/plugins/rig-workspaces/src/hold/state.rs
++++ b/plugins/rig-workspaces/src/hold/state.rs
+@@ -380,7 +380,6 @@
+                 return Err(HoldError::Disconnected);
+             }
+             self.stream.write_all(b"W")?;
+-            self.stream.set_read_timeout(None)?;
+             Ok(self.stream)
+         }
+ 

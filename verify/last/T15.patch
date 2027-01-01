@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/pty.rs
++++ b/plugins/rig-workspaces/src/hold/pty.rs
+@@ -121,7 +121,7 @@
+         }
+ 
+         pub(crate) fn leader(&self) -> u32 {
+-            self.child.id()
++            std::process::id()
+         }
+ 
+         /// Raw file descriptor of the non-blocking PTY master.

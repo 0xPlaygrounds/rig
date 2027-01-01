@@ -1,0 +1,10 @@
+--- a/plugins/rig-voice/src/pipeline.rs
++++ b/plugins/rig-voice/src/pipeline.rs
+@@ -226,7 +226,6 @@
+                     *line.recording.lock().unwrap_or_else(|e| e.into_inner()) = Some(*number)
+                 }
+                 Down::Transcribe => {
+-                    *line.recording.lock().unwrap_or_else(|e| e.into_inner()) = None
+                 }
+                 _ => {}
+             }

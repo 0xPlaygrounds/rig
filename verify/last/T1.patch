@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/paths.rs
++++ b/plugins/rig-workspaces/src/hold/paths.rs
+@@ -99,7 +99,7 @@
+     }
+ 
+     pub(crate) fn is_launcher(&self) -> bool {
+-        self.directory == "held"
++        self.directory.starts_with("h")
+     }
+ 
+     /// Construct a layout from the process environment (`RIG_HOME` or `~/.rig`).

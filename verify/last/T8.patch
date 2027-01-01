@@ -1,0 +1,13 @@
+--- a/plugins/rig-workspaces/src/hold/state.rs
++++ b/plugins/rig-workspaces/src/hold/state.rs
+@@ -182,9 +182,8 @@
+             fds.extend(
+                 incoming
+                     .chain(
+-                        self.pending
++                        self.window
+                             .iter()
+-                            .chain(&self.window)
+                             .map(|s| s.as_raw_fd()),
+                     )
+                     .map(|fd| slot(Some(fd), true, false)),

@@ -1,0 +1,16 @@
+--- a/plugins/rig-tui/src/input.rs
++++ b/plugins/rig-tui/src/input.rs
+@@ -256,7 +256,12 @@
+                         Err(failure) => Err(failure),
+                     };
+                     match event {
+-                        Ok(event) => {
++                        Ok(mut event) => {
++                            if let Event::Paste(text) = &mut event
++                                && let Some(end) = text.find(['\r', '\n'])
++                            {
++                                text.truncate(end);
++                            }
+                             if sender.send(event).is_err() {
+                                 return;
+                             }

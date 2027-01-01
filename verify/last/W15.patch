@@ -1,0 +1,10 @@
+--- a/plugins/rig-tui/src/window/resident.rs
++++ b/plugins/rig-tui/src/window/resident.rs
+@@ -85,6 +85,7 @@
+             commands.spawn(main_window(resident.window.clone()));
+             commands.write_message(crate::RequestRedraw);
+             commands.trigger(WindowPresence::Shown(Instant::now()));
++            resident.show.store(false, Ordering::Release);
+         }
+     }
+ }

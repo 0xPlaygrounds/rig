@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/detach.rs
++++ b/plugins/rig-workspaces/src/hold/detach.rs
+@@ -92,7 +92,7 @@
+         }
+         if self
+             .expires
+-            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(100))
++            .is_some_and(|t| now >= t)
+         {
+             self.finish(&mut out);
+         }

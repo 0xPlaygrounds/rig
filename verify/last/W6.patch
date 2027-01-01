@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/run.rs
++++ b/crates/rig-cli/src/run.rs
+@@ -1462,7 +1462,7 @@
+             }
+             [typed] => {
+                 answer.push(typed);
+-                if answer.ends_with(b"\x1b[200~") || answer.ends_with(b"\x1b[201~") {
++                if answer.ends_with(b"\x1b[200~") {
+                     answer.truncate(answer.len().saturating_sub(6));
+                 }
+             }

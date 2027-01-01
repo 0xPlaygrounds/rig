@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        area: [0, 1, 2, 3, 4, 5]
+        area: [old-0, model-0, old-1, model-1, old-2, model-2, old-3, model-3, old-4, model-4, old-5, model-5]
         freeze: [ef7f61408b3506c41577b38cc027df584cd1a809]
     steps:
       - uses: actions/checkout@v5
@@ -32,13 +32,11 @@ jobs:
           nextest: 'true'
       - run: |
           sudo apt-get update
-          sudo apt-get install -y sway wtype wl-clipboard mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
-          export FREEZE=${{ matrix.freeze }} WINDOWS=1
-          source verify/history/setup.sh
-          source "$FIXTURE/sway.sh"
-          bash "$FIXTURE/trial.sh" 1151000 240 6 "${{ matrix.area }}"
+          sudo apt-get install -y tmux foot fonts-dejavu-core sway wtype wl-clipboard mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
+          area="${{ matrix.area }}"
+          bash "verify/last/${area%-*}.sh" "${area#*-}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: clean2-${{ matrix.area }}-${{ matrix.freeze }}
+          name: last-${{ matrix.area }}-${{ matrix.freeze }}
           path: evidence/
