@@ -1,0 +1,57 @@
+name: Matched owner fanout
+on:
+  push:
+    branches: [nodes/challenge-fanout]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  fanout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [2035516, 2035517]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          path: projected
+          ref: 5a3274ce363750f7801534712b297e9864a07523
+          sparse-checkout: experiments/nodes/session/src
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53090592318
+          name: session-resolution
+          path: experiments/nodes/session
+      - name: Verify shared tree and run frozen pairs
+        working-directory: experiments/nodes/session
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 3fcc8ef6773ba6dc4737a4a48fa603804f652f0b
+          test "$(git rev-parse HEAD^^{tree})" = 316689bc2cff0fe66d1fc3d476c90bafe4250426
+          git diff --exit-code HEAD
+          git diff --exit-code HEAD^ HEAD -- :/ ':(top,exclude).github/workflows/nodes-fanout.yml' ':(top,exclude)experiments/nodes/session/FANOUT.md' ':(top,exclude)experiments/nodes/session/fanout.py' ':(top,exclude)experiments/nodes/session/src/tests.rs' ':(top,exclude)experiments/nodes/session/src/tests/fanout.rs'
+          git log -2 --format='%H %T' > provenance.txt
+          git diff HEAD^ HEAD -- src/tests.rs >> provenance.txt
+          echo 'aad27ddd09ac88686812eeae359c54384b52c6d02fd0a092840084d3debc1267  Cargo.lock' | sha256sum --check
+          python3 fanout.py ../../../projected/experiments/nodes/session/src/owner.rs ${{ matrix.seed }} > fanout.jsonl 2> driver.log || { tail -100 driver.log; exit 1; }
+          git diff --exit-code HEAD
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fanout-${{ matrix.seed }}
+          path: |
+            experiments/nodes/session/fanout.jsonl
+            experiments/nodes/session/driver.log
+            experiments/nodes/session/variants/*.rs
+            experiments/nodes/session/provenance.txt
+            experiments/nodes/session/Cargo.lock
