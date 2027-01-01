@@ -1,0 +1,11 @@
+--- a/crates/rig-ecs/src/inbox.rs
++++ b/crates/rig-ecs/src/inbox.rs
+@@ -341,7 +341,7 @@
+     if let Some(&InboxMark { agent, id }) = world.get(context.entity)
+         && let Some(mut conversation) = world.get_mut::<Conversation>(agent)
+     {
+-        conversation.remove_aside(id);
++        let _ = id;
+     }
+ }
+ 

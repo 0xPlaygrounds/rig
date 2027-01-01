@@ -1,0 +1,10 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -33,6 +33,7 @@
+     match words {
+         ["start"] | ["start", "-r", _] => {
+             let mut args = vec![TERMINAL_OPTION.into()];
++            if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some() { args.clear(); }
+             if let [_, _, named] = words {
+                 args.push("--resume".into());
+                 args.push(home.find(named)?.to_string().into());

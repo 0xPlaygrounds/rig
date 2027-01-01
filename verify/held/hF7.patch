@@ -1,0 +1,11 @@
+--- a/crates/rig-ecs/src/stage.rs
++++ b/crates/rig-ecs/src/stage.rs
+@@ -1518,7 +1518,7 @@
+     for item in ready {
+         let (entity, effect) = (item.entity, item.effect);
+         let changes = changes(item.tool.is_some(), item.footprint);
+-        if let Some(unsaved) = unsaved.as_ref().filter(|_| changes) {
++        if let Some(unsaved) = unsaved.as_ref().filter(|_| false) {
+             commands
+                 .entity(entity)
+                 .try_insert_if_new(Outcome::new(Err(unsaved.clone())));

@@ -1,0 +1,10 @@
+--- a/crates/rig-harness-protocol/src/lib.rs
++++ b/crates/rig-harness-protocol/src/lib.rs
+@@ -1237,6 +1237,7 @@
+     /// ([`std::io::ErrorKind::NotFound`]), or the lock file cannot be opened
+     /// or locked otherwise.
+     pub fn hold_existing(&self) -> std::io::Result<Option<SessionLock>> {
++        if self.launcher_lock().exists() { return Ok(None); }
+         self.hold_lock(true)
+     }
+ 

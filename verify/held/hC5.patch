@@ -1,0 +1,14 @@
+--- a/plugins/rig-workspaces/src/hold/holder.rs
++++ b/plugins/rig-workspaces/src/hold/holder.rs
+@@ -415,10 +415,7 @@
+         ])?;
+         let mut pty = PtyChild::spawn(&config.program, &config.args, config.cwd.as_deref())?;
+ 
+-        if let Err(error) = ready() {
+-            pty.abort()?;
+-            return Err(error.into());
+-        }
++        let _ = ready();
+ 
+         let mut clients: Vec<Client> = Vec::new();
+         let mut pty_in_buf: VecDeque<u8> = VecDeque::new();

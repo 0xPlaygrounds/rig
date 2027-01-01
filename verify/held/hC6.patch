@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -110,7 +110,7 @@
+             Ok(u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from))
+         }
+         Err(HoldError::NotFound(_)) => {
+-            Err("no rig is held here; `rig node start` starts one".into())
++            Ok(ExitCode::SUCCESS)
+         }
+         Err(why) => Err(why.into()),
+     }

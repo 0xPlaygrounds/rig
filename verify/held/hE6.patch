@@ -1,0 +1,10 @@
+--- a/plugins/rig-workspaces/src/hold/holder.rs
++++ b/plugins/rig-workspaces/src/hold/holder.rs
+@@ -443,7 +443,6 @@
+             if let Grace(started) = phase
+                 && now.duration_since(started) >= config.stop_grace
+             {
+-                pty.kill_all();
+                 phase = Killed;
+             }
+             // During grace the unreaped leader pins the session ID even if it

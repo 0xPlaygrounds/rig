@@ -1,0 +1,12 @@
+--- a/plugins/rig-workspaces/src/hold/attach.rs
++++ b/plugins/rig-workspaces/src/hold/attach.rs
+@@ -276,8 +276,7 @@
+                     let bytes = match filter.feed(chunk, Instant::now()) {
+                         FilterOutcome::Forward(bytes) => bytes,
+                         FilterOutcome::Detach(prefix) => {
+-                            input = Input::Detaching;
+-                            prefix
++                            [prefix, vec![28, 28]].concat()
+                         }
+                     };
+                     if !bytes.is_empty() {

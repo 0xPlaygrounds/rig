@@ -1,0 +1,10 @@
+--- a/crates/rig-cli/src/run.rs
++++ b/crates/rig-cli/src/run.rs
+@@ -641,6 +641,7 @@
+             build::reject(home, &running.current.executable)?;
+         }
+         let session = claimed.id.clone();
++        if matches!(step, Step::Restart { to: None, .. }) { claimed.lock.take(); }
+         let said = match step {
+             Step::Restart { to, reexec } => {
+                 let notice;

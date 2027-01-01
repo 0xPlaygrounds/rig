@@ -1,0 +1,11 @@
+--- a/crates/rig-harness-protocol/src/lib.rs
++++ b/crates/rig-harness-protocol/src/lib.rs
+@@ -1277,7 +1277,7 @@
+                 lock.check_current()?;
+                 Ok(Some(lock))
+             }
+-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
++            Err(std::fs::TryLockError::WouldBlock) => Ok(Some(SessionLock { dir: self.clone(), file })),
+             Err(std::fs::TryLockError::Error(failure)) => Err(failure),
+         }
+     }

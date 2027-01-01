@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -35,7 +35,7 @@
+             let mut args = vec![TERMINAL_OPTION.into()];
+             if let [_, _, named] = words {
+                 args.push("--resume".into());
+-                args.push(home.find(named)?.to_string().into());
++                args.push(home.saved_sessions().into_iter().max_by_key(|(_, d)| d.log().metadata().and_then(|m| m.modified()).ok()).ok_or("none")?.0.to_string().into());
+             }
+             let program = std::env::current_exe()?;
+             let mut config = HolderConfig::new(HELD, &program, args);

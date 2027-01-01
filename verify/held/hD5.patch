@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/attach.rs
++++ b/plugins/rig-workspaces/src/hold/attach.rs
+@@ -277,7 +277,7 @@
+                         FilterOutcome::Forward(bytes) => bytes,
+                         FilterOutcome::Detach(prefix) => {
+                             input = Input::Detaching;
+-                            prefix
++                            Vec::new()
+                         }
+                     };
+                     if !bytes.is_empty() {

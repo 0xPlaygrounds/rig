@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -86,7 +86,7 @@
+ fn status(home: &Home, layout: &HoldLayout) -> &'static str {
+     match Held::contact(layout, HELD) {
+         Ok(None) => "none",
+-        Err(_) => "not answering",
++        Err(_) => "none",
+         Ok(Some(held)) if held.stopping => "stopping",
+         Ok(Some(held)) => {
+             let run = home.run(held.leader);

@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -70,7 +70,7 @@
+             if ask && !launch.terminal {
+                 return Ok(refused("stopping Rig without a terminal requires --yes"));
+             }
+-            let held = Held::contact(&layout, HELD)?.ok_or("no Rig is held here")?;
++            let held = Held::contact(&layout, HELD)?.or(Held::contact(&HoldLayout::new(home.root()), HELD)?).ok_or("no Rig is held here")?;
+             if ask && !confirmed("Agents may be working. Stop Rig?")? {
+                 return Ok(ExitCode::SUCCESS);
+             }

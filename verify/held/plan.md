@@ -1,0 +1,9 @@
+# Held, fixed round, seed 202701014845
+
+Product checkout c5a657f94d728e632227f5876b3fb3faab4f969a in its own tree. Generator `bind.py` bound before opening the test suite. `../a/held.tsv` is the registration at 2be16e89a. Three same-area, same-severity replacements registered before CI:
+
+* hA5 exists on the baseline. `ensure_dirs` rejects a symlink only on start. `attach` and `Held::contact` resolve through it. hA5R uses a nested home.
+* hB7: an exited launcher cannot retain an OS lock by itself. hB7R treats the leftover file as a live lock.
+* hE7: never send signals outside the test's own jobs. hE7R selects another of the test user's two holders at stop, rather than widening OS signal recipients.
+
+D4 replays submitted input on attach; F1 replays only on dropped output, also including incomplete input. These are correlated. F5 removes user entries from pushes on replay, not only the tail. A1 permits the second owner via a second binding. B2 relaxes the common lock for either direction. C2 accepts a different run's ready marker. Scope: existing held workflow suites on their owning code, real held story for all without a prior failure, plus ECS, memory and harness suites for recovery. For prior reds verify causality manually and complete coverage on incidental failures. No clippy or compilation failures counted. Negative controls per runner. Replays total three for reds. No witnesses on the measured tree. Second draw uses one per area plus largest remainders of 22 in proportion to survivors per warm runner minute (ties alphabetical), seed 202701014846.

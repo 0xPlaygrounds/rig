@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -101,7 +101,7 @@
+ 
+ fn show(layout: &HoldLayout) -> Result<ExitCode, Box<dyn Error>> {
+     eprintln!("Ctrl+\\ twice closes this view. The agents go on.");
+-    match attach(layout, HELD) {
++    match attach(layout, HELD).or_else(|error| { if matches!(error, HoldError::Disconnected) { std::thread::sleep(Duration::from_millis(500)); attach(layout, HELD) } else { Err(error) } }) {
+         Ok(AttachOutcome::Detached) => {
+             eprintln!("The agents go on. `rig node attach` shows them again.");
+             Ok(ExitCode::SUCCESS)

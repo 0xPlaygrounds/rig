@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -63,7 +63,7 @@
+                 std::thread::sleep(Duration::from_millis(200));
+             }
+         }
+-        ["attach"] => return show(&layout),
++        ["attach"] => return show(&HoldLayout::new(std::env::home_dir().ok_or("no home")?.join(".rig")).launcher()),
+         ["status"] => println!("{}", status(&home, &layout)),
+         ["stop"] | ["stop", "--yes"] => {
+             let ask = words == ["stop"];

@@ -1,0 +1,11 @@
+--- a/crates/rig-ecs/src/turn.rs
++++ b/crates/rig-ecs/src/turn.rs
+@@ -2373,7 +2373,7 @@
+                 |outcome| matches!(&outcome.0, Err(report) if report.kind == ErrorKind::Cancelled),
+             );
+         let how = match &result {
+-            _ if cancelled => "was stopped before it finished",
++            _ if cancelled => "failed",
+             Some(result) if result.is_skipped() => "was skipped",
+             Some(result) if result.is_error() => "failed",
+             Some(_) => "finished",

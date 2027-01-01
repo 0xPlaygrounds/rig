@@ -1,0 +1,11 @@
+--- a/crates/rig-memory/src/format.rs
++++ b/crates/rig-memory/src/format.rs
+@@ -299,7 +299,7 @@
+         }
+         Ok(match &*self.kind {
+             "push" => Change::Push {
+-                entries: given(self.entries, "entries")?,
++                entries: given(self.entries, "entries")?.into_iter().filter(|e| !matches!(e.message.as_ref(), rig_core::completion::Message::User { .. })).collect(),
+             },
+             "splice" => Change::Splice {
+                 from: given(self.from, "from")?,

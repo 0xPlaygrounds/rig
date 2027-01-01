@@ -1,0 +1,13 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -41,7 +41,9 @@
+             let mut config = HolderConfig::new(HELD, &program, args);
+             config.stop_grace = GRACE;
+             eprintln!("rig: starting; the first build can take minutes");
+-            let mut holder = start_detached(&layout, &config, &program)?;
++            let mut holder = start_detached(&layout, &config, &program).inspect_err(|_| {
++                if let Ok(Some(current)) = Held::contact(&layout, HELD) { let _ = current.stop(GRACE); }
++            })?;
+             if launch.terminal && std::io::stdout().is_terminal() {
+                 return show(&layout);
+             }

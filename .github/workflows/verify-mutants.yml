@@ -15,18 +15,23 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        area: [owner, client, launcher]
+        area: [A, B, C, D, E, F]
     steps:
       - uses: actions/checkout@v5
         with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: c5a657f94d728e632227f5876b3fb3faab4f969a
+          path: product
           persist-credentials: false
       - uses: ./.github/actions/rust-setup
         with:
           alsa: 'true'
           nextest: 'true'
-      - run: bash verify/a/witness.sh ${{ matrix.area }}
+      - run: bash verify/held/run.sh ${{ matrix.area }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: witness-${{ matrix.area }}
+          name: held-${{ matrix.area }}
           path: evidence/

@@ -1,0 +1,42 @@
+hA1	serious	plugins/rig-workspaces/src/hold/holder.rs	Allow two simultaneous starts to spawn working owners for one home.
+hA2	serious	crates/rig-cli/src/node.rs	Treat an unrelated general-purpose holder named node as the Rig on attach.
+hA3	serious	crates/rig-cli/src/node.rs	Resolve a custom home to the default home's live Rig on attach.
+hA4	minor	plugins/rig-workspaces/src/hold/state.rs	Let a stale socket prevent starting after owner death.
+hA5R	serious	crates/rig-cli/src/node.rs	Attach in a nested home selects the containing home instead.
+hA6	minor	crates/rig-cli/src/node.rs	Report a timed-out owner as absent rather than unresponsive.
+hA7	minor	plugins/rig-workspaces/src/hold/state.rs	Let an old holder unlink its replacement's socket on exit.
+hB1	serious	crates/rig-cli/src/run.rs	Drop the resume lock immediately after the launcher claim.
+hB2	serious	crates/rig-harness-protocol/src/lib.rs	Permit a held resume while a normal launcher owns that session.
+hB3	serious	crates/rig-cli/src/node.rs	Resolve a named resume to the latest session instead of the named one.
+hB4	serious	crates/rig-cli/src/node.rs	Start a fresh session after a requested resume fails to resolve.
+hB5	serious	crates/rig-cli/src/run.rs	Resume in the invoking directory instead of the saved project and run a relative edit there.
+hB6	serious	crates/rig-cli/src/run.rs	Allow a normal resume while the held launcher rebuilds its agent.
+hB7R	minor	crates/rig-harness-protocol/src/lib.rs	A stale launcher lock file after exit blocks a later resume.
+hC1	minor	crates/rig-cli/src/node.rs	Report agent ready as soon as the supervisor spawns, even with a blocked launcher.
+hC2	minor	crates/rig-cli/src/node.rs	Accept a previous incarnation's ready notification.
+hC3	minor	plugins/rig-workspaces/src/hold/holder.rs	Report successful launch after the child exits before the launch handshake.
+hC4	serious	crates/rig-cli/src/node.rs	Let a losing launch clean up the winning instance by name.
+hC5	minor	plugins/rig-workspaces/src/hold/holder.rs	Leave the launched child running after handshake cancellation before ACK.
+hC6	minor	crates/rig-cli/src/node.rs	Report attached after a failed initial terminal connection.
+hC7	minor	crates/rig-cli/src/node.rs	Launch a window rather than a terminal when a graphical display is available.
+hD1	minor	plugins/rig-workspaces/src/hold/holder.rs	Treat loss of the final client as a shutdown request.
+hD2	minor	plugins/rig-workspaces/src/hold/holder.rs	Skip the repaint when a second view has the same size.
+hD3	minor	plugins/rig-workspaces/src/hold/attach.rs	Forward the detach gesture into the agent instead of closing the view.
+hD4	serious	plugins/rig-workspaces/src/hold/holder.rs	Replay an already submitted input line on reconnect, duplicating the effect.
+hD5	minor	plugins/rig-workspaces/src/hold/attach.rs	Discard queued paste bytes before explicit detach drains them.
+hD6	minor	plugins/rig-workspaces/src/hold/holder.rs	Let a stalled reader block the PTY pump and prevent further work.
+hD7	serious	crates/rig-cli/src/node.rs	Forward late input from a closed view into a different session after replacement.
+hE1	serious	crates/rig-cli/src/node.rs	Confirm stop for A and execute it against replacement B.
+hE2	minor	crates/rig-cli/src/node.rs	Stop without confirmation or --yes when activity is unknown and stdin is not a terminal.
+hE3	minor	crates/rig-cli/src/node.rs	Treat the default empty answer as confirmation.
+hE4	serious	crates/rig-cli/src/node.rs	Send stop to a different holder when the intended one has exited.
+hE5	minor	plugins/rig-workspaces/src/hold/state.rs	Report stopped before the held program has actually ended.
+hE6	minor	plugins/rig-workspaces/src/hold/holder.rs	Omit forced termination for a child ignoring graceful shutdown.
+hE7R	serious	crates/rig-cli/src/node.rs	When both terminals exist, stop the user workspace instead of the held terminal. No unrelated process signalling.
+hF1	serious	plugins/rig-workspaces/src/hold/holder.rs	Repeat a completed changing effect when reconnecting after losing terminal output.
+hF2	serious	crates/rig-ecs/src/restore.rs	Restore an interrupted changing call as definitely not run.
+hF3	serious	crates/rig-ecs/src/inbox.rs	Drop previously accepted queued text on orderly stop and resume.
+hF4	serious	crates/rig-ecs/src/inbox.rs	Restore a delivered queued message twice across an interrupted inbox transfer.
+hF5	serious	crates/rig-memory/src/format.rs	Lose the last saved user message on a normal restart after detach.
+hF6	serious	crates/rig-ecs/src/turn.rs	Report a possibly executed interrupted background operation as definitely failed.
+hF7	serious	crates/rig-ecs/src/stage.rs	Start a changing effect even though its pre-execution log write failed.
