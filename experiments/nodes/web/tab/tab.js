@@ -43,6 +43,7 @@ const acts = {
   show({ id }) {
     for (const [key, { frame }] of frames) frame.className = key === id ? 'shown' : ''
     frames.get(id)?.frame.focus()
+    frames.get(id)?.port?.postMessage({ t: 'front' })
     requestAnimationFrame(() => say({ frame: id, action: { t: 'shown', at: Date.now() } }))
   },
   close({ id }) {

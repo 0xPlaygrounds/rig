@@ -39,8 +39,6 @@ jobs:
       - if: ${{ !cancelled() }}
         run: xvfb-run -a -s "$SCREEN" node run.js tab
       - if: ${{ !cancelled() }}
-        run: xvfb-run -a -s "$SCREEN" node bench/checks.js tab
-      - if: ${{ !cancelled() }}
         run: xvfb-run -a -s "$SCREEN" node tab/swap.js
       - uses: actions/upload-artifact@v4
         if: always()

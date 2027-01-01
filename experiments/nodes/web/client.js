@@ -5,9 +5,8 @@ import { createHash } from 'node:crypto'
 import { sleep } from './seam/play.js'
 import { openShell } from './seam/shell.js'
 
-/** How long nobody did anything in a page that is replaced, and how long it is heard after. In ms. */
+/** How long nobody did anything in a page that is replaced, in ms. */
 const PAUSE = 400
-const LATE = 1000
 
 const digest = files => createHash('sha256').update(JSON.stringify(Object.entries(files).sort(([a], [b]) => a < b ? -1 : 1))).digest('hex')
 
@@ -19,11 +18,12 @@ const digest = files => createHash('sha256').update(JSON.stringify(Object.entrie
  *   evidence       [{ digest, why, shown }]: every version tried, oldest first
  *   step()         lets what the page asked for and what the nodes say pass once
  *   `every` ms, if given, it also asks the nodes by itself
- *   `hurry` replaces a page at once, whatever the person does in it: for comparison
+ *   `hurry` replaces a page at once, whatever the person does in it, and `late` is how long in ms a replaced one
+ *   stays under the new one: for comparison
  *   screen()       { digest, readable, laid }: the version in use, what can be read now, and all there is to scroll to
  *   page()         the page in use, for input as a person gives it
  */
-export async function openClient({ grants, call, status, newId, open, files, rehearse, every, hurry = false }) {
+export async function openClient({ grants, call, status, newId, open, files, rehearse, every, hurry = false, late = 0 }) {
   let page = null
   let told = Promise.resolve()
   let problem = null
@@ -37,8 +37,8 @@ export async function openClient({ grants, call, status, newId, open, files, reh
   const anew = () => [{ t: 'chat', target: null, draft: '', items: [], pending: [] }, ...shell.all()]
 
   /**
-   * Puts `next` in front of `old` when the person pauses. Until then `old` has the keys. After that it stays under
-   * `next` for a while and is listened to: a key that was on its way to it is not lost.
+   * Puts `next` in front of `old` when the person pauses. Until then `old` has the keys. It goes once it has worked
+   * through all that was on its way to it, and what that changed is given to `next`.
    */
   async function handOver(old, next) {
     let before
@@ -54,15 +54,16 @@ export async function openClient({ grants, call, status, newId, open, files, reh
     }
     page = next
     await next.front()
-    await sleep(LATE)
+    if (late) await sleep(late)
+    else await old.drawn().catch(() => {}) // one that hangs has no more to say
     const key = shell.shown()
-    const late = old.said.findLast(({ t, target }) => t === 'draft' && target === key)?.text
+    const last = old.said.findLast(({ t, target }) => t === 'draft' && target === key)?.text
     hear({ said: old.said.splice(0).filter(({ t }) => t !== 'draft' && t !== 'place') })
-    if (late === undefined || late === before) return
+    if (last === undefined || last === before) return
     await next.idle(PAUSE)
     hear(next)
     const typed = shell.draft(key)
-    await shell.asked({ t: 'draft', target: key, text: late + (typed.startsWith(before) ? typed.slice(before.length) : '') })
+    await shell.asked({ t: 'draft', target: key, text: last + (typed.startsWith(before) ? typed.slice(before.length) : '') })
     await next.tell(anew())
   }
 

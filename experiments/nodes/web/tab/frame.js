@@ -4,12 +4,19 @@
   let port = null
   const early = []
   let hear = null
+  // Until it is in front it takes no keys: a page that begins with its cursor in
+  // the text box would take them from the one in which the person types.
+  const focus = HTMLElement.prototype.focus
+  let front = false
+  let wanted = null
+  HTMLElement.prototype.focus = function (...how) { if (front) focus.apply(this, how); else wanted = this }
   const post = message => { if (port) port.postMessage(message); else early.push(message) }
   addEventListener('message', event => {
     if (event.source !== parent || port || event.data !== 'rig') return
     event.stopImmediatePropagation()
     port = event.ports[0]
     port.onmessage = ({ data }) => {
+      if (data.t === 'front') { front = true; if (wanted) focus.call(wanted); wanted = null; return }
       if (data.t === 'draw') return requestAnimationFrame(() => requestAnimationFrame(() => post({ t: 'drawn' })))
       try { window.__take(data); post({ t: 'took' }) } catch (error) { post({ t: 'error', why: String(error?.stack ?? error).slice(0, 2000) }) }
     }
