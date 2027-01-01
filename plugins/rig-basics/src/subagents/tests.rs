@@ -1440,6 +1440,9 @@ impl Store for Failing {
         }
         Err(io::Error::other("disk full").into())
     }
+    fn sync(&self) -> io::Result<()> {
+        self.store.sync()
+    }
     fn replace_log(&self, name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError> {
         self.store.replace_log(name, len, bytes)
     }

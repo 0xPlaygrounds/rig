@@ -609,6 +609,12 @@ impl Store for BlockingStore {
         self.write_log(name, len, bytes, false)
     }
 
+    /// Nothing: each write is a transaction, which the database keeps once it is
+    /// committed.
+    fn sync(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     fn replace_log(&self, name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError> {
         self.write_log(name, len, bytes, true)
     }

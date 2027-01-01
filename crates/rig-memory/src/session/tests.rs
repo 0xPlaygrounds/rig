@@ -907,6 +907,10 @@ impl Store for Gate {
         self.store.append_log(name, len, bytes)
     }
 
+    fn sync(&self) -> std::io::Result<()> {
+        self.store.sync()
+    }
+
     fn replace_log(&self, name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError> {
         self.store.replace_log(name, len, bytes)
     }

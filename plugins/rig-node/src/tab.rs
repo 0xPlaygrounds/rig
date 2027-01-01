@@ -141,6 +141,8 @@ struct Inner {
     choice: Choice,
     /// What named an agent that is not in the list yet.
     late: Vec<(String, Action)>,
+    /// What came of messages, which the tab is not told of yet.
+    settled: Vec<Tell>,
 }
 
 /// The server of the tab. Clones are one.
@@ -198,13 +200,32 @@ impl Inner {
         replace(&self.home.join("tab"), &bytes)
     }
 
-    /// Keeps the person's words for the next start.
-    fn keep(&mut self) {
+    /// Keeps the person's words for the next start. Whether the disk has them. If
+    /// not, the next call tries it again.
+    fn keep(&mut self) -> bool {
         let words = self.page.words();
-        if words != self.kept.words {
-            self.kept.words = words;
-            let _ = self.save();
+        if words == self.kept.words {
+            return true;
         }
+        let before = std::mem::replace(&mut self.kept.words, words);
+        let kept = self.save().is_ok();
+        if !kept {
+            self.kept.words = before;
+        }
+        kept
+    }
+
+    /// What the tab is to be told. It forgets a message that is settled, so it
+    /// hears of that only once the words are kept here.
+    fn tells(&mut self) -> Vec<Tell> {
+        let is_settled = |it: &Tell| matches!(it, Tell::Settled { .. });
+        let (settled, mut tells): (Vec<_>, Vec<_>) =
+            self.page.tells().into_iter().partition(is_settled);
+        self.settled.extend(settled);
+        if !self.settled.is_empty() && self.keep() {
+            tells.append(&mut self.settled);
+        }
+        tells
     }
 
     /// The proof that `who` has the key, for this address and both words.
@@ -431,6 +452,7 @@ impl Tab {
             page,
             choice,
             late: Vec::new(),
+            settled: Vec::new(),
         };
         inner.save()?;
         let tab = Self {
@@ -449,7 +471,7 @@ impl Tab {
 
     /// Keeps the person's words for the next start.
     pub(crate) fn keep(&self) {
-        self.lock().keep();
+        let _ = self.lock().keep();
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -513,11 +535,7 @@ impl Tab {
                 }
                 let now = inner.choice.now();
                 inner.page.companion(now);
-                let tells = inner.page.tells();
-                // The tab forgets a message that is settled.
-                if tells.iter().any(|it| matches!(it, Tell::Settled { .. })) {
-                    inner.keep();
-                }
+                let tells = inner.tells();
                 if !tells.is_empty() {
                     inner.say(prefix("tell", &tells));
                 }

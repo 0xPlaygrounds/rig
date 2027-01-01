@@ -3,7 +3,7 @@
 //! `.rig-memory.lock` every change takes. The store reads only the two
 //! folders, so whatever else the directory holds is left alone.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -381,12 +381,12 @@ impl Store for DirStore {
         error.get_ref().is_some_and(|e| e.is::<NotAppended>())
     }
 
-    /// Syncs every file written since the last time, and the folders of one
-    /// whose name is new. A file that fails stays to be synced.
+    /// Syncs every file written since the last time, and then once each folder
+    /// that has a new name. After a failure all of them stay to be synced.
     fn sync(&self) -> io::Result<()> {
         let mut unsynced = self.dirty();
-        while let Some(file) = unsynced.first_entry() {
-            let path = file.key();
+        let mut folders = BTreeSet::new();
+        for (path, kept) in unsynced.iter() {
             #[cfg(test)]
             if let Some(fault) = &self.fault {
                 fault.sync(path)?;
@@ -397,17 +397,18 @@ impl Store for DirStore {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
-            if cfg!(unix) && *file.get() == 0 {
+            if cfg!(unix) && *kept == 0 {
                 // The session's own folder may be new in its parent too.
                 let top = self.dir.parent().unwrap_or(&self.dir);
-                let folders = path.ancestors().skip(1);
-                for folder in folders.take_while(|folder| folder.starts_with(top)) {
-                    let named = !folder.as_os_str().is_empty();
-                    File::open(if named { folder } else { Path::new(".") })?.sync_all()?;
-                }
+                let above = path.ancestors().skip(1);
+                folders.extend(above.take_while(|folder| folder.starts_with(top)));
             }
-            file.remove();
         }
+        for folder in folders {
+            let named = !folder.as_os_str().is_empty();
+            File::open(if named { folder } else { Path::new(".") })?.sync_all()?;
+        }
+        unsynced.clear();
         Ok(())
     }
 

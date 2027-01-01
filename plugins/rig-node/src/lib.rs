@@ -19,12 +19,15 @@ mod rows;
 mod tab;
 
 use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::mpsc::Receiver;
 
 use bevy_ecs::system::SystemParam;
 use rig_harness::ask::TypedElsewhere;
+use rig_harness::host::session::{MarkSaved, ResumeWithoutMessages};
 use rig_harness::prelude::*;
+use rig_harness::rig_core::completion::Message;
 use rig_harness::rig_core::conversation::{
     Aside, Change, Conversation as Saved, Entry, MessageId, RequestId,
 };
@@ -33,7 +36,7 @@ use rig_harness::rig_ecs::fork::AgentForked;
 use rig_harness::rig_ecs::session_log::{SessionLog, SessionStore};
 use rig_harness::rig_ecs::{Persist, WriteLogs};
 use rig_memory::{summarized_in_log, summary_in};
-use rig_nodes::{Cursor, Op, Origin, Reject, Reply, Request, Row};
+use rig_nodes::{Cursor, Op, Origin, PairedNode, Reject, Reply, Request, Row};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -45,6 +48,8 @@ use rows::{Ended, Live, UNCERTAIN, first_change, newest, rows};
 
 /// The kind of the aside that keeps a command that was taken.
 const TAKEN: &str = "rig.taken";
+/// The same of a message that waits until it is known who is paired.
+const HELD: &str = "rig.node.held";
 /// How many bytes of a row go in one part. Escaped once more, as JSON in JSON,
 /// they are at most twice as many.
 const PART: usize = 192 * 1024;
@@ -209,6 +214,7 @@ fn systems(app: &mut App) {
             PostStartup,
             (
                 reopen_replaced,
+                come_back,
                 forget_unknown.run_if(resource_exists::<Known>),
             ),
         )
@@ -220,7 +226,8 @@ fn systems(app: &mut App) {
             Persist,
             (keep_replaced, confirm.run_if(resource_exists::<Node>))
                 .chain()
-                .after(WriteLogs),
+                .after(WriteLogs)
+                .after(MarkSaved),
         );
 }
 
@@ -229,14 +236,15 @@ fn join(app: &mut App, node: String, session: String, mut known: Vec<String>) ->
     known.push(node.clone());
     let wake = app.world_mut().get_resource_or_init::<Wake>().clone();
     let (client, asked) = queue(wake);
-    app.insert_resource(Known(known)).insert_resource(Node {
-        node,
-        session,
-        client: client.clone(),
-        asked: Mutex::new(asked),
-        run: uuid::Uuid::new_v4().to_string(),
-        last: 0,
-    });
+    app.insert_resource(Known(Some(known)))
+        .insert_resource(Node {
+            node,
+            session,
+            client: client.clone(),
+            asked: Mutex::new(asked),
+            run: uuid::Uuid::new_v4().to_string(),
+            last: 0,
+        });
     client
 }
 
@@ -520,6 +528,7 @@ struct Log<'w> {
     store: Option<Res<'w, SessionStore>>,
     restored: Option<Res<'w, SessionRestored>>,
     log: Option<Res<'w, SessionLog>>,
+    paths: Option<Res<'w, SessionPaths>>,
 }
 
 impl Log<'_> {
@@ -528,15 +537,34 @@ impl Log<'_> {
         self.store.is_some() && self.restored.is_some() && log
     }
 
-    /// Has the disk keep all that was saved so far, and says whether it does.
+    /// Has the disk keep all that was saved so far, and says whether it does, and
+    /// whether the session is found again.
     fn keeps(&self) -> bool {
-        self.saves() && self.log.as_ref().is_some_and(|log| log.sync().is_ok())
+        let found = self.paths.as_ref().is_none_or(|paths| paths.is_saved());
+        found && self.saves() && self.log.as_ref().is_some_and(|log| log.sync().is_ok())
     }
 }
 
-/// The machines that were let in as the session started.
+/// The machines that were let in as the session started. None if that cannot be
+/// read.
 #[derive(Resource)]
-struct Known(Vec<String>);
+struct Known(Option<Vec<String>>);
+
+impl Known {
+    /// What the folder `dir` of the node says, for a session without the links.
+    fn read(dir: &Path) -> Self {
+        Self(PairedNode::known(dir).ok())
+    }
+}
+
+/// A command was taken before the first answer, so there is something to come
+/// back to.
+fn come_back(agents: Query<&Conversation>, mut commands: Commands) {
+    let taken = |it: &Conversation| it.asides().any(|(_, aside)| aside.kind == TAKEN);
+    if agents.iter().any(taken) {
+        commands.insert_resource(ResumeWithoutMessages);
+    }
+}
 
 /// The machine that sent a message and the id it gave it, if one did ([`name`]).
 fn sent(author: Option<&Author>) -> Option<(&str, &str)> {
@@ -552,42 +580,123 @@ fn sender(author: Option<&Author>) -> Option<&str> {
 /// What no model was asked yet.
 #[derive(SystemParam)]
 struct Unasked<'w, 's> {
-    messages: Query<'w, 's, (Entity, &'static Incoming), (Without<Outcome>, Without<Settled>)>,
-    idle: Query<'w, 's, &'static mut Conversation, (With<Agent>, Without<ActiveTurn>)>,
+    messages: Query<
+        'w,
+        's,
+        (Entity, &'static Incoming, &'static ForAgent),
+        (Without<Outcome>, Without<Settled>),
+    >,
+    agents: Query<'w, 's, (Entity, &'static mut Conversation, Has<ActiveTurn>), With<Agent>>,
     commands: Commands<'w, 's>,
 }
 
 impl Unasked<'_, '_> {
-    /// Drops what the machines that are `gone` sent.
-    fn forget(&mut self, gone: impl Fn(&str) -> bool) {
+    /// Takes away what the machines that are `gone` sent, and returns how much.
+    /// With `hold` each message stays in its agent's log until
+    /// [`release`](Self::release).
+    fn forget(&mut self, gone: impl Fn(&str) -> bool, hold: bool) -> usize {
         let gone = |author: Option<&Author>| sender(author).is_some_and(&gone);
-        for (message, sent) in &self.messages {
+        let keep = |conversation: &mut Saved, message: &Incoming| {
+            let value = serde_json::to_value(message).unwrap_or_default();
+            let last = conversation.entries().next_back().map(|entry| entry.id);
+            let held = Aside::new(HELD, Author::plugin("rig-node"), value);
+            conversation.add_aside(held.after(last));
+        };
+        let mut count = 0;
+        for (message, sent, of) in &self.messages {
             if gone(Some(&sent.author)) {
+                if hold && let Ok((_, mut conversation, _)) = self.agents.get_mut(of.0) {
+                    keep(&mut conversation, sent);
+                }
                 // The copy that is kept for a restart goes with it.
                 self.commands.entity(message).try_despawn();
+                count += 1;
             }
         }
         // After a restart an idle agent has what waited at the end of its
         // conversation, for its next turn.
-        for mut conversation in &mut self.idle {
+        for (_, mut conversation, busy) in &mut self.agents {
+            if busy {
+                continue;
+            }
             let from = conversation.start_of(conversation.turn_start());
             let halt = conversation.halted();
+            let mut taken = Vec::new();
             for at in (from..conversation.messages().len()).rev() {
-                if gone(conversation.author(at)) {
+                let author = conversation.author(at).cloned();
+                if let Some(author) = author.filter(|author| gone(Some(author))) {
+                    let message = conversation.messages().get(at);
+                    let text = message.map(|message| said(message)).unwrap_or_default();
+                    let message = Incoming::new(text, DeliveryMode::Steer).with_author(author);
+                    taken.push(message.literal());
                     conversation.splice(at..at + 1, Vec::new(), Author::plugin("rig-node"));
                     if let Some(halt) = halt {
                         conversation.halt(halt);
                     }
                 }
             }
+            count += taken.len();
+            for message in taken.iter().rev().filter(|_| hold) {
+                keep(&mut conversation, message);
+            }
+        }
+        count
+    }
+
+    /// Brings back what was held for the machines that are `known`, as a restart
+    /// does, and drops the rest of it.
+    fn release(&mut self, known: impl Fn(&str) -> bool) {
+        for (agent, mut conversation, _) in &mut self.agents {
+            let held = conversation.asides();
+            let held = held.filter_map(|(id, aside)| Some((id, aside.read::<Incoming>(HELD)?)));
+            for (id, message) in held.collect::<Vec<_>>() {
+                conversation.remove_aside(id);
+                if sender(Some(&message.author)).is_some_and(&known) {
+                    self.commands.spawn((message, ForAgent(agent), Restored));
+                }
+            }
         }
     }
 }
 
+/// The text of what a machine sent.
+fn said(message: &Message) -> String {
+    let Message::User { content } = message else {
+        return String::new();
+    };
+    let texts = content.iter().filter_map(|part| match part {
+        UserContent::Text(text) => Some(text.text.as_str()),
+        _ => None,
+    });
+    texts.collect::<Vec<_>>().join("\n")
+}
+
 /// Drops what is left from an earlier run of a machine that is not known any
-/// more. It runs before the first pass of the agents.
-fn forget_unknown(known: Res<Known>, mut unasked: Unasked, mut commands: Commands) {
-    unasked.forget(|peer| !known.0.iter().any(|known| known == peer));
+/// more, or holds all of it back if nobody can say. It runs before the first pass
+/// of the agents.
+fn forget_unknown(
+    known: Res<Known>,
+    mut unasked: Unasked,
+    mut commands: Commands,
+    mut notices: MessageWriter<Notice>,
+) {
+    match &known.0 {
+        Some(known) => {
+            let known = |peer: &str| known.iter().any(|known| known == peer);
+            unasked.release(known);
+            unasked.forget(|peer| !known(peer), false);
+        }
+        None => {
+            let held = unasked.forget(|_| true, true);
+            if held > 0 {
+                let text = format!(
+                    "Messages from your other machines are held back: {held}. Who is paired \
+                     cannot be read now. They come back once it can."
+                );
+                notices.write(Notice::warn(None, text));
+            }
+        }
+    }
     commands.remove_resource::<Known>();
 }
 
@@ -595,7 +704,10 @@ fn forget_unknown(known: Res<Known>, mut unasked: Unasked, mut commands: Command
 fn forget(node: Res<Node>, mut unasked: Unasked, mut waiting: ResMut<Waiting>) {
     let removed = node.client.removed();
     if !removed.is_empty() {
-        unasked.forget(|peer| removed.iter().any(|(removed, _)| removed == peer));
+        unasked.forget(
+            |peer| removed.iter().any(|(removed, _)| removed == peer),
+            false,
+        );
         waiting.1.extend(removed.into_iter().map(|(_, done)| done));
     }
 }
@@ -748,6 +860,7 @@ impl Agents<'_, '_> {
             asked,
         };
         let value = serde_json::to_value(taken).map_err(|_| Reject::Invalid)?;
+        self.commands.insert_resource(ResumeWithoutMessages);
         let keep = |conversation: &mut Saved| {
             let last = conversation.entries().next_back().map(|entry| entry.id);
             let receipt = Aside::new(TAKEN, Author::plugin("rig-node"), value);

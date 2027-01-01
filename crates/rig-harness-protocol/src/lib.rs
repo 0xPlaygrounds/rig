@@ -1183,13 +1183,14 @@ impl SessionDir {
     }
 
     /// Marks the session saved, as the harness does once the session's log
-    /// wrote and an agent's conversation has a user or assistant message.
+    /// wrote and an agent's conversation has a user or assistant message. A
+    /// power cut keeps the marker.
     ///
     /// # Errors
     ///
     /// When the marker cannot be written.
     pub fn mark_saved(&self) -> std::io::Result<()> {
-        fs::write(self.saved(), b"")
+        fs::replace(&self.saved(), b"")
     }
 
     /// Takes away the marker [`Self::mark_saved`] writes, as the harness

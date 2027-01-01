@@ -250,6 +250,12 @@ impl Store for Replica {
         self.write(PendingOp::AppendLog(name.to_owned(), len, bytes.to_vec()))
     }
 
+    /// Nothing: what the remote keeps is known only once [`Self::drain`]
+    /// acknowledges it.
+    fn sync(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     fn replace_log(&self, name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError> {
         self.write(PendingOp::ReplaceLog(name.to_owned(), len, bytes.to_vec()))
     }

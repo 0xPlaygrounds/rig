@@ -465,6 +465,16 @@ impl PairedNode {
         Ok(pairing)
     }
 
+    /// Who may still ask something by what is saved in `dir`, whoever has the links:
+    /// this machine by its id, and the others by their pairings. Changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be read, so that nobody knows.
+    pub fn known(dir: &Path) -> Result<Vec<String>> {
+        Store::known(dir)
+    }
+
     /// Remove a pin while the service is stopped. Never starts networking.
     pub fn unpair_stopped(dir: &Path, name: &str) -> Result<()> {
         let (mut store, _) = Store::open(dir, None)?;

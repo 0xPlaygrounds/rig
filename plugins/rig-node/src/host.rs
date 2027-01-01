@@ -16,7 +16,7 @@ use tokio::time::timeout;
 
 use crate::companion::{self, Choice, Reach};
 use crate::tab::Tab;
-use crate::{Client, join, systems, wait_for_tools};
+use crate::{Client, Known, join, systems, wait_for_tools};
 
 /// How long an invitation waits for the other machine.
 const INVITED: Duration = Duration::from_secs(600);
@@ -82,26 +82,35 @@ impl Plugin for RigNodePlugin {
             return;
         };
         // A run for one task is over too soon to be reached.
-        if !invoked.interactive() {
-            return;
+        if invoked.interactive() {
+            let held = invoked.flag_value(HELD_FLAG).map(str::to_owned);
+            reach(app, held);
         }
-        let held = invoked.flag_value(HELD_FLAG).map(str::to_owned);
-        let is_held = held.is_some();
-        if is_held {
-            wait_for_tools(app);
+        // Without the links it still must not begin what a removed machine sent.
+        if !app.world().contains_resource::<crate::Node>() {
+            let known = Known::read(&RigHome::of(app.world()).node());
+            app.insert_resource(known);
         }
-        let notice = match open(app, held) {
-            Ok(()) if is_held => Notice::info(
-                None,
-                "This rig keeps running with no window open. Ctrl+\\ twice closes this view, \
-                 and `rig node attach` shows it again.",
-            ),
-            Ok(()) => return,
-            Err(why) => Notice::warn(None, why),
-        };
-        app.add_message::<Notice>();
-        app.world_mut().write_message(notice);
     }
+}
+
+/// Lets the other machines reach this rig, and says so or why not.
+fn reach(app: &mut App, held: Option<String>) {
+    let is_held = held.is_some();
+    if is_held {
+        wait_for_tools(app);
+    }
+    let notice = match open(app, held) {
+        Ok(()) if is_held => Notice::info(
+            None,
+            "This rig keeps running with no window open. Ctrl+\\ twice closes this view, \
+             and `rig node attach` shows it again.",
+        ),
+        Ok(()) => return,
+        Err(why) => Notice::warn(None, why),
+    };
+    app.add_message::<Notice>();
+    app.world_mut().write_message(notice);
 }
 
 /// Tells the other machines that this one goes, so that they look for it again at

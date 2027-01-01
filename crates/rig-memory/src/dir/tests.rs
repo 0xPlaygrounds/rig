@@ -538,6 +538,8 @@ fn a_failed_replacement_leaves_no_part_file() {
 fn a_sync_keeps_everything_written_before_it() {
     let dir = scratch("synced");
     let (store, _, writer) = running(&dir);
+    // Through a pointer to a pointer, as a host can hold it.
+    let store = Arc::new(Box::new(store));
     store.write_file("blobs/a", b"image").expect("blob");
     let said = |text: &str| Conversation::from_messages([Message::user(text)]);
     writer.save("main", &mut said("go"));
@@ -549,7 +551,9 @@ fn a_sync_keeps_everything_written_before_it() {
 
     writer.open_log("child", Some("main"));
     writer.save("child", &mut said("task"));
-    writer.sync().expect("synced");
+    writer.flush().expect("write");
+    assert!(!store.unsynced().is_empty());
+    Store::sync(&store).expect("synced");
     assert_eq!(store.unsynced(), BTreeMap::new());
 
     // What comes after is at risk again, but not what was synced.
@@ -575,30 +579,59 @@ fn a_sync_that_fails_stops_the_log() {
     assert!(!writer.is_live() && writer.failure().is_some());
 }
 
-/// What a sync after one write costs here, for the log of the run.
+/// What the start of a tool, or the receipt of a message, costs with the logs of
+/// twenty agents to write, for the log of the run: the plain writes, and with the
+/// sync. Once with logs that are there, and once with new ones.
 #[test]
-fn the_cost_of_a_sync() {
-    let dir = scratch("sync-cost");
-    let store = DirStore::open(&dir).expect("store");
-    let line = format!("{{\"text\":\"{}\"}}\n", "x".repeat(1000));
-    for what in ["write", "sync"] {
-        let mut len = 0;
-        let mut times = Vec::new();
-        for _ in 0..200 {
-            let began = std::time::Instant::now();
-            store
-                .append_log(what, len, line.as_bytes())
-                .expect("append");
-            if what == "sync" {
-                store.sync().expect("sync");
-            }
-            times.push(began.elapsed());
-            len += line.len() as u64;
+fn the_cost_of_a_sync_with_twenty_agents() {
+    let text = "x".repeat(1000);
+    let names: Vec<_> = (0..20).map(|at| format!("agent-{at}")).collect();
+    let started = |dir: &Path| {
+        let (_, _, writer) = running(dir);
+        for name in names.iter().skip(1) {
+            writer.open_log(name, names.first().map(String::as_str));
         }
-        times.sort_unstable();
-        println!(
-            "{what}: p50={:?} p95={:?} max={:?}",
-            times[100], times[190], times[199]
-        );
+        let agents: Vec<_> = names
+            .iter()
+            .map(|_| Conversation::from_messages([Message::user(text.clone())]))
+            .collect();
+        (writer, agents)
+    };
+    let timed = |writer: &Writer, agents: &mut [Conversation], syncs: bool| {
+        for (name, agent) in names.iter().zip(agents) {
+            writer.save(name, agent);
+        }
+        let began = std::time::Instant::now();
+        let done = if syncs { writer.sync() } else { writer.flush() };
+        done.expect("written");
+        began.elapsed()
+    };
+    for syncs in [false, true] {
+        let what = if syncs { "sync" } else { "write" };
+        let dir = scratch(&format!("cost-{what}"));
+        let (writer, mut agents) = started(&dir);
+        timed(&writer, &mut agents, true);
+        let existing = (0..200).map(|_| {
+            for agent in &mut agents {
+                agent.push(Message::user(text.clone()));
+            }
+            timed(&writer, &mut agents, syncs)
+        });
+        let existing: Vec<_> = existing.collect();
+        let new = (0..50).map(|at| {
+            let (writer, mut agents) = started(&dir.join(at.to_string()));
+            timed(&writer, &mut agents, syncs)
+        });
+        for (logs, mut times) in [("existing", existing), ("new", new.collect())] {
+            times.sort_unstable();
+            let at = |part: usize| times.get((times.len() - 1) * part / 100).copied();
+            println!(
+                "20 {logs} logs, {what}: p50={:?} p95={:?} max={:?}",
+                at(50).expect("times"),
+                at(95).expect("times"),
+                at(100).expect("times")
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

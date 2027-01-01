@@ -102,12 +102,9 @@ pub trait Store: Files {
     }
 
     /// Returns once everything written to this store before is on disk, so that a
-    /// power cut keeps it. After a failure what is there is not known. The
-    /// default does nothing: for a store whose writes outlive a power cut as they
-    /// return, or that says itself when they do, as [`Replica`](crate::Replica).
-    fn sync(&self) -> io::Result<()> {
-        Ok(())
-    }
+    /// power cut keeps it. After a failure what is there is not known. A store
+    /// whose writes are kept as they return has nothing to do.
+    fn sync(&self) -> io::Result<()>;
 
     /// Replaces the log `name` with `bytes`, under the condition
     /// [`Self::append_log`] has, atomically and durably: a reader, and a
@@ -243,6 +240,10 @@ macro_rules! forward {
 
             fn retryable_append(&self, error: &io::Error) -> bool {
                 (**self).retryable_append(error)
+            }
+
+            fn sync(&self) -> io::Result<()> {
+                (**self).sync()
             }
 
             fn replace_log(&self, name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError> {
@@ -485,6 +486,11 @@ impl Store for MemoryStore {
 
     fn append_log(&self, name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError> {
         self.memory().log(name, len)?.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Nothing: memory is all there is.
+    fn sync(&self) -> io::Result<()> {
         Ok(())
     }
 

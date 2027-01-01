@@ -415,6 +415,33 @@ fn a_verdict_is_of_the_offer_that_was_tried_and_a_change_says_if_it_failed() {
     assert_eq!(tried(&src), Some(digest.clone()));
 }
 
+/// A refused message is settled for the tab only once the disk has it, and that is
+/// tried until it does.
+#[test]
+fn the_tab_keeps_a_message_until_it_is_kept_here() {
+    let mut seat = seat();
+    let _lines = listen(&seat);
+    let target = shown(&mut seat);
+    let mut inner = seat.tab.lock();
+    // The file has no folder now.
+    let home = std::mem::replace(&mut inner.home, seat.dir.path().join("nowhere"));
+    let prompt = Action::Prompt {
+        target: target.clone(),
+        text: "x".repeat(70_000),
+        queue: false,
+        again: false,
+    };
+    inner.act("1".to_owned(), prompt);
+    let settled = |tells: &[Tell]| tells.contains(&Tell::Settled { id: "1".to_owned() });
+    assert!(!settled(&inner.tells()) && !settled(&inner.tells()));
+    inner.home = home;
+    assert!(settled(&inner.tells()));
+    let kept = fs::read(inner.home.join("tab")).unwrap_or_default();
+    let kept: Option<Kept> = serde_json::from_slice(&kept).ok();
+    let words = kept.and_then(|kept| kept.words.get(&target).cloned());
+    assert_eq!(words.map(|words| words.kept.len()), Some(1));
+}
+
 /// A machine that is paired with none, started again after nobody said that it
 /// ends. The tab finds the same agents, with what was typed for them.
 #[test]

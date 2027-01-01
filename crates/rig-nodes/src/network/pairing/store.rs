@@ -136,29 +136,43 @@ impl Store {
         })
     }
 
+    fn identity(dir: &Path) -> Result<Identity> {
+        let file = private(&dir.join("identity"), false)?;
+        let identity = serde_json::from_reader(file.take(1024)).ok();
+        identity.context("invalid node identity")
+    }
+
+    fn entries(dir: &Path) -> Result<Vec<(String, Pin)>> {
+        let file = private(&dir.join("peers"), false)?;
+        let entries = serde_json::from_reader(file.take(8192)).ok();
+        entries.context("invalid peer registry")
+    }
+
+    /// Who is let in by what is in `dir` now: this machine, and each pairing. It
+    /// needs no lock, as each file is replaced whole.
+    pub(super) fn known(dir: &Path) -> Result<Vec<String>> {
+        let dir = &dir.join(SELF);
+        let pins = Self::entries(dir)?.into_iter().map(|(_, pin)| pin);
+        let paired = pins.filter(|pin| pin.complete).map(|pin| pin.pairing);
+        let own = Self::identity(dir)?.id.to_string();
+        Ok([own].into_iter().chain(paired).collect())
+    }
+
     fn read(dir: &Path, lock: File) -> Result<(Self, SecretKey)> {
         drop(private(dir, true)?);
         let key_path = dir.join("key");
-        let identity_path = dir.join("identity");
-        let peers_path = dir.join("peers");
         let mut file = private(&key_path, false)?;
         ensure!(file.metadata()?.len() == 32, "invalid node key");
         let mut bytes = Zeroizing::new([0; 32]);
         file.read_exact(&mut *bytes)?;
         let key = SecretKey::from_bytes(&bytes);
-        let identity: Identity =
-            serde_json::from_reader(private(&identity_path, false)?.take(1024))
-                .ok()
-                .context("invalid node identity")?;
+        let identity = Self::identity(dir)?;
         check_name(&identity.name)?;
         ensure!(
             identity.id == key.public(),
             "node key and identity disagree"
         );
-        let entries: Vec<(String, Pin)> =
-            serde_json::from_reader(private(&peers_path, false)?.take(8192))
-                .ok()
-                .context("invalid peer registry")?;
+        let entries = Self::entries(dir)?;
         let mut store = Self {
             #[cfg(test)]
             fail_after_save: false,

@@ -427,6 +427,9 @@ impl Store for Full {
     fn retryable_append(&self, _: &io::Error) -> bool {
         matches!(self, Self::Until(..))
     }
+    fn sync(&self) -> io::Result<()> {
+        Ok(())
+    }
     fn replace_log(&self, _: &str, _: u64, _: &[u8]) -> Result<(), LogWriteError> {
         Err(io::Error::other("disk full").into())
     }

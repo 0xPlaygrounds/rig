@@ -20,6 +20,7 @@ use super::*;
 
 mod killed;
 mod load;
+mod ordinary;
 
 pub(crate) type Scripted = Model<MockScript, MockRuntime>;
 
@@ -158,10 +159,21 @@ impl Running {
 
     /// The same, where only the machines `known` are still let in.
     fn boot_with(
-        (mut app, wakes): (App, Wakes<()>),
+        (app, wakes): (App, Wakes<()>),
         model: &Scripted,
         runs: &Runs,
         known: &[&str],
+    ) -> Self {
+        let plugin = NodePlugin::new("node", "session", known.iter().copied());
+        Self::boot_as((app, wakes), model, runs, plugin)
+    }
+
+    /// The same with `plugin` for the machines.
+    fn boot_as(
+        (mut app, wakes): (App, Wakes<()>),
+        model: &Scripted,
+        runs: &Runs,
+        plugin: impl Plugin,
     ) -> Self {
         app.add_plugins((
             AgentPlugin,
@@ -169,7 +181,7 @@ impl Running {
             ActivityPlugin,
             AskPlugin,
             AttachPlugin,
-            NodePlugin::new("node", "session", known.iter().copied()),
+            plugin,
         ))
         .insert_resource(runs.clone())
         .add_systems(Update, let_go.before(AgentLoop))
