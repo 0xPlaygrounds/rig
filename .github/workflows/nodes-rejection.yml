@@ -55,6 +55,7 @@ jobs:
           cp target/debug/nodes-port "$LAB/port/"
       - name: Judge
         run: |
+          set -o pipefail
           code=0
           timeout 1200 target/debug/rejection '${{ matrix.run.test }}' | tee found.json || code=${PIPESTATUS[0]}
           echo "ENDS $code"
