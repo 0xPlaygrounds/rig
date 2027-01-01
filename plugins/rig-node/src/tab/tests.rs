@@ -355,6 +355,16 @@ fn the_page_in_use_is_kept_with_the_one_before() {
     assert!(inner.adopt("unknown").is_ok());
     assert!(inner.add(shipped()).is_ok() && inner.adopt(&built_in).is_ok());
     assert_eq!(kept(&inner), [None, Some(one)]);
+
+    // `rig node open --built-in` needs no tab for it.
+    assert!(inner.add(shipped()).is_ok());
+    let three = change(&mut inner, "three");
+    inner.versions.clear();
+    drop(inner);
+    assert!(seat.tab.built_in().is_ok());
+    let inner = seat.tab.lock();
+    assert_eq!(kept(&inner), [None, Some(three.clone())]);
+    assert_eq!(inner.refused, Some(three));
 }
 
 /// A change is offered once it is written and rests, and one that failed only

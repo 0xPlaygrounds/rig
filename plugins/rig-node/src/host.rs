@@ -296,9 +296,12 @@ impl Desk {
                 self.session,
                 self.node.status().map_err(text)?
             )),
-            ("open", "") => {
-                let file = self.tab.as_ref().map_err(Clone::clone)?.invite();
-                Ok(file.map_err(text)?.display().to_string())
+            ("open", page @ ("" | "built-in")) => {
+                let tab = self.tab.as_ref().map_err(Clone::clone)?;
+                if !page.is_empty() {
+                    tab.built_in().map_err(text)?;
+                }
+                Ok(tab.invite().map_err(text)?.display().to_string())
             }
             ("invite", "") => self.invite(line),
             ("pair", "") => self.pair(line),

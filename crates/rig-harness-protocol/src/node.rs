@@ -32,7 +32,8 @@ const PATIENCE: Duration = Duration::from_secs(15 * 60);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Kind {
-    /// The request: `status`, `held`, `invite`, `pair`, `open` or `unpair NAME`.
+    /// The request: `status`, `held`, `invite`, `pair`, `open`, `open built-in`
+    /// or `unpair NAME`.
     /// `held` is answered with the start that holds the Rig and how many agents
     /// work, and fails for a Rig that is not held.
     Ask,

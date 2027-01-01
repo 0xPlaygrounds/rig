@@ -13,7 +13,7 @@ import { traces } from './traces/traces.js'
 
 const [file, folder] = process.argv.slice(2)
 const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]()
-/** `more`: another file that opens a tab. `down`, `up`: Rig ends and comes back. `long`: a conversation of 500 answers. */
+/** `more`: another file that opens a tab. `built-in`: the same, with the page that is built in. `down`, `up`: Rig ends and comes back. `long`: a conversation of 500 answers. */
 const rig = async word => { console.log(word); return JSON.parse((await lines.next()).value) }
 const shipped = Object.fromEntries(await Promise.all(['index.html', 'style.css', 'app.js', 'markdown.js'].map(async name => [name, await readFile(new URL(`ui/${name}`, import.meta.url), 'utf8')])))
 
@@ -194,6 +194,33 @@ await check('1: a page that fails later gives way to the one before it', async (
   await change('rgb(90, 0, 0)')
   await until('it is said to have failed', async () => (await tab.bar()).includes('failed'))
   await change(now)
+})
+
+await check('the corner leads back from a page that leaves nothing to click on', async () => {
+  const now = await shown()
+  await empty()
+  await types('still here')
+  // It passes, and then covers all of itself and takes every key and click.
+  await tried(more("if (!location.search) { for (const kind of ['keydown', 'mousedown', 'click']) addEventListener(kind, event => { event.preventDefault(); event.stopImmediatePropagation() }, true); document.body.append(Object.assign(document.createElement('div'), { style: 'position: fixed; inset: 0; z-index: 2147483647; background: #600' })) }")(color('rgb(80, 0, 0)')(shipped)))
+  await offered()
+  await change('rgb(80, 0, 0)')
+  await tab.click('#back', tab.outer)
+  await until('it asks which', async () => (await tab.bar()).includes('the one before'))
+  await change(now)
+  is('the text', await until('the text is there', () => tab.box()), 'still here')
+  await sleep(4000)
+  is('the bar, as it is not offered again', await tab.bar(), '')
+})
+await check('the command leads back to the page that is built in', async () => {
+  const before = await shown()
+  const next = await browser.open(pathToFileURL(await rig('built-in')).href)
+  await until('the page that is built in is there', async () => await next.inner(() => getComputedStyle(document.body).backgroundColor) === 'rgb(22, 24, 29)')
+  // And the one before is still there to go back to.
+  await next.click('#back', next.outer)
+  await until('it asks which', async () => (await next.bar()).includes('the one before'))
+  await next.click('#bar button', next.outer)
+  await until('it is back', async () => await next.inner(() => getComputedStyle(document.body).backgroundColor) === before)
+  Object.assign(tab, next)
 })
 
 await check('2: an edit made while the tab is hidden waits, and is then offered', async () => {

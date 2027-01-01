@@ -68,6 +68,10 @@ fn the_tab_works_under_the_hands_of_a_person() {
         while let Ok(line) = lines.try_recv() {
             let done = match line.as_str() {
                 "more" => json!(seat.code().1),
+                "built-in" => {
+                    assert!(seat.tab.built_in().is_ok());
+                    json!(seat.code().1)
+                }
                 "down" => {
                     if let Some(web) = web.take() {
                         web.shutdown_timeout(Duration::from_secs(2));

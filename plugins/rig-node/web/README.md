@@ -11,7 +11,9 @@ those in `ui/`. A change is tried in the tab on made-up data, out of sight, and
 offered only if it passed `traces/trial.js`, which is short. Scrolling, long chats
 and the keyboard are tested for the shipped page alone. `$RIG_HOME/node/page-verdict.txt` says what
 came of it. The person changes to it with a click, which
-loads the tab anew. This catches accidents, and not a page that means harm: one
+loads the tab anew. The small button
+in the corner goes back to another page at any time, and so does `rig node open
+--built-in`. This catches accidents, and not a page that means harm: one
 that is in use can send messages to every agent as the person.
 
 ```sh

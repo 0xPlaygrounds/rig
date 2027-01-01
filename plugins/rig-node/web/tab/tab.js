@@ -19,10 +19,9 @@ let unsettled = kept('unsettled', [])
 let target = kept('target', null)
 
 const bar = document.getElementById('bar')
-/** Says something above the page, with a button if there is something to do. */
-function note(text, label, act) {
-  bar.replaceChildren(text)
-  if (label) bar.append(Object.assign(document.createElement('button'), { textContent: label, onclick: act }))
+/** Says something above the page, with a button for each thing one can do: [what it says, what it does]. */
+function note(text, ...acts) {
+  bar.replaceChildren(text, ...acts.map(([textContent, onclick]) => Object.assign(document.createElement('button'), { textContent, onclick })))
   bar.hidden = !text
 }
 
@@ -189,6 +188,7 @@ async function first(messages) {
     live.digest = page.digest
     live.frame.className = 'shown'
     live.frame.focus()
+    back.hidden = !another()
     if (page !== pages[0]) { say({ use: page.digest }); note(`The last page failed: ${problem.message}`) }
     const cursor = sessionStorage.getItem('cursor')
     sessionStorage.removeItem('cursor')
@@ -228,13 +228,20 @@ async function tries({ src, digest }) {
     document.removeEventListener('visibilitychange', hides)
     if (hidden) continue
     say({ tried: { digest, why } })
-    if (why === null) note('A new version of this page is ready. It can write to your agents as you.', 'Change to it', () => change({ digest }))
+    if (why === null) note('A new version of this page is ready. It can write to your agents as you.', ['Change to it', () => change({ digest })])
     return
   }
 }
 /** It is not offered again until somebody changes it. */
 const failed = (digest, why) => say({ tried: { digest, why } })
 const another = () => pages.find(({ digest }) => digest !== live?.digest)
+/** The way back from a page that works and is no good. It is here and asks nothing of that page. */
+const back = document.getElementById('back')
+back.onclick = () => {
+  const [before, builtIn] = [another(), pages.at(-1)]
+  const use = page => () => { failed(live.digest, 'The person went back from it.'); change(page) }
+  note('Use another page:', ['the one before', use(before)], ...builtIn === before || builtIn.digest === live.digest ? [] : [['the one that is built in', use(builtIn)]], ['keep this one', () => note('')])
+}
 /** Takes a page out that says so much that nothing else gets through. */
 function floods() {
   const before = another()
@@ -247,7 +254,7 @@ function fails(error) {
   const before = another()
   console.error(error)
   if (live) failed(live.digest, error.message)
-  if (before) note(`This page failed: ${error.message}`, 'Use the one before', () => change(before))
+  if (before) note(`This page failed: ${error.message}`, ['Use the one before', () => change(before)])
 }
 
 // --- from the start to the end of the tab

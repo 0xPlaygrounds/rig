@@ -429,6 +429,16 @@ impl Tab {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Has every tab open the page that is built in from now on, for when the one
+    /// in use leaves nothing to click on.
+    pub(crate) fn built_in(&self) -> std::io::Result<()> {
+        let mut inner = self.lock();
+        // That one is in the person's folder still, and not offered again as it is.
+        inner.refused = read(&inner.home.join(USED[0])).map(|files| digest(&files));
+        inner.add(shipped())?;
+        inner.adopt(&digest(&shipped()))
+    }
+
     /// Makes a file that opens the tab once, in the next minute.
     pub(crate) fn invite(&self) -> std::io::Result<PathBuf> {
         let mut inner = self.lock();

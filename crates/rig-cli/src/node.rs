@@ -21,7 +21,7 @@ use crate::run::{self, ask_secret, refused};
 pub(crate) const USAGE: &str = "\
 Usage: rig node start [-r <id|name>] [--detached]
        rig node attach | stop [--yes] | status
-       rig node open | invite | pair | unpair <name>
+       rig node open [--built-in] | invite | pair | unpair <name>
 
   start     Run rig so that its agents go on with no window open, and show it.
             With -r it goes on with that session, which no other rig may have
@@ -29,7 +29,8 @@ Usage: rig node start [-r <id|name>] [--detached]
   attach    Show it in this terminal. Ctrl+\\ twice closes the view, and the
             agents go on.
   open      Show the agents in a tab of your browser. A tab that was open
-            before ends.
+            before ends. With --built-in it has the page that comes with rig,
+            for when an edited one is no good.
   stop      End it. It asks first if agents are working; --yes does not ask.
   status    Which process has this machine's links, and the paired machines.
   invite    Let another machine in: it gets the code that this one shows.
@@ -60,7 +61,8 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode> {
         ["invite" | "pair"] if !launch.terminal => {
             Ok(refused("machines are paired at a terminal, by a person"))
         }
-        ["open"] => open(&home),
+        ["open"] => open(&home, "open"),
+        ["open", "--built-in"] => open(&home, "open built-in"),
         [request @ ("invite" | "pair")] => ask(launch, &home, request, &[]),
         ["unpair", name] => {
             let offline = ["machines", "unpair", name];
@@ -190,8 +192,8 @@ fn is_absent(why: &std::io::Error) -> bool {
     clippy::disallowed_methods,
     reason = "the browser is the person's, and outlives this command"
 )]
-fn open(home: &Home) -> Result<ExitCode> {
-    let file = converse(home, "open", None).map_err(|why| match is_absent(&why) {
+fn open(home: &Home, request: &str) -> Result<ExitCode> {
+    let file = converse(home, request, None).map_err(|why| match is_absent(&why) {
         true => none(),
         false => why.to_string(),
     })?;
