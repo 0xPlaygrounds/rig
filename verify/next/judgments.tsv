@@ -1,0 +1,48 @@
+j01	survived	witness-session	pair	Recurring wrong-session selection: a second project named with the first saved ID shadows that ID.
+j02	caught	draw-1	cli	Protocol tests:406 duplicate name returned Ok(id) instead of ambiguity.
+j03	caught	draw-2	isolation	Named start forwarded --resume older instead of --resume 1. Direct argument check, not a timed rename.
+j04R	caught	draw-4	cli	Run tests:976 occupied switch must reexec the current session with the refusal.
+j05	caught	draw-0	cli	Run tests:960 replacement launcher did not reexec the selected destination.
+j06	survived	witness-view	pair	Recurring CLI success on failure: program exit 29 becomes zero at attach.
+j07	survived	witness-view	pair	Final short frame TAIL missing. Double-detach test timed out 2/3, no credit.
+j08	survived	witness-write	pair	Delayed workspace repaint overwrites explicit resize to 41 rows and 92 columns.
+j09	caught	draw-2	holder	Single prefix then ordinary key must forward both in the workspace filter.
+j10	survived	witness-view	pair	SIGTERM detach must restore the caller's original termios.
+j11	caught	draw-1	real	Abandoned paste must yield exactly HalfPasteNext on the next submit.
+j12	caught	draw-3	real	Exact two-line request failed on first attachment after newline loss. No early submit passed.
+j13	survived	witness-write	pair	Recurring duplicate input under transport pressure: byte comparison failed but no old test observed a repeated command.
+j14	survived	witness-stop	pair	Running rather than stopping during the grace interval.
+j15	survived	witness-stop	pair	Only one of two concurrent stop clients receives its acknowledgement.
+j16	survived	witness-stop	pair	Recurring unconfirmed stop: explicit n kills the holder.
+j17	caught	draw-3	cli	Run tests:1629 reload heard returned Restart rather than End.
+j18	caught	draw-5	core	Restore tests:2242 fork received another agent's pending messages.
+j19	survived	complete-recovery	pair	Repeated call ID: old test lost second success with first interrupted, not false success with second interrupted.
+j20	survived	complete-recovery	pair	Old retry test lost a child assistant message, not the only queued human message.
+kA1	caught	draw-3	isolation	Other-ready saw none for live starting owner.
+kA2	caught	draw-4	isolation	Linked endpoint status found starting in the wrong home instead of refusing.
+kA3	survived	witness-owner	pair	Recurring cross-home alias: trailing space selects a different live holder.
+kA4	survived	witness-owner	pair	Unlocked leftover name file mistaken for an unresponsive owner.
+kB1	survived	witness-session	pair	Recurring wrong-session selection: work selects Work instead of refusing.
+kB2	survived	witness-session	pair	Recurring wrong-session selection: Work test selects Work. Fallback to printing numeric ID is not wrong-project execution.
+kB3	survived	witness-session	pair	Recurring claim lifetime gap: switched-to session is lockable before dropping the claim.
+kB4	survived	witness-session	pair	Recurring relative-edit routing gap: the switched agent writes in the project it left.
+kB5	caught	draw-1	cli	Refused start overwrote saved cwd with provisional fallback.
+kB6	caught	draw-0	cli	Unreadable saved directory accepted rather than refused.
+kC1	survived	witness-owner	pair	TTY stdin and redirected output omit the unattended flag from the launcher.
+kC2	caught	draw-5	real	Secret named lost RIG_SECRET_CRYPT in the startup error.
+kC3	survived	witness-owner	pair	Recurring handover identity gap: initial view recontacts by name and sends resize to replacement.
+kC4	caught	draw-0	real	Reload reports running before screen ownership returns.
+kD1	caught	draw-4	real	Split terminal queries observed by both views, counts [1,1].
+kD2	survived	witness-write	pair	Recurring paste framing gap: split opener leaves the next view inside a paste.
+kD3	caught	draw-1	holder	Enhanced repeat/release canceled the first real press.
+kD4	survived	witness-view	pair	Recurring paste-mode gap: initial view lacks bracketed input before the first frame.
+kD5	caught	draw-0	real	11 bytes in PTY before terminal modes.
+kD6	survived	witness-write	pair	Inactive mirror receives a stray Escape although only one whole query is counted.
+kD7	caught	draw-4	real	Forced exit no longer resets terminal modes.
+kE1	survived	witness-stop	pair	Recurring unconfirmed stop: yesterday accepted as y.
+kE2	survived	witness-stop	pair	Recurring unconfirmed stop: piped y accepted with stdout on a terminal.
+kE3	survived	witness-stop	pair	Bad acknowledgement reported as stopped.
+kE4	caught	draw-5	real	Stop --yes fails to wait through grace, read timeout.
+kE5	survived	witness-stop	pair	Recurring unconfirmed stop: --help after stop kills the holder.
+kE6	survived	witness-stop	pair	Explicit --yes still asks a terminal user and obeys n.
+kF1	caught	draw-5	core	Restore tests:2149 user draft late missing on restart. Not an accepted-message loss.
