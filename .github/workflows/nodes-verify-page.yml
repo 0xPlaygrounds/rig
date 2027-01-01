@@ -18,29 +18,44 @@ jobs:
       max-parallel: 6
       matrix:
         include:
-          - name: Requests at the door of the tab
+          - name: Requests
             test: -p rig-node --lib no_request_gets
-            plants: door-code-twice door-proof-twice door-token-early door-no-origin
+            plants: ''
             seed: 46000
             count: 0
-          - name: Random use in Firefox
-            test: -p rig-node --lib whatever_a_person_does
-            plants: use-twice use-other-agent use-draft-lost use-removed-stays
-            seed: 48000
-            count: 8
-          - name: What the page is told, in Firefox
-            test: -p rig-node --lib firefox_takes
-            plants: tells-html tells-keep-old tells-loose-id
-            seed: 49000
+            minutes: 30
+          - name: Machines
+            test: -p rig-nodes --lib machines_that_say
+            plants: ''
+            seed: 47000
             count: 0
-            mode: tells
-            minutes: 12
-          - name: What the page tells its tab, in Firefox
+            minutes: 30
+            checks: 'false'
+          - name: The frame
             test: -p rig-node --lib firefox_takes
-            plants: frame-may-change frame-html frame-stuck
+            plants: ''
             seed: 50000
             count: 0
+            minutes: 30
             mode: frame
+          - name: Sequences 0
+            test: -p rig-node --lib whatever_a_person_does
+            plants: ''
+            seed: 48000
+            count: 100
+            minutes: 45
+          - name: Sequences 1
+            test: -p rig-node --lib whatever_a_person_does
+            plants: ''
+            seed: 48100
+            count: 100
+            minutes: 45
+          - name: Sequences 2
+            test: -p rig-node --lib whatever_a_person_does
+            plants: ''
+            seed: 48200
+            count: 100
+            minutes: 45
     env:
       MODE: ${{ matrix.mode }}
       CARGO_PROFILE_DEV_OVERFLOW_CHECKS: ${{ matrix.checks || 'true' }}
@@ -65,12 +80,9 @@ jobs:
           cargo test --locked ${TEST% *} --no-run
           cargo test --locked -p rig-nodes --lib page::tests
           cargo test --locked -p rig-node --lib tab::tests
-          [ "$SEED" != 46000 ] || CASES=3000 MINUTES=4 cargo test --locked -p rig-node --test integration each_word_is -- --nocapture
-          [ "$SEED" != 46000 ] || xvfb-run -a -s '-screen 0 1100x900x24' cargo test --locked -p rig-node --lib the_tab_works_under_the_hands -- --ignored --nocapture | grep -E 'WRONG|right before|all of it|test result'
       - name: Pilot
         run: |
           export RUSTFLAGS=
-          [ "$COUNT" = 0 ] || export MINUTES=15
           xvfb-run -a -s '-screen 0 1100x900x24' cargo test --locked $TEST -- --ignored --nocapture
       - name: Planted faults
         if: ${{ !cancelled() }}

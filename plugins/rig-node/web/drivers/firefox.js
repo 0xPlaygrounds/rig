@@ -131,6 +131,8 @@ export async function firefox(address) {
       await sleep(ms)
       for (const pid of all.reverse()) process.kill(pid, 'SIGCONT')
     },
+    /** At once, with all it started, also if it hangs. */
+    kill() { for (const pid of family().reverse()) try { process.kill(pid, 'SIGKILL') } catch { /* it ended meanwhile */ } helper.kill() },
     async close() {
       const ended = new Promise(resolve => { child.once('exit', resolve) })
       child.kill('SIGTERM')

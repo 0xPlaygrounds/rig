@@ -146,7 +146,8 @@ async function oneCase(seed, only) {
 }
 /** The fewest pieces of one text of `step` that keep a Firefox of its own busy for ten seconds. */
 async function smallest(step) {
-  await browser.close()
+  browser.kill()
+  await sleep(2000)
   const takes = async (kind, text) => {
     const other = await firefox(await rig('more'))
     try {
@@ -161,7 +162,7 @@ async function smallest(step) {
         if (done || done === null) return Date.now() - from
         await sleep(50)
       }
-    } catch { return Infinity } finally { await other.close() }
+    } catch (error) { console.log(`    ${error.message.slice(0, 90)}`); return Infinity } finally { other.kill(); await sleep(1000) }
   }
   const all = step.flatMap(({ rows = [], row }) => row ? [row] : rows).flatMap(({ kind, text, by, call }) => [[kind, text], ['user', by ?? ''], ['user', call?.tool ?? ''], ['user', call?.arguments ?? '']])
   for (const { t, ...more } of step) for (const text of Object.values(more)) if (typeof text === 'string') all.push(['user', text])
@@ -176,6 +177,7 @@ async function smallest(step) {
   console.log('SMALLEST: no text of it alone does')
 }
 async function tells() {
+  if (process.env.HUNG) { await oneCase(Number(process.env.HUNG)).catch(() => {}); return smallest(hung) }
   const found = new Map()
   let [seed, slowest] = [Number(first), 0]
   for (; Date.now() < end; seed++) {
