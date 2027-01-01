@@ -101,6 +101,14 @@ pub trait Store: Files {
         false
     }
 
+    /// Returns once everything written to this store before is on disk, so that a
+    /// power cut keeps it. After a failure what is there is not known. The
+    /// default does nothing: for a store whose writes outlive a power cut as they
+    /// return, or that says itself when they do, as [`Replica`](crate::Replica).
+    fn sync(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Replaces the log `name` with `bytes`, under the condition
     /// [`Self::append_log`] has, atomically and durably: a reader, and a
     /// crash or power loss, leave the old log or the new, never a part of

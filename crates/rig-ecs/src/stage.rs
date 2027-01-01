@@ -1475,8 +1475,8 @@ fn start(
     }
     ready.sort_unstable_by_key(|item| item.effect.id());
     // Before an effect that may change something starts, the reply and
-    // a mark for each original call this effect answers are written
-    // to the store (not yet synced to disk). When they cannot be, no such
+    // a mark for each original call this effect answers are on
+    // disk, with all that was saved before. When they cannot be, no such
     // effect starts: a restart could not tell that it may have run. An
     // effect of no reply has no place to mark, but it too waits for that
     // write.
@@ -1506,7 +1506,7 @@ fn start(
         if let Some(agent) = saving.p0().save() {
             passes.moved::<Conversation>(agent);
         }
-        unsaved = log.flush().err().map(|failure| {
+        unsaved = log.sync().err().map(|failure| {
             let why = if log.0.is_live() {
                 format!("Not run: session logging paused ({failure}). Logging will retry automatically. Nothing changed.")
             } else {

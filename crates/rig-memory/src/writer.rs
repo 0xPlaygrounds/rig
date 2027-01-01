@@ -412,6 +412,19 @@ impl Book {
         Ok(folded)
     }
 
+    /// Writes every queued record and has the disk keep all of it. A sync that
+    /// failed may have lost what was written, and a later one need not say so,
+    /// so logging stops.
+    fn sync(&mut self, store: &dyn Store) -> Result<(), SessionError> {
+        self.flush(store)?;
+        store.sync().map_err(|error| {
+            let failure = Failure::Stopped(format!("syncing the session failed: {error}"));
+            let error = failure.error();
+            self.failure = Some(failure);
+            error
+        })
+    }
+
     pub fn retire(&mut self, name: &str) {
         self.meta(name, &Meta::Retired);
     }
@@ -683,6 +696,22 @@ impl Writer {
         let Inner { store, book } = &mut *inner;
         match store {
             Some(store) => book.flush(&**store),
+            None => Ok(()),
+        }
+    }
+
+    /// As [`Self::flush`], and returns once all of the session is on disk
+    /// ([`Store::sync`]): before something happens, or is promised, that the
+    /// session must know of after a power cut.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::flush`], or when the sync failed, which stops logging.
+    pub fn sync(&self) -> Result<(), SessionError> {
+        let mut inner = self.inner();
+        let Inner { store, book } = &mut *inner;
+        match store {
+            Some(store) => book.sync(&**store),
             None => Ok(()),
         }
     }

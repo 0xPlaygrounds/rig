@@ -189,6 +189,13 @@ impl SessionLog {
         self.0.flush()
     }
 
+    /// Writes every queued record and returns once all of the session is on disk
+    /// ([`Writer::sync`]): what a plugin does before it tells somebody outside
+    /// that something is kept. After [`WriteLogs`] that is all of the frame.
+    pub fn sync(&self) -> Result<(), SessionError> {
+        self.0.sync()
+    }
+
     /// Saves one live conversation and flushes it before reading its history.
     pub fn checkpoint(
         &self,

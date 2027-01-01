@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rig_core::completion::Message;
-use rig_core::conversation::{Aside, Author, Change, Conversation};
+use rig_core::conversation::{Change, Conversation};
 
 use super::{DirFiles, DirStore};
 use crate::{
@@ -534,77 +534,64 @@ fn a_failed_replacement_leaves_no_part_file() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// A conversation with a message and then the mark of a tool call that starts.
-fn starting(text: &str) -> Conversation {
-    let mut conversation = Conversation::from_messages([Message::user(text)]);
-    let value = serde_json::json!({"state": "started", "call": "c"});
-    conversation.add_aside(Aside::new("rig.call", Author::rig(), value));
-    conversation
-}
-
 #[test]
-fn only_a_record_of_something_outside_is_synced_with_all_before_it() {
+fn a_sync_keeps_everything_written_before_it() {
     let dir = scratch("synced");
     let (store, _, writer) = running(&dir);
     store.write_file("blobs/a", b"image").expect("blob");
-    let mut plain = Conversation::from_messages([Message::user("\"kind\":\"rig.call\"")]);
-    writer.save("main", &mut plain);
-    writer.flush().expect("plain write");
-    // A text that only quotes a mark is none, and the files are new.
+    let said = |text: &str| Conversation::from_messages([Message::user(text)]);
+    writer.save("main", &mut said("go"));
+    writer.flush().expect("write");
+    // The files are new.
     let unsynced = store.unsynced();
     assert!(unsynced.len() >= 2, "{unsynced:?}");
     assert!(unsynced.values().all(|len| *len == 0), "{unsynced:?}");
 
     writer.open_log("child", Some("main"));
-    writer.save("child", &mut starting("task"));
-    writer.flush().expect("marked write");
-    let left = store.unsynced();
-    let name = |path: &PathBuf| path.file_stem().map(|name| name.to_owned());
-    assert!(
-        !left
-            .keys()
-            .any(|path| name(path).is_some_and(|it| it == "child" || it == "a")),
-        "{left:?}"
-    );
+    writer.save("child", &mut said("task"));
+    writer.sync().expect("synced");
+    assert_eq!(store.unsynced(), BTreeMap::new());
 
     // What comes after is at risk again, but not what was synced.
     let held = fs::metadata(dir.join("logs/child.jsonl"))
         .expect("log")
         .len();
     store.append_log("child", held, b"{}\n").expect("append");
-    assert_eq!(
-        store.unsynced().get(&dir.join("logs/child.jsonl")),
-        Some(&held)
-    );
+    let unsynced = store.unsynced();
+    assert_eq!(unsynced.get(&dir.join("logs/child.jsonl")), Some(&held));
 }
 
 #[test]
-fn a_mark_whose_sync_fails_fails_the_flush_and_stops_the_log() {
+fn a_sync_that_fails_stops_the_log() {
     let dir = scratch("sync-fails");
     let (store, fault, writer) = running(&dir);
     fault.1.store(true, Ordering::SeqCst);
-    writer.save("main", &mut starting("task"));
-    assert!(writer.flush().is_err(), "the call would have started");
+    let mut said = Conversation::from_messages([Message::user("go")]);
+    writer.save("main", &mut said);
+    assert!(writer.sync().is_err(), "a call would have started");
     assert!(!store.unsynced().is_empty());
     fault.1.store(false, Ordering::SeqCst);
-    assert!(writer.flush().is_err(), "a log of unknown state goes on");
+    assert!(writer.sync().is_err(), "a log of unknown state goes on");
+    assert!(!writer.is_live() && writer.failure().is_some());
 }
 
-/// What one sync costs here, for the log of the run.
+/// What a sync after one write costs here, for the log of the run.
 #[test]
-fn the_cost_of_a_synced_start() {
+fn the_cost_of_a_sync() {
     let dir = scratch("sync-cost");
     let store = DirStore::open(&dir).expect("store");
-    let plain = format!("{{\"text\":\"{}\"}}\n", "x".repeat(1000));
-    let marked = plain.replace("\"text\"", "\"kind\":\"rig.call\",\"text\"");
-    for (what, line) in [("write", plain), ("sync", marked)] {
-        let mut len = store.read_log(what).map_or(0, |held| held.len() as u64);
+    let line = format!("{{\"text\":\"{}\"}}\n", "x".repeat(1000));
+    for what in ["write", "sync"] {
+        let mut len = 0;
         let mut times = Vec::new();
         for _ in 0..200 {
             let began = std::time::Instant::now();
             store
                 .append_log(what, len, line.as_bytes())
                 .expect("append");
+            if what == "sync" {
+                store.sync().expect("sync");
+            }
             times.push(began.elapsed());
             len += line.len() as u64;
         }

@@ -1891,8 +1891,8 @@ fn what_is_added_to_a_restored_message_is_redacted() {
 /// Two messages sent after a frame's gates ran, or the second by a gate that
 /// sees the first: the gates see both as they were sent. The second teaches the
 /// secret the first shows bare and has another in its title: no log holds
-/// either, in no version, also if a gate takes the second over or an exit
-/// catches both.
+/// either, in no version, also if a gate takes the second over, an exit catches
+/// both, or both are promised and saved before a gate saw them.
 #[test]
 fn a_message_is_judged_as_it_was_sent_and_kept_without_what_another_teaches() {
     #[derive(Resource, Default)]
@@ -1907,7 +1907,14 @@ fn a_message_is_judged_as_it_was_sent_and_kept_without_what_another_teaches() {
     let second = move |commands: &mut Commands, agent: Entity| {
         send(commands, agent, SECOND, "TOKEN=titled12345678");
     };
-    for way in ["sent", "taken", "sent by a gate", "caught by an exit"] {
+    let ways = [
+        "sent",
+        "taken",
+        "sent by a gate",
+        "promised",
+        "caught by an exit",
+    ];
+    for way in ways {
         let store = MemoryStore::default();
         let sends = move |agents: Query<Entity, With<Agent>>,
                           mut commands: Commands,
@@ -1941,9 +1948,15 @@ fn a_message_is_judged_as_it_was_sent_and_kept_without_what_another_teaches() {
             if way == "caught by an exit" {
                 app.world_mut().write_message(AppExit::Success);
             }
+            if way == "promised" {
+                let promise = |sent: On<Add<Incoming>>, mut commands: Commands| {
+                    commands.entity(sent.entity).insert(Promised);
+                };
+                app.add_observer(promise);
+            }
         });
         let mut expected = vec![FIRST, SECOND];
-        if way == "caught by an exit" {
+        if ["caught by an exit", "promised"].contains(&way) {
             expected.clear();
         } else {
             app.update();

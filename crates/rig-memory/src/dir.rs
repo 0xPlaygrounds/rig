@@ -30,31 +30,13 @@ const TRASH: &str = ".rig-trash";
 /// file.
 const LOCK: &str = ".rig-memory.lock";
 
-/// The kinds of the asides that say something is about to happen outside the
-/// session: a tool call starts (`rig.call`), or a command another program sent
-/// is taken, a stop too (`rig.taken`). [`DirStore`] has such a record on disk, with all it
-/// wrote before, when the append that holds it returns. So nothing that
-/// happened is missing from the session after a power cut.
-pub const SYNCED_KINDS: [&str; 2] = ["rig.call", "rig.taken"];
-
-/// Whether `records` hold an aside of one of [`SYNCED_KINDS`]. Quotes inside a
-/// saved text are escaped, so no text reads as one.
-fn needs_sync(records: &[u8]) -> bool {
-    SYNCED_KINDS.iter().any(|kind| {
-        let tag = format!("\"kind\":\"{kind}\"");
-        let mut windows = records.windows(tag.len());
-        windows.any(|window| window == tag.as_bytes())
-    })
-}
-
 /// A [`Store`] in the directory it was opened on, whose folders are made
 /// as files are written. Each change locks the directory's lock file, so
 /// stores open on one directory, in this process or another, take turns;
 /// reads take no lock. Cloning opens the same directory.
 ///
-/// An append is synced to disk only when it holds a record of
-/// [`SYNCED_KINDS`], and fails when that sync does. Everything this store and
-/// its clones wrote before is synced with it, and the names of new files.
+/// Nothing is synced to disk but by [`Store::sync`], which syncs everything this
+/// store and its clones wrote, and the names of new files.
 #[derive(Clone)]
 pub struct DirStore {
     dir: PathBuf,
@@ -154,36 +136,6 @@ impl DirStore {
 
     fn dirty(&self) -> MutexGuard<'_, BTreeMap<PathBuf, u64>> {
         self.unsynced.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Syncs every file written since the last time, and the folders of one
-    /// whose name is new. A file that fails stays to be synced.
-    fn sync(&self) -> io::Result<()> {
-        let mut unsynced = self.dirty();
-        while let Some(file) = unsynced.first_entry() {
-            let path = file.key();
-            #[cfg(test)]
-            if let Some(fault) = &self.fault {
-                fault.sync(path)?;
-            }
-            match OpenOptions::new().append(true).open(path) {
-                Ok(open) => open.sync_all()?,
-                // It was removed since.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-            if cfg!(unix) && *file.get() == 0 {
-                // The session's own folder may be new in its parent too.
-                let top = self.dir.parent().unwrap_or(&self.dir);
-                let folders = path.ancestors().skip(1);
-                for folder in folders.take_while(|folder| folder.starts_with(top)) {
-                    let named = !folder.as_os_str().is_empty();
-                    File::open(if named { folder } else { Path::new(".") })?.sync_all()?;
-                }
-            }
-            file.remove();
-        }
-        Ok(())
     }
 
     fn log(&self, name: &str) -> io::Result<PathBuf> {
@@ -422,14 +374,41 @@ impl Store for DirStore {
                 error
             }
         })?;
-        if needs_sync(bytes) {
-            self.sync()?;
-        }
         Ok(())
     }
 
     fn retryable_append(&self, error: &io::Error) -> bool {
         error.get_ref().is_some_and(|e| e.is::<NotAppended>())
+    }
+
+    /// Syncs every file written since the last time, and the folders of one
+    /// whose name is new. A file that fails stays to be synced.
+    fn sync(&self) -> io::Result<()> {
+        let mut unsynced = self.dirty();
+        while let Some(file) = unsynced.first_entry() {
+            let path = file.key();
+            #[cfg(test)]
+            if let Some(fault) = &self.fault {
+                fault.sync(path)?;
+            }
+            match OpenOptions::new().append(true).open(path) {
+                Ok(open) => open.sync_all()?,
+                // It was removed since.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            if cfg!(unix) && *file.get() == 0 {
+                // The session's own folder may be new in its parent too.
+                let top = self.dir.parent().unwrap_or(&self.dir);
+                let folders = path.ancestors().skip(1);
+                for folder in folders.take_while(|folder| folder.starts_with(top)) {
+                    let named = !folder.as_os_str().is_empty();
+                    File::open(if named { folder } else { Path::new(".") })?.sync_all()?;
+                }
+            }
+            file.remove();
+        }
+        Ok(())
     }
 
     /// The new log is written beside, synced and renamed over the old one:

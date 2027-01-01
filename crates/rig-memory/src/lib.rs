@@ -79,7 +79,7 @@ pub use compaction::{
     summarized_prefix, summary_author, summary_body, summary_in, summary_request,
 };
 #[cfg(feature = "fs")]
-pub use dir::{DirFiles, DirStore, SYNCED_KINDS};
+pub use dir::{DirFiles, DirStore};
 pub use format::{FORMAT, LogRewrite, Repair, SESSION, SessionError, Stamp};
 pub use listing::read_conversation;
 pub use meta::{META, SessionMeta, excerpt, title_of};

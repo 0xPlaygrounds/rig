@@ -105,10 +105,10 @@ fn a_power_cut_loses_neither_the_command_nor_the_start_of_the_write() {
 }
 
 /// Three machines write while a server of tools is still coming, so no agent took
-/// that in yet. One is taken out before the power is cut, and one after. What the
-/// third was told is accepted is there once, and nothing of the others.
+/// that in yet. One is taken out right before the power is cut, and one after. What
+/// the third was told is accepted is there once, and nothing of the others.
 #[test]
-fn a_power_cut_loses_no_message_that_waits_for_the_tools() {
+fn a_power_cut_keeps_what_was_confirmed_while_the_tools_come() {
     let dir = need(tempfile::tempdir().ok(), "no directory");
     let model = calling("work");
     let (mut running, store) = open(dir.path(), &model, &Runs::default());
@@ -123,21 +123,19 @@ fn a_power_cut_loses_no_message_that_waits_for_the_tools() {
     let mut gone = running.client().remove("phone");
     running.app.update();
     assert_eq!(gone.try_recv(), Ok(()));
-    // Written after it, so that the power cut keeps what was told of the phone.
-    let more = submit("2", "one more from the laptop");
-    running.take(more);
     assert_eq!(requests(&model), 0, "it did not wait");
     drop(running);
     cut_power(&store);
 
+    // The phone is known still: what it sent is gone from the disk.
     let model: Scripted = Model::from_stream_turns([reply("here again")]);
-    let (mut running, _) = open_with(dir.path(), &model, &Runs::default(), &["laptop"]);
-    let has = |rows: &[Row], text: &str| rows.iter().filter(|row| row.text == text).count();
+    let known = ["laptop", "phone"];
+    let (mut running, _) = open_with(dir.path(), &model, &Runs::default(), &known);
     let all = ["laptop", "tablet", "phone"].map(|peer| format!("from the {peer}"));
+    let has = |rows: &[Row], text: &str| rows.iter().filter(|row| row.text == text).count();
     let there = |rows: &[Row]| all.each_ref().map(|text| has(rows, text));
     let rows = running.rows();
     assert_eq!(there(&rows), [1, 0, 0], "{rows:#?}");
-    assert_eq!(has(&rows, "one more from the laptop"), 1, "{rows:#?}");
     // Sent again it is known, and is not there twice.
     running.take(from("laptop"));
     assert_eq!(there(&running.rows()), [1, 0, 0]);
@@ -148,6 +146,76 @@ fn a_power_cut_loses_no_message_that_waits_for_the_tools() {
     let told = told(&model);
     let told = all.each_ref().map(|text| told.contains(text.as_str()));
     assert_eq!(told, [true, false, false]);
+}
+
+/// Holds each call of the agent `second` until the first has the command `2`.
+fn hold_second(
+    new: Query<(Entity, &ForAgent), Added<ToolRequest>>,
+    agents: Query<&AgentId>,
+    mut commands: Commands,
+) {
+    for (call, of) in &new {
+        if agents.get(of.0).is_ok_and(|id| id.0 == "second") {
+            commands.spawn(HoldOf(call));
+        }
+    }
+}
+
+fn let_second_go(
+    agents: Query<&Conversation>,
+    holds: Query<Entity, With<HoldOf>>,
+    mut commands: Commands,
+) {
+    if agents.iter().any(|it| taken(it, "laptop", "2").is_some()) {
+        for hold in &holds {
+            commands.entity(hold).despawn();
+        }
+    }
+}
+
+/// A busy agent is sent a message in the very frame in which a tool of another
+/// agent starts, which saves the receipt before the words are.
+#[test]
+fn a_power_cut_keeps_the_words_when_another_tool_started_between() {
+    let dir = need(tempfile::tempdir().ok(), "no directory");
+    let (mut running, store) = open(dir.path(), &calling("hang"), &Runs::default());
+    let first = running.agent.clone();
+    let connection = need(connect(&calling("write")), "no model");
+    let second = (AgentId("second".into()), connection);
+    spawn_root(running.app.world_mut(), second);
+    running
+        .app
+        .add_systems(AgentPass, hold_second.in_set(Stage::Gate))
+        .add_systems(PreUpdate, let_second_go.after(answer));
+    for agent in [first.as_str(), "second"] {
+        running.agent = agent.to_owned();
+        running.take(submit("1", "go"));
+    }
+    running.until("held call", |rows| statuses(rows) == [CallStatus::Waiting]);
+    running.agent.clone_from(&first);
+    running.until("running call", |rows| {
+        statuses(rows) == [CallStatus::Running]
+    });
+    assert_eq!(ledger(dir.path()), "");
+    let waits = Op::Submit {
+        id: "2".into(),
+        text: "for later".into(),
+        from: Origin::Person,
+        queue: true,
+    };
+    running.take(waits.clone());
+    assert_eq!(ledger(dir.path()), "X", "the other tool did not start");
+    drop(running);
+    cut_power(&store);
+
+    let model = calling("work");
+    let (mut running, _) = open(dir.path(), &model, &Runs::default());
+    running.agent = first;
+    let has = |rows: &[Row]| rows.iter().filter(|row| row.text == "for later").count();
+    let rows = running.rows();
+    assert_eq!(has(&rows), 1, "{rows:#?}");
+    running.take(waits);
+    assert_eq!(has(&running.rows()), 1);
 }
 
 /// A stop that was accepted is there after the power was cut, and so is not

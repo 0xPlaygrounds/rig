@@ -43,8 +43,7 @@ pub use queue::{Admit, Client};
 use queue::{Asked, PLACES, queue};
 use rows::{Ended, Live, UNCERTAIN, first_change, newest, rows};
 
-/// The kind of the aside that keeps a command that was taken. An append with
-/// one is on disk before it returns (`rig_memory::SYNCED_KINDS`).
+/// The kind of the aside that keeps a command that was taken.
 const TAKEN: &str = "rig.taken";
 /// How many bytes of a row go in one part. Escaped once more, as JSON in JSON,
 /// they are at most twice as many.
@@ -528,6 +527,11 @@ impl Log<'_> {
         let log = self.log.as_ref().is_some_and(|log| log.failure().is_none());
         self.store.is_some() && self.restored.is_some() && log
     }
+
+    /// Has the disk keep all that was saved so far, and says whether it does.
+    fn keeps(&self) -> bool {
+        self.saves() && self.log.as_ref().is_some_and(|log| log.sync().is_ok())
+    }
 }
 
 /// The machines that were let in as the session started.
@@ -790,14 +794,19 @@ impl Agents<'_, '_> {
     }
 }
 
-/// Answers the commands of the frame, now that the log has them.
+/// Answers the commands and removals of the frame, once the disk keeps all of it:
+/// what was sent and its receipt can be in two writes.
 fn confirm(mut waiting: ResMut<Waiting>, mut node: ResMut<Node>, log: Log, mut agents: Agents) {
-    for done in waiting.1.drain(..).filter(|_| log.saves()) {
+    if waiting.0.is_empty() && waiting.1.is_empty() {
+        return;
+    }
+    let kept = log.keeps();
+    for done in waiting.1.drain(..).filter(|_| kept) {
         let _ = done.send(());
     }
     for (agent, reply) in waiting.0.drain(..) {
         let through = agents.view(agent, &mut node.last, |view| view.through);
-        let answer = match through.filter(|_| log.saves()) {
+        let answer = match through.filter(|_| kept) {
             Some(at) => Reply::Accepted {
                 through: Cursor {
                     run: node.run.clone(),
