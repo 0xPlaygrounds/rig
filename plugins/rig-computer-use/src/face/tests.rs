@@ -378,3 +378,23 @@ fn a_question_of_33_is_not_beside_a_line_for_another_agent() {
     face.asks = asks();
     assert_eq!(face.look().said.as_deref(), Some("Deploy?"));
 }
+
+/// What they said next can take it away before the question is answered.
+#[test]
+fn words_that_failed_are_told_beside_a_question_of_33() {
+    let mut app = told("a");
+    let words = picked("a").words("do it");
+    app.world_mut().resource_mut::<Companion>().pick(None);
+    app.update();
+    if let Some(words) = words {
+        let failed = Reply::Failed("not sent".to_owned());
+        app.world_mut().spawn((words, failed));
+    }
+    app.update();
+    let mut face = app.world_mut().resource_mut::<Face>();
+    let ask = Entity::from_raw_u32(7);
+    face.asks = ask.map(|ask| (ask, "Deploy?".to_owned()));
+    let failed = "a: not sent.\n\n> do it";
+    let said = face.look().said;
+    assert_eq!(said, Some(format!("Deploy?\n\n{failed}")));
+}
