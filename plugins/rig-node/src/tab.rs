@@ -98,10 +98,14 @@ fn same(one: &str, other: &str) -> bool {
 
 /// What is kept from one start to the next.
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Kept {
     port: u16,
     key: Option<String>,
     drafts: BTreeMap<String, String>,
+    /// A random word for each machine that is paired, by its id. One that is
+    /// paired anew gets another, so nothing a tab still has for it reaches it.
+    pairings: BTreeMap<String, String>,
 }
 
 /// A code that was given out, in its file.
@@ -161,8 +165,13 @@ enum Said {
     All,
     /// The person changed to this version, or no later one works.
     Use(String),
-    /// What came of trying a version.
-    Tried { digest: String, why: Option<String> },
+    /// What came of trying a version that was offered at `src`, or without one,
+    /// why a version in use failed.
+    Tried {
+        digest: String,
+        why: Option<String>,
+        src: Option<String>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -190,6 +199,32 @@ impl Inner {
     fn save(&self) -> std::io::Result<()> {
         let bytes = serde_json::to_vec(&self.kept)?;
         replace(&self.home.join("tab"), &bytes)
+    }
+
+    /// Tells the page which machines there are.
+    fn machines(&mut self, node: &PairedNode) {
+        let mut all = vec![(node.id(), node.name())];
+        all.extend(node.peers());
+        let pairings = &mut self.kept.pairings;
+        let before = pairings.len();
+        pairings.retain(|id, _| all.iter().any(|(it, _)| it == id));
+        let mut changed = pairings.len() != before;
+        for (id, _) in &all {
+            if !pairings.contains_key(id)
+                && let Ok(word) = random()
+            {
+                pairings.insert(id.clone(), word[..16].to_owned());
+                changed = true;
+            }
+        }
+        let all = all.into_iter().filter_map(|(id, name)| {
+            let pairing = pairings.get(&id)?.clone();
+            Some((id, name, pairing))
+        });
+        self.page.machines(all.collect());
+        if changed {
+            let _ = self.save();
+        }
     }
 
     /// The proof that `who` has the key, for this address and both words.
@@ -273,6 +308,12 @@ impl Inner {
         Ok(())
     }
 
+    /// Whether the version `digest` is offered at `src` now.
+    fn offers(&self, digest: &str, src: &str) -> bool {
+        let mut offered = self.offered.iter();
+        offered.any(|(it, host)| it == digest && src == format!("http://{host}/index.html"))
+    }
+
     /// Does not offer this version again. The one that is in the person's folder
     /// stays refused when one that is not there any more is.
     fn refuse(&mut self, digest: String) {
@@ -291,20 +332,22 @@ impl Inner {
     fn adopt(&self, wanted: &str) -> std::io::Result<()> {
         let mut versions = self.versions.values();
         let Some(version) = versions.find(|version| version.digest == wanted) else {
-            return Ok(());
+            return Err(std::io::Error::other("that version is not there any more"));
         };
         let [used, before] = USED.map(|name| self.home.join(name));
         let now = read(&used).unwrap_or_else(shipped);
         if digest(&now) == wanted {
             return Ok(());
         }
+        // All of the new one is there before the one in use goes.
+        let new = wanted != digest(&shipped());
+        let new = new.then(|| prepare(&used, &version.files)).transpose()?;
         let _ = fs::remove_dir_all(&before);
-        write(&before, &now)?;
-        let _ = fs::remove_dir_all(&used);
-        if wanted != digest(&shipped()) {
-            write(&used, &version.files)?;
+        match used.exists() {
+            true => fs::rename(&used, &before)?,
+            false => fs::rename(prepare(&before, &now)?, &before)?,
         }
-        Ok(())
+        new.map_or(Ok(()), |new| fs::rename(new, &used))
     }
 
     fn act(&mut self, id: String, action: Action) {
@@ -343,15 +386,15 @@ fn read(dir: &Path) -> Option<Files> {
     (!files.is_empty()).then_some(files)
 }
 
-/// Puts `files` in the folder `dir`, which is there only once it has them all.
-fn write(dir: &Path, files: &Files) -> std::io::Result<()> {
+/// Puts `files` in a folder beside `dir`, which can take its place.
+fn prepare(dir: &Path, files: &Files) -> std::io::Result<PathBuf> {
     let beside = dir.with_extension("new");
     let _ = fs::remove_dir_all(&beside);
     fs::DirBuilder::new().mode(0o700).create(&beside)?;
     for (name, bytes) in files {
         fs::write(beside.join(name), bytes)?;
     }
-    fs::rename(beside, dir)
+    Ok(beside)
 }
 
 /// Where the file with the code goes: the user's own runtime directory, and on
@@ -393,7 +436,7 @@ impl Tab {
         kept.port = listener.local_addr()?.port();
         let mut page = Page::default();
         page.remember(kept.drafts.clone());
-        let inner = Inner {
+        let mut inner = Inner {
             host: format!("127.0.0.1:{}", kept.port),
             home,
             kept,
@@ -409,6 +452,7 @@ impl Tab {
             choice,
             late: Vec::new(),
         };
+        inner.machines(&node);
         inner.save()?;
         let tab = Self {
             inner: Arc::new(Mutex::new(inner)),
@@ -448,6 +492,12 @@ impl Tab {
         }
         inner.add(shipped())?;
         inner.adopt(&digest(&shipped()))
+    }
+
+    /// Has the tab show at once which machines are paired.
+    pub(crate) fn machines(&self, node: &PairedNode) {
+        self.lock().machines(node);
+        self.stirred.notify_one();
     }
 
     /// Makes a file that opens the tab once, in the next minute.
@@ -519,6 +569,8 @@ impl Tab {
     fn round(&self, node: &PairedNode) {
         self.keep();
         let mut inner = self.lock();
+        // Also without a tab, or one that is paired anew would pass for the old.
+        inner.machines(node);
         if inner
             .code
             .as_ref()
@@ -534,9 +586,6 @@ impl Tab {
             inner.news = None;
             return;
         }
-        let mut machines = vec![(node.id(), node.name())];
-        machines.extend(node.peers());
-        inner.page.machines(machines);
         inner.page.round();
         let _ = inner.offer();
     }
@@ -775,6 +824,7 @@ fn say(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Option<Value> {
     if !allowed(&inner, headers) {
         return None;
     }
+    let mut failed = None;
     for said in said {
         match said {
             // A page that was edited can ask for what there is not.
@@ -788,9 +838,15 @@ fn say(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Option<Value> {
                 inner.say(prefix("all", &all));
             }
             Said::Use(digest) => {
-                let _ = inner.adopt(&digest);
+                failed = inner.adopt(&digest).err().map(|why| why.to_string());
             }
-            Said::Tried { digest, why } => {
+            // An offer from before a restart was not tried to its end.
+            Said::Tried {
+                digest,
+                src: Some(src),
+                ..
+            } if !inner.offers(&digest, &src) => {}
+            Said::Tried { digest, why, .. } => {
                 if why.is_some() {
                     inner.refuse(digest.clone());
                 }
@@ -801,7 +857,7 @@ fn say(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Option<Value> {
     }
     drop(inner);
     tab.stirred.notify_one();
-    Some(json!({}))
+    Some(json!({"failed": failed}))
 }
 
 #[cfg(test)]

@@ -312,6 +312,9 @@ impl Desk {
                 // Its rights first, then what it has waiting.
                 let id = self.node.unpair(name).map_err(text)?;
                 let gone = self.client.remove(id);
+                if let Ok(tab) = &self.tab {
+                    tab.machines(&self.node);
+                }
                 let gone = async { timeout(DROPPED, gone).await };
                 Ok(match self.runtime.block_on(gone) {
                     Ok(Ok(())) => format!("{name} is out. What it had waiting is dropped."),

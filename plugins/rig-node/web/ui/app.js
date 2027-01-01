@@ -187,8 +187,8 @@ const show = next => { if (next) { look(); keep(); wanted = next.target; rig.sen
 /** Says which agent is shown, and offers to stop it while it works. */
 function mark() {
   for (const [i, button] of [...$('agents').children].entries()) button.setAttribute('aria-current', agents[i].target === target)
-  $('talk').hidden = target === null || target === fox
-  const busy = agents.find(agent => agent.target === target)?.busy
+  const { busy, state } = agents.find(agent => agent.target === target) ?? {}
+  $('talk').hidden = target === null || target === fox || state === 'Unknown'
   $('stop').hidden = !busy
   input.placeholder = busy ? 'Enter: say it now. Tab: after this turn.' : ''
 }
@@ -197,6 +197,13 @@ const hear = {
   world({ nodes, agents: now, companion }) {
     agents = now
     fox = companion
+    // Nothing that was read of an agent that is gone stays.
+    for (const [key, { node }] of views) {
+      if (key === target || agents.some(agent => agent.target === key && agent.state !== 'Unknown')) continue
+      sizes.unobserve(node)
+      node.remove()
+      views.delete(key)
+    }
     // The buttons stay, or a click that began on one would end on another.
     const bar = $('agents')
     while (bar.children.length > agents.length) bar.lastChild.remove()
@@ -214,6 +221,7 @@ const hear = {
       button.onclick = () => show(agent)
     }
     $('nodes').replaceChildren(...nodes.filter(node => node.why).map(node => row('', `${node.name}: ${node.why}`)))
+    if (fox != null && agents.length && !agents.some(agent => agent.target === fox)) $('nodes').append(row('', 'The agent you talk to cannot be reached now. What you say goes to no other.'))
     mark()
   },
   chat(chat) {

@@ -52,6 +52,14 @@ export const traces = {
     tell(world, chat(SERVER, [text('$before'), user('$asked'), text('$result')])),
     { once: '$asked' }, { once: '$result' }, { hides: '$gone' }, { hides: '$maybe' }, { sent: [] },
   ],
+  // The machine is taken out while it is in sight. Nothing that was read stays, and what was typed does.
+  out: [
+    tell(world, chat(SERVER, [text('$before')])),
+    { shows: '$before' },
+    { write: '$half' },
+    tell({ ...world, agents: [agents[0], agent(SERVER, 'not paired', { state: 'Unknown', status: 'no longer there' })] }, chat(SERVER, [])),
+    { hides: '$before' }, { box: '$half' }, { sent: [] },
+  ],
   draft: [
     tell(world, chat(SERVER, [text('$before')])),
     { write: '$half' },

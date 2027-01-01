@@ -9,6 +9,14 @@ fn target(agent: &str) -> Target {
     }
 }
 
+fn key(target: &Target) -> String {
+    super::key(target, "1")
+}
+
+fn machine(pairing: &str) -> Vec<(String, String, String)> {
+    vec![("n".to_owned(), "laptop".to_owned(), pairing.to_owned())]
+}
+
 fn cursor(at: u64) -> Cursor {
     Cursor {
         run: "run".into(),
@@ -97,7 +105,7 @@ fn prompt(page: &mut Page, id: &str, text: &str) {
 /// Shows `a`, with the rows 2 and 3 of its conversation. `b` is there too.
 fn page() -> Page {
     let mut page = Page::default();
-    page.machines(vec![("n".to_owned(), "laptop".to_owned())]);
+    page.machines(machine("1"));
     page.round();
     answer(&mut page, listed(&["a", "b"]));
     show(&mut page, "a");
@@ -504,7 +512,7 @@ fn a_draft_is_found_again_after_a_restart() {
     before.act(Action::Draft { target, text }, String::new());
     let mut page = Page::default();
     page.remember(before.drafts());
-    page.machines(vec![("n".to_owned(), "laptop".to_owned())]);
+    page.machines(machine("1"));
     assert_eq!(page.drafts(), before.drafts());
     answer(&mut page, listed(&["a", "b"]));
     assert_eq!(page.drafts(), before.drafts());
@@ -547,4 +555,131 @@ fn a_message_can_wait_for_the_end_of_the_turn() {
         asked(&mut page).op,
         Op::Submit { queue: true, .. }
     ));
+}
+
+/// The machine is taken out while its conversation is in sight, and paired
+/// again. What was read is gone, what the person wrote is there, and nothing of
+/// it goes out, whoever asks for it.
+#[test]
+fn a_machine_that_was_taken_out_gets_nothing_once_it_is_back() {
+    let other = || ("o".to_owned(), "server".to_owned(), "2".to_owned());
+    let mut page = page();
+    let a = key(&target("a"));
+    prompt(&mut page, "arrived", "first");
+    let first = page.asks();
+    assert_eq!(first.len(), 1);
+    prompt(&mut page, "waits", "second");
+    let (target_of, text) = (a.clone(), "half".to_owned());
+    let draft = Action::Draft {
+        target: target_of,
+        text,
+    };
+    assert!(page.act(draft, String::new()));
+    page.companion(Some(target("a")));
+    page.tells();
+
+    page.machines(vec![other()]);
+    let told = page.tells();
+    for id in ["arrived", "waits"] {
+        let settled = Tell::Settled { id: id.to_owned() };
+        assert!(told.contains(&settled), "{id}: {told:?}");
+    }
+    let chat = told.iter().find_map(|tell| match tell {
+        Tell::Chat {
+            rows,
+            draft,
+            pending,
+            ..
+        } => Some((rows.len(), draft.as_str(), pending.clone())),
+        _ => None,
+    });
+    let (rows, draft, pending) = chat.unwrap_or((usize::MAX, "", Vec::new()));
+    assert_eq!((rows, draft), (0, "half"), "{told:?}");
+    let pending: Vec<_> = pending
+        .iter()
+        .map(|it| (it.text.as_str(), it.state))
+        .collect();
+    let kept = [("first", Sending::Unknown), ("second", Sending::Refused)];
+    assert_eq!(pending, kept);
+    // Whom the person talks to is there still, and is nobody else.
+    let world = told.iter().find_map(|tell| match tell {
+        Tell::World {
+            agents, companion, ..
+        } => Some((agents.clone(), companion.clone())),
+        _ => None,
+    });
+    let (agents, companion) = world.unwrap_or_default();
+    assert_eq!(companion.as_ref(), Some(&a));
+    let agents: Vec<_> = agents.iter().map(|it| (&it.target, it.state)).collect();
+    assert_eq!(agents, [(&a, "Unknown")]);
+
+    let mut again = machine("3");
+    again.push(other());
+    page.machines(again);
+    for asked in page.asks() {
+        let agents: &[&str] = if asked.target.node == "n" {
+            &["a"]
+        } else {
+            &[]
+        };
+        page.take(&asked, Ok(listed(agents)));
+    }
+    let new = super::key(&target("a"), "3");
+    assert_eq!(page.key(&target("a")), Some(new.as_str()));
+    // What is late, what a tab kept, and who still types there.
+    for asked in &first {
+        page.take(asked, Err(Lost::Unknown));
+    }
+    for id in ["waits", "from the tab"] {
+        prompt(&mut page, id, "again");
+        let settled = Tell::Settled { id: id.to_owned() };
+        assert!(page.tells().contains(&settled), "{id}");
+    }
+    page.round();
+    assert!(page.asks().iter().all(|it| it.op.reads()));
+}
+
+/// The same, where all of it happened while this was not there.
+#[test]
+fn words_for_a_machine_that_was_taken_out_meanwhile_are_shown_and_not_sent() {
+    let a = key(&target("a"));
+    let mut page = Page::default();
+    page.remember(BTreeMap::from([(a.clone(), "half".to_owned())]));
+    page.machines(machine("2"));
+    assert_eq!(page.drafts().get(&a).map(String::as_str), Some("half"));
+    show(&mut page, "a");
+    prompt(&mut page, "one", "first");
+    prompt(&mut page, "two", "second");
+    let refused = sent(&mut page).into_iter().map(|(state, _)| state);
+    assert_eq!(
+        refused.collect::<Vec<_>>(),
+        [Sending::Refused, Sending::Refused]
+    );
+    assert!(page.asks().iter().all(|it| it.op.reads()));
+    // A key that nobody made is none of them.
+    let none = Action::Show {
+        target: "none".to_owned(),
+    };
+    assert!(!page.act(none, String::new()));
+}
+
+/// The agent the person talks to ends. It stays, and says so.
+#[test]
+fn whom_the_person_talks_to_stays_in_the_list_when_it_ends() {
+    let mut page = page();
+    page.companion(Some(target("b")));
+    page.round();
+    answer(&mut page, delta(10, 4, &[]));
+    answer(&mut page, listed(&["a"]));
+    let b = key(&target("b"));
+    let world = page.all().into_iter().next();
+    let Some(Tell::World {
+        agents, companion, ..
+    }) = world
+    else {
+        return assert!(page.views.is_empty(), "nothing is told");
+    };
+    assert_eq!(companion.as_ref(), Some(&b));
+    let row = agents.iter().find(|it| it.target == b);
+    assert_eq!(row.map(|it| it.status.as_str()), Some("no longer there"));
 }

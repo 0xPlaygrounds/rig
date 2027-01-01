@@ -923,7 +923,11 @@ fn a_page_reads_all_of_a_long_conversation() {
 
     let name = running.agent.clone();
     let mut page = Page::default();
-    page.machines(vec![("node".to_owned(), "laptop".to_owned())]);
+    page.machines(vec![(
+        "node".to_owned(),
+        "laptop".to_owned(),
+        "1".to_owned(),
+    )]);
     page.round();
     let mut pass = |page: &mut Page| {
         let mut told = Vec::new();

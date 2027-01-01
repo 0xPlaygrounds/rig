@@ -301,7 +301,7 @@ fn the_page_in_use_is_kept_with_the_one_before() {
     // It fails, and the tab goes back.
     assert!(inner.adopt(&one).is_ok());
     assert_eq!(kept(&inner), [Some(one.clone()), Some(two)]);
-    assert!(inner.adopt("unknown").is_ok());
+    assert!(inner.adopt("unknown").is_err());
     assert!(inner.add(shipped()).is_ok() && inner.adopt(&built_in).is_ok());
     assert_eq!(kept(&inner), [None, Some(one)]);
 
@@ -368,6 +368,47 @@ fn an_edit_is_offered_once_it_rests_and_not_again_once_it_failed() {
         assert_eq!(offers(&mut inner), 1);
     }
     assert_eq!(inner.versions.len(), all + 1);
+}
+
+/// The same bytes are offered again after a restart. What came of the offer
+/// before it says nothing of this one.
+#[test]
+fn a_verdict_is_of_the_offer_that_was_tried_and_a_change_says_if_it_failed() {
+    let seat = seat();
+    let key = need(seat.key(&seat.code().0), "no key");
+    let token = need(seat.token(&key, &seat.host()), "no token");
+    let _lines = listen(&seat);
+    let (digest, src) = {
+        let mut inner = seat.tab.lock();
+        let folder = inner.home.join("page");
+        assert!(fs::create_dir(&folder).is_ok());
+        assert!(fs::write(folder.join("app.js"), "edited").is_ok());
+        assert!(inner.offer().is_ok() && inner.offer().is_ok());
+        let (digest, host) = need(inner.offered.clone(), "nothing is offered");
+        (digest, format!("http://{host}/index.html"))
+    };
+    let tried = |src: &str| {
+        let said = json!([{"tried": {"digest": digest, "why": "Rig went away", "src": src}}]);
+        assert_eq!(seat.own("/say", Some(&token), &said).0, 200);
+        seat.tab.lock().refused.clone()
+    };
+    assert_eq!(tried("http://before.localhost/index.html"), None);
+
+    // The folder of the new version cannot be made.
+    let home = seat.tab.lock().home.clone();
+    let change = json!([{"use": digest}]);
+    assert!(fs::write(home.join("page-used.new"), "in the way").is_ok());
+    let failed = |change: &Value| {
+        let (_, answer) = seat.own("/say", Some(&token), change);
+        answer.get("failed").is_some_and(Value::is_string)
+    };
+    assert!(failed(&change), "nobody is told");
+    assert_eq!(USED.map(|name| home.join(name).exists()), [false, false]);
+    assert!(fs::remove_file(home.join("page-used.new")).is_ok());
+    assert!(!failed(&change));
+    assert!(home.join(USED[0]).exists());
+
+    assert_eq!(tried(&src), Some(digest.clone()));
 }
 
 /// A machine that is paired with none, started again after nobody said that it

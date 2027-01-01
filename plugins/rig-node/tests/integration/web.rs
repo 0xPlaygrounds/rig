@@ -135,7 +135,11 @@ fn through_the_page(trial: &mut Trial, world: &World) -> Result<usize> {
     let target = network.target(&many::agent("a")).context("no agent")?;
     let (writes, _) = network.watch("server").context("no session")?;
     let mut page = Page::default();
-    page.machines(vec![(target.node.clone(), "server".to_owned())]);
+    page.machines(vec![(
+        target.node.clone(),
+        "server".to_owned(),
+        "1".to_owned(),
+    )]);
     let mut window = Window::open(page)?;
     let mut lose = 1;
     window.until(network, &mut lose, |seen| seen.matches("idle").count() == 2)?;

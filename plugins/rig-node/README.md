@@ -18,11 +18,12 @@ them again.
 **To go on with a session you have open now**, quit that Rig first, with Ctrl+D on
 an empty line. Then run `rig node start -r <its id or name>`.
 
-**In the browser:** `rig node open` shows the agents of all your machines in a tab.
-Enter sends what you typed now, and Tab once the agent's turn is over. What you
-have typed stays when Rig restarts or you load the tab again. Opening another tab
-ends the one before. If an agent changed the page and it is no good,
-`rig node open --built-in` brings back the one that Rig came with.
+**In the browser:** `rig node open` shows, in a tab, the agents of the session that
+each of your machines has open to the others. Enter sends what you typed now, and
+Tab once the agent's turn is over. Your browser keeps what you have typed when Rig
+restarts or you load the tab again, as long as it has room and its data is not
+cleared. Opening another tab ends the one before. If an agent changed the page and
+it is no good, `rig node open --built-in` brings back the one that Rig came with.
 
 **To end it:** `rig node stop`. It asks first if agents are working. In a script,
 add `--yes`.
@@ -41,8 +42,10 @@ command, change your files and use your logins, without asking. Pair only machin
 that are yours.
 
 `rig node status` lists them. `rig node unpair <name>` takes one out, also while no
-Rig runs. What an agent has begun for it goes on, and what still waited is
-dropped.
+Rig runs. From then on neither reaches the other. What an agent has begun for it
+goes on. What still waited is dropped at once, or when Rig starts again. What you
+had typed for it stays on the page for you to copy, and is not sent, also if you pair
+it again.
 
 Machines speak directly where they can, and otherwise through the public relays of
 Iroh. All of it is encrypted from one machine to the other. A relay can see which
@@ -51,13 +54,16 @@ machines speak and how much, but not what.
 ## After a crash or a power cut
 
 - **Nothing starts by itself.** Run `rig node start -r <id or name>` again.
-- **Nothing is done twice.** A message that was sent again is recognized.
+- **Rig repeats nothing by itself.** A message that is sent again is recognized and
+  runs once. An agent can still decide to do something again when you have it go on.
 - **A tool that was cut off is marked as uncertain.** It may have done its work, or
   a part of it. Look before you have it done again.
-- **A message that was waiting is still there.** The page says that it goes with
-  your next message.
-- The last moments before a power cut can be missing. What an agent was told from
-  another machine, and that a tool began, is not.
+- **A message that was accepted and still waited is there.** The page says that it
+  goes with your next message. One that the page calls "sending" or "unknown" may
+  not have arrived.
+- The last moments before a power cut can be missing. Rig has written to the disk
+  what it accepted from another machine before it says so, and that a tool begins
+  before it does. A disk that loses what it reported as written can lose these too.
 
 ## Limits
 
@@ -66,8 +72,9 @@ machines speak and how much, but not what.
 - A Rig that you start with plain `rig` ends with its window. Nothing starts when
   you log in.
 - A question that an agent asks is answered at its own machine.
-- Images are not shown elsewhere. A very long text is shortened, and shown whole if
-  you ask for it. A message can have about 60,000 characters.
+- Images are not shown elsewhere. A very long text is shortened. Up to 8 MiB of it are
+  shown if you ask for it. A message can have about 60,000 plain letters, and fewer
+  with line breaks, quotes, accents or emoji.
 - Up to 16 machines. Terminals that are attached at the same time share one size.
 
 ## If it does not work
@@ -77,12 +84,13 @@ machines speak and how much, but not what.
 - **"The identity of this machine is damaged":** Rig changed nothing. Put
   `$RIG_HOME/node/self` back from a backup, or move it away and pair every machine
   again.
-- **The page says "reconnecting":** Rig dials that machine again by itself. After
-  one of them slept this can take about 20 seconds, sometimes longer. What the page
-  shows of it can be out of date until then.
+- **The page says "reconnecting":** Rig keeps dialing that machine by itself. After
+  one of them slept this often takes about 20 seconds, and can take longer. It cannot
+  get there while that machine sleeps, is offline or runs no Rig. What the page shows
+  of it can be out of date until then.
 - **An agent "begins once … is ready or failed":** Rig waits for the MCP servers, for
-  each at most 30 seconds unless you set it otherwise, so that no agent works
-  without its tools. A Rig started with plain `rig` does not wait.
+  each at most 30 seconds unless you set it otherwise. An agent then begins also if
+  one failed, without its tools. A Rig started with plain `rig` does not wait.
 - **The tab says that it is not connected:** run `rig node open` again.
 
 `rig help node` lists every command. How an agent can change the page is in

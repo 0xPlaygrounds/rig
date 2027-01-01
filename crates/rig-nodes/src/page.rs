@@ -7,7 +7,8 @@
 //! use rig_nodes::{Action, Page};
 //!
 //! let mut page = Page::default();
-//! page.machines(vec![("its id".to_owned(), "laptop".to_owned())]);
+//! let (id, name, pairing) = ("its id", "laptop", "1");
+//! page.machines(vec![(id.to_owned(), name.to_owned(), pairing.to_owned())]);
 //! page.round();
 //! assert_eq!(page.asks().len(), 1, "for the agents of the session");
 //! ```
@@ -29,6 +30,8 @@ mod tests;
 const LONGEST: usize = 8 * 1024 * 1024;
 /// The most the page can keep with a conversation as its place.
 const PLACE: usize = 100;
+/// The most agents of machines that are not paired any more.
+const OUT: usize = 64;
 
 /// What a page can ask. `target` is a key that it was told. `Companion` has the
 /// fox and the voice talk to that agent.
@@ -202,20 +205,29 @@ fn list(node: &str) -> Request {
 }
 
 /// The key of an agent for the page. It says nothing, and is the same one after a
-/// restart.
-fn key(target: &Target) -> String {
+/// restart, but not once its machine was paired anew.
+fn key(target: &Target, pairing: &str) -> String {
     let words = [&target.node, &target.session, &target.agent];
     let bytes = words.into_iter().flat_map(|word| word.bytes().chain([0]));
     let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     });
-    format!("k{hash:016x}")
+    format!("k{pairing}{hash:016x}")
+}
+
+/// The pairing in a key that [`key`] made.
+fn pairing(key: &str) -> Option<&str> {
+    let all = key.strip_prefix('k')?;
+    let (pairing, hash) = all.split_at_checked(all.len().checked_sub(16)?)?;
+    let hex = |byte: u8| byte.is_ascii_hexdigit();
+    (!pairing.is_empty() && hash.bytes().all(hex)).then_some(pairing)
 }
 
 /// A machine, of which one session can be reached. It is asked one question at a
 /// time.
 struct Session {
     node: String,
+    pairing: String,
     /// Empty until it is known.
     session: String,
     name: String,
@@ -256,6 +268,8 @@ struct View {
     row: Option<AgentRow>,
     /// It is not in the list any more, and stays for the person's own words.
     gone: bool,
+    /// Its machine is not paired any more, so nothing goes there under this key.
+    out: bool,
     reader: Reader,
     /// What to ask for: what is new, older rows, and all of some, one by one.
     read: bool,
@@ -268,8 +282,54 @@ struct View {
 }
 
 impl View {
+    fn new(key: String, target: Target, name: String) -> Self {
+        Self {
+            key,
+            reader: Reader::new(target.clone()),
+            target,
+            name,
+            row: None,
+            gone: false,
+            out: false,
+            read: false,
+            older: false,
+            whole: Vec::new(),
+            draft: String::new(),
+            place: String::new(),
+            sent: Vec::new(),
+            why: None,
+        }
+    }
+
+    /// One of a machine that is not paired any more, of which only this is known.
+    fn lost(key: String) -> Self {
+        let target = Target {
+            node: String::new(),
+            session: String::new(),
+            agent: String::new(),
+        };
+        Self {
+            gone: true,
+            out: true,
+            ..Self::new(key, target, "an agent".to_owned())
+        }
+    }
+
+    fn is_on(&self, node: &str) -> bool {
+        !self.out && self.target.node == node
+    }
+
     fn is_in(&self, session: &Session) -> bool {
-        self.target.node == session.node
+        self.is_on(&session.node)
+    }
+
+    /// Drops what was read of it.
+    fn forget(&mut self, tells: &mut Vec<Tell>) {
+        self.reader = Reader::new(self.target.clone());
+        (self.gone, self.row, self.why) = (true, None, None);
+        (self.read, self.older) = (false, false);
+        let wanted = take(&mut self.whole).into_iter();
+        tells.extend(wanted.map(|it| no_whole(self.key.clone(), it.id)));
     }
 
     fn pending(&self) -> Vec<Message> {
@@ -333,7 +393,7 @@ impl View {
         };
         Agent {
             target: self.key.clone(),
-            node: session.map_or_else(String::new, |session| session.name.clone()),
+            node: session.map_or_else(|| "not paired".to_owned(), |it| it.name.clone()),
             name: self.name.clone(),
             status: [
                 status.as_str(),
@@ -367,21 +427,30 @@ pub struct Page {
 }
 
 impl Page {
-    /// The machines there are: the id of each, and what the person calls it.
-    /// Nothing that was read of one that is not among them stays.
-    pub fn machines(&mut self, machines: Vec<(String, String)>) {
-        let has = |node: &str| machines.iter().any(|(it, _)| it == node);
-        self.sessions.retain(|session| has(&session.node));
-        self.views.retain(|view| has(&view.target.node));
-        let shown = self.shown.take();
-        self.shown = shown.filter(|key| self.views.iter().any(|view| view.key == *key));
-        for (node, name) in machines {
+    /// The machines there are: the id of each, what the person calls it, and a
+    /// word that is another one each time it is paired.
+    ///
+    /// Nothing that was read of one that is not among them stays. What the
+    /// person wrote to it stays in sight, and is never sent, also if the machine
+    /// is paired again.
+    pub fn machines(&mut self, machines: Vec<(String, String, String)>) {
+        let stays = |it: &Session| {
+            let mut all = machines.iter();
+            all.any(|(node, _, pairing)| *node == it.node && *pairing == it.pairing)
+        };
+        let (stay, out): (Vec<_>, Vec<_>) = take(&mut self.sessions).into_iter().partition(stays);
+        self.sessions = stay;
+        for session in out {
+            self.take_out(&session.node);
+        }
+        for (node, name, pairing) in machines {
             if let Some(known) = self.sessions.iter_mut().find(|it| it.node == node) {
                 known.name = name;
                 continue;
             }
             self.sessions.push(Session {
                 node,
+                pairing,
                 session: String::new(),
                 name,
                 why: None,
@@ -390,6 +459,64 @@ impl Page {
                 rests: false,
             });
         }
+        // Typed before Rig began anew, for a machine that was taken out since.
+        let keys = self.drafts.keys().filter(|key| self.is_out(key));
+        for key in keys.cloned().collect::<Vec<_>>() {
+            let draft = self.drafts.remove(&key).unwrap_or_default();
+            let view = View::lost(key);
+            self.views.push(View { draft, ..view });
+        }
+        self.tidy();
+    }
+
+    /// Takes the machine `node` out.
+    fn take_out(&mut self, node: &str) {
+        let unsent = take(&mut self.commands).into_iter();
+        let (unsent, rest): (Vec<_>, _) = unsent.partition(|it| it.target.node == node);
+        self.commands = rest;
+        self.picked = self.picked.take().filter(|(it, _)| it.node != node);
+        for view in self.views.iter_mut().filter(|view| view.is_on(node)) {
+            view.forget(&mut self.tells);
+            view.out = true;
+            for sent in &mut view.sent {
+                let Some(request) = sent.request.take() else {
+                    continue;
+                };
+                let (state, why) = match unsent.contains(&request) {
+                    true => (Sending::Refused, "not sent, as it is not paired any more"),
+                    false => (
+                        Sending::Unknown,
+                        "it may have arrived, and is not paired any more",
+                    ),
+                };
+                (sent.state, sent.why) = (state, Some(why.to_owned()));
+                (sent.lost, sent.through) = (false, None);
+                if let Op::Submit { id, .. } = request.op {
+                    self.tells.push(Tell::Settled { id });
+                }
+            }
+            if self.shown.as_ref() == Some(&view.key) {
+                self.tells.push(view.chat());
+            }
+        }
+    }
+
+    /// Whether `key` is of a machine that is not paired any more, or was paired
+    /// anew since.
+    fn is_out(&self, key: &str) -> bool {
+        let known = |pairing: &str| self.sessions.iter().any(|it| it.pairing == pairing);
+        !self.sessions.is_empty() && pairing(key).is_some_and(|pairing| !known(pairing))
+    }
+
+    /// Drops the agents that are gone, but for the one in sight, the one the
+    /// person talks to, and those that have words of the person.
+    fn tidy(&mut self) {
+        let (shown, companion) = (&self.shown, &self.companion);
+        self.views.retain(|view| {
+            let own = !view.draft.is_empty() || !view.sent.is_empty();
+            let picked = companion.as_ref() == Some(&view.target);
+            !view.gone || own || picked || shown.as_ref() == Some(&view.key)
+        });
     }
 
     /// What the person typed and did not send, by the key of the agent.
@@ -419,7 +546,8 @@ impl Page {
 
     /// The key of an agent that is in the list.
     pub fn key(&self, target: &Target) -> Option<&str> {
-        let view = self.views.iter().find(|view| view.target == *target)?;
+        let mut views = self.views.iter();
+        let view = views.find(|view| !view.out && view.target == *target)?;
         Some(&view.key)
     }
 
@@ -513,8 +641,22 @@ impl Page {
         Tell::World {
             nodes: nodes.collect(),
             agents: agents.collect(),
-            companion: self.companion.as_ref().map(key),
+            companion: self.companion.as_ref().map(|it| self.companion_key(it)),
         }
+    }
+
+    /// The key of whom the person talks to, also if it is not there. Empty if
+    /// its machine is not.
+    fn companion_key(&self, target: &Target) -> String {
+        if let Some(key) = self.key(target) {
+            return key.to_owned();
+        }
+        if let Some(view) = self.views.iter().find(|view| view.target == *target) {
+            return view.key.clone();
+        }
+        let mut sessions = self.sessions.iter();
+        let session = sessions.find(|it| it.node == target.node);
+        session.map_or_else(String::new, |it| key(target, &it.pairing))
     }
 
     fn view(&mut self, key: &str) -> Option<&mut View> {
@@ -528,7 +670,8 @@ impl Page {
 
     /// Does what the page asks. `id` is for a command: a new one, or that of a
     /// message which may have been sent before. `false` if the page names an
-    /// agent it was not told of.
+    /// agent it was not told of, which can still come. One of a machine that is
+    /// not paired any more is shown as gone, with the person's words.
     pub fn act(&mut self, action: Action, id: String) -> bool {
         let (Action::Prompt { target, .. }
         | Action::Draft { target, .. }
@@ -539,6 +682,23 @@ impl Page {
         | Action::Whole { target, .. }
         | Action::Companion { target }) = &action;
         let key = target.clone();
+        if self.view(&key).is_none() && self.is_out(&key) {
+            let wanted = match &action {
+                Action::Prompt { text, .. } | Action::Draft { text, .. } => !text.is_empty(),
+                Action::Show { .. } => true,
+                _ => false,
+            };
+            if !wanted || self.views.iter().filter(|view| view.out).count() >= OUT {
+                return true;
+            }
+            self.views.push(View::lost(key.clone()));
+        }
+        if let Action::Show { .. } = action
+            && let Some(before) = self.shown().filter(|view| view.out && view.key != key)
+        {
+            // The person saw what became of them.
+            before.sent.clear();
+        }
         let Some(view) = self.view(&key) else {
             return false;
         };
@@ -556,6 +716,7 @@ impl Page {
                 }
             }
             Action::Older { .. } => view.older = true,
+            Action::Companion { .. } if view.gone => {}
             Action::Companion { .. } => {
                 let (target, name) = (view.target.clone(), view.name.clone());
                 let mut sessions = self.sessions.iter();
@@ -590,7 +751,8 @@ impl Page {
                 // With the message, or a page that replaces this one would offer
                 // it again. What was refused is read by now.
                 view.draft.clear();
-                view.sent.retain(|sent| sent.state != Sending::Refused);
+                let out = view.out;
+                view.sent.retain(|it| out || it.state != Sending::Refused);
                 let op = Op::Submit {
                     id: id.clone(),
                     text: text.clone(),
@@ -661,7 +823,7 @@ impl Page {
             return self.listed(&node, reply);
         }
         let mut views = self.views.iter_mut();
-        let Some(view) = views.find(|view| view.target == asked.target) else {
+        let Some(view) = views.find(|view| !view.out && view.target == asked.target) else {
             return;
         };
         let shown = self.shown.as_ref() == Some(&view.key);
@@ -693,10 +855,9 @@ impl Page {
             Err(_) => return,
         };
         here.why = problem.map(str::to_owned);
-        let session = here.session.clone();
+        let (session, pairing) = (here.session.clone(), here.pairing.clone());
         let Some(mut rows) = rows else { return };
-        let here = |target: &Target| target.node == node;
-        for view in self.views.iter_mut().filter(|view| here(&view.target)) {
+        for view in self.views.iter_mut().filter(|view| view.is_on(node)) {
             // Those of a session that was there before are gone too.
             let same = view.target.session == session;
             let mut agents = rows.iter();
@@ -706,50 +867,29 @@ impl Page {
                 (view.name, view.gone) = (row.title.clone(), false);
                 view.row = Some(row);
             } else if !view.gone {
-                // Nothing that was read of it stays.
-                view.reader = Reader::new(view.target.clone());
-                (view.gone, view.row, view.why) = (true, None, None);
-                view.older = false;
-                let wanted = take(&mut view.whole).into_iter();
-                let key = &view.key;
-                self.tells
-                    .extend(wanted.map(|it| no_whole(key.clone(), it.id)));
+                view.forget(&mut self.tells);
                 if self.shown.as_ref() == Some(&view.key) {
                     self.tells.push(view.chat());
                 }
             }
         }
-        let shown = &self.shown;
-        self.views.retain(|view| {
-            let own = !view.draft.is_empty() || !view.sent.is_empty();
-            !view.gone || own || shown.as_ref() == Some(&view.key)
-        });
+        self.tidy();
         for row in rows {
             let target = Target {
                 node: node.to_owned(),
                 session: session.clone(),
                 agent: row.agent.clone(),
             };
-            let key = key(&target);
+            let key = key(&target, &pairing);
             self.views.push(View {
                 draft: self.drafts.remove(&key).unwrap_or_default(),
-                key,
-                reader: Reader::new(target.clone()),
-                target,
-                name: row.title.clone(),
-                row: Some(row),
-                gone: false,
-                read: false,
-                older: false,
-                whole: Vec::new(),
-                place: String::new(),
-                sent: Vec::new(),
-                why: None,
+                row: Some(row.clone()),
+                ..View::new(key, target, row.title)
             });
         }
         // The session can be reached, so what may be lost is told again.
         let mut again = Vec::new();
-        for view in self.views.iter_mut().filter(|view| here(&view.target)) {
+        for view in self.views.iter_mut().filter(|view| view.is_on(node)) {
             for sent in view.sent.iter_mut().filter(|_| !view.gone) {
                 if sent.lost && sent.state == Sending::Unknown {
                     (sent.state, sent.why) = (Sending::Sending, None);
@@ -787,7 +927,7 @@ impl Page {
             return;
         }
         let mut views = self.views.iter_mut();
-        let Some(view) = views.find(|view| view.target == asked.target) else {
+        let Some(view) = views.find(|view| !view.out && view.target == asked.target) else {
             return;
         };
         let mut all = view.sent.iter_mut();

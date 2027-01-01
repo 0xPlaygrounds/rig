@@ -84,8 +84,8 @@ const hear = {
     if (live) tell(ours(messages))
     else trying = first(ours(messages)).catch(error => note(`No page works: ${error.message}`))
   },
-  pages({ list }) { [pages, tried] = [list, null] },
-  offer(version) { trying = trying.then(() => tries(version)) },
+  pages({ list }) { [pages, tried, offered] = [list, null, null] },
+  offer(version) { offered = version.src; trying = trying.then(() => tries(version)) },
   moved() {
     moved = true
     // It must neither send nor keep anything any more.
@@ -205,17 +205,21 @@ async function change(version) {
   const cursor = await live?.ask('cursor').catch(() => null) // one that hangs does not say
   if (cursor) sessionStorage.setItem('cursor', JSON.stringify(cursor))
   await sleep(300) // the page says where one reads once one rests
-  await say({ use: version.digest })
   while (sending) await sleep(10)
-  if (token) location.reload() // or Rig did not hear of it
+  const answer = token && await post('say', [{ use: version.digest }], { 'x-rig-token': token }).catch(() => null)
+  if (answer && !answer.failed) return location.reload()
+  sessionStorage.removeItem('cursor')
+  note(`The page was not changed: ${answer?.failed ?? 'Rig did not answer'}.`, ['Try again', () => change(version)])
 }
 
 const visible = () => document.visibilityState === 'visible'
 /** The last one that was tried, so that none is tried twice. */
 let tried = null
+/** Where the last one that Rig offered is. Each offer has a place of its own. */
+let offered = null
 /** Tries a version out of sight, and offers it if it passes. It is the person who changes to it. */
 async function tries({ src, digest }) {
-  if (digest === live?.digest || digest === tried) return
+  if (src !== offered || digest === live?.digest || digest === tried) return
   tried = digest
   note('') // what was offered before is older
   for (;;) {
@@ -227,7 +231,8 @@ async function tries({ src, digest }) {
     const why = await rehearse(() => open(src), trial, Math.floor(Math.random() * 1e6))
     document.removeEventListener('visibilitychange', hides)
     if (hidden) continue
-    say({ tried: { digest, why } })
+    if (src !== offered) return // Rig began anew meanwhile, or offers a newer one
+    say({ tried: { digest, why, src } })
     if (why === null) note('A new version of this page is ready. It can write to your agents as you.', ['Change to it', () => change({ digest })])
     return
   }

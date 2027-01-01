@@ -302,3 +302,85 @@ fn what_a_removed_machine_has_in_the_queue_stays_dead() {
     assert!(matches!(anew, Some(Reply::Accepted { .. })), "{anew:?}");
     assert_eq!(writes.made(), 1);
 }
+
+/// A read that gets no answer closes the link, here while a message is under way
+/// on it. The message is sent again over the next link, and its tool runs once.
+#[test]
+fn a_message_on_a_link_that_a_read_closes_is_done_once() {
+    let story = story();
+    let world = World::new(&story, 1);
+    let mut trial = trial(&world);
+    let network = need(trial.network.as_mut(), "no network");
+    for node in ["laptop", "server"] {
+        assert!(network.start(node, &["deploy".into()]).is_ok());
+    }
+    assert!(network.add(&world, &agent("a")).is_ok());
+    let target = need(network.target(&agent("a")), "no agent");
+    let (writes, queued) = need(network.watch("server"), "no session");
+    let request = |op: Op| {
+        let target = target.clone();
+        Request { target, op }
+    };
+    let text = world.token("said a");
+    let message = request(Op::Submit {
+        id: "once".into(),
+        text: text.clone(),
+        from: Origin::Person,
+        queue: false,
+    });
+    writes.hold(true);
+
+    let held = need(network.hold("server").ok(), "the session is not held");
+    let before = queued.load(Ordering::SeqCst);
+    let asked = [request(Op::Read { after: None }), message.clone()].map(|asked| {
+        let sent = network.send_off(("laptop", "server"), asked);
+        need(sent, "no link")
+    });
+    let began = Instant::now();
+    while queued.load(Ordering::SeqCst) < before + 2 {
+        assert!(
+            began.elapsed() < Duration::from_secs(20),
+            "they did not arrive"
+        );
+        std::thread::yield_now();
+    }
+    // As `Link::request` does for a read without an answer.
+    assert!(network.cut("laptop"));
+    for asked in asked {
+        assert_eq!(network.came(asked), None, "the link is there still");
+    }
+    drop(held);
+    assert!(network.heal("laptop"));
+    network.reconnect();
+
+    let accepted = |reply| matches!(reply, Some(Reply::Accepted { .. }));
+    assert!(accepted(network.send("laptop", message.clone())));
+    let until = |what: &str, wanted: CallStatus| {
+        let began = Instant::now();
+        loop {
+            let mut reader = Reader::new(target.clone());
+            let asked = reader.next();
+            let reply = need(network.send("laptop", asked.clone()), "no reply");
+            assert!(reader.take(&asked, reply).is_some());
+            let calls = reader.rows().iter().filter_map(|row| row.call.as_ref());
+            let calls: Vec<_> = calls.map(|call| call.status).collect();
+            let over = wanted == CallStatus::Running || reader.turn().is_none();
+            if calls == [wanted] && over {
+                return reader;
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(20),
+                "no {what}: {reader:?}"
+            );
+        }
+    };
+    until("running call", CallStatus::Running);
+    // Once more while its tool is at work, and once it is done.
+    assert!(accepted(network.send("laptop", message.clone())));
+    writes.hold(false);
+    until("answer", CallStatus::Done);
+    assert!(accepted(network.send("laptop", message)));
+    let over = until("answer", CallStatus::Done);
+    let said = over.rows().iter().filter(|row| row.text == text).count();
+    assert_eq!((said, writes.made()), (1, 1));
+}
