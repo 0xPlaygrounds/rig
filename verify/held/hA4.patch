@@ -5,7 +5,7 @@
                  Ok(_) => return Err(HoldError::AlreadyHeld(name.to_owned())),
                  Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
 -                Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {}
-+                Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => return Err(err),
++                Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => return Err(err.into()),
                  Err(err) => return Err(err.into()),
              }
              if !fs::symlink_metadata(path)?.file_type().is_socket() {

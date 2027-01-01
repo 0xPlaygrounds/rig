@@ -7,7 +7,7 @@ owner	hB4
 sessions	hB1	resuming_holds_the_session_until_the_claim_is_dropped
 sessions	hB5	a_relative_edit_on_resume_goes_to_the_saved_project
 sessions	hB6	a_reloaded_launcher_keeps_the_session_lock_in_the_second_agent
-launch	hC2
+marker	hC2
 launch	hC4
 launch	hC6
 launch	hC7

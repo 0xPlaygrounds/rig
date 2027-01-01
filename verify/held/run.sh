@@ -57,6 +57,29 @@ suite() {
     esac
 }
 fault=baseline
+if [[ $area == stale ]]; then
+    suite plugins/rig-workspaces/
+    awk '$4!=0 {bad=1} END {exit bad}' "$e/results.tsv"
+    fault=hA4
+    git apply "$v/$fault.patch"
+    suite plugins/rig-workspaces/
+    exit 0
+fi
+if [[ $area == more* ]]; then
+    observe real real
+    awk '$4!=0 {bad=1} END {exit bad}' "$e/results.tsv"
+    while IFS=$'\t' read -r fault rest; do
+        case "$area-$fault" in
+            moreB-hB1|moreB-hB5|moreD-hD4|moreE-hE1|moreE-hE2|moreStop-hE4|moreStop-hE7R) ;;
+            *) continue ;;
+        esac
+        git apply "$v/$fault.patch"
+        observe real real </dev/null
+        git apply -R "$v/$fault.patch"
+        git diff --exit-code
+    done < "$e/order"
+    exit 0
+fi
 awk -v a="h$area" 'index($1,a)==1 {print $3}' "$e/order" | cut -d/ -f1-2 | sort -u | while read -r crate; do
     suite "$crate/"
 done

@@ -30,7 +30,7 @@ bind('A1',b,'let lock = Binding::acquire(layout, &config.name)?;', '''let mut co
         };''')
 bind('A2',n,'["attach"] => return show(&layout)', '["attach"] => return show(&HoldLayout::new(home.root()))')
 bind('A3',n,'["attach"] => return show(&layout)', '["attach"] => return show(&HoldLayout::new(std::env::home_dir().ok_or("no home")?.join(".rig")).launcher())')
-bind('A4',s,'io::ErrorKind::ConnectionRefused => {}','io::ErrorKind::ConnectionRefused => return Err(err),')
+bind('A4',s,'io::ErrorKind::ConnectionRefused => {}','io::ErrorKind::ConnectionRefused => return Err(err.into()),')
 bind('A5',n,'["attach"] => return show(&layout)', '["attach"] => return show(&HoldLayout::new(home.root().parent().ok_or("no parent")?).launcher())',replace='Attach in a nested home selects the containing home instead.')
 bind('A6',n,'Err(_) => "not answering"','Err(_) => "none"')
 bind('A7',s,'if identity(&self.path).ok() == Some(self.identity) {','if self.path.exists() {')

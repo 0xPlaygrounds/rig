@@ -26,8 +26,8 @@ fn a_relative_edit_on_resume_goes_to_the_saved_project() {
     let run = need_ok!(locks::hold_run(&home));
     let saved = home.root().join("saved");
     let here = home.root().join("here");
-    need_ok!(fs::create_dir(&saved));
-    need_ok!(fs::create_dir(&here));
+    need_ok!(fs::create_dir_all(&saved));
+    need_ok!(fs::create_dir_all(&here));
     let (id, _) = need_ok!(saved_in(&home, &saved));
     need_ok!(fs::remove_file(home.staged()));
     let script = fake_agent::script(&[&[Step::Ready, sh("echo edit > relative")]]);

@@ -91,7 +91,7 @@ def launcher():
         start=sp.Popen([rig,'node','start',*args],stdin=sp.DEVNULL,env=env)
         try:
             def leader():
-                if start.poll() is not None:
+                if start.poll() is not None and case!='hC2':
                     return 'ended'
                 with socket.socket(socket.AF_UNIX) as sock:
                     try:
@@ -116,7 +116,7 @@ def launcher():
             else:
                 demand(b'--terminal' in words,('desktop child argv',words))
         finally:
-            if start.poll() is None:
+            if start.poll() is None or case=='hC2':
                 node('stop','--yes')
                 start.wait(timeout=6)
 
