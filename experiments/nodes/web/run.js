@@ -1,10 +1,11 @@
-// node run.js plain | chromium | firefox | webkit
+// node run.js plain | chrome | chromium | firefox | webkit
 // Plays every trace to the shipped client, to good edits and to broken ones,
 // and fails if any verdict is not the one traces/edits.js gives.
 import { appendFile, readFile, writeFile } from 'node:fs/promises'
 import { play, within } from './seam/play.js'
 import { before, traces } from './traces/traces.js'
 import { broken, escapes, good } from './traces/edits.js'
+import { control } from './control.js'
 
 const engine = process.argv[2] ?? 'plain'
 const seed = Number(process.env.SEED ?? 1)
@@ -32,6 +33,11 @@ function record(edit, wanted, { why, ms }, old) {
   const right = (why === null) === (wanted === 'passes')
   results.push({ edit, wanted, right, why, ms, before: old && (old.why ?? 'passes') })
   console.log(`${right ? 'ok   ' : 'WRONG'} ${edit}: ${why ?? 'passes'} (${ms} ms)${old ? ` | PR 3951's: ${old.why ?? 'passes'}` : ''}`)
+}
+
+for (const [name, right, why] of await control(open, files)) {
+  results.push({ edit: `two nodes: ${name}`, wanted: name.endsWith(', spoiled') ? 'fails' : 'passes', right, why })
+  console.log(`${right ? 'ok   ' : 'WRONG'} two nodes: ${name}: ${why ?? 'passes'}`)
 }
 
 record('as shipped', 'passes', await verdict(files, traces), await verdict(files, { before }))
@@ -74,6 +80,6 @@ if (process.env.GITHUB_STEP_SUMMARY) {
   await appendFile(process.env.GITHUB_STEP_SUMMARY, [`## ${engine}, seed ${seed}: ${results.length - wrong.length} of ${results.length} as expected`, '',
     `Broken edits that PR 3951's questions let through: ${missed.length} (${missed.join(', ')})`, '',
     '| Client | Expected | Verdict | ms | PR 3951 |', '| --- | --- | --- | --- | --- |',
-    ...results.map(({ edit, wanted, right, why, ms, before }) => `| ${right ? '' : '**WRONG** '}${edit} | ${wanted} | ${cell(why ?? 'passes')} | ${ms} | ${cell(before)} |`), ''].join('\n'))
+    ...results.map(({ edit, wanted, right, why, ms, before }) => `| ${right ? '' : '**WRONG** '}${edit} | ${wanted} | ${cell(why ?? 'passes')} | ${ms ?? ''} | ${cell(before)} |`), ''].join('\n'))
 }
 process.exit(wrong.length ? 1 : 0) // a browser that hangs must not keep this alive

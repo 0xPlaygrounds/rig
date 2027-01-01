@@ -61,7 +61,8 @@ function textBox() {
 }
 
 export const openIn = name => async files => {
-  const browser = await playwright[name].launch()
+  // `chrome` is the one installed here, the rest are Playwright's own.
+  const browser = await (name === 'chrome' ? playwright.chromium.launch({ channel: 'chrome' }) : playwright[name].launch())
   let ended = false
   const close = () => { ended = true; return within(START, browser.close(), 'It did not end').catch(() => {}) }
   try {

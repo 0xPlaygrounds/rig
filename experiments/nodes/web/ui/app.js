@@ -66,8 +66,7 @@ input.onkeydown = event => {
   const text = input.value
   if (!text.trim() || target === null) return
   input.value = ''
-  rig.send({ t: 'prompt', target, text })
-  rig.send({ t: 'draft', target, text: '' })
+  rig.send({ t: 'prompt', target, text }) // which ends the draft too
 }
 $('stop').onclick = () => rig.send({ t: 'stop', target })
 

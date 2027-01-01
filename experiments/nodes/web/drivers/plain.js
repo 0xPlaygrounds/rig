@@ -35,7 +35,7 @@ export async function open() {
     },
     async write(text) { input += text; said.push({ t: 'draft', target, text: input }) },
     async enter() {
-      said.push({ t: 'prompt', target, text: input }, { t: 'draft', target, text: '' })
+      said.push({ t: 'prompt', target, text: input })
       input = ''
     },
     box: async () => input,

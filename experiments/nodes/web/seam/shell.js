@@ -1,0 +1,152 @@
+// The trusted half: turns the node protocol (rig-nodes-transport at ea4f9fd7b)
+// into what the page is told, and what the page asks into requests. It knows
+// no engine and no network. `call(target, op)` resolves to a Reply, or rejects
+// when the link is lost. A native shell does the same in its own language.
+//
+//   grants   [{ target: { node, session, agent }, node, name, write }]
+//   greet()  tells a new page everything      asked(action)  does what it asks
+//   show(key)  read()  resume() after a lost link
+const LONGEST = 1024 * 1024
+const ENDS = ['answer', 'cancelled', 'failed']
+const SHAPES = { prompt: ['target', 'text'], draft: ['target', 'text'], show: ['target'], stop: ['target'] }
+const WHY = { Denied: 'not allowed', Conflict: 'already used for something else', Stale: 'out of date', Busy: 'the agent is busy', Missing: 'no longer there', Invalid: 'not understood', Uncertain: 'it may have happened' }
+
+/** JSON rounds a larger number without a word, and two cursors become one. */
+const cursor = value => {
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error(`${value} is no cursor this client can keep`)
+  return value
+}
+
+const item = ({ kind, text }) => kind === 'prompt' ? { k: 'user', text }
+  : kind === 'answer' ? { k: 'text', text }
+  : { k: 'thought', text: kind === 'approval' ? 'Waits for an approval, which this page cannot give.' : `${kind}: ${text}` }
+
+export function openShell({ grants, call, tell, newId }) {
+  const views = new Map(grants.map((grant, i) => [`k${i + 1}`, { ...grant, at: 0, known: false, epoch: 0, events: [], draft: '', pending: [], why: null }]))
+  let shown = null
+  /** Counts selections, so that an answer to an earlier one is known. */
+  let generation = 0
+  let companion = null
+
+  /** The prompt that has no end yet, or undefined. */
+  const turn = ({ events }) => {
+    const last = events.findLast(({ kind }) => kind === 'prompt' || ENDS.includes(kind))
+    return last?.kind === 'prompt' ? last : undefined
+  }
+  const world = () => {
+    const nodes = new Map()
+    for (const { node, why } of views.values()) nodes.set(node, nodes.get(node) ?? why)
+    const agents = [...views].map(([target, view]) => ({ target, node: view.node, name: view.name, status: turn(view) ? 'working' : 'idle', busy: turn(view) !== undefined }))
+    return { t: 'world', nodes: [...nodes].map(([name, why]) => ({ name, why })), agents, companion }
+  }
+  const pending = view => view.pending.map(({ text, state, why }) => ({ text, state, why }))
+  const chat = () => {
+    const view = views.get(shown)
+    return { t: 'chat', target: shown, draft: view?.draft ?? '', items: view?.events.map(item) ?? [], pending: view ? pending(view) : [] }
+  }
+  const tellPending = view => { if (views.get(shown) === view) tell([{ t: 'pending', pending: pending(view) }]) }
+
+  async function show(key) {
+    if (!views.has(key)) return
+    shown = key
+    generation++
+    tell([chat(), world()])
+    await read()
+  }
+
+  async function read(again = true) {
+    const view = views.get(shown)
+    if (!view) return
+    // The cursor alone is not enough: it is null again each time a view is read anew.
+    const [from, epoch, after] = [generation, view.epoch, view.known ? view.at : null]
+    const current = () => from === generation && epoch === view.epoch
+    const anew = () => { view.known = false; view.epoch++; return read(false) }
+    let reply
+    try { reply = await call(view.target, { Read: { after } }) } catch {
+      if (current()) { view.why = 'not reachable'; tell([world()]) }
+      return
+    }
+    // Of another selection, or overtaken by another read: what is shown is newer.
+    if (!current()) return
+    const [[kind, body]] = Object.entries(reply)
+    try {
+      if (kind === 'Rejected') {
+        if (body === 'Stale' && view.known && again) return await anew()
+        throw new Error(WHY[body] ?? 'refused')
+      }
+      const through = cursor(body.through)
+      for (const [i, { seq }] of body.events.entries()) {
+        if (cursor(seq) > through || seq <= (i ? body.events[i - 1].seq : 0)) throw new Error('the events are out of order')
+      }
+      const at = view.events.length
+      if (kind === 'Snapshot') view.events = body.events
+      else {
+        const next = body.events.every(({ seq }, i) => seq === view.at + 1 + i) && through === view.at + body.events.length
+        if (!next) {
+          if (!again) throw new Error('events are missing')
+          return await anew()
+        }
+        view.events = [...view.events, ...body.events]
+      }
+      Object.assign(view, { at: through, known: true, epoch: view.epoch + 1, why: null })
+      // A prompt stays on its way until the events that hold it are here.
+      view.pending = view.pending.filter(({ through }) => through === null || through > view.at)
+      tell([kind === 'Snapshot' ? chat() : { t: 'items', at, items: body.events.map(item) }, { t: 'pending', pending: pending(view) }, world()])
+    } catch (error) {
+      view.why = error.message
+      tell([world()])
+    }
+  }
+
+  /** The same ID each time, so the node does it once however often it is told. */
+  async function send(view, entry) {
+    Object.assign(entry, { state: 'sending', why: null })
+    tellPending(view)
+    try {
+      const [[kind, body]] = Object.entries(await call(view.target, { Submit: { id: entry.id, text: entry.text } }))
+      if (kind === 'Accepted') entry.through = cursor(body.through)
+      else Object.assign(entry, { state: body === 'Uncertain' ? 'unknown' : 'refused', why: WHY[body] ?? 'refused', lost: false })
+    } catch {
+      Object.assign(entry, { state: 'unknown', why: 'the link was lost', lost: true })
+    }
+    view.pending = view.pending.filter(({ through }) => through === null || through > view.at)
+    tellPending(view)
+  }
+  const submit = (view, entry) => entry.sending = send(view, entry)
+
+  return {
+    show, read,
+    greet() { tell([world(), chat()]) },
+    follow(key) { companion = key; tell([world()]) },
+    async resume() {
+      await Promise.all([...views.values()].map(async view => {
+        // One still on its way may be about to be lost.
+        await Promise.all(view.pending.map(({ sending }) => sending))
+        await Promise.all(view.pending.filter(({ state, lost }) => state === 'unknown' && lost).map(entry => submit(view, entry)))
+      }))
+      await read()
+    },
+    /** Does what a page asks, or returns false if it may not ask that. */
+    async asked(action) {
+      const shape = typeof action?.t === 'string' && Object.hasOwn(SHAPES, action.t) ? SHAPES[action.t] : null
+      const view = views.get(action?.target)
+      if (!shape || !view || Object.keys(action).length !== shape.length + 1 || !shape.every(key => typeof action[key] === 'string')) return false
+      const { t, target, text } = action
+      if (text?.length > LONGEST) return false
+      if (t === 'show') await show(target)
+      else if (t === 'draft') view.draft = text
+      else if (!view.write) { view.pending = [{ id: null, text: text ?? t, state: 'refused', why: 'you may only read here', through: null }]; tellPending(view); return false }
+      else if (t === 'prompt') {
+        // With the prompt, or a page that replaces this one would offer it again.
+        view.draft = ''
+        const entry = { id: newId(), text, state: 'sending', why: null, through: null, lost: false }
+        view.pending.push(entry)
+        await submit(view, entry)
+      } else if (t === 'stop') {
+        const now = turn(view)
+        if (now) await call(view.target, { Cancel: { id: newId(), turn: String(now.seq) } }).catch(() => { view.why = 'not reachable'; tell([world()]) })
+      }
+      return true
+    },
+  }
+}
