@@ -5,6 +5,7 @@
 
 mod many;
 mod nodes;
+mod person;
 mod ports;
 mod screen;
 mod voice;
