@@ -1,0 +1,10 @@
+# The agent closes while the person speaks. Nobody else hears it, even later.
+target 1
+heard 1 for one
+gone 1
+heard 1 orphan
+never orphan
+target 2
+heard 2 for two
+never orphan
+only 2 for two

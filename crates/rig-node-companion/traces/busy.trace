@@ -1,0 +1,9 @@
+# The person speaks to an agent at work, then switches before it is done.
+target 1
+busy 1
+heard 1 for one
+target 2
+heard 2 for two
+idle 1
+only 1 for one
+only 2 for two
