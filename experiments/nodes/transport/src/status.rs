@@ -19,12 +19,14 @@ pub struct StatusScope {
     pub targets: Vec<Target>,
 }
 
-/// Idle means never prompted. Keep Done and Failed until the next prompt.
+/// Idle means never prompted. Waiting means a person is needed. Keep the
+/// terminal state until the next prompt, including a turn the person stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StatusState {
     Idle,
     Working,
     Done,
+    Stopped,
     Waiting,
     Uncertain,
     Failed,
