@@ -62,7 +62,7 @@ pub struct Session {
     app: App,
     log: Journal,
     pending: HashMap<Entity, Challenge>,
-    grants: HashMap<(String, String), Rights>,
+    grants: HashMap<(String, String), (Entity, Rights)>,
 }
 
 impl Session {
@@ -83,10 +83,15 @@ impl Session {
     /// Set access to an agent, or revoke it. Rights are not restored from disk.
     pub fn grant(&mut self, peer: String, agent: String, rights: Option<Rights>) {
         let key = (peer, agent);
-        if let Some(rights) = rights {
-            self.grants.insert(key, rights);
-        } else {
-            self.grants.remove(&key);
+        self.grants.remove(&key);
+        let Some(rights) = rights else { return };
+        let world = self.app.world_mut();
+        let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
+        let mut matching = agents.iter(world).filter(|(_, id)| id.0 == key.1);
+        if let Some((entity, _)) = matching.next()
+            && matching.next().is_none()
+        {
+            self.grants.insert(key, (entity, rights));
         }
     }
 
@@ -145,7 +150,7 @@ impl Session {
     /// failure returns `Uncertain` and prevents further dispatch.
     pub fn request(&mut self, peer: String, request: Request) -> Reply {
         let Request { target, op } = request;
-        let Some(rights) = self.grants.get(&(peer.clone(), target.agent.clone())) else {
+        let Some(&(agent, rights)) = self.grants.get(&(peer.clone(), target.agent.clone())) else {
             return Reply::Rejected(Reject::Denied);
         };
         let allowed = match &op {
@@ -158,12 +163,18 @@ impl Session {
             return Reply::Rejected(Reject::Denied);
         }
         let world = self.app.world_mut();
-        let mut agents = world.query_filtered::<(Entity, &AgentId, &ToolAccess), With<Agent>>();
+        // Retiring an agent and reusing its name must not transfer an existing grant.
         let mut tools = world.query::<&ToolDef>();
-        let Some((agent, _, access)) = agents.iter(world).find(|(_, id, _)| id.0 == target.agent)
-        else {
+        let Some(access) = world.get::<ToolAccess>(agent) else {
             return Reply::Rejected(Reject::Missing);
         };
+        if world
+            .get::<AgentId>(agent)
+            .is_none_or(|id| id.0 != target.agent)
+            || world.get::<Agent>(agent).is_none()
+        {
+            return Reply::Rejected(Reject::Missing);
+        }
         let mut plugins = Vec::new();
         if matches!(op, Op::Read { after: None }) {
             plugins.extend(

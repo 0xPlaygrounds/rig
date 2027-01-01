@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use rig_basics::approval::{ApprovalPlugin, Approved, NeedsApproval};
 use rig_basics::coding_tools::{AttachPlugin, ShellTool};
 use rig_harness::ask::AskPlugin;
@@ -59,13 +59,16 @@ fn run(
     } else {
         Model::from_stream_turns([reply("local")])
     };
-    let connection = connect(&model).context("scripted model")?;
+    let connection = connect(&model).ok_or_else(|| anyhow::anyhow!("scripted model"))?;
     let agent = spawn_root(app.world_mut(), WorkDir(path.clone())).id();
     app.finish();
     app.cleanup();
     app.update();
     app.world_mut().entity_mut(agent).insert(connection);
-    let id = app.world().get::<AgentId>(agent).context("fresh root")?;
+    let id = app
+        .world()
+        .get::<AgentId>(agent)
+        .ok_or_else(|| anyhow::anyhow!("fresh root"))?;
     let target = Target {
         node,
         session: "s".into(),
@@ -230,7 +233,7 @@ async fn crossing() -> Result<()> {
     let pending = question
         .get("pending")
         .and_then(|p| p.as_str())
-        .context("pending")?
+        .ok_or_else(|| anyhow::anyhow!("pending"))?
         .to_owned();
     let approval = Op::Approve {
         id: "yes".into(),
@@ -281,7 +284,12 @@ async fn crossing() -> Result<()> {
     ensure!(
         local.request(laptop.id(), request(&here, submit)).await == Reply::Accepted { through: 1 }
     );
+    let waiting = Instant::now();
     while !ledger.exists() {
+        ensure!(
+            waiting.elapsed() < Duration::from_secs(15),
+            "approval produced no ledger entry"
+        );
         sleep(Duration::from_millis(10)).await;
     }
     let link = laptop.connect(address).await?;
@@ -299,7 +307,12 @@ async fn crossing() -> Result<()> {
         .as_slice(),
         [Action::Discarded(_)]
     ));
+    let waiting = Instant::now();
     loop {
+        ensure!(
+            waiting.elapsed() < Duration::from_secs(15),
+            "missing local response"
+        );
         let snapshot = local
             .request(laptop.id(), request(&here, read.clone()))
             .await;

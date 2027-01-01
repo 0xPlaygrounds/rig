@@ -19,8 +19,12 @@ jobs:
       - name: Headless turn, ledger and read trials
         working-directory: experiments/nodes/session
         run: |
-          cargo test -- --nocapture --test-threads=1
-          cargo run --locked --example crossing
+          cargo test --lib -- --nocapture --test-threads=1
+          cargo test --locked --doc
+      - name: Two Iroh nodes, companion switch and lost approval receipt
+        if: ${{ !cancelled() }}
+        working-directory: experiments/nodes/session
+        run: cargo run --locked --example crossing
       - uses: actions/upload-artifact@v4
         if: always()
         with:
