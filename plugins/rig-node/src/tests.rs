@@ -187,6 +187,26 @@ impl Running {
         }
     }
 
+    /// Puts a conversation of `steps` answers in place of what the agent has.
+    pub(crate) fn fill(&mut self, steps: usize) {
+        let agent = self.entity();
+        let code = "let cursor = session.read(after)?;\n".repeat(8);
+        let words = "the owner answers what was granted ".repeat(24);
+        // Two of them are too long to be sent whole.
+        let long = [steps.saturating_sub(10), steps.saturating_sub(9)];
+        let said = (0..steps).flat_map(|at| {
+            let words = words.repeat(if long.contains(&at) { 60 } else { 1 });
+            let answer =
+                format!("mark{at}e says so\n\n- one\n- two\n\n```rust\n{code}```\n\n{words}");
+            [
+                Message::user(format!("question {at}")),
+                Message::assistant(answer),
+            ]
+        });
+        let said = Conversation(Saved::from_messages(said));
+        self.app.world_mut().entity_mut(agent).insert(said);
+    }
+
     fn entity(&mut self) -> Entity {
         let id = self.agent.clone();
         let world = self.app.world_mut();

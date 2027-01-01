@@ -1,0 +1,40 @@
+# Temporary: the tab under real keys and clicks. It runs on this branch's
+# pushes only, and builds the tests of one plugin. Removed before any PR.
+name: Nodes tab check
+on:
+  push:
+    branches: [nodes/tab-check]
+permissions:
+  contents: read
+concurrency:
+  group: nodes-tab-check
+  cancel-in-progress: false
+jobs:
+  hands:
+    name: The tab in the Firefox that is installed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Install a screen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth python3-xlib
+          firefox --version
+      - name: Use it as a person does
+        shell: bash
+        run: |
+          export RUSTFLAGS=
+          (cd plugins/rig-node/web && node run.js)
+          for file in $(git ls-files 'plugins/rig-node/web/*.js'); do node --check "$file"; done
+          result=0
+          cargo test --locked -p rig-nodes --lib page:: || result=1
+          cargo test --locked -p rig-node --lib tab:: || result=1
+          xvfb-run -a -s '-screen 0 1100x900x24' cargo test --locked -p rig-node --lib the_tab_works_under_the_hands -- --ignored --nocapture || result=1
+          exit "$result"
