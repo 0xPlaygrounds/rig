@@ -36,7 +36,9 @@ def starting(a, b, tab, server):
     b.crash()
     server.finish(success=False)
     (b.home / 'mcp.json').write_text('{"mcpServers": {}}')
+    began = time.monotonic()
     resumed = b.start()
+    log('METRIC restart', round(time.monotonic() - began, 3))
     connected(a, b)
     until('restored waiting message', lambda: 'BeforeTools' in tab.text()
           and 'goes with your next message' in tab.text())
@@ -89,9 +91,13 @@ with ExitStack() as stack:
     driver = stack.enter_context(closing(Driver()))
     a, b = [driver.machine(name, model) for name, model in zip(('alpha', 'bravo'), models)]
     a.start().detach()
-    if sys.argv[1] == 'starting':
+    if sys.argv[1] in ('starting', 'reload'):
         stall_tools(b)
         b.build_plugins()
+    config = b.home / 'mcp.json'
+    if sys.argv[1] == 'reload':
+        stalled = config.read_text()
+        config.write_text('{"mcpServers": {}}')
     server = b.start()
     pair(a, b)
     tab = Tab(a)
@@ -99,6 +105,11 @@ with ExitStack() as stack:
     tab.watch({'node': b.name, 'name': 'main'})
     assert UNREACHABLE not in tab.text(), 'warned before any companion selection'
     try:
-        {'starting': starting, 'unpair': unpair}[sys.argv[1]](a, b, tab, server)
+        if sys.argv[1] == 'reload':
+            config.write_text(stalled)
+            server.type('/reload')
+            b.ready(previous=b.pid, screen=server)
+            connected(a, b)
+        {'starting': starting, 'reload': starting, 'unpair': unpair}[sys.argv[1]](a, b, tab, server)
     finally:
         log('last Firefox:', tab.text())

@@ -21,6 +21,30 @@ SOCKET = LAB / 'tmux'
 STATUS = re.compile(r'Process (\d+) has the links, with the session ([\d-]+)\. Agents at work: (\d+)\.')
 
 
+def pause(phase):
+    delay = int(os.environ.get(phase + '_MS', 0))
+    if delay:
+        log(phase, 'ms', delay)
+        time.sleep(delay / 1000)
+
+
+def shape(relay):
+    # Only the relay TCP sockets. Model, browser and control traffic stay local.
+    port = str(urlsplit(relay).port)
+
+    def tc(*args):
+        sp.run(['sudo', '-n', 'tc', *args], check=True)
+
+    tc('qdisc', 'add', 'dev', 'lo', 'root', 'handle', '1:', 'prio', 'bands', '3',
+       'priomap', *(['0'] * 16))
+    tc('qdisc', 'add', 'dev', 'lo', 'parent', '1:3', 'handle', '30:', 'netem',
+       'delay', os.environ['DELAY_MS'] + 'ms', 'loss', os.environ['LOSS'] + '%')
+    for field in ['sport', 'dport']:
+        tc('filter', 'add', 'dev', 'lo', 'protocol', 'ip', 'parent', '1:', 'prio', '1',
+           'u32', 'match', 'ip', 'protocol', '6', '0xff', 'match', 'ip', field,
+           port, '0xffff', 'flowid', '1:3')
+
+
 class Lacks(Exception):
     """The product has no such action. Timeouts are not this."""
 
@@ -209,6 +233,7 @@ class Machine:
             raise
 
     def crash(self):
+        pause('KILL')
         status = STATUS.search(self.status())
         assert status and int(status[1]) == self.pid and status[2] == self.session
         os.kill(self.pid, signal.SIGKILL)
@@ -257,6 +282,8 @@ class Driver:
         self.laptop = None
         self.voice = None
         self.next_snapshot = None
+        self.closed = set()
+        self.repaired = set()
         self.blocked = False
         self.server = sp.Popen([LAB / 'e2e_relay'], text=True, stdout=sp.PIPE)
         self.relay = self.server.stdout.readline().strip()
@@ -371,15 +398,29 @@ class Driver:
                 raise Lacks('another main agent')
             owner.agent = action['agent']
         elif what == 'open_surface':
+            if name in self.closed:
+                pause('CLOSED')
+                self.closed.remove(name)
             if len(self.machines) > 1 and name != 'terminal':
                 from firefox import Tab
                 screen = Tab(machine)
+                if machine in self.repaired:
+                    # A new tab can paint the previous pairing before loading
+                    # the live list. Record both before choosing by visible name.
+                    self.screens[name] = screen
+                    first = screen.text()
+                    log('re-pair first frame:', first)
+                    if 'Please see to q' in first:
+                        log('STALE prior pairing chat')
+                    time.sleep(2)
+                    log('re-pair before choice:', screen.text())
             else:
                 screen = Terminal(machine, 'node', 'attach')
                 screen.expect('qwen3')
             self.screens[name] = screen
         elif what == 'close_surface':
             self.screens.pop(name).detach()
+            self.closed.add(name)
         elif what == 'watch':
             screen = self.screens[name]
             if isinstance(screen, Terminal):
@@ -390,6 +431,8 @@ class Driver:
                 screen.watch(action['agent'])
         elif what in ('type', 'queue'):
             screen = self.screens[name]
+            if os.environ.get('SHAPE') == 'type':
+                shape(self.relay)
             screen.type(action['text'], 'Tab' if what == 'queue' else 'Enter')
             if what == 'queue':
                 # A local echo alone does not show that the server got the message.
@@ -409,14 +452,20 @@ class Driver:
             if len(self.machines) != 2:
                 raise Lacks('cut needs exactly two nodes')
             a, b = self.machines.values()
+            pause(what.upper())
+            if what == 'heal' and os.environ.get('SHAPE') == 'heal':
+                shape(self.relay)
             self.cut(what == 'cut')
             if what == 'cut':
                 # Only a watching tab has outstanding reads.
                 until('link lost', lambda: f'{b.name}: disconnected,' in a.status()
                       or f'{a.name}: disconnected,' in b.status(), 120)
             else:
+                began = time.monotonic()
                 connected(a, b)
+                log('METRIC reconnect', round(time.monotonic() - began, 3))
         elif what == 'unpair':
+            pause('REMOVE')
             for other in self.machines.values():
                 if other != machine:
                     other.cli('node', 'unpair', machine.name)
@@ -425,6 +474,7 @@ class Driver:
                 if screen.machine == machine:
                     self.screens.pop(key).detach()
         elif what == 'pair':
+            self.repaired.add(machine)
             for other in self.machines.values():
                 if other != machine:
                     pair(other, machine)
@@ -437,7 +487,9 @@ class Driver:
                 if screen.machine == machine and isinstance(screen, Terminal):
                     screen.finish(success=False)
         elif what == 'restart':
+            began = time.monotonic()
             self.start(machine)
+            log('METRIC restart', round(time.monotonic() - began, 3))
             for key, screen in list(self.screens.items()):
                 if screen.machine == machine and isinstance(screen, Terminal):
                     current = Terminal(machine, 'node', 'attach')

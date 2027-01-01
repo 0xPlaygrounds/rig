@@ -7,7 +7,11 @@ permissions:
 jobs:
   terminals:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 145
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [381923, 607108, 982371, 170032, 110437, 812036]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -34,24 +38,22 @@ jobs:
           RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0' cargo build --locked -p rig-nodes-conformance --bins
           mkdir "$LAB/port"
           cp target/debug/nodes-port "$LAB/port/"
-      - name: Receipt lost and three cases interrupted by screenshots
+      - name: Demonstrate three failures on separate copies of clean evidence
+        run: timeout 400 bash scripts/nodes-e2e/run.sh controls
+      - name: Random real windows with replay
         run: |
           target/debug/story public "$LAB/public.json"
           jq -e '.[8].name == "unasked, receipt lost"' "$LAB/public.json"
-          result=0
-          timeout 400 bash scripts/nodes-e2e/run.sh story "$LAB/public.json" 8 || result=1
-          for case in removed repaired unpair; do
-            timeout 400 bash scripts/nodes-e2e/run.sh "$case" || result=1
-          done
-          exit "$result"
+          python3 -u scripts/nodes-e2e/trials.py ${{ matrix.seed }}
       - name: Keep each story's evidence, including failed judgments
         if: always() && env.LAB != ''
         uses: actions/upload-artifact@v6
         with:
-          name: real-windows
+          name: real-windows-${{ matrix.seed }}
           path: |
             ${{ env.LAB }}/*/evidence.json
-            ${{ env.LAB }}/removed/laptop.trace
-            ${{ env.LAB }}/*/choices-*.png
+            ${{ env.LAB }}/plan.json
+            ${{ env.LAB }}/results.jsonl
+            ${{ env.LAB }}/trial-*.log
           retention-days: 7
           if-no-files-found: error

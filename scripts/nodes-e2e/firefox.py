@@ -91,9 +91,14 @@ class Tab:
             return choice and choice.get_dom_attribute('aria-current') == 'true'
 
         try:
-            choice = self.wait.until(button)
-            self.selection('before', choice)
-            choice.click()
+            def choose(_):
+                choice = button(None)
+                if not choice:
+                    return False
+                self.selection('before', choice)
+                choice.click()
+                return True
+            self.wait.until(choose)
             try:
                 WebDriverWait(self.browser, 4, poll_frequency=.1,
                               ignored_exceptions=(StaleElementReferenceException,)).until(selected)

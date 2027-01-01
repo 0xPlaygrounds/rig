@@ -10,7 +10,8 @@ use std::time::Duration;
 use rig_nodes_conformance::http::{MODEL, Service, Tool};
 use rig_nodes_conformance::real::{Acted, Driver, Window, Words, play_on, saved_stops};
 use rig_nodes_conformance::{
-    Action, AgentRef, CallStatus, Fault, Pace, Scenario, Step, Until, What, World, stories,
+    Action, AgentRef, CallStatus, Evidence, Fault, Gate, Pace, Scenario, Step, Until, What, World,
+    judge, stories,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -110,9 +111,8 @@ impl Driver for Terminals {
     }
 }
 
-// The same local agent, grant and write as joined. Hold its answer after the
-// effect, so the detach or SIGKILL cannot race the start of the tool.
-fn held(crash: bool) -> Result<Scenario, Box<dyn Error>> {
+fn held(phase: &str) -> Result<Scenario, Box<dyn Error>> {
+    let crash = phase != "detach";
     let mut story = stories::one_machine_joined();
     story.name = if crash { "local crash" } else { "local detach" }.into();
     story.exchanges.remove("aside");
@@ -124,7 +124,11 @@ fn held(crash: bool) -> Result<Scenario, Box<dyn Error>> {
     story.steps.extend([
         Step::Arm {
             op: op.clone(),
-            fault: Fault::HoldAfter,
+            fault: if phase == "before" {
+                Fault::HoldBefore
+            } else {
+                Fault::HoldAfter
+            },
         },
         Step::Do(Action::Type {
             surface: surface.clone(),
@@ -132,7 +136,17 @@ fn held(crash: bool) -> Result<Scenario, Box<dyn Error>> {
         }),
         Step::Wait(Until::Arrived { op: op.clone() }),
     ]);
-    let status = if crash {
+    let status = if phase == "after" {
+        story.steps.extend([
+            Step::Release { op: op.clone() },
+            Step::Wait(Until::Answered {
+                exchange: "long".into(),
+            }),
+            Step::Do(Action::Crash { node: node.clone() }),
+            Step::Do(Action::Restart { node }),
+        ]);
+        CallStatus::Done
+    } else if crash {
         story.steps.extend([
             Step::Do(Action::Crash { node: node.clone() }),
             Step::Release { op: op.clone() },
@@ -178,15 +192,71 @@ fn removed_before_restart() -> Result<Scenario, Box<dyn Error>> {
     Ok(story)
 }
 
+// Corrupt copies only. Each control must trip its own gate on a clean real run.
+fn controls(story: &Scenario, world: &World, clean: &Evidence) -> Result<(), Box<dyn Error>> {
+    let require = |bad: Evidence, gate: Gate, reason: &str| -> Result<(), Box<dyn Error>> {
+        let verdict = judge(story, world, &bad);
+        let finding = verdict
+            .findings
+            .iter()
+            .find(|f| f.gate == gate && f.what.contains(reason))
+            .ok_or_else(|| format!("missed {reason}: {verdict:?}"))?;
+        println!("CAUGHT {gate:?}: {}", finding.what);
+        Ok(())
+    };
+    let mut duplicate = clean.clone();
+    let at = duplicate
+        .0
+        .iter()
+        .position(|f| matches!(f.what, What::Applied { .. }))
+        .ok_or("no write")?;
+    let effect = duplicate.0.get(at).ok_or("no effect")?.clone();
+    duplicate.0.insert(at, effect);
+    require(duplicate, Gate::Once, "applied again")?;
+
+    let mut missed = clean.clone();
+    let word = world.token("word 0 of fresh");
+    for fact in &mut missed.0 {
+        if let What::Seen(screens) = &mut fact.what {
+            for screen in screens.iter_mut().filter(|s| s.name == "slate") {
+                screen.entries.retain(|e| !e.text.contains(&word));
+                screen.visible.retain(|line| !line.contains(&word));
+            }
+        }
+    }
+    require(missed, Gate::Alive, "slate is live without fresh")?;
+
+    let mut stale = clean.clone();
+    let request = stale
+        .0
+        .iter_mut()
+        .rev()
+        .find_map(|fact| match &mut fact.what {
+            What::Asked { request, .. } => Some(request),
+            _ => None,
+        })
+        .ok_or("no model request")?;
+    let mut body: Value = serde_json::from_str(&request.raw)?;
+    body.get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .ok_or("no messages")?
+        .push(json!({"role":"user", "content":world.token("said late")}));
+    request.raw = serde_json::to_string(&body)?;
+    require(
+        stale,
+        Gate::Input,
+        "late was done, and the machine it came from was removed",
+    )
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let story = match std::env::args().nth(1).as_deref() {
-        Some("detach") => held(false)?,
-        Some("crash") => held(true)?,
+        Some(phase @ ("before" | "crash" | "after" | "detach")) => held(phase)?,
         Some("history") => stories::typed_at_the_machine(),
         Some("joined") => stories::joined(),
         Some("reported") => stories::reported(),
         Some("compacted") => stories::compacted(),
-        Some("removed") => stories::removed(),
+        Some("removed" | "controls") => stories::removed(),
         Some("repaired") => removed_before_restart()?,
         Some("blink") => stories::without_questions()
             .into_iter()
@@ -194,7 +264,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .ok_or("missing blink")?,
         _ => {
             return Err(
-                "expected detach, crash, blink, history, joined, reported, compacted, removed or repaired".into(),
+                "expected controls, before, after, detach, crash, blink, history, joined, reported, compacted, removed or repaired".into(),
             );
         }
     };
@@ -277,6 +347,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("arrivals={arrivals} effects={effects}");
     if !judged.passed() || arrivals != expected || effects != expected {
         return Err("story did not pass".into());
+    }
+    if std::env::args().nth(1).as_deref() == Some("controls") {
+        controls(&story, &world, &evidence)?;
     }
     Ok(())
 }
