@@ -894,11 +894,12 @@ impl<'a> Trial<'a> {
         self.devices_of_their_own();
         locked(&self.laptop.sound.microphone).push_back((ends, late, said));
         let word = self.said.last().map(|it| it.word.clone());
-        match ends {
-            Ends::Heard(after) => locked(&self.laptop.sound.script).insert(said, (after, word)),
-            Ends::Lost(after) => locked(&self.laptop.sound.script).insert(said, (after, None)),
-            Ends::Empty | Ends::Deaf => {}
-        }
+        let heard = match ends {
+            Ends::Heard(after) => Some((after, word)),
+            Ends::Lost(after) => Some((after, None)),
+            Ends::Empty | Ends::Deaf => None,
+        };
+        locked(&self.laptop.sound.script).extend(heard.map(|heard| (said, heard)));
         self.recording = Some(said);
         self.began = true;
         let before = self.count("cannot record");
