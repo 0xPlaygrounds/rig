@@ -55,6 +55,10 @@ fn said(said: impl Into<String>) -> Look {
 #[derive(Resource, Default)]
 struct Told(Vec<Did>);
 
+/// Each time the talk key went down, as true, or up.
+#[derive(Resource, Default)]
+struct Talked(Vec<bool>);
+
 /// Has her camera know the size of her window, as Bevy's renderer does.
 fn know_size(windows: Query<&Window>, mut cameras: Query<(&mut Camera, &RenderTarget)>) {
     for (mut camera, target) in &mut cameras {
@@ -132,12 +136,19 @@ impl Fox {
         .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
         .insert_resource(Shown(look(Mood::Resting)))
         .init_resource::<Told>()
+        .init_resource::<Talked>()
         .add_systems(
             Update,
-            (|mut did: MessageReader<Did>, mut told: ResMut<Told>| {
-                told.0.extend(did.read().cloned());
-            })
-            .in_set(ToySystems::Face),
+            (
+                |mut did: MessageReader<Did>, mut told: ResMut<Told>| {
+                    told.0.extend(did.read().cloned());
+                },
+                |mut keys: MessageReader<TalkKey>, mut talked: ResMut<Talked>| {
+                    let downs = keys.read().map(|key| matches!(key, TalkKey::Down(_)));
+                    talked.0.extend(downs);
+                },
+            )
+                .in_set(ToySystems::Face),
         )
         .add_systems(PostUpdate, know_size.in_set(CameraUpdateSystems));
         add(&mut app);
@@ -159,6 +170,12 @@ impl Fox {
 
     fn told(&mut self) -> Vec<Did> {
         std::mem::take(&mut self.app.world_mut().resource_mut::<Told>().0)
+    }
+
+    fn talked(&mut self) -> Vec<bool> {
+        // A key of this frame may be read in the next.
+        self.frames(1);
+        std::mem::take(&mut self.app.world_mut().resource_mut::<Talked>().0)
     }
 
     fn show(&mut self, look: Look) {
@@ -297,6 +314,43 @@ fn a_click_calls_her_and_a_drag_carries_her() {
         fox.frames(60);
         assert!(!fox.awake(), "and is still again");
     }
+}
+
+#[test]
+fn held_still_she_is_the_talk_key_where_there_is_voice() {
+    let mut fox = Fox::new(1.0);
+    let start = fox.place().unwrap_or_default().as_vec2() + head().center();
+    let holds = |fox: &mut Fox, by: Vec2| {
+        fox.goes(head().center());
+        fox.app.world_mut().resource_mut::<Mouse>().0 = Some(start);
+        fox.button(ButtonState::Pressed);
+        fox.app.world_mut().resource_mut::<Mouse>().0 = Some(start + by);
+        fox.frames(1);
+        std::thread::sleep(HOLD);
+        fox.frames(1);
+    };
+    holds(&mut fox, Vec2::ZERO);
+    fox.button(ButtonState::Released);
+    assert!(fox.talked().is_empty(), "nothing listens");
+    assert_eq!(fox.told(), [Did::Called]);
+
+    fox.app.init_resource::<CanTalk>();
+    holds(&mut fox, Vec2::new(3.0, 2.0));
+    assert_eq!(fox.talked(), [true], "a finger is never quite still");
+    fox.button(ButtonState::Released);
+    assert_eq!(fox.talked(), [false]);
+    assert!(fox.told().is_empty(), "it is no call");
+
+    holds(&mut fox, Vec2::ZERO);
+    fox.show(look(Mood::Acting));
+    assert_eq!(fox.talked(), [true, false], "let go of when she is taken");
+    fox.button(ButtonState::Released);
+    fox.show(look(Mood::Resting));
+    assert!(fox.talked().is_empty() && fox.told().is_empty());
+
+    holds(&mut fox, Vec2::new(-30.0, 0.0));
+    fox.button(ButtonState::Released);
+    assert!(fox.talked().is_empty(), "she was carried");
 }
 
 #[test]

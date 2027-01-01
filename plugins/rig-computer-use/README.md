@@ -60,18 +60,22 @@ call her again and send or close the line; the end of a very long one is in its 
 and the line answers one that takes text. What you ask agent 33 in Rig itself is answered only there. While an
 agent has your computer she is its fox, with its number below her if it is not 33.
 
-Drag her where you like: she stays there until Rig ends, and never takes the keys but for the open line. To call
-her, click her, or use a key:
+Drag her where you like, with the mouse or a finger: she stays there until Rig ends, and never takes the keys but
+for the open line. To call her, click or tap her, or use a key:
 
 - **Hyprland:** choose one, `hl.bind("SUPER + space", hl.dsp.global("rig:33"))` in a Lua configuration or
   `bind = SUPER, space, global, rig:33` in one of the older kind. Other compositors have no such way yet.
 - **macOS:** Control+Option+Command+Space. She needs no permission of her own.
 
+With voice on, hold her still to talk to agent 33: she is the talk key then.
+
 A second key talks to agent 33, with the [voice plugin](../rig-voice/README.md#the-talk-key): `rig:talk` on Hyprland,
+"Talk to agent 33" under Rig in the shortcuts of Plasma's System Settings once Rig ran with her there, and
 Control+Option+Command+T on macOS.
 
 The line has the keys of Rig's own input, your bindings included, and Ctrl+V or Cmd+V pastes. On Linux, dead keys
-and Compose work and input methods such as fcitx do not; on macOS they do.
+and Compose work, and so do input methods and keyboards on the screen, but what they write shows only once it is
+done; on macOS input methods work as anywhere.
 
 She is a window of Rig's own app, drawn by Bevy. Beside Rig's window she costs next to nothing; a run in a terminal
 loads a renderer for her. Where there is no graphics card, no desktop, as over SSH, or on Linux a compositor without

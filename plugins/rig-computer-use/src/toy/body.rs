@@ -7,7 +7,7 @@
 mod beside;
 mod frame;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bevy::asset::{Assets, RenderAssetUsages};
 use bevy::camera::visibility::RenderLayers;
@@ -29,6 +29,7 @@ use bevy::window::{
     CursorIcon, Monitor, OnMonitor, SystemCursorIcon, Window, WindowPosition, WindowRef,
 };
 use bevy_ecs::prelude::*;
+use rig_basics::orchestrator::{CanTalk, TalkKey};
 use rig_harness::prelude::*;
 
 use super::{Did, FoxWindow, Mouse, Shown, Solid, ToySystems, WINDOW, her};
@@ -52,8 +53,10 @@ const DARK: Color = Color::srgb_u8(30, 22, 19);
 const EDGE: Color = Color::srgb_u8(226, 112, 58);
 const LIGHT: Color = Color::srgb_u8(255, 241, 220);
 
-/// How far the mouse goes, in logical pixels, before a press is a drag.
-const DRAG: f32 = 4.0;
+/// How far the mouse goes, in logical pixels, before a press is a drag. A finger is never quite still.
+const DRAG: f32 = 8.0;
+/// How long she is held still before that is the talk key. Voice takes a shorter one for a tap.
+const HOLD: Duration = Duration::from_millis(400);
 /// A step of her wobble once she is dropped, and where each has her.
 const SHAKE: Duration = Duration::from_millis(70);
 const SHAKES: [i32; 5] = [1, -1, 1, -1, 0];
@@ -100,12 +103,16 @@ struct Held {
     /// From there to the mouse, if that is known.
     grab: Option<Vec2>,
     dragged: bool,
+    since: Instant,
+    /// The talk key is down until she is let go of.
+    talks: bool,
 }
 
 /// Draws her in the entity with [`FoxWindow`] while there is one.
 pub fn add(app: &mut App) {
     frame::add(app);
     app.init_resource::<Mouse>()
+        .add_message::<TalkKey>()
         .add_observer(appear)
         .add_observer(leave)
         .add_systems(
@@ -328,7 +335,8 @@ fn middle(window: &Window, screen: &Monitor) -> Option<[Vec2; 2]> {
     })
 }
 
-/// Takes what the mouse does to her: a drag carries her, and a press without one calls her.
+/// Takes what the mouse does to her: a drag carries her, a press without one calls her, and a long one
+/// is the talk key where there is voice.
 fn be_touched(
     mut buttons: MessageReader<MouseButtonInput>,
     mouse: Res<Mouse>,
@@ -337,11 +345,13 @@ fn be_touched(
     window: Single<(Entity, &mut Window), With<FoxWindow>>,
     life: Single<&mut Life>,
     mut did: MessageWriter<Did>,
+    can_talk: Option<Res<CanTalk>>,
+    mut keys: MessageWriter<TalkKey>,
 ) {
     let (hers, mut window) = window.into_inner();
     let mut life = life.into_inner();
-    if !shown.0.hears {
-        life.held = None;
+    if !shown.0.hears && life.held.take().is_some_and(|held| held.talks) {
+        keys.write(TalkKey::Up(Instant::now()));
     }
     let left =
         |input: &&MouseButtonInput| input.window == hers && input.button == MouseButton::Left;
@@ -356,22 +366,34 @@ fn be_touched(
                 from,
                 grab,
                 dragged: false,
+                since: Instant::now(),
+                talks: false,
             });
             continue;
         }
         carry(&mut life, &mut window, &mouse);
         match life.held.take() {
+            Some(held) if held.talks => _ = keys.write(TalkKey::Up(Instant::now())),
             Some(held) if held.dragged => life.dropped = Some(time.elapsed()),
             Some(_) => _ = did.write(Did::Called),
             None => {}
         }
     }
     carry(&mut life, &mut window, &mouse);
+    if let Some(held) = &mut life.held
+        && can_talk.is_some()
+        && !held.talks
+        && !held.dragged
+        && held.since.elapsed() >= HOLD
+    {
+        held.talks = true;
+        keys.write(TalkKey::Down(held.since));
+    }
 }
 
 /// Keeps what is held of her under the mouse.
 fn carry(life: &mut Life, window: &mut Mut<Window>, mouse: &Mouse) {
-    let Some(held) = &mut life.held else {
+    let Some(held) = life.held.as_mut().filter(|held| !held.talks) else {
         return;
     };
     let (Some(grab), Some(mouse)) = (held.grab, mouse.0) else {
@@ -534,6 +556,16 @@ fn move_about(
     }
     if life.held.as_ref().is_some_and(|held| held.dragged) {
         ears = 1;
+    }
+    // The frame in which a press has become a long one.
+    if let Some(held) = life
+        .held
+        .as_ref()
+        .filter(|held| !held.talks && !held.dragged)
+        && let Some(left) = HOLD.checked_sub(held.since.elapsed())
+    {
+        let left = left + Duration::from_millis(1);
+        next = Some(next.map_or(left, |next| next.min(left)));
     }
     if let Some(dropped) = life.dropped {
         let shake = now.saturating_sub(dropped).as_millis() / SHAKE.as_millis();

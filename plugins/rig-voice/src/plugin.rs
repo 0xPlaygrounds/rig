@@ -23,7 +23,7 @@ use crate::engine::{self, Config, Down, Handle, Provider, Source, Up};
 use crate::pipeline::{self, Doing, Pipeline, SttSettings, TtsSettings};
 use crate::trace::Trace;
 use rig_basics::multiplexer::{self, roster};
-use rig_basics::orchestrator::{self, Listening, OrchestratorPlugin, TalkKey, tools};
+use rig_basics::orchestrator::{self, CanTalk, Listening, OrchestratorPlugin, TalkKey, tools};
 
 /// Voice control of rig through a live model: `[voice]` in settings.toml.
 #[derive(Default)]
@@ -272,6 +272,7 @@ impl Plugin for VoicePlugin {
 /// What joins a running session to 33, in any front.
 fn connect(app: &mut App) {
     app.init_resource::<VoiceWanted>()
+        .init_resource::<CanTalk>()
         .init_resource::<Live>()
         .init_resource::<Unwritten>()
         .add_systems(
