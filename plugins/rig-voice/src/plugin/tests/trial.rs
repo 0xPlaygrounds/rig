@@ -13,7 +13,7 @@ use std::sync::{Arc, Weak};
 
 use super::*;
 use crate::audio::{Device, Shared};
-use crate::pipeline::Devices;
+use crate::pipeline::{self, Devices};
 use rig_computer_use::trial as fox;
 use rig_harness::activity::ActivityPlugin;
 use rig_harness::ask::Ask;
@@ -21,6 +21,7 @@ use rig_harness::companion::{Companion, Reply as Answer, Words};
 use rig_harness::rig_core::http_client::{
     Bytes, DynHttpClient, Error, HttpClientExt, Request, RequestBody, Response, ResponseBody,
 };
+use rig_harness::rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::rig_core::wasm_compat::WasmCompatSend;
 use rig_harness_test_support::{Collected, collect, connect as model_of, first_agent};
 use rig_node::{Client, NodePlugin, trial as sender};

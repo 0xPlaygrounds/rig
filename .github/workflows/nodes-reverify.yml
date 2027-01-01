@@ -2,7 +2,7 @@
 name: Nodes reverify
 on:
   push:
-    branches: [nodes/reverify-47-check, nodes/reverify-47-plants, nodes/reverify-47-run]
+    branches: [nodes/reverify-47-check, nodes/reverify-47-doors, nodes/reverify-47-plants, nodes/reverify-47-run]
 permissions:
   contents: read
 concurrency:
@@ -29,7 +29,7 @@ jobs:
           TRIAL_FROM=1 TRIAL_COUNT=150 TRIAL_THREADS=6 cargo test --manifest-path plugins/rig-voice/Cargo.toml --target-dir target/voice --lib -- --ignored --nocapture whoever_is_picked
   doors:
     name: The doors build, and 60 s each
-    if: github.ref == 'refs/heads/nodes/reverify-47-check'
+    if: github.ref == 'refs/heads/nodes/reverify-47-doors'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
