@@ -146,6 +146,19 @@ def crossing():
         assert (work/'began').read_text().splitlines()==[str(work)]
         assert (work/'effects').read_text().splitlines()==['done']
         print('PASS same owner, one shell effect and one answer',label)
+    b.proc.kill()
+    assert b.proc.wait(5)==-9
+    b.env['CROSS_PORT']='42103'
+    b.start()
+    recovered.last=None
+    wait(recovered,75)
+    for s,target,label,_ in owners:
+        if target[0]!=peer:
+            continue
+        assert s['pid'] in [r['pid'] for r in roster(peer) if r['id']==s['id']]
+        rows=cli({'Read':{'after':None}},*target)['Snapshot']['rows']
+        assert [r['text'] for r in rows if r['kind']=='agent']==['Answered '+label]
+    print('PASS changed UDP port, same pairing and remote owners')
     for s,target,*_ in owners:
         assert cli({'Stop':dict(id='stop',incarnation=s['incarnation'])},*target[:2])=='Stopping'
     for node,_ in nodes:
