@@ -1,8 +1,8 @@
 <div style="display: flex; align-items: center; justify-content: center;">
     <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="../img/rig_logo_dark.svg">
-        <source media="(prefers-color-scheme: light)" srcset="../img/rig_logo.svg">
-        <img src="../img/rig_logo.svg" width="200" alt="Rig logo">
+        <source media="(prefers-color-scheme: dark)" srcset="../../img/rig_logo_dark.svg">
+        <source media="(prefers-color-scheme: light)" srcset="../../img/rig_logo.svg">
+        <img src="../../img/rig_logo.svg" width="200" alt="Rig logo">
     </picture>
     <span style="font-size: 48px; margin: 0 20px; font-weight: regular; font-family: Open Sans, sans-serif;"> + </span>
     <picture>
