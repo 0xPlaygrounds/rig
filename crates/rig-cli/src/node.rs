@@ -131,7 +131,8 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
             let mut leader = [0; 4];
             link.read_exact(&mut leader)?;
             eprintln!("Rig is now held in the background.");
-            let run = home.run(u32::from_le_bytes(leader));
+            let leader = u32::from_le_bytes(leader);
+            let run = home.run(leader);
             if view {
                 return show(&layout, Some((link, run)));
             }
@@ -143,8 +144,9 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
                     return Err(format!("Rig ended before it was ready ({status}). Run `rig node start` at a terminal to see why").into());
                 }
                 if run.heard_ready()
-                    && (window || run.took_screen())
-                    && !is_free(&run.lock())
+                    && let Ok(Some(held)) = Held::contact(&layout, HELD)
+                    && held.leader == leader
+                    && running(&run, &held)
                     && holder.try_wait()?.is_none()
                 {
                     println!("running");
@@ -202,6 +204,13 @@ pub(crate) fn enable_input(home: &Home) -> bool {
     held.enable_input().is_ok()
 }
 
+fn running(run: &RunDir, held: &Held) -> bool {
+    !held.stopping
+        && (held.desktop.is_some() || (held.input_enabled && run.took_screen()))
+        && run.heard_ready()
+        && !is_free(&run.lock())
+}
+
 fn status(home: &Home, layout: &HoldLayout) -> &'static str {
     match Held::contact(layout, HELD) {
         Ok(None) => "none",
@@ -211,11 +220,7 @@ fn status(home: &Home, layout: &HoldLayout) -> &'static str {
             if let Some(display) = &held.desktop {
                 eprintln!("Window Rig on {display:?}. End with `rig node stop`.");
             }
-            let run = home.run(held.leader);
-            if run.heard_ready()
-                && (held.desktop.is_some() || run.took_screen())
-                && !is_free(&run.lock())
-            {
+            if running(&home.run(held.leader), &held) {
                 "running"
             } else {
                 "starting"

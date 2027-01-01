@@ -63,7 +63,8 @@ keep running. Detaching closes the microphone. Attaching or resuming a session
 does not turn it back on. Return with `rig node attach`, or `ssh -t <machine> rig node attach`
 from another machine with `rig` on the remote shell's `PATH`. Attaching moves
 the view here and ends the old view. The starting view ignores input until
-Rig signals ready. Ctrl+C leaves that view. If a failed build starts an older
+Rig signals ready. A held terminal reports `running` only once the holder
+accepts input. Ctrl+C leaves that view. If a failed build starts an older
 build that may lack the signal, the launcher announces that input is enabled.
 Once enabled, input stays on, including in terminal programs run by plugins.
 This is the terminal interface, not `--window`.

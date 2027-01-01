@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FOX_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STILL_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SAMPLE: AtomicBool = AtomicBool::new(false);
 struct Counts;
 impl bevy::app::Plugin for Counts {
@@ -58,16 +59,27 @@ fn main() -> AppExit {
     );
     let stock = std::env::var_os("STOCK").is_some();
     let mut frames = 0u64;
-    let mut fox_draws = 0u64;
-    app.add_systems(Last, move |cameras: Query<&bevy::prelude::Camera>| {
-        if cameras
-            .iter()
-            .any(|camera| camera.order == 1 && camera.is_active)
-        {
-            fox_draws += 1;
-        }
-        FOX_DRAWS.store(fox_draws, Ordering::Relaxed);
-    });
+    // Her eyes use different sprite rectangles for open and shut.
+    let mut sprites = std::collections::HashMap::new();
+    app.add_systems(
+        Last,
+        move |cameras: Query<&bevy::prelude::Camera>,
+              images: Query<(Entity, &bevy::prelude::ImageNode)>| {
+            let mut changed = false;
+            for (entity, image) in &images {
+                changed |= sprites.insert(entity, image.rect) != Some(image.rect);
+            }
+            if cameras
+                .iter()
+                .any(|camera| camera.order == 1 && camera.is_active)
+            {
+                FOX_DRAWS.fetch_add(1, Ordering::Relaxed);
+                if !changed {
+                    STILL_DRAWS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        },
+    );
     let root = PathBuf::from(std::env::var_os("RIG_LIFE").unwrap_or_default());
     let model = Model::from_stream_turns((1..=100).map(|i| reply(&format!("answer{i:02}"))));
     let mut worker = None;
@@ -160,7 +172,7 @@ fn main() -> AppExit {
         }
         match action.as_str() {
             "sample" => {
-                let counts = format!("{frames} {} {}", FOX_DRAWS.load(Ordering::Relaxed), DRAWS.load(Ordering::Relaxed));
+                let counts = format!("{frames} {} {} {}", FOX_DRAWS.load(Ordering::Relaxed), DRAWS.load(Ordering::Relaxed), STILL_DRAWS.load(Ordering::Relaxed));
                 let _ = fs::write(root.join("counts"), counts);
                 SAMPLE.store(true, Ordering::Relaxed);
                 println!(

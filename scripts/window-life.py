@@ -56,7 +56,7 @@ def measure(label):
         file = root/'counts'
         file.unlink(missing_ok=True)
         send('sample')
-        until('frame counts', lambda _: file.exists() and len(file.read_text().split()) == 3)
+        until('frame counts', lambda _: file.exists() and len(file.read_text().split()) == 4)
         return list(map(int, file.read_text().split()))
     time.sleep(2)
     first = counts()
@@ -66,7 +66,7 @@ def measure(label):
     rss, end = sample()
     elapsed = time.monotonic()-t
     diff = [b-a for a,b in zip(first, counts())]
-    print('IDLE', label, 'fox', fox, 'seconds', round(elapsed,2), 'cpu%', round(100*(end-start)/elapsed,2), 'frames,fox,terminal', diff)
+    print('IDLE', label, 'fox', fox, 'seconds', round(elapsed,2), 'cpu%', round(100*(end-start)/elapsed,2), 'frames,fox,terminal,fox-without-sprite-change', diff)
     print('MEASURE', label, 'KiB', rss, 'CPU %', round(100*(end-start)/(time.monotonic()-t), 2))
 
 

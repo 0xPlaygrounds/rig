@@ -90,7 +90,7 @@ jobs:
           cp target/debug/rig trial/
           cat >"$RIG_HOME/settings.toml" <<EOF
           [model]
-          default = "ollama/window-trial-60s"
+          default = "ollama/qwen3"
           [voice]
           provider = "pipeline"
           [voice.stt]

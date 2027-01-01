@@ -235,7 +235,9 @@ mod unix {
                         let _ = stream.write_all(&[u8::from(attached)]);
                     }
                     Ok(1) if command == [WATCH] => {
-                        let flags = u8::from(stopping) | (u8::from(desktop.is_some()) << 1);
+                        let flags = u8::from(stopping)
+                            | (u8::from(desktop.is_some()) << 1)
+                            | (u8::from(self.input) << 2);
                         let mut reply = leader.to_le_bytes().to_vec();
                         reply.push(flags);
                         if let Some(display) = desktop {
@@ -300,6 +302,8 @@ mod unix {
         pub leader: u32,
         /// Whether the holder was winding down when contacted.
         pub stopping: bool,
+        /// Whether this holder already forwards terminal input, including across reloads.
+        pub input_enabled: bool,
         /// Where the resident window runs, or `None` for a terminal.
         pub desktop: Option<String>,
     }
@@ -344,6 +348,7 @@ mod unix {
                 stream,
                 leader: u32::from_le_bytes(leader),
                 stopping: flags & 1 != 0,
+                input_enabled: flags & 4 != 0,
                 desktop,
             }))
         }

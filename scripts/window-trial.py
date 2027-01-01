@@ -10,7 +10,8 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 HOLDER = ROOT / 'home/held/node.ctl'
-MODEL = 'window-trial-60s'
+# Use a catalog entry for the wire, not an installed model.
+MODEL = 'qwen3'
 
 
 class Trial(BaseHTTPRequestHandler):
@@ -62,6 +63,8 @@ class Trial(BaseHTTPRequestHandler):
                       'finish_reason': 'stop' if second == 60 else None}
             body = {'id': 'trial', 'created': 0, 'model': MODEL, 'choices': [choice],
                     'object': 'chat.completion.chunk' if stream else 'chat.completion'}
+            if second == 60:
+                body['usage'] = {'prompt_tokens': 10, 'completion_tokens': 200, 'total_tokens': 210}
             if not stream:
                 return self.reply(body)
             try:

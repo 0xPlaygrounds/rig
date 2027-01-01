@@ -132,7 +132,11 @@ mod unix {
                     HoldError::Io(err)
                 }
             })?;
-        present(stream, layout.is_launcher(), || false)
+        // An immediate pipe can be readable before the first resize gets its reply.
+        let enabled = layout.is_launcher()
+            && crate::hold::state::Held::contact(layout, name)?
+                .is_some_and(|held| held.input_enabled);
+        present(stream, layout.is_launcher(), enabled, || false)
     }
 
     /// Presents the initial Rig view on its existing launch connection.
@@ -144,12 +148,13 @@ mod unix {
         stream: UnixStream,
         started: impl Fn() -> bool,
     ) -> Result<AttachOutcome, HoldError> {
-        present(stream, true, started)
+        present(stream, true, false, started)
     }
 
     fn present(
         mut stream: UnixStream,
         launcher: bool,
+        enabled: bool,
         started: impl Fn() -> bool,
     ) -> Result<AttachOutcome, HoldError> {
         stream.set_nonblocking(true)?;
@@ -175,7 +180,7 @@ mod unix {
         } else {
             DetachFilter::new()
         };
-        let mut ready = !launcher;
+        let mut ready = !launcher || enabled;
         let mut discarding = false;
         let mut startup = VecDeque::new();
         let mut stdin_eof = false;
@@ -184,7 +189,12 @@ mod unix {
         let mut stdout = io::stdout();
         if launcher {
             // Ask for bracketed input before the user can paste into the first frame.
-            stdout.write_all(b"\x1b[?1049h\x1b[?2004hRig is starting. Input is ignored. Ctrl+C leaves this view.\r\n")?;
+            stdout.write_all(b"\x1b[?1049h\x1b[?2004h")?;
+            if !ready {
+                stdout.write_all(
+                    b"Rig is starting. Input is ignored. Ctrl+C leaves this view.\r\n",
+                )?;
+            }
             stdout.flush()?;
         }
 
