@@ -1,0 +1,42 @@
+hA1	serious	Allow two simultaneous starts to spawn working owners for one home.
+hA2	serious	Treat an unrelated general-purpose holder named node as the Rig on attach.
+hA3	serious	Resolve a custom home to the default home's live Rig on attach.
+hA4	minor	Let a stale socket prevent starting after owner death.
+hA5	serious	Permit a symlinked control directory to redirect attach to another owner's terminal.
+hA6	minor	Report a timed-out owner as absent rather than unresponsive.
+hA7	minor	Let an old holder unlink its replacement's socket on exit.
+hB1	serious	Drop the resume lock immediately after the launcher claim.
+hB2	serious	Permit a held resume while a normal launcher owns that session.
+hB3	serious	Resolve a named resume to the latest session instead of the named one.
+hB4	serious	Start a fresh session after a requested resume fails to resolve.
+hB5	serious	Resume in the invoking directory instead of the saved project and run a relative edit there.
+hB6	serious	Allow a normal resume while the held launcher rebuilds its agent.
+hB7	minor	Leave a live session claim after a failed resume exits.
+hC1	minor	Report agent ready as soon as the supervisor spawns, even with a blocked launcher.
+hC2	minor	Accept a previous incarnation's ready notification.
+hC3	minor	Report successful launch after the child exits before the launch handshake.
+hC4	serious	Let a losing launch clean up the winning instance by name.
+hC5	minor	Leave the launched child running after handshake cancellation before ACK.
+hC6	minor	Report attached after a failed initial terminal connection.
+hC7	minor	Launch a window rather than a terminal when a graphical display is available.
+hD1	minor	Treat loss of the final client as a shutdown request.
+hD2	minor	Skip the repaint when a second view has the same size.
+hD3	minor	Forward the detach gesture into the agent instead of closing the view.
+hD4	serious	Replay an already submitted input line on reconnect, duplicating the effect.
+hD5	minor	Discard queued paste bytes before explicit detach drains them.
+hD6	minor	Let a stalled reader block the PTY pump and prevent further work.
+hD7	serious	Forward late input from a closed view into a different session after replacement.
+hE1	serious	Confirm stop for A and execute it against replacement B.
+hE2	minor	Stop without confirmation or --yes when activity is unknown and stdin is not a terminal.
+hE3	minor	Treat the default empty answer as confirmation.
+hE4	serious	Send stop to a different holder when the intended one has exited.
+hE5	minor	Report stopped before the held program has actually ended.
+hE6	minor	Omit forced termination for a child ignoring graceful shutdown.
+hE7	serious	Signal jobs belonging to another terminal session during forced shutdown.
+hF1	serious	Repeat a completed changing effect when reconnecting after losing terminal output.
+hF2	serious	Restore an interrupted changing call as definitely not run.
+hF3	serious	Drop previously accepted queued text on orderly stop and resume.
+hF4	serious	Restore a delivered queued message twice across an interrupted inbox transfer.
+hF5	serious	Lose the last saved user message on a normal restart after detach.
+hF6	serious	Report a possibly executed interrupted background operation as definitely failed.
+hF7	serious	Start a changing effect even though its pre-execution log write failed.
