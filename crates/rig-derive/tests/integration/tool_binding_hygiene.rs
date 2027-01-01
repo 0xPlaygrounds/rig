@@ -54,3 +54,38 @@ async fn nested_free_function_keeps_lexical_resolution() {
         Some(42)
     );
 }
+
+#[tokio::test]
+async fn raw_identifiers_produce_unprefixed_tool_and_parameter_names() {
+    #[rig_tool]
+    fn r#move(r#type: String) -> Result<String, ToolExecutionError> {
+        Ok(r#type)
+    }
+
+    assert_eq!(Move::NAME, "move");
+    assert_eq!(
+        MOVE.parameters()
+            .pointer("/properties/type/description")
+            .and_then(serde_json::Value::as_str),
+        Some("Parameter type")
+    );
+    let result = MOVE
+        .call(
+            &mut ToolContext::new(),
+            MoveParameters {
+                r#type: "slide".into(),
+            },
+        )
+        .await;
+    assert_eq!(result.ok().as_deref(), Some("slide"));
+}
+
+#[test]
+fn raw_function_name_respects_explicit_tool_name() {
+    #[rig_tool(name = "find-match")]
+    fn r#match() -> Result<(), ToolExecutionError> {
+        Ok(())
+    }
+
+    assert_eq!(Match::NAME, "find-match");
+}

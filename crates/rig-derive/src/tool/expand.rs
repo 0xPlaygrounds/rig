@@ -3,6 +3,7 @@
 use convert_case::{Case, Casing};
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
+use syn::ext::IdentExt;
 use syn::{Attribute, GenericArgument, Meta, PathArguments, ReturnType, Type};
 
 use crate::resolve::{CrateRefs, crate_attr_string};
@@ -81,7 +82,7 @@ pub(crate) fn expand_rig_tool(
     let core = &refs.core;
 
     let fn_name = &input_fn.sig.ident;
-    let fn_name_str = fn_name.to_string();
+    let fn_name_str = fn_name.unraw().to_string();
     let tool_name = args.name.as_deref().unwrap_or(&fn_name_str);
     let vis = &input_fn.vis;
     let is_async = input_fn.sig.asyncness.is_some();
@@ -148,7 +149,7 @@ pub(crate) fn expand_rig_tool(
             } else if let Some(doc) = extract_doc_comment(&pat_type.attrs) {
                 quote! { #[doc = #doc] }
             } else {
-                let default_desc = format!("Parameter {ident}");
+                let default_desc = format!("Parameter {}", ident.unraw());
                 quote! { #[schemars(description = #default_desc)] }
             };
 

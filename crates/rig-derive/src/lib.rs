@@ -69,6 +69,8 @@ pub fn derive_context_value(item: TokenStream) -> TokenStream {
 /// contain only ASCII letters, digits, `_`, or `-`, and be at most 64 bytes.
 /// Description attributes override doc comments. Unknown or duplicate options
 /// and parameter names are rejected.
+/// Raw identifiers such as `r#move` lose the `r#` prefix in generated names
+/// and default parameter descriptions.
 ///
 /// Non-`Option` arguments are required by default. An explicit required list
 /// makes omitted arguments default through serde, requiring `Default`.
