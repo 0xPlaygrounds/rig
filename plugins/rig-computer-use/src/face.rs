@@ -165,6 +165,8 @@ pub struct Face {
     said: Option<String>,
     /// It was there as the line opened, so it goes as that closes.
     read: bool,
+    /// It is about words that failed, so that not even a question hides it.
+    failed: bool,
     /// What agent 33 asks the user now, which comes before an answer.
     asks: Option<(Entity, String)>,
     /// The question that the person closed the line on: it waits in Rig.
@@ -194,6 +196,7 @@ impl Face {
             sending: None,
             said: None,
             read: false,
+            failed: false,
             asks: None,
             left: None,
             busy: false,
@@ -257,11 +260,14 @@ impl Face {
         let asks = asks.filter(|(ask, _)| Some(*ask) != self.left);
         let waits = asks.filter(|_| to.is_some()).map(|_| WAITS.to_owned());
         let asks = asks.filter(|_| to.is_none()).map(|(_, asks)| asks);
-        let said = asks.or(self.said.as_ref()).cloned();
+        let said = self.said.as_ref().filter(|_| asks.is_none() || self.failed);
         let to = to.filter(|_| line || self.listening.is_some());
         let to = to.map(|to| format!("To {}", one_line(&to.name)));
         let names = to.is_some();
-        let said: Vec<String> = [to, said, waits].into_iter().flatten().collect();
+        let said: Vec<String> = [to, asks.cloned(), said.cloned(), waits]
+            .into_iter()
+            .flatten()
+            .collect();
         let said = (!said.is_empty()).then(|| said.join("\n\n"));
         let own = match self.busy && !line {
             true => Mood::Thinking,
@@ -485,6 +491,7 @@ fn say_partner(replies: Query<(&Words, &Reply), Changed<Reply>>, mut face: ResMu
             _ => continue,
         };
         (face.said, face.read) = (Some(said), false);
+        face.failed = matches!(reply, Reply::Failed(_));
     }
 }
 
@@ -589,7 +596,7 @@ fn say_answer(
     };
     if let Some(answer) = answer {
         face.said = Some(answer);
-        face.read = false;
+        (face.read, face.failed) = (false, false);
     }
 }
 
