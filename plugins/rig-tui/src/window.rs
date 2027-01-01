@@ -219,7 +219,14 @@ fn install(app: &mut App) {
             ),
         )
         .add_systems(PreUpdate, read.in_set(WindowSystems::Read))
-        .configure_sets(PostUpdate, TuiSystems::Render.before(TerminalSystems::Sync))
+        .configure_sets(
+            PostUpdate,
+            (
+                TuiSystems::Layout.run_if(crate::terminal::has_screen),
+                TuiSystems::Fit.run_if(crate::terminal::has_screen),
+                TuiSystems::Render.before(TerminalSystems::Sync),
+            ),
+        )
         .add_systems(Last, copy.after(bevy_app::OnAppExitSystems));
     #[cfg(target_os = "linux")]
     app.add_systems(First, pace);

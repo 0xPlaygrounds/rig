@@ -53,7 +53,10 @@ fn desktop(_: &Launch) -> Result<String, Box<dyn Error>> {
 fn desktop(launch: &Launch) -> Result<String, Box<dyn Error>> {
     use rig_harness_protocol::launch::Display;
     match &launch.display {
-        Some(Display::Wayland(path)) => Ok(format!("Wayland {}", path.canonicalize()?.display())),
+        Some(Display::Wayland(path)) => Ok(format!(
+            "Wayland {}",
+            rig_harness_protocol::fs::canonicalize(path)?.display()
+        )),
         Some(Display::X11(display)) => Ok(format!("X11 {display}")),
         None => Err("--window needs a graphical display".into()),
     }

@@ -265,8 +265,8 @@ impl Plugin for TuiViewPlugin {
                 PostUpdate,
                 (
                     TuiSystems::Prepare,
-                    TuiSystems::Layout.run_if(terminal::has_screen),
-                    TuiSystems::Fit.run_if(terminal::has_screen),
+                    TuiSystems::Layout,
+                    TuiSystems::Fit,
                     TuiSystems::Draw.run_if(render::frame_due),
                     TuiSystems::Render.run_if(render::frame_due),
                 )
