@@ -1,0 +1,31 @@
+# Temporary: the targeted runs of the companion. Removed before its PR.
+# A push to nodes/companion-check only builds and lints. One to
+# nodes/companion-trial goes on to the tests once that is green. No devices.
+name: Nodes companion
+on:
+  push:
+    branches: [nodes/repairs-companion-tests, nodes/repairs-companion-fix]
+permissions:
+  contents: read
+concurrency:
+  group: nodes-companion-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  trial:
+    name: Synthetic words, sound and links
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          alsa: "true"
+      - name: Test
+        shell: bash
+        run: |
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev || exit 1
+          export RUSTFLAGS=
+          cargo test --locked --no-fail-fast -p rig-node --lib companion:: -- --test-threads=1
