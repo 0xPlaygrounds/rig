@@ -224,3 +224,21 @@ fn taking_the_screen_asks_for_the_mouse_but_not_its_motion() {
     assert!(written.contains("\x1b[?1006h"), "{written:?}");
     assert!(!written.contains("\x1b[?1003h"), "{written:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_resize_restores_the_active_input_modes_without_pushing_again() {
+    let path = scratch("resize-modes").join("screen");
+    let mut tui = need!(tui_on(&path));
+    for releases in [false, true, true, false] {
+        tui.releases = releases;
+        tui.refresh_input();
+    }
+    let written = need_ok!(std::fs::read_to_string(path));
+    for mode in ["?2004h", "?1004h", "?1002h", "?1006h"] {
+        assert_eq!(written.matches(mode).count(), 4);
+    }
+    assert_eq!(written.matches("\x1b[=1;1u").count(), 2);
+    assert_eq!(written.matches("\x1b[=3;1u").count(), 2);
+    assert!(!written.contains("\x1b[>"));
+}

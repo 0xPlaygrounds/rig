@@ -279,9 +279,23 @@ impl Drop for TerminalInput {
 }
 
 /// Passes on what the input thread read.
-pub(crate) fn receive_events(input: Res<TerminalInput>, mut events: ResMut<PendingInput>) {
+pub(crate) fn receive_events(
+    input: Res<TerminalInput>,
+    mut events: ResMut<PendingInput>,
+    #[cfg(unix)] mut tui: Option<ResMut<super::terminal::Tui>>,
+    #[cfg(unix)] mut redraw: MessageWriter<super::panel::RequestRedraw>,
+) {
     let mut read = input.events.try_iter().peekable();
     if read.peek().is_some() {
+        #[cfg(unix)]
+        let read = read.inspect(|event| {
+            if matches!(event, Event::Resize(..))
+                && let Some(tui) = tui.as_deref_mut()
+            {
+                tui.refresh_view();
+                redraw.write(super::panel::RequestRedraw);
+            }
+        });
         events.0.extend(read.map(KeyInput::Event));
     }
 }

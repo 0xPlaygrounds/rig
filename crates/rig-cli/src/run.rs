@@ -514,6 +514,14 @@ fn run_agent(
                 if launch.secrets.contains_key(&variable) {
                     continue;
                 }
+                #[cfg(unix)]
+                if launch
+                    .args
+                    .first()
+                    .is_some_and(|arg| arg == crate::node::UNATTENDED)
+                {
+                    return Err(format!("missing {}", variable.to_string_lossy()).into());
+                }
                 let Some(answer) = ask_secret(&launch, secret)? else {
                     drop(claimed);
                     let code = ExitCode::from(SIGNAL_EXIT_CODE);
@@ -643,6 +651,7 @@ fn run_agent(
         let session = claimed.id.clone();
         let said = match step {
             Step::Restart { to, reexec } => {
+                run.unsay_screen()?;
                 let notice;
                 (claimed, notice) = match to {
                     Some(target) => switch(home, claimed, target)?,

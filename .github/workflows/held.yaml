@@ -1,0 +1,46 @@
+name: Held terminal
+on:
+  push:
+    branches: [nodes/held]
+permissions:
+  contents: read
+jobs:
+  held:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      RUSTFLAGS: -Copt-level=0 -Cdebuginfo=0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          alsa: 'true'
+          components: clippy
+          nextest: 'true'
+      - run: cargo build --locked -p rig -p rig-workspaces --no-default-features --features rig/cli --bins
+      - run: cargo nextest run --locked -p rig-workspaces --no-default-features --no-fail-fast --retries 0
+      - if: ${{ !cancelled() }}
+        run: cargo nextest run --locked -p rig-cli -p rig-harness-protocol --lib --no-fail-fast --retries 0
+      - run: python3 -u scripts/held_isolation.py
+        if: ${{ !cancelled() }}
+      - name: Real held Rig
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tmux sway wtype foot fonts-dejavu-core
+          export LAB=$(mktemp -d /tmp/h.XXXXXXXX)
+          mkdir "$LAB/bin" "$LAB/work" "$LAB/rig" "$LAB/cargo"
+          cp target/debug/{rig,rig-hold} "$LAB/bin/"
+          ln -s "${CARGO_HOME:-$HOME/.cargo}/registry" "$LAB/cargo/registry"
+          env -i PATH="$LAB/bin:$PATH" HOME="$LAB" RIG_HOME="$LAB/rig" RIG_SOURCE="$PWD" \
+            TERM=tmux-256color LANG=C.UTF-8 RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="$LAB/cargo" \
+            CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_OPT_LEVEL=0 RUSTFLAGS="$RUSTFLAGS" \
+            CARGO_INCREMENTAL=0 python3 -u scripts/held.py
+      - name: Terminal input modes
+        if: ${{ !cancelled() }}
+        run: cargo nextest run --locked -p rig-tui --lib --no-fail-fast --retries 0
+      - name: Check affected crates
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p rig-tui -p rig-cli -p rig-workspaces -p rig-harness-protocol --no-default-features --all-targets -- -D warnings

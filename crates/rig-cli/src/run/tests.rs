@@ -548,7 +548,7 @@ printf 'rig-describe 1\\ncommand\\tstats\\t-\\theadless\\tsession\\tCount\\n' > 
     let unknown = first.invocation(&["statz"]).err();
     let unknown = unknown.map(|why| why.to_string()).unwrap_or_default();
     assert!(
-        unknown.ends_with("commands: build, update, plugin, help, help-agents, stats"),
+        unknown.ends_with("commands: build, update, plugin, node, help, help-agents, stats"),
         "{unknown}"
     );
 }
@@ -2664,4 +2664,67 @@ fn a_mac_opens_windows_at_its_screen_and_not_over_ssh() {
     } else {
         assert!(asked.is_err_and(|why| why.detail.contains("SSH")));
     }
+}
+
+#[test]
+fn resuming_holds_the_session_until_the_claim_is_dropped() {
+    let home = TempHome::new("rig-claim", "duration");
+    let (id, session) = need_ok!(home.new_session());
+    need_ok!(session.mark_saved());
+    let (claimed, _) = need_ok!(claim(&home, Start::Resume(id), None));
+    assert!(need_ok!(session.hold_existing()).is_none());
+    drop(claimed);
+    assert!(need_ok!(session.hold_existing()).is_some());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reloaded_launcher_keeps_the_session_lock_in_the_second_agent() {
+    let home = builds("holds-reload", "", "");
+    need_ok!(fs::remove_file(home.staged()));
+    let probe = r#"flock -n "$RIG_HOME/sessions/$RIG_SESSION/launcher.lock" -c 'echo claimed' || echo busy"#;
+    let probe = sh(&format!("({probe}) >> \"$RIG_HOME/claims\""));
+    let script = fake_agent::script(&[
+        &[
+            sh(SAVE),
+            Step::Ready,
+            probe.clone(),
+            Step::End(AgentEnd::Reload),
+        ],
+        &[Step::Ready, probe, Step::End(AgentEnd::Quit)],
+    ]);
+    need_ok!(fs::write(home.good(), script));
+    need_ok!(run_claimed(&home, Start::New, Invocation::default(), false));
+    assert_eq!(read_home(&home, "claims"), "busy\nbusy\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_relative_edit_on_resume_goes_to_the_saved_project() {
+    let home = builds("resume-cwd", "", "");
+    let run = need_ok!(locks::hold_run(&home));
+    let saved = home.root().join("saved");
+    let here = home.root().join("here");
+    need_ok!(fs::create_dir_all(&saved));
+    need_ok!(fs::create_dir_all(&here));
+    let (id, _) = need_ok!(saved_in(&home, &saved));
+    need_ok!(fs::remove_file(home.staged()));
+    let script = fake_agent::script(&[&[Step::Ready, sh("echo edit > relative")]]);
+    need_ok!(fs::write(home.good(), script));
+    need_ok!(run_agent_with(
+        &home,
+        need_ok!(no_launcher(&home)),
+        run.dir(),
+        Start::Resume(id),
+        Some(&here),
+        Invocation::default(),
+        false,
+    ));
+    assert_eq!(
+        (
+            saved.join("relative").exists(),
+            here.join("relative").exists()
+        ),
+        (true, false)
+    );
 }

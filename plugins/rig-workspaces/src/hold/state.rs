@@ -46,10 +46,12 @@ mod unix {
 
     const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
     const STATUS: u8 = b'?';
+    const WATCH: u8 = b'w';
     const STOP: u8 = b'!';
     const DONE: u8 = b'.';
 
     fn connect(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+        crate::hold::paths::check_socket(path)?;
         let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
         socket.connect_timeout(&SockAddr::unix(path)?, timeout)?;
         socket.set_read_timeout(Some(timeout))?;
@@ -166,7 +168,13 @@ mod unix {
             );
         }
 
-        pub(crate) fn serve(&mut self, listener: &Binding<UnixListener>, attached: bool) -> bool {
+        pub(crate) fn serve(
+            &mut self,
+            listener: &Binding<UnixListener>,
+            leader: u32,
+            stopping: bool,
+            attached: bool,
+        ) -> bool {
             if let Ok((stream, _)) = listener.handle.accept()
                 && stream.set_nonblocking(true).is_ok()
             {
@@ -179,6 +187,13 @@ mod unix {
                     Ok(1) if command == [STATUS] => {
                         let _ = stream.write_all(&std::process::id().to_le_bytes());
                         let _ = stream.write_all(&[u8::from(attached)]);
+                    }
+                    Ok(1) if command == [WATCH] => {
+                        if stream.write_all(&leader.to_le_bytes()).is_ok()
+                            && stream.write_all(&[u8::from(stopping)]).is_ok()
+                        {
+                            self.pending.push(stream);
+                        }
                     }
                     Ok(1) if command == [STOP] => self.stopping.push(stream),
                     Err(err)
@@ -199,6 +214,58 @@ mod unix {
             for mut stream in self.stopping {
                 let _ = stream.write_all(&[DONE]);
             }
+        }
+    }
+
+    /// A control connection to one holder, even if its name is reused.
+    pub struct Held {
+        stream: UnixStream,
+        /// The program on the PTY. For finding its run directory, not signaling it.
+        pub leader: u32,
+        /// Whether the holder was winding down when contacted.
+        pub stopping: bool,
+    }
+
+    impl Held {
+        /// Contact the holder. `None` means its name is free.
+        ///
+        /// # Errors
+        /// Returns an error for an invalid name or an unresponsive holder.
+        pub fn contact(layout: &HoldLayout, name: &str) -> Result<Option<Self>, HoldError> {
+            let mut stream = match connect(&layout.control_path(name)?, PROBE_TIMEOUT) {
+                Ok(stream) => stream,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    if layout.lock_path(name)?.try_exists()? {
+                        Binding::acquire(layout, name)?;
+                    }
+                    return Ok(None);
+                }
+                Err(err) => return Err(err.into()),
+            };
+            stream.write_all(&[WATCH])?;
+            let mut leader = [0; 4];
+            let mut stopping = [0];
+            stream.read_exact(&mut leader)?;
+            stream.read_exact(&mut stopping)?;
+            Ok(Some(Self {
+                stream,
+                leader: u32::from_le_bytes(leader),
+                stopping: stopping == [1],
+            }))
+        }
+
+        /// Ask only this holder to stop and wait for its name to be released.
+        ///
+        /// # Errors
+        /// Fails if it disconnected or did not acknowledge within `timeout`.
+        pub fn stop(self, timeout: Duration) -> Result<(), HoldError> {
+            self.stream.set_read_timeout(Some(timeout))?;
+            request_stop(self.stream)
         }
     }
 
@@ -252,7 +319,7 @@ mod unix {
         wait_timeout: Duration,
     ) -> Result<(), HoldError> {
         let control = layout.control_path(name)?;
-        let mut stream = match connect(&control, wait_timeout) {
+        let stream = match connect(&control, wait_timeout) {
             Ok(stream) => stream,
             Err(err)
                 if matches!(
@@ -275,6 +342,10 @@ mod unix {
             }
             Err(err) => return Err(err.into()),
         };
+        request_stop(stream)
+    }
+
+    fn request_stop(mut stream: UnixStream) -> Result<(), HoldError> {
         stream.write_all(&[STOP])?;
         let mut reply = [0];
         stream.read_exact(&mut reply)?;
@@ -288,7 +359,7 @@ mod unix {
 #[cfg(unix)]
 pub(crate) use unix::{Binding, Control};
 #[cfg(unix)]
-pub use unix::{list_sessions, stop_session};
+pub use unix::{Held, list_sessions, stop_session};
 
 /// List live held sessions in `layout`.
 ///

@@ -66,7 +66,7 @@ fn expired_ctrl_backslash_flushes_and_second_starts_new_window() {
         FilterOutcome::Forward(Vec::new())
     );
     let t1 = t0 + DETACH_WINDOW;
-    assert_eq!(filter.flush_expired(t1), Some(DETACH_BYTE));
+    assert_eq!(filter.flush_expired(t1), [DETACH_BYTE]);
     assert_eq!(filter.next_timeout(t1), None);
 
     // Feed after window elapsed without explicit flush first.
@@ -81,4 +81,28 @@ fn expired_ctrl_backslash_flushes_and_second_starts_new_window() {
         FilterOutcome::Forward(vec![DETACH_BYTE])
     );
     assert!(filter.next_timeout(t3).is_some());
+}
+
+#[test]
+fn enhanced_detach_counts_presses_not_repeats_or_releases_at_any_split() {
+    let keys = b"abc\x1b[92;5u\x1b[92;5:2u\x1b[92;5:3u\x1b[92;5:1u";
+    for split in 0..keys.len() {
+        let (first, rest) = keys.split_at(split);
+        let mut filter = DetachFilter::new();
+        let now = Instant::now();
+        let before = filter.feed(first, now);
+        let after = filter.feed(rest, now);
+        assert!(
+            matches!(before, FilterOutcome::Forward(_)),
+            "early detach at {split}"
+        );
+        assert!(
+            matches!(after, FilterOutcome::Detach(_)),
+            "missed detach at {split}"
+        );
+        if let (FilterOutcome::Forward(mut prefix), FilterOutcome::Detach(last)) = (before, after) {
+            prefix.extend(last);
+            assert_eq!(prefix, b"abc");
+        }
+    }
 }

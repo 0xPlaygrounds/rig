@@ -158,6 +158,15 @@ fn parse_launch(sub: &str, rest: &[OsString]) -> Result<Command, String> {
 
 /// Run the `rig-hold` binary using the current process's arguments and environment.
 pub fn main() -> ExitCode {
+    run(false)
+}
+
+/// Run the holder embedded in the Rig launcher, using [`HoldLayout::launcher`].
+pub fn launcher() -> ExitCode {
+    run(true)
+}
+
+fn run(launcher: bool) -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let (launch, args) = match args.as_slice() {
         [flag, limit, grace, bounce, rest @ ..] if flag == crate::hold::holder::READY_FLAG => {
@@ -173,7 +182,7 @@ pub fn main() -> ExitCode {
         }
     };
 
-    match execute(command, launch) {
+    match execute(command, launch, launcher) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err}");
@@ -182,7 +191,11 @@ pub fn main() -> ExitCode {
     }
 }
 
-fn execute(command: Command, launch: Option<[&OsString; 3]>) -> Result<ExitCode, HoldError> {
+fn execute(
+    command: Command,
+    launch: Option<[&OsString; 3]>,
+    launcher: bool,
+) -> Result<ExitCode, HoldError> {
     let detached = matches!(command, Command::Start { .. });
     match command {
         Command::Help => {
@@ -201,7 +214,8 @@ fn execute(command: Command, launch: Option<[&OsString; 3]>) -> Result<ExitCode,
             program,
             args,
         } => {
-            let layout = &HoldLayout::from_env()?;
+            let layout = HoldLayout::from_env()?;
+            let layout = &if launcher { layout.launcher() } else { layout };
             let mut config = HolderConfig::new(name, program, args);
             config.cwd = cwd;
             if detached {

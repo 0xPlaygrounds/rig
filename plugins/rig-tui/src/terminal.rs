@@ -209,6 +209,33 @@ impl Tui {
         execute!(backend, EndSynchronizedUpdate)
     }
 
+    /// Repaint even when a newly attached terminal is the same size.
+    #[cfg(unix)]
+    pub(super) fn refresh_view(&mut self) {
+        self.refresh_input();
+        // Terminal::clear asks for the cursor position, competing with the input thread.
+        if let Err(failure) = queue!(self.terminal.backend_mut(), Clear(ClearType::All)) {
+            error!("could not clear terminal: {failure}");
+        }
+        self.terminal.swap_buffers();
+        self.terminal.swap_buffers();
+    }
+
+    /// Set the current keyboard flags without pushing on every resize.
+    #[cfg(unix)]
+    pub(super) fn refresh_input(&mut self) {
+        let keys = if self.releases { RELEASES } else { KEYS };
+        if let Err(failure) = execute!(
+            self.terminal.backend_mut(),
+            EnableBracketedPaste,
+            EnableFocusChange,
+            MOUSE_ON,
+            Print(format!("\x1b[={};1u", keys.bits()))
+        ) {
+            error!("could not restore terminal input: {failure}");
+        }
+    }
+
     /// Asks the terminal to report key releases, or no longer.
     fn report_releases(&mut self, releases: bool) {
         if self.releases == releases {
@@ -223,6 +250,11 @@ impl Tui {
         };
         if let Err(failure) = asked {
             error!("could not ask the terminal about key releases: {failure}");
+        }
+        // A terminal attached during a hold never saw the original push.
+        #[cfg(unix)]
+        if !releases {
+            self.refresh_input();
         }
     }
 }
