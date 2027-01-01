@@ -1,0 +1,18 @@
+# The person leaves an agent at work and comes back to it.
+target 1
+heard 1 first
+busy 1
+heard 1 waiting
+target 2
+heard 2 for two
+target 1
+heard 1 stale
+heard 3 again
+idle 1
+only 1 first
+only 1 waiting
+only 2 for two
+not 2 stale
+only 1 again
+untold 2
+untold 3
