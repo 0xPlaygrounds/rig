@@ -48,9 +48,9 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
+          set +e
           export RUSTFLAGS=
           git checkout -q d4a31c62c03cc42a4c675f8381976a782f89d551 -- crates/rig-nodes/src/reader.rs
-          if cargo nextest run --locked --retries 0 -p rig-nodes --lib -E 'test(places_that_no_row_can_have)' > out.txt 2>&1; then
-            cat out.txt; echo "IT DOES NOT FAIL"; exit 1
-          fi
-          grep -E 'overflow|FAIL ' out.txt
+          cargo nextest run --color never --locked --no-fail-fast --retries 0 -p rig-nodes --lib -E 'test(no_row_can_have)' > out.txt 2>&1
+          cat out.txt
+          grep -q '3 tests run: 0 passed, 3 failed' out.txt
