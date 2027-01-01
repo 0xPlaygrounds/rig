@@ -488,7 +488,7 @@ fn a_held_key_sends_when_it_is_up_and_a_tap_records_until_the_next() {
 fn turning_voice_off_cancels_a_queued_recording() {
     let mut talk = talk("pipeline-queued", "hello", json!({}), json!({}));
     let (opened, attempts) = std::sync::mpsc::channel();
-    let (release, blocked) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
     let blocked = Mutex::new(blocked);
     let devices = talk.app.world().resource::<Devices>().clone();
     talk.app.insert_resource(Devices {
