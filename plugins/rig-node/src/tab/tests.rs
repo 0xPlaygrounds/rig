@@ -324,7 +324,7 @@ fn the_page_in_use_is_kept_with_the_one_before() {
     let seat = seat();
     let mut inner = seat.tab.lock();
     let built_in = digest(&shipped());
-    let mut change = |inner: &mut Inner, text: &str| {
+    let change = |inner: &mut Inner, text: &str| {
         let mut files = shipped();
         files.insert("style.css".to_owned(), text.as_bytes().to_vec());
         let digest = digest(&files);

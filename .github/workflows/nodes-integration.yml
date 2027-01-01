@@ -58,5 +58,5 @@ jobs:
           cargo test --locked --no-fail-fast -p rig-node -- --nocapture --test-threads=1 || result=1
           sudo apt-get install -y --no-install-recommends strace || result=1
           (cd plugins/rig-node/web && node run.js && npm install --no-package-lock && npx playwright install --with-deps firefox) || result=1
-          cargo test --locked -p rig-node -- --ignored --nocapture --test-threads=1 || result=1
+          cargo test --locked --no-fail-fast -p rig-node -- --ignored --nocapture --test-threads=1 || result=1
           exit "$result"
