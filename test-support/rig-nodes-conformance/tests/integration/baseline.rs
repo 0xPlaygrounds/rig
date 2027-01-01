@@ -501,7 +501,9 @@ impl Adapter for Main {
             | Action::Pair { .. }
             | Action::PowerCut { .. }
             | Action::Fork { .. }
-            | Action::Rewind { .. } => return Came::Unsupported,
+            | Action::Rewind { .. }
+            | Action::Takeout { .. }
+            | Action::Apart { .. } => return Came::Unsupported,
         }
         Came::Done
     }

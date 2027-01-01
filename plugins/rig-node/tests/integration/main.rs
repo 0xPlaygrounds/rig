@@ -242,6 +242,50 @@ impl Adapter for Trial<'_> {
                     false => Outcome::Refused,
                 }
             }
+            Action::Takeout {
+                surface,
+                text,
+                node,
+            } => {
+                let screen = self.screens.get(surface);
+                let Some(reader) = screen.and_then(|screen| screen.reader.as_ref()) else {
+                    return Outcome::Refused;
+                };
+                let request = Request {
+                    target: reader.target().clone(),
+                    op: Op::Submit {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        text: text.clone(),
+                        from: Origin::Person,
+                        queue: false,
+                    },
+                };
+                let came = network.takeout(node, request);
+                self.screens.retain(|_, screen| screen.from != *node);
+                match came {
+                    Ok(Some(Reply::Accepted { .. })) => Outcome::Done,
+                    Ok(Some(Reply::Rejected(reject))) if reject != Reject::Uncertain => {
+                        Outcome::Refused
+                    }
+                    Ok(_) => Outcome::Unknown,
+                    Err(error) => {
+                        eprintln!("It was not taken out as meant: {error}");
+                        let _ = network.unpair(node);
+                        Outcome::Unknown
+                    }
+                }
+            }
+            Action::Apart {
+                agent,
+                text,
+                readable,
+            } => match network.apart(self.world, agent, text, *readable) {
+                Ok(()) => Outcome::Done,
+                Err(error) => {
+                    eprintln!("It did not go on apart: {error}");
+                    Outcome::Unknown
+                }
+            },
             Action::Fork { agent, fork } => done(network.fork(self.world, agent, fork)),
             Action::Rewind { agent, text } => done(network.rewind(agent, text)),
             Action::Unpair { node } => {

@@ -267,6 +267,8 @@ struct Judge<'a> {
     owed: BTreeMap<AgentRef, Vec<String>>,
     /// What a fork has of its source.
     inherited: BTreeMap<AgentRef, BTreeSet<String>>,
+    /// The agent whose session is open while nobody can tell who is let in.
+    sealed: Option<AgentRef>,
     /// Forks that may lack what their source had.
     lacking: BTreeSet<AgentRef>,
     /// What no model has answered yet, of each agent.
@@ -365,6 +367,7 @@ pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgeme
         summed: BTreeSet::new(),
         owed: BTreeMap::new(),
         inherited: BTreeMap::new(),
+        sealed: None,
         lacking: BTreeSet::new(),
         unanswered: BTreeMap::new(),
         handed: BTreeSet::new(),
@@ -589,6 +592,22 @@ impl Judge<'_> {
                     self.queued(text);
                 }
             }
+            Action::Takeout { surface, text, .. } => {
+                let (surface, text) = (surface.clone(), text.clone());
+                self.doing(&Action::Type { surface, text });
+            }
+            Action::Apart {
+                agent,
+                text,
+                readable,
+            } => {
+                self.said.insert(text.clone(), Some(agent.clone()));
+                self.from.insert(text.clone(), agent.node.clone());
+                match readable {
+                    true => self.wakes(text),
+                    false => self.sealed = Some(agent.clone()),
+                }
+            }
             Action::Report { agent, text } => {
                 self.said.insert(text.clone(), Some(agent.clone()));
                 self.reports.insert(text.clone());
@@ -633,6 +652,29 @@ impl Judge<'_> {
     }
 
     fn did(&mut self, action: &Action, outcome: Outcome) {
+        if let Action::Takeout {
+            surface,
+            text,
+            node,
+        } = action
+        {
+            // Without an answer nobody knows if it was taken. It is dead in any case.
+            let (surface, text, node) = (surface.clone(), text.clone(), node.clone());
+            match outcome {
+                Outcome::Unknown => {
+                    self.unsure.insert(text);
+                }
+                outcome => self.did(&Action::Type { surface, text }, outcome),
+            }
+            return self.did(&Action::Unpair { node }, Outcome::Done);
+        }
+        if let Action::Apart { agent, text, .. } = action {
+            self.sealed = None;
+            self.waking.retain(|_, to| to != agent);
+            self.input("", text, outcome);
+            // Its session ended again, with all that was under way.
+            self.cut_short.insert(text.clone());
+        }
         if outcome == Outcome::Unsupported {
             self.lacks.get_or_insert_with(|| action.clone());
         }
@@ -689,7 +731,14 @@ impl Judge<'_> {
                 self.removed.insert(node.clone());
                 self.opened.retain(|_, at| *at != *node);
                 self.drawn.clear();
-                let asked = self.from.iter().filter(|(_, at)| *at == node);
+                // What was typed at the machine itself to its own agents is no request
+                // of a machine that was taken out.
+                let own = |id: &String| {
+                    let to = self.said.get(id).and_then(Option::as_ref);
+                    to.is_some_and(|to| to.node == *node)
+                };
+                let asked = self.from.iter();
+                let asked = asked.filter(|(id, at)| *at == node && !own(id));
                 let asked = asked.filter(|(id, _)| !self.order.contains(id));
                 let asked: Vec<String> = asked.map(|(id, _)| id.clone()).collect();
                 self.asleep.retain(|id, _| !asked.contains(id));
@@ -1768,6 +1817,11 @@ impl Judge<'_> {
         let waited: Vec<String> = waited.map(|(id, _)| id.clone()).collect();
         for id in waited {
             let what = match (raw.contains(&self.world.said(&id)), with_new) {
+                // Words of the machine itself need nobody to be let in.
+                (true, false) if self.sealed.as_ref() == Some(agent) => {
+                    self.asleep.remove(&id);
+                    continue;
+                }
                 (true, false) => {
                     format!("{id} waited as its machine went down, and started by itself")
                 }
@@ -1786,6 +1840,26 @@ impl Judge<'_> {
         for id in later {
             if raw.contains(&self.world.said(&id)) {
                 let what = format!("{id} did not wait for the turn of {agent} to end");
+                self.breach(Gate::Exchanges, what);
+            }
+        }
+        if self.sealed.as_ref() == Some(agent) {
+            let other = |id: &String| self.from.get(id).is_none_or(|from| *from != agent.node);
+            let waits = self
+                .asleep
+                .iter()
+                .filter(|(id, to)| *to == agent && other(id));
+            let asked = waits.filter(|(id, _)| raw.contains(&self.world.said(id)));
+            for id in asked.map(|(id, _)| id.clone()).collect::<Vec<_>>() {
+                let what = format!("{id} was asked about while nobody could tell who is let in");
+                self.breach(Gate::Input, what);
+            }
+        }
+        for id in self.handed.clone() {
+            let given = !self.reports.contains(&id) && !self.summaries.contains(&id);
+            let to = self.said.get(&id).and_then(Option::as_ref);
+            if given && to == Some(agent) && raw.contains(&self.world.said(&id)) {
+                let what = format!("{id} was given back as its model failed, and went out again");
                 self.breach(Gate::Exchanges, what);
             }
         }
@@ -2071,7 +2145,9 @@ impl Judge<'_> {
                 let entries = read.entries.iter().filter(|entry| by(entry.role));
                 entries.map(|e| e.text.matches(token).count()).sum()
             };
-            let times = count(self.by(&id), &self.world.said(&id));
+            // What was given back is shown as the page likes.
+            let by = self.by(&id).filter(|_| !self.handed.contains(&id));
+            let times = count(by, &self.world.said(&id));
             // A summary may stand in its place. Windows agree on that.
             let summed = self.summed.contains(&id);
             if times == 0 && (self.unsure.contains(&id) || self.dead.contains(&id) || summed) {

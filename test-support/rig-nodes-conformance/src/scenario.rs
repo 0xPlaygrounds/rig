@@ -78,6 +78,22 @@ pub enum Action {
     Fork { agent: AgentRef, fork: AgentRef },
     /// The person takes back what they said to `agent` from `text` on. It rests.
     Rewind { agent: AgentRef, text: String },
+    /// The person types `text` at `surface`, and takes its machine `node` out before
+    /// the session it goes to, which is busy, looks at either.
+    Takeout {
+        surface: String,
+        text: String,
+        node: String,
+    },
+    /// The machine of `agent` is down. The person opens its session all the same, in
+    /// a Rig without links to other machines, says `text` to the agent and ends it.
+    /// Unless `readable`, nobody can tell then which machines are let in, so what
+    /// others sent and still waits has to wait on.
+    Apart {
+        agent: AgentRef,
+        text: String,
+        readable: bool,
+    },
     /// The person takes the machine `node` out of those they use. Its windows
     /// are gone, and what it asked for and was not begun never happens.
     Unpair { node: String },

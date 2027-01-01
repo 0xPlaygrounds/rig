@@ -1039,7 +1039,10 @@ impl Adapter for Sample {
             Action::Stop { surface } => return self.stop_turn(surface),
             Action::Retry { surface, text } => return self.retry(surface, text),
             Action::Compact { agent, text } => return self.compact(agent, text),
-            Action::Fork { .. } | Action::Rewind { .. } => return Outcome::Unsupported,
+            Action::Fork { .. }
+            | Action::Rewind { .. }
+            | Action::Takeout { .. }
+            | Action::Apart { .. } => return Outcome::Unsupported,
             Action::Unpair { node } => self.unpair(node),
             Action::Pair { node } => {
                 if let Some(node) = self.nodes.get_mut(node) {

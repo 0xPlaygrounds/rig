@@ -2,6 +2,7 @@
 
 use anyhow::ensure;
 use rig_harness::activity::ActivityPlugin;
+use rig_harness::prelude::{Home, Invoked, RigHome};
 use rig_harness::rig_core::catalog::Catalog;
 use rig_harness::rig_core::http_client::{
     Error as HttpError, HttpClientExt, Request, RequestBody, Response, ResponseBody, StatusCode,
@@ -19,7 +20,7 @@ use rig_harness::rig_ecs::prelude::*;
 use rig_harness::rig_ecs::session_log::SessionStore;
 use rig_harness::secrets::Secrets;
 use rig_memory::DirStore;
-use rig_node::NodePlugin;
+use rig_node::{NodePlugin, RigNodePlugin};
 use rig_nodes_conformance::{
     AgentRef, CallStatus, ModelReply, ModelRequest, NodePort, Role, Said, Ticket, World as Outside,
     Written,
@@ -497,7 +498,7 @@ pub(super) fn app(
     plugins: &[String],
     agents: &[(AgentRef, String)],
     (store, writes, issued, names): (DirStore, Writes, Issued, Names),
-    plugin: NodePlugin,
+    plugin: Result<NodePlugin, std::path::PathBuf>,
 ) -> anyhow::Result<(App, Receiver<()>)> {
     ensure!(
         agents.iter().all(|(agent, _)| agent.node == node),
@@ -527,9 +528,18 @@ pub(super) fn app(
         names,
     })
     .add_systems(AgentPass, side_by_side.in_set(PrepareSystems::Edit))
-    .add_plugins((AgentPlugin, SessionLogPlugin, ActivityPlugin, plugin))
-    .add_systems(Startup, root.before(StartupSystems::FirstAgent))
-    .add_systems(Update, written);
+    .add_plugins((AgentPlugin, SessionLogPlugin, ActivityPlugin));
+    match plugin {
+        Ok(plugin) => app.add_plugins(plugin),
+        // As in a Rig that has not got the links: nobody is at a terminal here, so it
+        // does not try to have them.
+        Err(home) => app
+            .insert_resource(RigHome(Home::at(home)))
+            .insert_resource(Invoked::default())
+            .add_plugins(RigNodePlugin),
+    };
+    app.add_systems(Startup, root.before(StartupSystems::FirstAgent))
+        .add_systems(Update, written);
     for plugin in plugins {
         let name = ToolName::new(plugin.as_str())?;
         app.add_open_tool(

@@ -1,1 +1,1 @@
-{"sample": true, "runs": [{"name": "fourth-a", "fault": "", "known": "1", "from": 9000600, "count": 120}, {"name": "fourth-b", "fault": "", "known": "1", "from": 9000720, "count": 120}]}
+{"sample": true, "runs": [{"name": "old-seeds", "fault": "", "known": "", "from": 9000488, "count": 1}, {"name": "new-a", "fault": "", "known": "", "from": 9001000, "count": 120}]}

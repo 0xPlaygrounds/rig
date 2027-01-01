@@ -2,7 +2,7 @@
 //! in a thread of its own, with the plugin in it and its log on disk.
 
 use anyhow::{Context, Result, ensure};
-use rig_harness::prelude::{App, Author, Wake};
+use rig_harness::prelude::{ActiveTurn, App, Author, Deliver, DeliveryMode, Wake};
 use rig_harness::prelude::{Conversation, Entry};
 use rig_harness::rig_ecs::prelude::{Agent, AgentId, Entity, ForkAgent, SystemPrompt, With};
 use rig_memory::DirStore;
@@ -12,9 +12,9 @@ use rig_nodes_conformance::{AgentRef, World, separate};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::poll_fn;
 use std::pin::pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::thread;
 use std::time::Duration;
@@ -42,9 +42,8 @@ impl Home {
 
 struct Host {
     endpoint: Node,
-    /// The machines that were taken out since its session ended. Each pairing is a
-    /// new one, so what such a one had asked for is nobody's as it starts again.
-    gone: BTreeSet<String>,
+    /// What its present pairing is called at the others. All it sends goes by it.
+    pairing: String,
     plugins: Vec<String>,
     home: Option<Home>,
     owner: Option<Owner>,
@@ -73,6 +72,8 @@ pub(super) struct Network {
     cut: BTreeSet<String>,
     /// The machines the person took out.
     unpaired: BTreeSet<String>,
+    /// The pairing of each machine by its endpoint, as the links go by that.
+    pairings: Arc<Mutex<BTreeMap<String, String>>>,
     runtime: Runtime,
 }
 
@@ -87,6 +88,7 @@ impl Network {
             links: BTreeMap::new(),
             cut: BTreeSet::new(),
             unpaired: BTreeSet::new(),
+            pairings: Arc::default(),
             runtime,
         })
     }
@@ -103,12 +105,13 @@ impl Network {
         };
         let host = Host {
             endpoint,
-            gone: BTreeSet::new(),
+            pairing: uuid::Uuid::new_v4().simple().to_string(),
             plugins: plugins.to_vec(),
             home: None,
             owner: None,
         };
         self.hosts.insert(name.to_owned(), host);
+        self.names_pairings();
         self.grant();
         Ok(())
     }
@@ -313,19 +316,37 @@ impl Network {
         }
     }
 
-    /// Takes the machine `node` out. First its rights, then what it has
-    /// waiting, then its links.
+    fn names_pairings(&self) {
+        let hosts = self.hosts.iter().filter(|(name, _)| !separate(name));
+        let all = hosts.map(|(_, host)| (host.endpoint.id(), host.pairing.clone()));
+        let mut pairings = self.pairings.lock().unwrap_or_else(PoisonError::into_inner);
+        *pairings = all.collect();
+    }
+
+    /// Takes the machine `node` out, as `rig node unpair` does at each of the others:
+    /// what it has waiting first, then its rights, then its links.
     pub(super) fn unpair(&mut self, node: &str) -> Result<()> {
-        let peer = self.hosts.get(node).context("unknown host")?.endpoint.id();
+        let gone = self.takes_out(node)?;
+        self.is_out(node, gone)
+    }
+
+    fn takes_out(&mut self, node: &str) -> Result<Vec<tokio::sync::oneshot::Receiver<()>>> {
+        let pairing = self
+            .hosts
+            .get(node)
+            .context("unknown host")?
+            .pairing
+            .clone();
+        let others = self.hosts.iter().filter(|(name, _)| *name != node);
+        let owners = others.filter_map(|(_, host)| host.owner.as_ref());
+        let gone = owners.map(|owner| owner.client.remove(pairing.clone()));
+        let gone = gone.collect();
         self.unpaired.insert(node.to_owned());
-        for host in self.hosts.values_mut().filter(|host| host.owner.is_none()) {
-            host.gone.insert(node.to_owned());
-        }
         self.grant();
-        let owners = self.hosts.values().filter_map(|host| host.owner.as_ref());
-        let gone: Vec<_> = owners
-            .map(|owner| owner.client.remove(peer.clone()))
-            .collect();
+        Ok(gone)
+    }
+
+    fn is_out(&mut self, node: &str, gone: Vec<tokio::sync::oneshot::Receiver<()>>) -> Result<()> {
         for gone in gone {
             let wait = async { tokio::time::timeout(Duration::from_secs(20), gone).await };
             self.runtime.block_on(wait)??;
@@ -334,8 +355,110 @@ impl Network {
         Ok(())
     }
 
+    /// The machine `from` sends `request` and is taken out, both while the session
+    /// that it goes to stands between two frames. What came of the request.
+    pub(super) fn takeout(&mut self, from: &str, request: Request) -> Result<Option<Reply>> {
+        let mut hosts = self.hosts.iter().filter(|(name, _)| !separate(name));
+        let to = hosts.find(|(_, host)| host.endpoint.id() == request.target.node);
+        let to = to.context("unknown host")?.0.clone();
+        let held = self.hold(&to)?;
+        let sent = self.send_off((from, &to), request).context("no link")?;
+        // It is in the queue of the session by then, or comes to it too late.
+        thread::sleep(Duration::from_millis(10));
+        let gone = self.takes_out(from)?;
+        drop(held);
+        let came = self.came(sent);
+        self.is_out(from, gone)?;
+        Ok(came)
+    }
+
+    /// The session of `agent`, whose machine is down, goes on in a Rig without the
+    /// links. The person says `text`, and it ends once that is answered.
+    pub(super) fn apart(
+        &mut self,
+        outside: &World,
+        agent: &AgentRef,
+        text: &str,
+        readable: bool,
+    ) -> Result<()> {
+        let node = agent.node.as_str();
+        let host = self.hosts.get(node).context("unknown host")?;
+        ensure!(host.owner.is_none(), "it runs");
+        let home = host.home.as_ref().context("no session")?;
+        let folder = tempfile::tempdir()?;
+        let machine = Self::folder(folder.path())?;
+        let identity = serde_json::json!({"name": "home", "id": host.endpoint.id()});
+        Self::private(&machine.join("identity"), &identity.to_string())?;
+        let others = self
+            .hosts
+            .iter()
+            .filter(|(name, _)| *name != node && !separate(name) && !self.unpaired.contains(*name));
+        let pins = others.map(|(name, host)| {
+            let (id, pairing) = (host.endpoint.id(), host.pairing.as_str());
+            serde_json::json!([name, {"id": id, "pairing": pairing, "added": "2027-01-01",
+                "complete": true}])
+        });
+        let pins: Vec<serde_json::Value> = pins.collect();
+        let pins = match readable && !self.unpaired.contains(node) {
+            true => serde_json::Value::from(pins).to_string(),
+            false if readable => "[]".to_owned(),
+            false => "broken".to_owned(),
+        };
+        Self::private(&machine.join("peers"), &pins)?;
+        let store = DirStore::open(home.dir.path())?;
+        let agents = home.agents.iter().map(|it| (it.clone(), home.id(it)));
+        let agents: Vec<_> = agents.collect();
+        let kept = (
+            store,
+            Writes::default(),
+            home.issued.clone(),
+            home.names.clone(),
+        );
+        let (plugins, id) = (host.plugins.clone(), home.id(agent));
+        let plugin = Err(folder.path().to_owned());
+        let (mut app, _wakes) = ports::app((outside, node), &plugins, &agents, kept, plugin)?;
+        let world = app.world_mut();
+        let mut all = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
+        let found = all.iter(world).find(|(_, agent)| agent.0 == id);
+        let entity = found.context("it has no such agent")?.0;
+        let words = Deliver::new(entity, text, DeliveryMode::Steer);
+        world.trigger(words);
+        let (began, mut ran, mut rests) = (std::time::Instant::now(), false, 0);
+        while rests < 30 {
+            app.update();
+            let works = app.world().get::<ActiveTurn>(entity).is_some();
+            ran |= works;
+            rests = if ran && !works { rests + 1 } else { 0 };
+            ensure!(began.elapsed() < Duration::from_secs(10), "no answer came");
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    /// The folder of a machine's identity in the home `root`.
+    fn folder(root: &std::path::Path) -> Result<std::path::PathBuf> {
+        use std::os::unix::fs::DirBuilderExt;
+        let folder = root.join("node/self");
+        let mut build = std::fs::DirBuilder::new();
+        build.recursive(true).mode(0o700).create(&folder)?;
+        Ok(folder)
+    }
+
+    fn private(path: &std::path::Path, text: &str) -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = std::fs::File::options();
+        let mut file = options.write(true).create(true).mode(0o600).open(path)?;
+        Ok(file.write_all(text.as_bytes())?)
+    }
+
+    /// Takes it in again, under another name, as each pairing has one of its own.
     pub(super) fn pair(&mut self, node: &str) -> bool {
         let back = self.unpaired.remove(node);
+        if let Some(host) = self.hosts.get_mut(node).filter(|_| back) {
+            host.pairing = uuid::Uuid::new_v4().simple().to_string();
+        }
+        self.names_pairings();
         self.grant();
         back
     }
@@ -423,12 +546,13 @@ impl Network {
         let known = self
             .hosts
             .iter()
-            .filter(|(other, _)| !self.unpaired.contains(*other) && !host.gone.contains(*other));
-        let known: Vec<_> = known.map(|(_, host)| host.endpoint.id()).collect();
+            .filter(|(other, _)| !self.unpaired.contains(*other) && !separate(other));
+        let known: Vec<_> = known.map(|(_, host)| host.pairing.clone()).collect();
         let plugin = NodePlugin::new(host.endpoint.id(), id, known);
         let (orders, todo) = channel::<Box<dyn FnOnce(&mut App) + Send>>();
         let (ready, started) = channel();
         let task = thread::spawn(move || {
+            let plugin = Ok(plugin);
             let app = ports::app((&world, name.as_str()), &plugins, &agents, kept, plugin);
             let (mut app, wakes) = match app {
                 Ok(app) => app,
@@ -456,6 +580,7 @@ impl Network {
         let (client, wake): (Client, Wake) = started.recv_timeout(Duration::from_secs(20))??;
         let (grants, endpoint) = (Grants::default(), host.endpoint.clone());
         let (served, session) = (grants.clone(), client.clone());
+        let pairings = self.pairings.clone();
         let queued = Arc::new(AtomicUsize::new(0));
         let count = queued.clone();
         // One session of a machine has its links.
@@ -467,10 +592,18 @@ impl Network {
             endpoint
                 .serve(served, move |pending| {
                     let (session, count) = (session.clone(), count.clone());
+                    // The links go by pairings, which these endpoints know nothing of.
+                    let all = pairings
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
                     let read = pending.request().op.reads();
                     // Its right is looked at as the session takes it.
                     async move {
-                        let admit = Box::new(|| pending.accept());
+                        let admit = Box::new(move || {
+                            let (peer, request) = pending.accept()?;
+                            Ok((all.get(&peer).cloned().unwrap_or(peer), request))
+                        });
                         let mut asked = pin!(session.ask(read, admit));
                         // It is in the queue once it was polled.
                         let first = poll_fn(|cx| Poll::Ready(asked.as_mut().poll(cx))).await;
@@ -495,7 +628,6 @@ impl Network {
             task,
         };
         if let Some(host) = self.hosts.get_mut(node) {
-            host.gone.clear();
             host.owner = Some(owner);
         }
         self.grant();

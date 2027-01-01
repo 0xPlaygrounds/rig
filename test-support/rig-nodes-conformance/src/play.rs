@@ -244,6 +244,24 @@ impl Player<'_> {
                 agent: agent.clone(),
                 text: words(text),
             },
+            Action::Takeout {
+                surface,
+                text,
+                node,
+            } => Action::Takeout {
+                surface: surface.clone(),
+                text: words(text),
+                node: node.clone(),
+            },
+            Action::Apart {
+                agent,
+                text,
+                readable,
+            } => Action::Apart {
+                agent: agent.clone(),
+                text: words(text),
+                readable: *readable,
+            },
             Action::Rewind { agent, text } => Action::Rewind {
                 agent: agent.clone(),
                 text: words(text),

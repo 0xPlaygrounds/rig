@@ -1,10 +1,12 @@
 """Plants one fault in the product, for a run that has to find it. Never for a run
 that measures the product."""
 import sys
-LIB, ROWS = 'plugins/rig-node/src/lib.rs', 'plugins/rig-node/src/rows.rs'
+LIB, QUEUE = 'plugins/rig-node/src/lib.rs', 'plugins/rig-node/src/queue.rs'
 FAULTS = {
-    # What a removed machine has waiting is not dropped.
-    'removal': (LIB, '    if !removed.is_empty() {\n        unasked.forget(', '    if !removed.is_empty() && false {\n        unasked.forget('),
+    # What a removed machine has waiting may still be taken.
+    'removal': (QUEUE, 'Self::Here(_) => Some(self.here()?.get(peer) == Some(&true)),', 'Self::Here(_) => Some(true),'),
+    # While nobody can tell who is let in, all are.
+    'registry': (QUEUE, 'let known = PairedNode::known(dir).ok()?.unwrap_or_default();', 'let Ok(known) = PairedNode::known(dir) else { return Some(true) };\n                let known = known.unwrap_or_default();'),
     # A message that is sent again is taken again.
     'receipt': (LIB, "        (taken.peer == peer && taken.id == id).then_some(taken.asked)", "        (taken.peer == peer && taken.id == id && false).then_some(taken.asked)"),
     # What was accepted is not on the disk yet.

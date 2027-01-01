@@ -49,6 +49,12 @@ pub enum Kind {
     Power,
     Restart,
     Unpair,
+    /// A machine is taken out while the session its last words go to stands still.
+    Takeout,
+    /// The session of a machine that is down goes on in a Rig without the links.
+    Apart,
+    /// The same while nobody can read who is let in.
+    Sealed,
     Pair,
     Turn,
     Reopen,
@@ -63,7 +69,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 32] = [
         Self::Type,
         Self::Write,
         Self::Lost,
@@ -85,6 +91,9 @@ impl Kind {
         Self::Power,
         Self::Restart,
         Self::Unpair,
+        Self::Takeout,
+        Self::Apart,
+        Self::Sealed,
         Self::Pair,
         Self::Turn,
         Self::Reopen,
@@ -100,8 +109,11 @@ impl Kind {
         match self {
             Self::Type | Self::Turn | Self::Reopen | Self::Companion => 2,
             Self::Long | Self::Second | Self::Compact => 1,
-            Self::Hold | Self::Queue | Self::Crash | Self::Power | Self::Unpair => 5,
-            Self::Restart | Self::Heal | Self::Pair => 6,
+            Self::Hold | Self::Crash | Self::Power => 5,
+            // The one gate for machines that were taken out is new, so they are often.
+            Self::Queue | Self::Unpair | Self::Takeout | Self::Apart | Self::Sealed => 9,
+            Self::Restart | Self::Heal => 6,
+            Self::Pair => 8,
             _ => 3,
         }
     }
@@ -110,7 +122,15 @@ impl Kind {
     fn is_real(self) -> bool {
         matches!(
             self,
-            Self::Fork | Self::Rewind | Self::Second | Self::Door | Self::Both | Self::Fails
+            Self::Fork
+                | Self::Rewind
+                | Self::Second
+                | Self::Door
+                | Self::Both
+                | Self::Fails
+                | Self::Takeout
+                | Self::Apart
+                | Self::Sealed
         )
     }
 }
@@ -444,6 +464,28 @@ impl Maker {
         self.minds.iter().any(|mind| mind.at.node == node)
     }
 
+    /// The windows of machines that can be taken out, on an agent of another.
+    fn takeouts(&self) -> Vec<usize> {
+        let all = self.windows(|_| true).into_iter();
+        let good = all.filter(|at| {
+            let view = self.views.get(*at);
+            view.is_some_and(|view| {
+                let to = self.minds.get(view.agent);
+                view.node != "server" && to.is_some_and(|mind| mind.at.node != view.node)
+            })
+        });
+        good.collect()
+    }
+
+    /// The agents of machines that are down.
+    fn stopped(&self) -> Vec<usize> {
+        let minds = self.minds.iter().enumerate();
+        let down = minds.filter(|(_, mind)| {
+            !separate(&mind.at.node) && self.machines.get(&mind.at.node).is_some_and(|it| it.down)
+        });
+        down.map(|(at, _)| at).collect()
+    }
+
     /// The person's windows that can be closed and opened again.
     fn openable(&self) -> Vec<usize> {
         let own = self.views.iter().enumerate();
@@ -496,6 +538,8 @@ impl Maker {
                 let fits = |name: &str, it: &Machine| removable(name) && !it.removed && !it.down;
                 !self.nodes(fits).is_empty()
             }
+            Kind::Takeout => !self.takeouts().is_empty(),
+            Kind::Apart | Kind::Sealed => !self.stopped().is_empty(),
             Kind::Pair => !self.nodes(|_, it| it.removed).is_empty(),
             Kind::Turn => self.turns().next().is_some(),
             Kind::Reopen => !self.openable().is_empty(),
@@ -835,6 +879,44 @@ impl Maker {
                     self.companion = None;
                 }
                 self.does(kind, Action::Unpair { node });
+            }
+            Kind::Takeout => {
+                let all = self.takeouts();
+                let Some(view) = self.pick(all) else { return };
+                let Some((surface, node)) = self.views.get(view).map(|view| {
+                    let (surface, node) = (view.name.clone(), view.node.clone());
+                    (surface, node)
+                }) else {
+                    return;
+                };
+                let text = self.exchange(Vec::new(), 0, 0);
+                if let Some(machine) = self.machines.get_mut(&node) {
+                    machine.removed = true;
+                }
+                self.views.retain(|view| view.node != node);
+                if node == "laptop" {
+                    self.companion = None;
+                }
+                let act = Action::Takeout {
+                    surface,
+                    text,
+                    node,
+                };
+                self.does(kind, act);
+            }
+            Kind::Apart | Kind::Sealed => {
+                let all = self.stopped();
+                let Some(agent) = self.pick(all) else { return };
+                let text = self.exchange(Vec::new(), 0, 0);
+                let readable = kind == Kind::Apart;
+                if let Some(at) = self.minds.get(agent).map(|mind| mind.at.clone()) {
+                    let act = Action::Apart {
+                        agent: at,
+                        text,
+                        readable,
+                    };
+                    self.does(kind, act);
+                }
             }
             Kind::Pair => {
                 let all = self.nodes(|_, it| it.removed);

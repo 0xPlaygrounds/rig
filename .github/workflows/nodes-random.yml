@@ -3,11 +3,11 @@
 name: Nodes, random histories
 on:
   push:
-    branches: [nodes/verify-random]
+    branches: [nodes/verify-random, nodes/verify-random-new]
 permissions:
   contents: read
 concurrency:
-  group: nodes-random
+  group: nodes-random-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   plan:
