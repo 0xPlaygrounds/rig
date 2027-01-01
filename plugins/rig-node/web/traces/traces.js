@@ -72,7 +72,7 @@ export const traces = {
   // Words that no turn answered come back in a note, whole and with their lines.
   note: [
     tell(world, chat(SERVER, [{ kind: 'notice', id: 'n', cut: true, text: 'Not answered: $why. You wrote: $first\n  $second' }])),
-    { shows: '$first\n  $second' },
+    { shows: '$first\n  $second' }, { shows: 'Shortened' },
     { press: ['Shortened'] }, { sent: [{ t: 'whole', target: SERVER, id: 'n' }] },
     tell({ t: 'whole', target: SERVER, id: 'n', row: { kind: 'notice', id: 'n', text: 'Not answered: $why. You wrote: $first\n  $second\n$third' } }),
     { once: '$second\n$third' }, { hides: 'Shortened' }, { sent: [] },
