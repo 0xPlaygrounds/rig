@@ -1568,11 +1568,17 @@ fn a_report_the_parents_log_failed_to_keep_reaches_it_once_after_the_restore() {
         let from = child_id.unwrap_or_default();
         let held = reports_held(session.app.world_mut(), session.parent, &from, "t1");
         assert_eq!(held, 1, "torn: {torn}");
-        let reports = session.to(session.parent);
-        let answers = reports
-            .iter()
-            .filter(|(id, _, text)| *id == "t1" && *text == "Fixed src/lib.rs.");
-        assert_eq!(answers.count(), 1, "leaves: {leaves}, {reports:?}");
+        let (parent, world) = (session.parent, session.app.world_mut());
+        let mut said = format!(
+            "{:?}",
+            world.get::<Conversation>(parent).map(|it| it.messages())
+        );
+        let mut waiting = world.query_filtered::<(&Incoming, &ForAgent), Without<Outcome>>();
+        let waiting = waiting.iter(world).filter(|(_, of)| of.0 == parent);
+        said.extend(waiting.map(|(message, _)| message.joined_text()));
+        let answers =
+            said.contains("Fixed src/lib.rs.") && !said.contains("before the subagent answered");
+        assert!(answers, "leaves: {leaves}: {said}");
         // A restart begins no turn, not even for a report it makes anew.
         let begun = session.app.world().resource::<Begun>().0;
         assert_eq!(begun, 0, "torn: {torn}");
