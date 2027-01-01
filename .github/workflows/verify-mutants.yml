@@ -18,6 +18,7 @@ jobs:
       - uses: ./.github/actions/rust-setup
         with:
           alsa: 'true'
+          nextest: 'true'
       - run: bash verify/a/run.sh baseline
       - uses: actions/upload-artifact@v4
         if: always()
@@ -40,6 +41,7 @@ jobs:
       - uses: ./.github/actions/rust-setup
         with:
           alsa: 'true'
+          nextest: 'true'
       - run: bash verify/a/run.sh ${{ matrix.area }}
       - uses: actions/upload-artifact@v4
         if: always()
