@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::play::Outcome;
 use crate::scenario::{
-    Action, AgentRef, CallStatus, CallView, MICROPHONE, Question, Role, Scenario, Surface, separate,
+    Action, AgentRef, CallStatus, CallView, MICROPHONE, Question, Role, Scenario, Surface, Until,
+    separate,
 };
 use crate::world::{Evidence, FILLER, ModelRequest, Said, Ticket, What, World};
 
@@ -269,6 +270,10 @@ struct Judge<'a> {
     inherited: BTreeMap<AgentRef, BTreeSet<String>>,
     /// The agent whose session is open while nobody can tell who is let in.
     sealed: Option<AgentRef>,
+    /// Windows the person meant to turn to a fork that was not made, and what was
+    /// said at one.
+    astray: BTreeSet<String>,
+    nowhere: BTreeSet<String>,
     /// Forks that were not made.
     unborn: BTreeSet<AgentRef>,
     /// Forks that may lack what their source had.
@@ -380,6 +385,8 @@ pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgeme
         owed: BTreeMap::new(),
         inherited: BTreeMap::new(),
         sealed: None,
+        astray: BTreeSet::new(),
+        nowhere: BTreeSet::new(),
         unborn: BTreeSet::new(),
         lacking: BTreeSet::new(),
         unanswered: BTreeMap::new(),
@@ -589,6 +596,12 @@ impl Judge<'_> {
             What::Heard { text } => self.hear(text),
             What::Seen(screens) => self.see(screens),
             What::Read { .. } | What::Reached { .. } | What::Used(_) => {}
+            What::Missed {
+                until: Until::Arrived { op },
+            } if self.nowhere.iter().any(|id| {
+                let said = self.scenario.exchanges.get(id);
+                said.is_some_and(|said| said.calls.iter().any(|call| call.op == *op))
+            }) => {}
             What::Missed { until } => {
                 self.breach(Gate::Alive, format!("{until:?} never came"));
             }
@@ -619,6 +632,9 @@ impl Judge<'_> {
                 self.wakes(text);
             }
             Action::Type { surface, text } | Action::Queue { surface, text } => {
+                if self.astray.contains(surface) {
+                    self.nowhere.insert(text.clone());
+                }
                 let to = self.watched.get(surface).cloned();
                 self.said.insert(text.clone(), to);
                 if let Some(at) = self.opened.get(surface) {
@@ -716,7 +732,8 @@ impl Judge<'_> {
             self.lacks.get_or_insert_with(|| action.clone());
         }
         let done = outcome == Outcome::Done;
-        let unknown = outcome == Outcome::Unknown;
+        let unborn = matches!(action, Action::Apart { agent, .. } if self.unborn.contains(agent));
+        let unknown = outcome == Outcome::Unknown && !unborn;
         // Nobody has what was given back, so nobody knows it.
         let given = matches!(action, Action::Retry { text, .. } if self.handed.contains(text));
         if unknown && !given {
@@ -725,6 +742,12 @@ impl Judge<'_> {
                 Gate::Alive,
                 format!("nobody knows if this was taken: {action:?}"),
             );
+        }
+        if let Action::Watch { surface, agent } = action {
+            match !done && self.unborn.contains(agent) {
+                true => self.astray.insert(surface.clone()),
+                false => self.astray.remove(surface),
+            };
         }
         match action {
             Action::Say { text } => {
@@ -1412,7 +1435,8 @@ impl Judge<'_> {
         let mut issued = self.issued.get(agent).cloned().unwrap_or_default();
         // What a summary stands for, or was taken back, is not among them.
         issued.retain(|place| {
-            !self.summed.contains(place) || request.raw.contains(&self.world.payload(place))
+            let may_lack = self.summed.contains(place) || self.lacking.contains(agent);
+            !may_lack || request.raw.contains(&self.world.payload(place))
         });
         let id = |place: &String| {
             let own = self.scenario.call(place).and_then(|call| call.id.clone());
@@ -1868,7 +1892,7 @@ impl Judge<'_> {
             ) else {
                 continue;
             };
-            if self.unborn.contains(&agent) {
+            if self.unborn.contains(&agent) || self.astray.contains(name) {
                 continue;
             }
             let cut = |node: &String| self.cut.contains(node);

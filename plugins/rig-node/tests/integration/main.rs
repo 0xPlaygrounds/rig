@@ -254,6 +254,8 @@ impl Adapter for Trial<'_> {
             } => {
                 let screen = self.screens.get(surface);
                 let Some(reader) = screen.and_then(|screen| screen.reader.as_ref()) else {
+                    self.screens.retain(|_, screen| screen.from != *node);
+                    let _ = network.unpair(node);
                     return Outcome::Refused;
                 };
                 let request = Request {
