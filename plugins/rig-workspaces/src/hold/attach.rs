@@ -132,18 +132,26 @@ mod unix {
                     HoldError::Io(err)
                 }
             })?;
-        present(stream, layout.is_launcher())
+        present(stream, layout.is_launcher(), || false)
     }
 
     /// Presents the initial Rig view on its existing launch connection.
+    /// `started` reads this launcher's ready mark before its next poll.
     ///
     /// # Errors
     /// Returns transport and terminal errors as for [`attach`].
-    pub fn initial(stream: UnixStream) -> Result<AttachOutcome, HoldError> {
-        present(stream, true)
+    pub fn initial(
+        stream: UnixStream,
+        started: impl Fn() -> bool,
+    ) -> Result<AttachOutcome, HoldError> {
+        present(stream, true, started)
     }
 
-    fn present(mut stream: UnixStream, launcher: bool) -> Result<AttachOutcome, HoldError> {
+    fn present(
+        mut stream: UnixStream,
+        launcher: bool,
+        started: impl Fn() -> bool,
+    ) -> Result<AttachOutcome, HoldError> {
         stream.set_nonblocking(true)?;
 
         let stdin_fd = io::stdin().as_raw_fd();
@@ -254,6 +262,9 @@ mod unix {
                 signals.drain_pipe();
             }
 
+            if !ready && stdin.revents & libc::POLLIN != 0 && started() {
+                ready = true;
+            }
             let was_ready = ready;
             if socket.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                 let mut buf = [0u8; 8192];

@@ -52,8 +52,8 @@ This is not a service that survives logout.
 folder. An ordinary Rig and a held Rig cannot both open the same session.
 Keep the terminal open through the first build and any secret prompts. Until
 Rig says it is held, closing the terminal can cancel the start and status
-can say `none`. At a terminal, start shows Rig. Otherwise it waits for Rig
-to signal ready.
+can say `none`. `rig node stop --yes` does not cancel a foreground build.
+At a terminal, start shows Rig. Otherwise it waits for Rig to signal ready.
 `rig node status` says `none`, `starting`, `running`, `stopping` or `not answering`.
 
 Press `Ctrl+\` twice in a second to detach, or close the terminal. The agents

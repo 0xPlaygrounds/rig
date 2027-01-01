@@ -220,6 +220,8 @@ impl InputContext {
 /// Terminal events read by the input thread. Dropping it stops the thread.
 #[derive(Resource)]
 pub(crate) struct TerminalInput {
+    #[cfg(unix)]
+    repaint: (Arc<AtomicBool>, signal_hook::SigId),
     events: Receiver<Event>,
     /// Tells the input thread to stop.
     stop: Arc<AtomicBool>,
@@ -232,6 +234,18 @@ impl TerminalInput {
         let (sender, events) = crossbeam_channel::unbounded();
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::clone(&stop);
+        #[cfg(unix)]
+        let repaint = Arc::new(AtomicBool::new(false));
+        let mut input = Self {
+            #[cfg(unix)]
+            repaint: (
+                repaint.clone(),
+                signal_hook::flag::register(libc::SIGWINCH, repaint)?,
+            ),
+            events,
+            stop,
+            thread: None,
+        };
         let thread = std::thread::Builder::new()
             .name("rig-harness-input".to_owned())
             .spawn(move || {
@@ -255,11 +269,8 @@ impl TerminalInput {
                     }
                 }
             })?;
-        Ok(Self {
-            events,
-            stop,
-            thread: Some(thread),
-        })
+        input.thread = Some(thread);
+        Ok(input)
     }
 
     /// Stops the input thread and waits until it no longer reads the
@@ -274,6 +285,8 @@ impl TerminalInput {
 
 impl Drop for TerminalInput {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        signal_hook::low_level::unregister(self.repaint.1);
         self.stop.store(true, Ordering::Relaxed);
     }
 }
@@ -282,20 +295,20 @@ impl Drop for TerminalInput {
 pub(crate) fn receive_events(
     input: Res<TerminalInput>,
     mut events: ResMut<PendingInput>,
-    #[cfg(unix)] mut tui: Option<ResMut<super::terminal::Tui>>,
+    #[cfg(unix)] tui: Option<ResMut<super::terminal::Tui>>,
     #[cfg(unix)] mut redraw: MessageWriter<super::panel::RequestRedraw>,
 ) {
+    // A new view needs a full frame even if keys and SIGWINCH arrive together
+    // and the terminal reports no size change.
+    #[cfg(unix)]
+    if input.repaint.0.swap(false, Ordering::Relaxed)
+        && let Some(mut tui) = tui
+    {
+        tui.refresh_view();
+        redraw.write(super::panel::RequestRedraw);
+    }
     let mut read = input.events.try_iter().peekable();
     if read.peek().is_some() {
-        #[cfg(unix)]
-        let read = read.inspect(|event| {
-            if matches!(event, Event::Resize(..))
-                && let Some(tui) = tui.as_deref_mut()
-            {
-                tui.refresh_view();
-                redraw.write(super::panel::RequestRedraw);
-            }
-        });
         events.0.extend(read.map(KeyInput::Event));
     }
 }
