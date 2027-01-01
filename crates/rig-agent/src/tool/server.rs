@@ -106,8 +106,11 @@ impl ToolServerState {
 
     /// Insert a registration under a fresh generation, publishing it.
     fn register(&mut self, name: Arc<str>, mut entry: ToolRegistration) {
-        if entry.tool.key().as_str().strip_prefix("tool:") == Some(name.as_ref()) {
-            entry.tool = entry.tool.with_key(self.generation_key(&name));
+        // A copy must not share the key of its source.
+        if entry.tool.has_generated_key()
+            || entry.tool.key().as_str().strip_prefix("tool:") == Some(name.as_ref())
+        {
+            entry.tool = entry.tool.with_generated_key(self.generation_key(&name));
         }
         // An explicit key that is the live key replaces the handler in place.
         let key = entry.tool.key().raw();

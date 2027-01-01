@@ -1,10 +1,12 @@
 use crate::{
+    handlers::Handlers,
     test_utils::{MockAddTool, MockSubtractTool, MockToolIndex},
     tool::{
-        ToolContext, ToolExecutionError, ToolSet,
+        RegisteredTool, ToolContext, ToolExecutionError, ToolSet,
         server::{ToolServer, ToolServerHandle},
     },
 };
+use rig_core::effect::{HandlerKey, Key};
 
 async fn execute_tool(
     handle: &ToolServerHandle,
@@ -140,4 +142,52 @@ fn an_empty_document_batch_cannot_answer_an_ids_query() {
         super::retrieved_ids(batch)
             .is_err_and(|report| report.kind == rig_core::error::ErrorKind::Internal)
     );
+}
+
+fn published(table: &Handlers, registry: &ToolServerHandle) -> bool {
+    registry
+        .snapshot()
+        .get("add")
+        .is_some_and(|tool| table.descriptor(tool.key().raw()).is_some())
+}
+
+#[test]
+fn removing_a_copied_tool_keeps_the_other_registry_published() {
+    let by_fork = |source: &ToolServerHandle, copy: &ToolServerHandle| {
+        copy.add_tools(source.toolset());
+    };
+    let by_registration = |source: &ToolServerHandle, copy: &ToolServerHandle| {
+        copy.add_tool(source.snapshot().get("add").expect("registered").clone());
+    };
+    for copy_tool in [by_fork as fn(&_, &_), by_registration] {
+        for removed in [0, 1] {
+            let table = Handlers::default();
+            let source = ToolServer::new().owner("first").tool(MockAddTool).run();
+            let copy = ToolServer::new().owner("second").run();
+            copy_tool(&source, &copy);
+            let mut registries = [source, copy];
+            for registry in &registries {
+                registry.attach(&table);
+                assert!(published(&table, registry));
+            }
+            registries.rotate_left(removed);
+            let [removed, kept] = registries;
+            let key = removed.snapshot().get("add").expect("copied").key().clone();
+            removed.remove_tool("add");
+            assert!(table.descriptor(key.raw()).is_none());
+            assert!(published(&table, &kept));
+        }
+    }
+}
+
+#[test]
+fn a_copied_tool_keeps_its_explicit_key() {
+    let key = HandlerKey::from("host/tool:add#0");
+    let source = ToolServer::new()
+        .tool(RegisteredTool::from(MockAddTool).with_key(Key::new_unchecked(key.clone())))
+        .run();
+    let copy = ToolServer::new().run();
+    copy.add_tools(source.toolset());
+    let snapshot = copy.snapshot();
+    assert_eq!(snapshot.get("add").expect("copied").key().raw(), &key);
 }
