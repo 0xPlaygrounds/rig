@@ -1,0 +1,19 @@
+name: Nodes verifier, compile only
+# Temporary, on a branch of its own. It builds and lints one crate and runs no test.
+on:
+  push:
+    branches: [nodes/verification-check]
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: clippy
+      - run: cargo clippy --locked --keep-going -p rig-nodes-conformance --all-targets -- -D warnings
