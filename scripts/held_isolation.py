@@ -50,7 +50,7 @@ def terminal(root, user=False, script='exec cat'):
         if not user:
             assert len(link.recv(4, socket.MSG_WAITALL)) == 4
         assert proc.stdout.read(1) == b'+'
-        yield proc
+        yield link if case == "presence" else proc
     finally:
         link.close()
         if proc.poll() is None:
@@ -328,13 +328,14 @@ def stop():
             demand(result.returncode == 0 and user.poll() is None and (ours.poll() is not None), ('workspace/node exit', user.poll(), ours.poll()))
 
 
-def replay():
-    def connect():
-        s = socket.socket(socket.AF_UNIX)
-        s.connect(str(home / 'held/term-node.sock'))
-        s.sendall(struct.pack('<BHH', 1, 80, 24))
-        return s
+def connect():
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(str(home / 'held/term-node.sock'))
+    s.sendall(struct.pack('<BHH', 1, 80, 24))
+    return s
 
+
+def replay():
     def submit(s, data):
         s.sendall(struct.pack('<BI', 0, len(data)) + data)
     script = 'while read -r word; do echo "$word" >> ledger; if test "$word" = pay; then while ! test -f release; do sleep .02; done; echo receipt; touch sent; fi; done'
@@ -355,7 +356,7 @@ def replay():
 
 
 problems = []
-for case in ['workspace', 'default-home', 'parent-home', 'named', 'unknown', 'other-ready', 'losing-start', 'absent', 'graphical', 'replay', 'replacement', 'empty-confirm', 'ordinary-stop', 'both-stop', 'alias', 'linked-sockets', 'shell-tail', 'generic-tail', 'prefix', 'fallback', 'history']:
+for case in ['workspace', 'default-home', 'parent-home', 'named', 'unknown', 'other-ready', 'losing-start', 'absent', 'graphical', 'replay', 'replacement', 'empty-confirm', 'ordinary-stop', 'both-stop', 'alias', 'linked-sockets', 'shell-tail', 'generic-tail', 'prefix', 'fallback', 'history', 'presence']:
     with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
         lab = Path(tmp)
         home = lab / 'custom' / 'nested'
@@ -369,6 +370,17 @@ for case in ['workspace', 'default-home', 'parent-home', 'named', 'unknown', 'ot
         elif case == 'absent':
             result = node('attach', input=b'')
             demand(result.returncode != 0, ('attach absent', result.returncode))
+        elif case == 'presence':
+            with terminal(home) as view, socket.socket(socket.AF_UNIX) as events:
+                events.settimeout(3)
+                events.connect(str(home / 'held/node.ctl'))
+                events.sendall(b'V')
+                demand(events.recv(1) == b'+', 'initial view visible')
+                view.close()
+                demand(events.recv(1) == b'-', 'last view closed')
+                with connect():
+                    demand(events.recv(1) == b'+', 'new view visible')
+                demand(events.recv(1) == b'-', 'lost last view')
         elif case == 'history':
             readiness_history()
         elif case == 'replacement':

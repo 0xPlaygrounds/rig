@@ -1567,3 +1567,46 @@ fn superseding_an_overlay_while_switching_workspaces_does_not_leak_picker_input(
     type_text(&mut app, "!");
     assert_eq!(typed(&app), "draft!");
 }
+
+fn interrupt_for_close(app: &mut App) {
+    let close = app
+        .world_mut()
+        .spawn(Picker::new("Close?").item("Keep", ""))
+        .id();
+    app.world_mut()
+        .resource_mut::<TuiView>()
+        .queue
+        .insert(0, close);
+    app.update();
+    assert!(app.world().get::<PickerInput>(close).is_some());
+    press(app, "enter");
+    app.update();
+}
+
+#[test]
+fn closing_preserves_the_answer_in_progress() {
+    let (mut app, agent) = pick_app();
+    type_text(&mut app, "draft");
+    spawn_ask(&mut app, agent, Ask::new("Title").initial("Fix"));
+    type_text(&mut app, " this");
+    press(&mut app, "left");
+    interrupt_for_close(&mut app);
+    type_text(&mut app, "!");
+    assert_eq!(typed(&app), "Fix thi!s");
+    press(&mut app, "esc");
+    assert_eq!(typed(&app), "draft");
+}
+
+#[test]
+fn closing_preserves_the_filtered_picker() {
+    let (mut app, _) = pick_app();
+    let picker = spawn_picker(
+        &mut app,
+        Picker::new("Files").item("a.rs", "").item("b.rs", ""),
+    );
+    type_text(&mut app, "rs");
+    press(&mut app, "down");
+    let before = app.world().get::<PickerInput>(picker).cloned();
+    interrupt_for_close(&mut app);
+    assert_eq!(app.world().get::<PickerInput>(picker), before.as_ref());
+}

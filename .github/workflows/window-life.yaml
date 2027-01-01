@@ -65,3 +65,54 @@ jobs:
           FOX=1 python3 -u scripts/window-life.py || fail=1
           python3 -u scripts/window-life.py || fail=1
           exit "$fail"
+  asahi:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      RUSTFLAGS: -Copt-level=0 -Cdebuginfo=0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          alsa: 'true'
+      - name: Build native Linux launcher and window agent for an isolated trial
+        run: |
+          set -eu
+          test "$(uname -m)" = aarch64
+          export RIG_HOME="$RUNNER_TEMP/rig-home" RIG_SOURCE="$PWD"
+          mkdir -p "$RIG_HOME" trial
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libxkbcommon-dev
+          cargo build --locked -p rig --no-default-features --features cli --bin rig
+          cp target/debug/rig trial/
+          cat >"$RIG_HOME/settings.toml" <<EOF
+          [plugins]
+          enable = ["rig_tui::WindowPlugin", "rig_computer_use::FoxPlugin"]
+          [[plugins.extra]]
+          crate = "rig-voice"
+          path = "$PWD/plugins/rig-voice"
+          plugin = "rig_voice::VoicePlugin"
+          EOF
+          trial/rig build
+          cp "$RIG_HOME/target/debug/rig-harness-agent" trial/
+          strip trial/rig trial/rig-harness-agent
+          file trial/rig trial/rig-harness-agent
+          ldd trial/rig-harness-agent
+          export RIG_DESCRIBE="$RUNNER_TEMP/description"
+          trial/rig-harness-agent
+          grep -Fx resident-window "$RIG_DESCRIBE"
+          git archive --prefix=source/ HEAD | tar -x -C trial
+          sed 's|^path = .*|path = "@SOURCE@/plugins/rig-voice"|' "$RIG_HOME/settings.toml" >trial/settings.in
+          echo "$GITHUB_SHA" >trial/commit
+          tar czf window-aarch64.tar.gz -C trial .
+          sha256sum window-aarch64.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: window-aarch64
+          path: |
+            window-aarch64.tar.gz
+            SHA256SUMS
+          retention-days: 14

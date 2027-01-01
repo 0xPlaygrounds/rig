@@ -106,17 +106,29 @@ try:
     time.sleep(.5)
     check('no hidden drawing', json.loads((root/'report').read_text())['draws'] == before)
     pid = first['pid']
-    for update in (False, True):
+    for update in (False, True, True):
         if update:
             old = rig.stat().st_ino
             run('update')
             assert rig.stat().st_ino != old
             assert run(*node, 'status') == 'running'
+            if not (root/'supported').exists():
+                artifact.rename(root/'supported')
+                artifact.write_text('''#!/bin/sh
+if test -n "$RIG_DESCRIBE"; then echo 'rig-describe 1' > "$RIG_DESCRIBE"; exit; fi
+touch "$RIG_HOME/incompatible"
+exit 2
+''')
+                artifact.chmod(0o755)
+            else:
+                (root/'supported').replace(artifact)
         send('/reload')
         state = until('new agent', lambda s: s['pid'] != pid)
         assert not state['primary'] and state['session'] == first['session']
         assert 'answer01' in state['answers']
         until('ready after reload', ready)
+        if (root/'supported').exists():
+            check('kept window build across update', not (home/'incompatible').exists())
         pid = state['pid']
     if 'FOX' in os.environ:
         until('fox alive while hidden', lambda s: s['fox'] and not s['primary'])

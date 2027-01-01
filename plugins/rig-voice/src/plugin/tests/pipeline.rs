@@ -536,3 +536,38 @@ fn a_held_key_sends_when_it_is_up_and_a_tap_records_until_the_next() {
     assert!(!after(TalkKey::Down(later(9_000))));
     assert!(!after(TalkKey::Up(later(9_900))), "this press ended it");
 }
+
+#[test]
+fn turning_voice_off_cancels_a_queued_recording() {
+    let mut talk = talk("pipeline-queued", "hello", json!({}), json!({}));
+    let (opened, attempts) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let blocked = Mutex::new(blocked);
+    let devices = talk.app.world().resource::<Devices>().clone();
+    talk.app.insert_resource(Devices {
+        microphone: Arc::new(move || {
+            opened.send(()).expect("notify open");
+            let _ = blocked.lock().expect("open gate").recv();
+            Err("busy".into())
+        }),
+        ..devices
+    });
+    for open in [false, true] {
+        talk.app.world_mut().resource_mut::<VoiceWanted>().open = open;
+        talk.app.update();
+    }
+    talk.press();
+    attempts
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("first open");
+    talk.press();
+    talk.press();
+    talk.app.world_mut().resource_mut::<VoiceWanted>().open = false;
+    talk.app.update();
+    talk.app.world_mut().remove_resource::<Devices>();
+    drop(release);
+    assert!(matches!(
+        attempts.recv_timeout(std::time::Duration::from_secs(3)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ));
+}

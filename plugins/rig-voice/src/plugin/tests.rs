@@ -66,6 +66,7 @@ fn open(store: &MemoryStore, fresh: bool, seated: bool) -> (App, Receiver<()>) {
         AskPlugin,
         AttachPlugin,
     ))
+    .register_type::<VoiceWanted>()
     .register_type::<Unwritten>();
     connect(&mut app);
     if seated {
@@ -215,4 +216,20 @@ fn a_message_a_restart_brings_back_is_not_spoken() {
     let said = format!("{:?}", conversation.map(|it| it.messages()));
     assert_eq!(said.matches("BROUGHT_BACK").count(), 1, "{said}");
     assert!(app.world().get::<ActiveTurn>(me).is_none());
+}
+
+#[test]
+fn restored_voice_preferences_do_not_open_the_microphone() {
+    let store = MemoryStore::default();
+    let (mut app, _) = session(&store, true);
+    app.insert_resource(VoiceWanted {
+        open: true,
+        provider: Some("gemini".into()),
+    });
+    app.update();
+    drop(app);
+    let (app, _) = session(&store, false);
+    let wanted = app.world().resource::<VoiceWanted>();
+    assert_eq!(wanted.provider.as_deref(), Some("gemini"));
+    assert!(!wanted.open);
 }
