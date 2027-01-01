@@ -122,7 +122,7 @@ def blocked():
         pending = sp.Popen(['rig','node','start'], stdin=sp.DEVNULL)
         until('building', lambda: status() == 'starting')
         pane = window('rig node attach')
-        expect(pane, 'Ctrl+')
+        until('attached during build', lambda: tmux('display-message', '-pt', pane, '#{alternate_on}') == '1')
         time.sleep(.5)
         tmux('send-keys', '-H', '-t', pane, '1c')
         time.sleep(2.5)
