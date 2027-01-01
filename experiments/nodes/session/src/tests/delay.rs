@@ -109,8 +109,11 @@ async fn shown(client: &Client, agent: &str, after: u64, kind: &str) -> io::Resu
     Err(io::Error::other(format!("{agent} never had {kind}")))
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn commands_are_taken_while_many_windows_read() -> io::Result<()> {
+type Runner = std::thread::JoinHandle<io::Result<()>>;
+
+/// A session with the agents of the windows, one that talks, one whose tool
+/// hangs, and a last one that works all along, so it is never idle.
+async fn busy_session() -> io::Result<(Client, Runner, tempfile::TempDir)> {
     let dir = tempfile::tempdir()?;
     seed(&dir.path().join("log"))?;
     let path = dir.path().to_owned();
@@ -138,11 +141,67 @@ async fn commands_are_taken_while_many_windows_read() -> io::Result<()> {
         owner.run(session)
     });
     let stuck = started.await.map_err(io::Error::other)?;
-    // One agent works all along, so the session is never idle.
     let none = AtomicUsize::new(0);
     command(&client, &stuck, submit("work"), &none).await?;
     shown(&client, &stuck, 0, "started").await?;
+    Ok((client, runner, dir))
+}
 
+fn ended(client: Client, runner: Runner) -> io::Result<()> {
+    drop(client);
+    let joined = runner.join();
+    joined.map_err(|_| io::Error::other("the session failed"))?
+}
+
+/// As many reads at once as no client sends, and a stop among them, pressed
+/// once. An owner answers what waits at one beat of 5 ms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_is_taken_at_once_when_reads_fill_the_queue() -> io::Result<()> {
+    let (client, runner, _dir) = busy_session().await?;
+    let none = AtomicUsize::new(0);
+    let (mut times, mut refused, mut wrong) = (Vec::new(), 0, Vec::new());
+    for at in 0..TIMES {
+        let (id, text) = (format!("go {at}"), "hello".to_owned());
+        let seq = command(&client, "hangs", Op::Submit { id, text }, &none).await?;
+        shown(&client, "hangs", seq, "started").await?;
+        let reads: Vec<_> = (0..2 * WINDOWS)
+            .map(|at| {
+                let (client, agent) = (client.clone(), window(at % WINDOWS));
+                tokio::spawn(async move { send(&client, &agent, Op::Read { after: None }).await })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        let (id, turn) = (format!("stop {at}"), seq.to_string());
+        let began = Instant::now();
+        let stopped = send(&client, "hangs", Op::Cancel { id, turn }).await;
+        times.push(began.elapsed());
+        if !matches!(stopped, Reply::Accepted { .. }) {
+            wrong.push(format!("{stopped:?}"));
+            break;
+        }
+        for read in reads {
+            let busy = Reply::Rejected(Reject::Busy);
+            refused += usize::from(read.await.is_ok_and(|reply| reply == busy));
+        }
+        shown(&client, "hangs", seq, "cancelled").await?;
+    }
+    times.sort_unstable();
+    let middle = times.get(times.len() / 2).copied().unwrap_or_default();
+    println!(
+        "stop among 40 reads: p50={middle:?} max={:?}, reads turned away={refused}",
+        times.last()
+    );
+    ended(client, runner)?;
+    // A beat, the work of it, and the sync of the stop to disk.
+    if !wrong.is_empty() || middle > Duration::from_millis(15) {
+        return Err(io::Error::other(format!("{middle:?} {wrong:?}")));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commands_are_taken_while_many_windows_read() -> io::Result<()> {
+    let (client, runner, _dir) = busy_session().await?;
     let mut ids = 0..;
     let mut id = || format!("command {}", ids.next().unwrap_or(0));
     let mut turned_away = Vec::new();
@@ -195,14 +254,11 @@ async fn commands_are_taken_while_many_windows_read() -> io::Result<()> {
             );
         }
         println!("delay {load:?} turned away: reads={reads} commands={commands}");
-        if load != Load::Burst && (reads, commands) != (0, 0) {
+        if commands != 0 || (load != Load::Burst && reads != 0) {
             turned_away.push(format!("{load:?}: {reads} reads, {commands} commands"));
         }
     }
-    drop(client);
-    runner
-        .join()
-        .map_err(|_| io::Error::other("the session failed"))??;
+    ended(client, runner)?;
     match turned_away.as_slice() {
         [] => Ok(()),
         some => Err(io::Error::other(some.join("; "))),
