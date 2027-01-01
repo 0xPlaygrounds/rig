@@ -36,6 +36,7 @@ export async function newWindow(known, size, over, patience = 20_000) {
     async raise() { if (front !== id) { await screen('front', id, ...size); front = id } },
     async fit(width, height) { if (size[0] !== width || size[1] !== height) { size = [width, height]; front = null; await window.raise() } },
   }
+  front = null // an id may come back after its window went
   await window.raise()
   return window
 }
