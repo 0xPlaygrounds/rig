@@ -39,7 +39,7 @@ mod unix {
     /// full-screen held program does not leave the caller's shell stuck in
     /// alternate screen, mouse reporting, bracketed paste, or hidden cursor.
     const DETACH_TERMINAL_RESET: &[u8] =
-        b"\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1004l\x1b[?1049l\x1b[?25h\x1b[0m";
+        b"\x1b[=0;1u\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1004l\x1b[?1049l\x1b[?25h\x1b[0m";
 
     /// Restores original `termios` (and optionally terminal modes) on every exit path.
     struct RawModeGuard {

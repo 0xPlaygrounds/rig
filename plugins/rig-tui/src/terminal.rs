@@ -209,6 +209,22 @@ impl Tui {
         execute!(backend, EndSynchronizedUpdate)
     }
 
+    /// A resize may be the first event from a newly attached terminal.
+    /// Set the current keyboard flags without pushing on every resize.
+    #[cfg(unix)]
+    pub(super) fn refresh_input(&mut self) {
+        let keys = if self.releases { RELEASES } else { KEYS };
+        if let Err(failure) = execute!(
+            self.terminal.backend_mut(),
+            EnableBracketedPaste,
+            EnableFocusChange,
+            MOUSE_ON,
+            Print(format!("\x1b[={};1u", keys.bits()))
+        ) {
+            error!("could not restore terminal input: {failure}");
+        }
+    }
+
     /// Asks the terminal to report key releases, or no longer.
     fn report_releases(&mut self, releases: bool) {
         if self.releases == releases {
@@ -223,6 +239,11 @@ impl Tui {
         };
         if let Err(failure) = asked {
             error!("could not ask the terminal about key releases: {failure}");
+        }
+        // A terminal attached during a hold never saw the original push.
+        #[cfg(unix)]
+        if !releases {
+            self.refresh_input();
         }
     }
 }

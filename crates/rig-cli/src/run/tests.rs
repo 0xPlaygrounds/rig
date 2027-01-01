@@ -548,7 +548,7 @@ printf 'rig-describe 1\\ncommand\\tstats\\t-\\theadless\\tsession\\tCount\\n' > 
     let unknown = first.invocation(&["statz"]).err();
     let unknown = unknown.map(|why| why.to_string()).unwrap_or_default();
     assert!(
-        unknown.ends_with("commands: build, update, plugin, help, help-agents, stats"),
+        unknown.ends_with("commands: build, update, plugin, node, help, help-agents, stats"),
         "{unknown}"
     );
 }

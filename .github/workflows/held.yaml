@@ -34,6 +34,9 @@ jobs:
             TERM=tmux-256color LANG=C.UTF-8 RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="$LAB/cargo" \
             CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_OPT_LEVEL=0 RUSTFLAGS="$RUSTFLAGS" \
             CARGO_INCREMENTAL=0 python3 -u scripts/held.py
+      - name: Terminal input modes
+        if: ${{ !cancelled() }}
+        run: cargo nextest run --locked -p rig-tui --lib --no-fail-fast --retries 0
       - name: Check affected crates
         if: ${{ !cancelled() }}
-        run: cargo clippy --locked -p rig-cli -p rig-workspaces -p rig-harness-protocol --no-default-features --all-targets -- -D warnings
+        run: cargo clippy --locked -p rig-tui -p rig-cli -p rig-workspaces -p rig-harness-protocol --no-default-features --all-targets -- -D warnings
