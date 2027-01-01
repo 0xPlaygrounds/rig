@@ -42,6 +42,14 @@ rig
 
 It runs on Linux and macOS with Rust 1.97.1 or newer.
 
+- With the [window view](plugins/rig-tui/README.md) enabled, `rig --window`
+  opens Rig or shows it again. Choose **Keep running** when closing to
+  leave agents working with the microphone off. `/window quit` changes it back.
+- `rig node start` builds in the foreground. Once Rig says it is held, close
+  the terminal and the agents keep running with the microphone off. Return with `rig node attach` or `ssh -t <machine> rig node attach`.
+  SSH needs `rig` on the remote shell's `PATH`. Logout can still stop Rig on
+  systems that clean up user processes. See [held terminals](crates/rig-cli/README.md)
+  for persistent services. A crash works as in ordinary Rig.
 - `/plugins` lists the plugins and turns each one on or off.
 - `/help` lists every command.
 - `rig -p "fix the failing test"` answers one prompt and exits. Add `--json`

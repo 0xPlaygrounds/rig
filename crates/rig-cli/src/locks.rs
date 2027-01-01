@@ -36,6 +36,7 @@ impl Drop for Run {
 /// held builds, and removes `run` unless a failed run left a log, ignoring
 /// individual errors. Call only with `run`'s lock held or free.
 fn clean_run(run: &RunDir) {
+    run.unsay_screen().ok();
     run.kill_left_groups().ok();
     fs::remove_dir_all(builds(run)).ok();
     if !run.log().exists() {
@@ -51,6 +52,7 @@ pub fn hold_run(home: &Home) -> Result<Run, Box<dyn Error>> {
     fs::create_dir_all(dir.path())?;
     let lock = lock_file(&dir.lock(), true)?;
     lock.try_lock()?;
+    dir.clear_messages()?;
     Ok(Run { dir, _lock: lock })
 }
 

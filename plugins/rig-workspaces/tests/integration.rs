@@ -17,6 +17,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rig_workspaces::hold::state::Held;
 use rig_workspaces::hold::{
     ClientFrame, FrameDecoder, HoldError, HoldLayout, HolderConfig, MAX_FRAME_LEN, RIG_HOME_ENV,
     ServerFrame, list_sessions, read_server_frame, run_holder, start_detached, stop_session,
@@ -792,6 +793,34 @@ fn stop_timeout_leaves_the_owner_in_charge_of_cleanup() -> io::Result<()> {
         return Err(io::Error::other("stale session was not reclaimed"));
     }
     Ok(())
+}
+
+#[test]
+fn a_delayed_stop_uses_the_contact_it_confirmed() {
+    let home = TempRigHome::new("late");
+    let layout = home.layout();
+    assert!(matches!(Held::contact(&layout, "late"), Ok(None)));
+    let config = shell("late", r#"trap '' HUP; read -r _; echo READY; read -r _"#);
+    let mut first = Process(checked(start_detached(&layout, &config, Path::new(BIN))));
+    let mut client = connect_client(&layout, "late", 80, 24);
+    input(&mut client, b"\n");
+    read_until_contains(&mut client, "READY");
+    let asked = checked(checked(Held::contact(&layout, "late")).ok_or("holder missing"));
+    assert!(!asked.stopping);
+    let other = layout.clone();
+    let stop = thread::spawn(move || stop_session(&other, "late", IO_TIMEOUT));
+    checked(until(IO_TIMEOUT, || {
+        Ok(checked(Held::contact(&layout, "late")).filter(|it| it.stopping))
+    }));
+    assert!(matches!(stop.join(), Ok(Ok(()))));
+    assert!(first.wait(IO_TIMEOUT).is_ok());
+    let mut second = Process(checked(start_detached(&layout, &config, Path::new(BIN))));
+    assert!(asked.stop(IO_TIMEOUT).is_err());
+    let mut client = connect_client(&layout, "late", 80, 24);
+    input(&mut client, b"\n");
+    read_until_contains(&mut client, "READY");
+    input(&mut client, b"\n");
+    assert!(second.wait(IO_TIMEOUT).is_ok_and(|status| status.success()));
 }
 
 #[test]

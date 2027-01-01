@@ -10,7 +10,12 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub(crate) const READY_FLAG: &str = "--notify-ready-v2";
+/// The first argument of a program that [`start_detached`] runs as a holder. It
+/// must call the matching entry point in [`cli`](crate::hold::cli).
+pub const READY_FLAG: &str = "--notify-ready-v2";
+
+/// The display of the launcher's resident window, absent for terminal holders.
+pub const DESKTOP: &str = "RIG_HELD_DISPLAY";
 
 /// Default maximum queued outbound bytes per client before eviction (256 KiB).
 pub const DEFAULT_CLIENT_QUEUE_LIMIT: usize = 256 * 1024;
@@ -64,10 +69,13 @@ impl HolderConfig {
 }
 
 #[cfg(unix)]
+pub(crate) const MOVED: i32 = -1;
+
+#[cfg(unix)]
 mod unix {
     use std::collections::VecDeque;
     use std::io::{self, Read, Write as _};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsFd, AsRawFd, OwnedFd};
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt as _;
     use std::path::Path;
@@ -159,6 +167,8 @@ mod unix {
                 return;
             }
             if self.out_queue.len().saturating_add(frame.len()) > limit {
+                // The launch channel has another descriptor on standard input.
+                let _ = self.stream.shutdown(std::net::Shutdown::Both);
                 self.state = ClientState::Closed;
                 return;
             }
@@ -198,6 +208,18 @@ mod unix {
         config: &HolderConfig,
         executable: &Path,
     ) -> Result<Child, HoldError> {
+        start_linked(layout, config, Command::new(executable)).map(|(child, _)| child)
+    }
+
+    /// Starts a holder and retains the launch channel for the initial view.
+    ///
+    /// # Errors
+    /// As for [`start_detached`].
+    pub fn start_linked(
+        layout: &HoldLayout,
+        config: &HolderConfig,
+        mut cmd: Command,
+    ) -> Result<(Child, UnixStream), HoldError> {
         validate_name(&config.name)?;
         let nanos = |delay: Duration| {
             u64::try_from(delay.as_nanos()).map_err(|_| {
@@ -207,7 +229,6 @@ mod unix {
                 )
             })
         };
-        let mut cmd = Command::new(executable);
         cmd.arg(super::READY_FLAG)
             .arg(config.client_queue_limit.to_string())
             .arg(nanos(config.stop_grace)?.to_string())
@@ -219,7 +240,8 @@ mod unix {
         }
         cmd.arg("--").arg(&config.program).args(&config.args);
         cmd.env(crate::hold::paths::RIG_HOME_ENV, layout.rig_home());
-        cmd.stdin(Stdio::piped())
+        let (mut link, input) = UnixStream::pair()?;
+        cmd.stdin(Stdio::from(OwnedFd::from(input)))
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
@@ -240,12 +262,11 @@ mod unix {
             reason = "the standalone holder detaches from its launcher and outlives it"
         )]
         let mut child = cmd.spawn()?;
-        let result = handshake(&mut child, &config.name);
-        // Closing stdin without the ACK cancels the launch in the holder,
-        // which owns the PTY session and can still reap its leader.
-        drop(child.stdin.take());
+        let result = handshake(&mut child, &mut link, &config.name);
         drop(child.stdout.take());
         if let Err(error) = result {
+            // EOF before ACK tells the holder to reap its own PTY session.
+            drop(link);
             // Confirmation may have crossed the timeout. Ask the unreaped
             // holder to stop its own jobs before resorting to a hard kill.
             if child.try_wait()?.is_some() {
@@ -267,7 +288,7 @@ mod unix {
                 "{error}; holder did not terminate, check for a surviving program before retrying"
             )));
         }
-        Ok(child)
+        Ok((child, link))
     }
 
     // Use an absolute deadline across partial reads and signal interruptions.
@@ -291,8 +312,8 @@ mod unix {
         }
     }
 
-    fn handshake(child: &mut Child, name: &str) -> Result<(), HoldError> {
-        let (Some(input), Some(output)) = (&mut child.stdin, &mut child.stdout) else {
+    fn handshake(child: &mut Child, input: &mut UnixStream, name: &str) -> Result<(), HoldError> {
+        let Some(output) = &mut child.stdout else {
             return Err(io::Error::other("missing readiness pipe").into());
         };
         let start = Instant::now();
@@ -337,7 +358,7 @@ mod unix {
         layout: &HoldLayout,
         config: &HolderConfig,
     ) -> Result<i32, HoldError> {
-        run_with_ready(layout, config, || {
+        run_with_ready(layout, config, |leader| {
             let mut output = io::stdout().lock();
             writeln!(output, "OK")?;
             output.flush()?;
@@ -345,8 +366,17 @@ mod unix {
             if launch_read(&mut io::stdin(), &mut ack, Instant::now())? != 1 || ack != *b"+" {
                 return Err(io::Error::other("missing launch acknowledgement"));
             }
+            let view = if layout.is_launcher() {
+                let mut link = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+                link.write_all(&leader.to_le_bytes())?;
+                link.set_nonblocking(true)?;
+                Some(link)
+            } else {
+                None
+            };
             output.write_all(b"+")?;
-            output.flush()
+            output.flush()?;
+            Ok(view)
         })
         .inspect_err(|err| {
             let detail = match err {
@@ -373,18 +403,18 @@ mod unix {
         config: &HolderConfig,
         on_ready: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<i32, HoldError> {
-        run_with_ready(layout, config, || {
+        run_with_ready(layout, config, |_| {
             if let Some(cb) = on_ready {
                 cb();
             }
-            Ok(())
+            Ok(None)
         })
     }
 
     fn run_with_ready(
         layout: &HoldLayout,
         config: &HolderConfig,
-        ready: impl FnOnce() -> io::Result<()>,
+        ready: impl FnOnce(u32) -> io::Result<Option<UnixStream>>,
     ) -> Result<i32, HoldError> {
         validate_name(&config.name)?;
         let mut control = Control::default();
@@ -398,7 +428,7 @@ mod unix {
         layout: &HoldLayout,
         config: &HolderConfig,
         control: &mut Control,
-        ready: impl FnOnce() -> io::Result<()>,
+        ready: impl FnOnce(u32) -> io::Result<Option<UnixStream>>,
     ) -> Result<i32, HoldError> {
         layout.ensure_dirs()?;
         let lock = Binding::acquire(layout, &config.name)?;
@@ -413,13 +443,26 @@ mod unix {
         ])?;
         let mut pty = PtyChild::spawn(&config.program, &config.args, config.cwd.as_deref())?;
 
-        if let Err(error) = ready() {
-            pty.abort()?;
-            return Err(error.into());
+        let desktop = if layout.is_launcher() {
+            std::env::var(super::DESKTOP).ok()
+        } else {
+            None
+        };
+        let mut clients = Vec::new();
+        match ready(pty.leader()) {
+            Ok(Some(link)) => {
+                let mut initial = Client::new(link);
+                initial.state = ClientState::Attached;
+                clients.push(initial);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                pty.abort()?;
+                return Err(error.into());
+            }
         }
-
-        let mut clients: Vec<Client> = Vec::new();
         let mut pty_in_buf: VecDeque<u8> = VecDeque::new();
+        let mut paste = false;
         let mut pending_bounce: Option<PendingBounce> = None;
         use Phase::{Draining, Flushing, Grace, Killed, Running};
         let mut phase = Running;
@@ -468,6 +511,8 @@ mod unix {
                 phase = Flushing(code, now);
             }
             clients.retain(|c| c.state != ClientState::Closed);
+            let attached = clients.iter().any(|c| c.state == ClientState::Attached);
+            control.presence(attached);
             if let Flushing(code, started) = phase
                 && (now.duration_since(started) >= EXIT_FLUSH_TIMEOUT
                     || clients.iter().all(|c| c.out_queue.is_empty()))
@@ -498,7 +543,7 @@ mod unix {
                 ),
             ]);
             fds.extend(clients.iter().map(|client| {
-                let read = accepting && client.can_read(pty_in_buf.len());
+                let read = live && client.can_read(pty_in_buf.len());
                 let write = !client.out_queue.is_empty();
                 // Observe a hangup even while paused, but only once.
                 let watch = read || write || client.state != ClientState::Draining;
@@ -532,11 +577,21 @@ mod unix {
             if signal.revents & libc::POLLIN != 0 {
                 signals.drain_pipe();
             }
+            let enabled = control.input;
             let stop = control_fds.iter().any(|p| p.revents != 0)
                 && control.serve(
                     &admin,
-                    clients.iter().any(|c| c.state == ClientState::Attached),
+                    pty.leader(),
+                    !matches!(phase, Running),
+                    attached,
+                    layout.is_launcher(),
+                    desktop.as_deref(),
                 );
+            if layout.is_launcher() && !enabled && control.input {
+                for client in &mut clients {
+                    client.enqueue_encoded(&data_header(0), config.client_queue_limit);
+                }
+            }
             if matches!(phase, Running) && (stop || stop_requested.load(Ordering::SeqCst)) {
                 pty.hang_up();
                 phase = Grace(Instant::now());
@@ -545,6 +600,7 @@ mod unix {
             // Accept new clients.
             if incoming.revents & libc::POLLIN != 0
                 && let Ok((stream, _)) = listener.handle.accept()
+                && desktop.is_none()
                 && stream.set_nonblocking(true).is_ok()
             {
                 clients.push(Client::new(stream));
@@ -569,9 +625,7 @@ mod unix {
                             header.copy_from_slice(&data_header(n));
                             let (frame, _) = wire.split_at(5 + n);
                             for client in &mut clients {
-                                if client.state == ClientState::Attached {
-                                    client.enqueue_encoded(frame, config.client_queue_limit);
-                                }
+                                client.enqueue_encoded(frame, config.client_queue_limit);
                             }
                         }
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -588,15 +642,35 @@ mod unix {
                 flush_pty_input(&mut pty, &mut pty_in_buf);
             }
 
-            for (client, pfd) in clients.iter_mut().zip(client_fds) {
+            // A valid first resize takes over. A connection probe alone never does.
+            let mut takeover = false;
+            for (client, pfd) in clients.iter_mut().zip(client_fds).rev() {
+                if takeover {
+                    client.enqueue_encoded(&encode_exit(super::MOVED), config.client_queue_limit);
+                    let _ = client.stream.shutdown(std::net::Shutdown::Write);
+                    client.state = ClientState::Closed;
+                    continue;
+                }
                 if (pfd.revents & libc::POLLOUT) != 0 {
                     client.flush_nonblocking();
                 }
                 if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+                    && live
                     && client.state != ClientState::Closed
                     && client.can_read(pty_in_buf.len())
                 {
-                    handle_client_read(client, &mut pty, &mut pty_in_buf, &mut pending_bounce);
+                    let joining = layout.is_launcher() && client.state == ClientState::Handshake;
+                    handle_client_read(
+                        client,
+                        &mut pty,
+                        &mut pty_in_buf,
+                        &mut pending_bounce,
+                        layout.is_launcher().then_some(&mut paste),
+                    );
+                    takeover = joining && client.state == ClientState::Attached;
+                    if takeover && control.input {
+                        client.enqueue_encoded(&data_header(0), config.client_queue_limit);
+                    }
                 }
                 // On Linux closing with unread output can report POLLERR as
                 // well as POLLHUP while the peer's input is still readable.
@@ -610,6 +684,15 @@ mod unix {
                 }
             }
 
+            if paste
+                && (takeover
+                    || !clients
+                        .iter()
+                        .any(|c| matches!(c.state, ClientState::Attached | ClientState::Draining)))
+            {
+                pty_in_buf.extend(b"\x1b[201~");
+                paste = false;
+            }
             if !pty_in_buf.is_empty() && live {
                 flush_pty_input(&mut pty, &mut pty_in_buf);
             }
@@ -621,11 +704,14 @@ mod unix {
         pty: &mut PtyChild,
         pty_in_buf: &mut VecDeque<u8>,
         pending_bounce: &mut Option<PendingBounce>,
+        mut paste: Option<&mut bool>,
     ) {
         let mut buf = [0u8; 8192];
         // Keep the initial resize independent of PTY backpressure. Never let a
         // new client smuggle input into a full queue with its handshake.
-        let limit = if pty_in_buf.len() < PTY_INPUT_HIGH_WATER {
+        let limit = if pty_in_buf.len() < PTY_INPUT_HIGH_WATER
+            && !(paste.is_some() && client.state == ClientState::Handshake)
+        {
             buf.len()
         } else {
             5
@@ -666,7 +752,11 @@ mod unix {
                     let rows = rows.max(1);
                     if client.state == ClientState::Handshake {
                         client.state = ClientState::Attached;
-                        apply_first_resize(pty, cols, rows, pending_bounce);
+                        if paste.is_some() && pty.size() == (cols, rows) {
+                            pty.repaint();
+                        } else {
+                            apply_first_resize(pty, cols, rows, pending_bounce);
+                        }
                     } else {
                         *pending_bounce = None;
                         if pty.size() != (cols, rows) {
@@ -675,6 +765,16 @@ mod unix {
                     }
                 }
                 Ok(Some(ClientFrame::Input(bytes))) => {
+                    // The held view frames whole keys, including paste delimiters.
+                    if let Some(open) = paste.as_deref_mut() {
+                        for marker in bytes.windows(6) {
+                            match marker {
+                                b"\x1b[200~" => *open = true,
+                                b"\x1b[201~" => *open = false,
+                                _ => {}
+                            }
+                        }
+                    }
                     pty_in_buf.extend(bytes);
                 }
                 Ok(None) => break,
@@ -731,7 +831,7 @@ mod unix {
 #[cfg(unix)]
 pub(crate) use unix::run_launched;
 #[cfg(unix)]
-pub use unix::{run_holder, start_detached};
+pub use unix::{run_holder, start_detached, start_linked};
 
 /// Start a detached holder in its own session.
 ///

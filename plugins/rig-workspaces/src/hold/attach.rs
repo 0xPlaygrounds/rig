@@ -11,6 +11,8 @@
 pub enum AttachOutcome {
     /// The user detached via double-`Ctrl+\`; the held program is still running.
     Detached,
+    /// A later Rig view took over this terminal.
+    Moved,
     /// The held program exited with this exit code (or `128 + signal`).
     Exited(i32),
 }
@@ -39,7 +41,7 @@ mod unix {
     /// full-screen held program does not leave the caller's shell stuck in
     /// alternate screen, mouse reporting, bracketed paste, or hidden cursor.
     const DETACH_TERMINAL_RESET: &[u8] =
-        b"\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1004l\x1b[?1049l\x1b[?25h\x1b[0m";
+        b"\x1b[=0;1u\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1004l\x1b[?1049l\x1b[?25h\x1b[0m";
 
     /// Restores original `termios` (and optionally terminal modes) on every exit path.
     struct RawModeGuard {
@@ -66,7 +68,7 @@ mod unix {
                 libc::cfmakeraw(&mut raw);
             }
             // SAFETY: `tcsetattr` applies `raw` to valid TTY `fd`.
-            if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &raw) } == -1 {
+            if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } == -1 {
                 return Err(io::Error::last_os_error());
             }
             Ok(Some(Self {
@@ -118,16 +120,43 @@ mod unix {
     pub fn attach(layout: &HoldLayout, name: &str) -> Result<AttachOutcome, HoldError> {
         validate_name(name)?;
         let sock_path = layout.socket_path(name)?;
-        let mut stream = UnixStream::connect(&sock_path).map_err(|err| {
-            if matches!(
-                err.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) {
-                HoldError::NotFound(name.to_owned())
-            } else {
-                HoldError::Io(err)
-            }
-        })?;
+        let stream = crate::hold::paths::check_socket(&sock_path)
+            .and_then(|()| UnixStream::connect(&sock_path))
+            .map_err(|err| {
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) {
+                    HoldError::NotFound(name.to_owned())
+                } else {
+                    HoldError::Io(err)
+                }
+            })?;
+        // An immediate pipe can be readable before the first resize gets its reply.
+        let enabled = layout.is_launcher()
+            && crate::hold::state::Held::contact(layout, name)?
+                .is_some_and(|held| held.input_enabled);
+        present(stream, layout.is_launcher(), enabled, || false)
+    }
+
+    /// Presents the initial Rig view on its existing launch connection.
+    /// `started` reads this launcher's ready mark before its next poll.
+    ///
+    /// # Errors
+    /// Returns transport and terminal errors as for [`attach`].
+    pub fn initial(
+        stream: UnixStream,
+        started: impl Fn() -> bool,
+    ) -> Result<AttachOutcome, HoldError> {
+        present(stream, true, false, started)
+    }
+
+    fn present(
+        mut stream: UnixStream,
+        launcher: bool,
+        enabled: bool,
+        started: impl Fn() -> bool,
+    ) -> Result<AttachOutcome, HoldError> {
         stream.set_nonblocking(true)?;
 
         let stdin_fd = io::stdin().as_raw_fd();
@@ -146,11 +175,28 @@ mod unix {
         let mut out_queue = VecDeque::from(encode_resize(cols, rows));
 
         let mut decoder = FrameDecoder::new();
-        let mut filter = DetachFilter::new();
+        let mut filter = if launcher {
+            DetachFilter::reserved()
+        } else {
+            DetachFilter::new()
+        };
+        let mut ready = !launcher || enabled;
+        let mut discarding = false;
+        let mut startup = VecDeque::new();
         let mut stdin_eof = false;
         let mut input = Input::Open;
         let mut deadline = None;
         let mut stdout = io::stdout();
+        if launcher {
+            // Ask for bracketed input before the user can paste into the first frame.
+            stdout.write_all(b"\x1b[?1049h\x1b[?2004h")?;
+            if !ready {
+                stdout.write_all(
+                    b"Rig is starting. Input is ignored. Ctrl+C leaves this view.\r\n",
+                )?;
+            }
+            stdout.flush()?;
+        }
 
         loop {
             if terminate.load(Ordering::SeqCst) {
@@ -167,11 +213,12 @@ mod unix {
                 )
                 .into());
             }
-            if input == Input::Open
-                && let Some(byte) = filter.flush_expired(now)
-            {
-                out_queue.extend(data_header(1));
-                out_queue.push_back(byte);
+            if input == Input::Open {
+                let expired = filter.flush_expired(now);
+                if ready && !discarding && !expired.is_empty() {
+                    out_queue.extend(data_header(expired.len()));
+                    out_queue.extend(expired);
+                }
             }
             if !out_queue.is_empty() {
                 let pending = out_queue.len();
@@ -225,6 +272,10 @@ mod unix {
                 signals.drain_pipe();
             }
 
+            if !ready && stdin.revents & libc::POLLIN != 0 && started() {
+                ready = true;
+            }
+            let was_ready = ready;
             if socket.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                 let mut buf = [0u8; 8192];
                 match stream.read(&mut buf) {
@@ -244,12 +295,34 @@ mod unix {
                 while let Some(frame) = decoder.next_server_frame().map_err(HoldError::Protocol)? {
                     match frame {
                         ServerFrame::Output(bytes) => {
+                            // Only the holder can send an empty frame, never a PTY program.
+                            if !ready && bytes.is_empty() {
+                                ready = true;
+                                startup.clear();
+                                continue;
+                            }
+                            if !ready {
+                                startup.extend(bytes.iter().copied());
+                                startup.drain(..startup.len().saturating_sub(4096));
+                            }
                             stdout.write_all(&bytes)?;
                             stdout.flush()?;
                         }
+                        ServerFrame::Exit(crate::hold::holder::MOVED) if launcher => {
+                            return Ok(AttachOutcome::Moved);
+                        }
                         ServerFrame::Exit(code) => {
-                            if let Some(guard) = &mut raw_guard {
+                            if !launcher && let Some(guard) = &mut raw_guard {
                                 guard.program_exited_cleanly();
+                            }
+                            if !ready && code != 0 {
+                                drop(raw_guard);
+                                let text = String::from_utf8_lossy(startup.make_contiguous());
+                                if let Some(line) =
+                                    text.lines().rev().find(|line| !line.trim().is_empty())
+                                {
+                                    eprintln!("{}", line.replace(char::is_control, ""));
+                                }
                             }
                             return Ok(AttachOutcome::Exited(code));
                         }
@@ -280,7 +353,18 @@ mod unix {
                             prefix
                         }
                     };
-                    if !bytes.is_empty() {
+                    if !was_ready || !ready || discarding {
+                        if bytes.contains(&3) {
+                            return Ok(AttachOutcome::Detached);
+                        }
+                        for marker in bytes.windows(6) {
+                            match marker {
+                                b"\x1b[200~" => discarding = true,
+                                b"\x1b[201~" => discarding = false,
+                                _ => {}
+                            }
+                        }
+                    } else if !bytes.is_empty() {
                         out_queue.reserve(5 + bytes.len());
                         out_queue.extend(data_header(bytes.len()));
                         out_queue.extend(bytes);
@@ -311,7 +395,7 @@ mod unix {
 }
 
 #[cfg(unix)]
-pub use unix::attach;
+pub use unix::{attach, initial};
 
 /// Attach the current terminal to the held session `name`.
 ///

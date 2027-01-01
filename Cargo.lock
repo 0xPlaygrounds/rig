@@ -13948,6 +13948,7 @@ dependencies = [
  "ctrlc",
  "libc",
  "rig-harness-protocol",
+ "rig-workspaces",
  "socket2 0.6.3",
 ]
 
@@ -14571,6 +14572,7 @@ dependencies = [
  "rig-tools",
  "serde",
  "serde_json",
+ "signal-hook 0.4.6",
  "similar 3.2.1",
  "syntect",
  "terminal-colorsaurus",

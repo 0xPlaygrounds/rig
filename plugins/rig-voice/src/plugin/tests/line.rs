@@ -301,3 +301,34 @@ fn the_live_model_is_told_what_33_is_then_how_to_speak() -> Result<(), String> {
     assert!(!text.contains("You are a tester."), "{text}");
     Ok(())
 }
+
+#[test]
+fn putting_away_the_window_interrupts_a_stalled_call() {
+    check_interrupted(false);
+}
+
+#[test]
+fn voice_off_then_closing_interrupts_a_stalled_call() {
+    check_interrupted(true);
+}
+
+fn check_interrupted(off_first: bool) {
+    let (mut app, _) = session(&MemoryStore::default(), true);
+    let world = app.world_mut();
+    world.resource_mut::<VoiceWanted>().open = true;
+    let (_, handle) = world.resource::<Live>().session.as_ref().expect("call");
+    let stop = handle.lock().expect("call").interrupt.clone();
+    if off_first {
+        world.resource_mut::<VoiceWanted>().open = false;
+        world.init_resource::<VoiceSettings>();
+        world.init_resource::<VoiceTuning>();
+        reconcile(world);
+        assert!(world.resource::<Live>().session.is_none());
+        assert!(stop.lock().expect("interrupt").is_aborted());
+    }
+    world.trigger(rig_tui::WindowPresence::Closed);
+    world.flush();
+    assert!(!world.resource::<VoiceWanted>().open);
+    assert!(world.resource::<Live>().session.is_none());
+    assert!(stop.lock().expect("interrupt").is_aborted());
+}
