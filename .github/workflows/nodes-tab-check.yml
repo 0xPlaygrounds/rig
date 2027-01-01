@@ -46,4 +46,7 @@ jobs:
         if: ${{ !cancelled() && steps.compiles.outcome == 'success' }}
         run: |
           export RUSTFLAGS=
+          # The runner of 53117249412 was shut down in the long chat. This tells whether it ran out of memory.
+          (while sleep 3; do echo "memory left: $(free -m | awk '/^Mem/ { print $7 }') MB"; done) &
+          trap "kill $!" EXIT
           xvfb-run -a -s '-screen 0 1100x900x24' cargo test --locked -p rig-node --lib the_tab_works_under_the_hands -- --ignored --nocapture
