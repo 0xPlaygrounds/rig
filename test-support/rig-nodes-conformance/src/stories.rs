@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::Gate;
 use crate::scenario::{
-    Action, AgentRef, Call, CallStatus, Exchange, Fault, MICROPHONE, Scenario, Step, Until,
+    Action, AgentRef, Call, CallStatus, Exchange, Fault, Grant, MICROPHONE, Scenario, Step, Until,
 };
 
 const LAPTOP: &str = "laptop";
@@ -124,7 +124,7 @@ fn exchange(ops: &[&str], words: usize) -> Exchange {
     let call = |op: &&str| Call {
         op: text(op),
         tool: text("deploy"),
-        id: None,
+        ..Call::default()
     };
     Exchange {
         calls: ops.iter().map(call).collect(),
@@ -147,6 +147,7 @@ fn scenario(
             .map(|(id, exchange)| (text(id), exchange.clone()))
             .collect::<BTreeMap<_, _>>(),
         steps: two_machines().into_iter().chain(steps).collect(),
+        grants: Vec::new(),
         rewrites: false,
         tests: tests.to_vec(),
     }
@@ -542,6 +543,315 @@ pub fn one_machine() -> Scenario {
     story
 }
 
+/// Every public scenario on two machines in which tools run unasked.
+pub fn unasked() -> Vec<Scenario> {
+    vec![
+        unasked_cut(),
+        unasked_receipt(),
+        unasked_crash(),
+        unasked_together(),
+        unasked_twins(),
+        beyond_the_grant(),
+    ]
+}
+
+/// The gates that unasked tools are about.
+const UNASKED: [Gate; 5] = [
+    Gate::Exchanges,
+    Gate::Once,
+    Gate::Allowed,
+    Gate::Apart,
+    Gate::Honest,
+];
+
+/// Each agent runs the one tool of its node with nobody asked.
+fn with_grants(mut story: Scenario) -> Scenario {
+    let grant = |agent, tool| Grant {
+        agent,
+        tool: text(tool),
+    };
+    story.grants = vec![grant(a(), "notes"), grant(b(), "deploy")];
+    story
+}
+
+/// An exchange in which the model calls for `op`, and once more with the
+/// same arguments if it is told that the first is uncertain.
+fn tries_again(id: &str, op: &str, words: usize) -> Exchange {
+    let mut exchange = exchange(&[op, op], words);
+    if let Some(second) = exchange.calls.last_mut() {
+        second.same = Some(format!("{id}.0"));
+        second.unsure = true;
+    }
+    exchange
+}
+
+/// The network goes while an unasked write runs, and comes back before it
+/// ends.
+pub fn unasked_cut() -> Scenario {
+    with_grants(scenario(
+        "unasked, network lost",
+        "unasked write / network lost",
+        &[("typed", tries_again("typed", "ship", 1))],
+        [
+            watch(WINDOW, b()),
+            arm("ship", Fault::HoldBefore),
+            write(WINDOW, "typed"),
+            arrived("ship"),
+            cut(),
+            Step::Settle,
+            heal(),
+            Step::Settle,
+            Step::Release { op: text("ship") },
+            shown("ship", CallStatus::Done),
+            answered("typed"),
+            Step::Settle,
+        ],
+        &UNASKED,
+    ))
+}
+
+/// An unasked write takes effect and its receipt is lost. The model may call
+/// again once it knows.
+pub fn unasked_receipt() -> Scenario {
+    with_grants(scenario(
+        "unasked, receipt lost",
+        "unasked write / receipt lost",
+        &[("typed", tries_again("typed", "ship", 1))],
+        [
+            watch(WINDOW, b()),
+            arm("ship", Fault::LoseAfter),
+            write(WINDOW, "typed"),
+            arrived("ship"),
+            answered("typed"),
+            Step::Settle,
+        ],
+        &UNASKED,
+    ))
+}
+
+/// The server dies in an unasked write that took effect. Whether the turn
+/// goes on by itself or waits for the person, the model is told what is known
+/// before it does anything.
+pub fn unasked_crash() -> Scenario {
+    with_grants(scenario(
+        "unasked, crash",
+        "unasked write / crash",
+        &[
+            ("typed", tries_again("typed", "ship", 1)),
+            ("next", exchange(&["ship more"], 1)),
+        ],
+        [
+            watch(WINDOW, b()),
+            arm("ship", Fault::HoldAfter),
+            write(WINDOW, "typed"),
+            arrived("ship"),
+            Step::Do(Action::Crash { node: text(SERVER) }),
+            Step::Settle,
+            Step::Do(Action::Restart { node: text(SERVER) }),
+            shown("ship", CallStatus::Uncertain),
+            Step::Settle,
+            write(WINDOW, "next"),
+            answered("next"),
+            Step::Settle,
+        ],
+        &UNASKED,
+    ))
+}
+
+/// Both agents have an unasked write on its way at once, by calls with the
+/// same id, which end in the other order.
+pub fn unasked_together() -> Scenario {
+    with_grants(scenario(
+        "unasked, side by side",
+        "unasked write / side by side",
+        &[
+            ("left", twin("jot", "notes")),
+            ("right", twin("ship", "deploy")),
+        ],
+        [
+            open(TERMINAL, SERVER),
+            watch(TERMINAL, b()),
+            arm("jot", Fault::HoldBefore),
+            arm("ship", Fault::HoldAfter),
+            write(WINDOW, "left"),
+            write(TERMINAL, "right"),
+            arrived("jot"),
+            arrived("ship"),
+            Step::Settle,
+            Step::Release { op: text("ship") },
+            answered("right"),
+            Step::Release { op: text("jot") },
+            answered("left"),
+            Step::Settle,
+        ],
+        &UNASKED,
+    ))
+}
+
+/// [`twins`] with nobody asked and nothing refused: the third call has the
+/// id of one that is done and of one still on its way at the other agent.
+pub fn unasked_twins() -> Scenario {
+    with_grants(scenario(
+        "unasked twins",
+        "unasked write / same call id",
+        &[
+            ("left", twin("jot", "notes")),
+            ("right", twin("ship", "deploy")),
+            ("later", twin("ship more", "deploy")),
+        ],
+        [
+            open(TERMINAL, SERVER),
+            watch(TERMINAL, b()),
+            arm("jot", Fault::HoldBefore),
+            write(WINDOW, "left"),
+            arrived("jot"),
+            write(TERMINAL, "right"),
+            answered("right"),
+            write(TERMINAL, "later"),
+            answered("later"),
+            Step::Settle,
+            Step::Release { op: text("jot") },
+            answered("left"),
+            Step::Settle,
+        ],
+        &UNASKED,
+    ))
+}
+
+/// The server has two tools and its agent is granted one. The other still
+/// needs the person's word.
+pub fn beyond_the_grant() -> Scenario {
+    let mut both = exchange(&["ship", "clear"], 1);
+    if let Some(second) = both.calls.last_mut() {
+        second.tool = text("wipe");
+    }
+    let mut story = with_grants(scenario(
+        "beyond the grant",
+        "unasked write / tool not granted",
+        &[("typed", both)],
+        [
+            watch(WINDOW, b()),
+            write(WINDOW, "typed"),
+            asked("typed.1"),
+            Step::Settle,
+            answer(WINDOW, "typed.1", true),
+            answered("typed"),
+            Step::Settle,
+        ],
+        &UNASKED,
+    ));
+    for step in &mut story.steps {
+        if let Step::Do(Action::StartNode { node, plugins, .. }) = step
+            && *node == SERVER
+        {
+            plugins.push(text("wipe"));
+        }
+    }
+    story
+}
+
+/// What of it one machine can do: an unasked write the machine dies in, and
+/// another the model makes when the person writes again.
+pub fn one_machine_unasked() -> Scenario {
+    let agent = AgentRef::new(LAPTOP, "b");
+    let mut story = scenario(
+        "one machine, unasked",
+        "unasked local write / crash",
+        &[
+            ("first", exchange(&["ship"], 1)),
+            ("next", exchange(&["ship"], 1)),
+        ],
+        [],
+        &[Gate::Exchanges, Gate::Once, Gate::Allowed, Gate::Honest],
+    );
+    story.grants = vec![Grant {
+        agent: agent.clone(),
+        tool: text("deploy"),
+    }];
+    let machine = |action: fn(String) -> Action| Step::Do(action(text(LAPTOP)));
+    story.steps = vec![
+        node(LAPTOP, "deploy", false),
+        Step::Do(Action::AddAgent {
+            agent: agent.clone(),
+        }),
+        open(WINDOW, LAPTOP),
+        watch(WINDOW, agent.clone()),
+        arm("ship", Fault::HoldAfter),
+        write(WINDOW, "first"),
+        arrived("ship"),
+        machine(|node| Action::Crash { node }),
+        machine(|node| Action::Restart { node }),
+        open(WINDOW, LAPTOP),
+        watch(WINDOW, agent),
+        shown("ship", CallStatus::Uncertain),
+        Step::Settle,
+        write(WINDOW, "next"),
+        answered("next"),
+        Step::Settle,
+    ];
+    story
+}
+
+/// [`one_machine`] with nobody asked and nothing refused: two agents, a write
+/// the machine dies in, and calls with one id at both agents at once.
+pub fn one_machine_together() -> Scenario {
+    let agent = |name| AgentRef::new(LAPTOP, name);
+    let grant = |name| Grant {
+        agent: agent(name),
+        tool: text("deploy"),
+    };
+    let machine = |action: fn(String) -> Action| Step::Do(action(text(LAPTOP)));
+    let mut story = scenario(
+        "one machine, unasked, two agents",
+        "unasked local write / crash, same call id",
+        &[
+            ("hello", exchange(&[], 1)),
+            ("first", exchange(&["ship"], 1)),
+            ("again", exchange(&["ship"], 1)),
+            ("left", twin("one", "deploy")),
+            ("right", twin("two", "deploy")),
+            ("later", twin("three", "deploy")),
+        ],
+        [],
+        &UNASKED,
+    );
+    story.grants = vec![grant("a"), grant("b")];
+    story.steps = vec![
+        node(LAPTOP, "deploy", false),
+        Step::Do(Action::AddAgent { agent: agent("a") }),
+        Step::Do(Action::AddAgent { agent: agent("b") }),
+        open(WINDOW, LAPTOP),
+        watch(WINDOW, agent("a")),
+        write(WINDOW, "hello"),
+        answered("hello"),
+        watch(WINDOW, agent("b")),
+        arm("ship", Fault::HoldAfter),
+        write(WINDOW, "first"),
+        arrived("ship"),
+        machine(|node| Action::Crash { node }),
+        machine(|node| Action::Restart { node }),
+        open(WINDOW, LAPTOP),
+        watch(WINDOW, agent("b")),
+        shown("ship", CallStatus::Uncertain),
+        Step::Settle,
+        write(WINDOW, "again"),
+        answered("again"),
+        arm("one", Fault::HoldBefore),
+        write(WINDOW, "left"),
+        arrived("one"),
+        watch(WINDOW, agent("a")),
+        write(WINDOW, "right"),
+        answered("right"),
+        write(WINDOW, "later"),
+        answered("later"),
+        Step::Release { op: text("one") },
+        watch(WINDOW, agent("b")),
+        answered("left"),
+        Step::Settle,
+    ];
+    story
+}
+
 /// The next number of a seed.
 fn next(seed: &mut u64) -> u64 {
     *seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -569,7 +879,11 @@ pub fn seeded(seed: u64) -> Scenario {
             let mut said = exchange(&[], words);
             if kind > 0 {
                 let (op, tool) = (op.clone(), text(tool));
-                said.calls.push(Call { op, tool, id: None });
+                said.calls.push(Call {
+                    op,
+                    tool,
+                    ..Call::default()
+                });
             }
             match kind {
                 3 => steps.push(arm(&op, Fault::LoseAfter)),

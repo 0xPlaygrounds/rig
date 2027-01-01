@@ -321,8 +321,8 @@ fn recovered(evidence: &Evidence) -> bool {
     false
 }
 
-fn trial<'a>(world: &'a World, unasked: &[&str]) -> Trial<'a> {
-    let network = Network::new(unasked);
+fn trial(world: &World) -> Trial<'_> {
+    let network = Network::new();
     assert!(network.is_ok(), "could not start loopback");
     Trial {
         world,
@@ -332,20 +332,33 @@ fn trial<'a>(world: &'a World, unasked: &[&str]) -> Trial<'a> {
     }
 }
 
-fn run(scenario: &Scenario, world: &World, unasked: &[&str]) -> Evidence {
-    play(scenario, world, &mut trial(world, unasked), Pace::FULL)
+fn run(scenario: &Scenario, world: &World) -> Evidence {
+    play(scenario, world, &mut trial(world), Pace::FULL)
 }
 
 #[test]
 fn public_scenarios() {
     let mut runs = Vec::new();
-    for scenario in stories::all().into_iter().chain([stories::one_machine()]) {
+    let one = [
+        stories::one_machine(),
+        stories::one_machine_unasked(),
+        stories::one_machine_together(),
+    ];
+    for scenario in (stories::all().into_iter())
+        .chain(stories::unasked())
+        .chain(one)
+    {
         let world = World::new(&scenario, 1);
-        let evidence = run(&scenario, &world, &[]);
+        let evidence = run(&scenario, &world);
         let result = judge(&scenario, &world, &evidence);
         println!(
-            "public {:?} {:?} {:?} lacks={:?} witnesses={:?}",
-            result.scenario, result.status, result.findings, result.lacks, result.witnesses
+            "public {:?} {:?} {:?} lacks={:?} repeats={} witnesses={:?}",
+            result.scenario,
+            result.status,
+            result.findings,
+            result.lacks,
+            result.repeats,
+            result.witnesses
         );
         runs.push((result, evidence));
     }

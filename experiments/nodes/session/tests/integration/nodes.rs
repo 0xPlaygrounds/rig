@@ -60,8 +60,6 @@ pub(super) struct Network {
     hosts: BTreeMap<String, Host>,
     /// The nodes the network does not reach.
     cut: BTreeSet<String>,
-    /// The tools that run without a question.
-    unasked: Vec<String>,
     /// How many links were made.
     links: usize,
     workstation: Node,
@@ -69,7 +67,7 @@ pub(super) struct Network {
 }
 
 impl Network {
-    pub(super) fn new(unasked: &[&str]) -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -78,7 +76,6 @@ impl Network {
         Ok(Self {
             hosts: BTreeMap::new(),
             cut: BTreeSet::new(),
-            unasked: unasked.iter().map(|&tool| tool.to_owned()).collect(),
             links: 0,
             workstation,
             runtime,
@@ -199,7 +196,7 @@ impl Network {
         let (name, started) = (node.to_owned(), agents.clone());
         let (session_id, path) = (home.session.clone(), home.dir.path().join("receipts"));
         let writes = Writes::default();
-        let kept = (self.unasked.clone(), home.store.clone(), writes.clone());
+        let kept = (home.store.clone(), writes.clone());
         let (send, ready) = std::sync::mpsc::sync_channel(1);
         let task = thread::spawn(move || {
             let app = ports::app(&world, &name, &plugins, &started, kept)?;

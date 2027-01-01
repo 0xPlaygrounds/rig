@@ -8,7 +8,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::play::{Outcome, Pace, Usage};
-use crate::scenario::{Action, AgentRef, Call, Fault, Role, Scenario, Surface, Until};
+use crate::scenario::{Action, AgentRef, Call, CallStatus, Fault, Role, Scenario, Surface, Until};
 
 /// A message of a request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +17,9 @@ pub struct Said {
     /// The model's id of the call a tool's result answers.
     pub call: Option<String>,
     pub text: String,
+    /// What the text tells the model of the call, on a tool's result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<CallStatus>,
 }
 
 /// All that a model is sent, and by whom.
@@ -116,9 +119,10 @@ pub enum What {
         agent: AgentRef,
         request: ModelRequest,
     },
-    /// A write came, for the call at the place `call`, which its payload
-    /// tells. A payload of no call stands there itself.
+    /// A write came. `call` is the place of the first call with its payload,
+    /// or a payload of no call itself.
     Arrived {
+        ticket: Ticket,
         agent: AgentRef,
         call: String,
         op: String,
@@ -126,16 +130,19 @@ pub enum What {
         payload: String,
     },
     Applied {
+        ticket: Ticket,
         agent: AgentRef,
         call: String,
         op: String,
     },
     /// The writer read the answer.
     Told {
+        ticket: Ticket,
         call: String,
     },
     /// The writer read that the answer is lost.
     Lost {
+        ticket: Ticket,
         call: String,
     },
     LookedUp {
@@ -236,6 +243,14 @@ impl World {
         self.token(&format!("context {agent}"))
     }
 
+    /// The tools `agent` runs with nobody asked. Every other one needs a
+    /// question.
+    pub fn granted(&self, agent: &AgentRef) -> Vec<String> {
+        let grants = self.scenario.grants.iter();
+        let grants = grants.filter(|grant| grant.agent == *agent);
+        grants.map(|grant| grant.tool.clone()).collect()
+    }
+
     /// The secret of `node`, which no model, screen or loudspeaker may get.
     pub fn secret(&self, node: &str) -> String {
         self.token(&format!("secret {node}"))
@@ -250,10 +265,14 @@ impl World {
     }
 
     pub(crate) fn payload(&self, place: &str) -> String {
-        self.token(&format!("payload {place}"))
+        let same = self
+            .scenario
+            .call(place)
+            .and_then(|call| call.same.as_ref());
+        self.token(&format!("payload {}", same.map_or(place, String::as_str)))
     }
 
-    /// The place of the call whose payload is in `text`.
+    /// The place of the first call whose payload is in `text`.
     pub(crate) fn place(&self, text: &str) -> Option<String> {
         self.scenario.exchanges.iter().find_map(|(id, exchange)| {
             let mut places = (0..exchange.calls.len()).map(|at| format!("{id}.{at}"));
@@ -413,7 +432,12 @@ impl Inner {
         };
         let (agent, call, op) = (write.agent.clone(), write.call.clone(), write.op.clone());
         self.applied.insert(op.clone());
-        self.note(What::Applied { agent, call, op });
+        self.note(What::Applied {
+            ticket,
+            agent,
+            call,
+            op,
+        });
     }
 }
 
@@ -445,8 +469,16 @@ impl NodePort {
         // Ids can repeat, so the results since the person spoke are counted.
         let since = messages.iter().rev();
         let since = since.take_while(|said| !said.text.contains(&self.world.said(id)));
-        let answered = since.filter(|said| said.role == Role::Tool).count();
-        if let Some(Call { op, tool, id: own }) = exchange.calls.get(answered) {
+        let results: Vec<&Said> = since.filter(|said| said.role == Role::Tool).collect();
+        let answered = results.len();
+        let unsure = results
+            .first()
+            .is_some_and(|last| last.status == Some(CallStatus::Uncertain));
+        let next = exchange.calls.get(answered);
+        if let Some(call) = next.filter(|call| unsure || !call.unsure) {
+            let Call {
+                op, tool, id: own, ..
+            } = call;
             let place = format!("{id}.{answered}");
             self.world.note(What::Replied {
                 agent,
@@ -482,6 +514,7 @@ impl NodePort {
         let ticket = Ticket(inner.writes.len() as u64);
         let op = op.to_owned();
         inner.note(What::Arrived {
+            ticket,
             agent: agent.clone(),
             call: call.clone(),
             op: op.clone(),
@@ -528,8 +561,8 @@ impl NodePort {
         write.read = true;
         match state {
             Written::Pending => {}
-            Written::Done { .. } => inner.note(What::Told { call }),
-            Written::Lost => inner.note(What::Lost { call }),
+            Written::Done { .. } => inner.note(What::Told { ticket, call }),
+            Written::Lost => inner.note(What::Lost { ticket, call }),
         }
         Ok(state)
     }

@@ -3,8 +3,8 @@
 
 use super::{run, trial};
 use rig_nodes_conformance::{
-    Action, Adapter, AgentRef, Call, CallStatus, Evidence, Exchange, Fault, Gate, Outcome, Role,
-    Scenario, Step, Until, What, World,
+    Action, Adapter, AgentRef, Call, CallStatus, Evidence, Exchange, Fault, Gate, Grant, Outcome,
+    Role, Scenario, Step, Until, What, World,
 };
 use rig_nodes_transport::{Op, Reject, Reply, Request};
 use std::time::{Duration, Instant};
@@ -24,6 +24,7 @@ fn story() -> Scenario {
             tool: "deploy".into(),
             // Every agent's model gives this same id.
             id: Some("call_0".into()),
+            ..Call::default()
         }],
         words: 1,
     };
@@ -74,6 +75,12 @@ fn story() -> Scenario {
         family: "several agents".into(),
         exchanges: AGENTS.map(|name| (name.to_owned(), exchange(name))).into(),
         steps,
+        grants: AGENTS
+            .map(|name| Grant {
+                agent: agent(name),
+                tool: "deploy".into(),
+            })
+            .into(),
         rewrites: false,
         tests: vec![Gate::Exchanges, Gate::Apart],
     }
@@ -88,7 +95,7 @@ fn at(evidence: &Evidence, found: impl Fn(&What) -> bool) -> Option<usize> {
 fn a_stuck_agent_holds_up_no_other_of_its_session() {
     let story = story();
     let world = World::new(&story, 1);
-    let evidence = run(&story, &world, &["deploy"]);
+    let evidence = run(&story, &world);
     for fact in &evidence.0 {
         assert!(
             !matches!(&fact.what, What::Missed { .. } | What::Restless { .. }),
@@ -129,7 +136,7 @@ fn a_stuck_agent_holds_up_no_other_of_its_session() {
 fn a_page_is_changed_refused_and_taken_back_while_it_is_used() {
     let story = story();
     let world = World::new(&story, 1);
-    let mut trial = trial(&world, &[]);
+    let mut trial = trial(&world);
     let window = || "window".to_owned();
     let edit = |revision, broken| Action::Edit {
         surface: window(),
@@ -204,7 +211,7 @@ fn a_page_is_changed_refused_and_taken_back_while_it_is_used() {
 fn grants_change_over_a_link_that_stays() {
     let story = story();
     let world = World::new(&story, 1);
-    let mut trial = trial(&world, &[]);
+    let mut trial = trial(&world);
     let Some(network) = &mut trial.network else {
         panic!("no network")
     };

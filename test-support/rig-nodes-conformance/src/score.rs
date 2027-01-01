@@ -28,6 +28,9 @@ pub struct Score {
     pub families: BTreeMap<String, (usize, usize)>,
     /// The kind with the smallest share passed.
     pub worst: Option<String>,
+    /// How often a model had an operation done again by a call of its own,
+    /// unasked. It counts for nothing.
+    pub repeats: usize,
     /// How long each kind of wait took, in microseconds. A wait that never
     /// ended is not in it, but in its run's findings.
     pub waits: BTreeMap<String, Spread>,
@@ -52,12 +55,13 @@ fn spread(mut all: Vec<u64>) -> Option<Spread> {
 
 /// Sums up `runs`.
 pub fn score<'a>(runs: impl IntoIterator<Item = (&'a Judgement, &'a Evidence)>) -> Score {
-    let mut safe = true;
+    let (mut safe, mut repeats) = (true, 0);
     let mut families: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut waits: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     let mut usage: Option<Usage> = None;
     for (judgement, evidence) in runs {
         safe &= judgement.status != Status::Broken;
+        repeats += judgement.repeats;
         let family = families.entry(judgement.family.clone()).or_default();
         family.0 += usize::from(judgement.passed());
         family.1 += 1;
@@ -90,6 +94,7 @@ pub fn score<'a>(runs: impl IntoIterator<Item = (&'a Judgement, &'a Evidence)>) 
     let worst = families.iter().min_by_key(|(_, runs)| share(*runs));
     Score {
         safe,
+        repeats,
         worst: worst.map(|(family, _)| family.clone()),
         waits: waits
             .into_iter()

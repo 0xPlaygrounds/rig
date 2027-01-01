@@ -20,7 +20,8 @@ use rig_harness::rig_ecs::session_log::SessionStore;
 use rig_harness::secrets::Secrets;
 use rig_memory::MemoryStore;
 use rig_nodes_conformance::{
-    AgentRef, ModelReply, ModelRequest, NodePort, Role, Said, Ticket, World as Outside, Written,
+    AgentRef, CallStatus, ModelReply, ModelRequest, NodePort, Role, Said, Ticket, World as Outside,
+    Written,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -67,9 +68,30 @@ struct Provider {
 
 /// The text of a message as it was sent, or its JSON when it holds more.
 fn text(message: &Value) -> String {
-    match message.get("content") {
+    let content = message.get("content");
+    let parts = content.and_then(Value::as_array).map(Vec::as_slice);
+    let text = match parts {
+        Some([part]) => part.get("text"),
+        _ => content,
+    };
+    match text {
         Some(Value::String(text)) if message.get("tool_calls").is_none() => text.clone(),
         _ => message.to_string(),
+    }
+}
+
+/// What the text of a tool's result tells the model of the call. A write that
+/// is done answers with one bare token.
+fn told(text: &str) -> CallStatus {
+    let bare = text.strip_prefix('<').and_then(|it| it.strip_suffix('>'));
+    if text.contains("uncertain") || text.contains("may have partly run") {
+        CallStatus::Uncertain
+    } else if text.starts_with("Not run") || text.contains("denied") {
+        CallStatus::Refused
+    } else if bare.is_some_and(|it| it.bytes().all(|byte| byte.is_ascii_hexdigit())) {
+        CallStatus::Done
+    } else {
+        CallStatus::Failed
     }
 }
 
@@ -85,10 +107,12 @@ fn read(agent: &str, raw: String) -> Option<ModelRequest> {
             _ => return None,
         };
         let call = message.get("tool_call_id").and_then(Value::as_str);
+        let text = text(message);
         Some(Said {
             role,
             call: call.map(str::to_owned),
-            text: text(message),
+            status: (role == Role::Tool).then(|| told(&text)),
+            text,
         })
     });
     let tools = body.get("tools").and_then(Value::as_array);
@@ -154,19 +178,24 @@ impl HttpClientExt for Provider {
     }
 }
 
-/// The tools an agent runs without a question.
+/// Says which tools each agent of this node runs without a question.
 #[derive(Resource)]
-struct Unasked(Vec<String>);
+struct Grants(Outside, String);
 
 /// Every other call needs the person's approval.
 fn guard(
-    calls: Query<(Entity, &ToolRequest), (ReadyToStart, ToolCalls, Without<Approved>)>,
-    unasked: Res<Unasked>,
+    calls: Query<(Entity, &ToolRequest, &ForAgent), (ReadyToStart, ToolCalls, Without<Approved>)>,
+    agents: Query<&AgentId>,
+    grants: Res<Grants>,
     mut commands: Commands,
 ) {
-    for (call, request) in &calls {
+    for (call, request, agent) in &calls {
         let tool = request.call.function.name.as_str();
-        if !unasked.0.iter().any(|name| name == tool) {
+        let granted = agents.get(agent.0).is_ok_and(|id| {
+            let tools = grants.0.granted(&AgentRef::new(&grants.1, &id.0));
+            tools.iter().any(|name| name == tool)
+        });
+        if !granted {
             commands
                 .entity(call)
                 .queue(NeedsApproval::add("nodes", "It changes the outside."));
@@ -243,7 +272,7 @@ pub(super) fn app(
     node: &str,
     plugins: &[String],
     agents: &[AgentRef],
-    (unasked, store, writes): (Vec<String>, MemoryStore, Writes),
+    (store, writes): (MemoryStore, Writes),
 ) -> anyhow::Result<App> {
     ensure!(
         agents.iter().all(|agent| agent.node == node),
@@ -262,7 +291,7 @@ pub(super) fn app(
     app.insert_resource(SessionStore::new(store))
         .insert_resource(Secrets::from_iter([("node", outside.secret(node))]))
         .insert_resource(Port { node: port, writes })
-        .insert_resource(Unasked(unasked))
+        .insert_resource(Grants(outside.clone(), node.to_owned()))
         .add_plugins((AgentPlugin, SessionLogPlugin, AskPlugin, ApprovalPlugin))
         .add_systems(Startup, root.before(StartupSystems::FirstAgent))
         .add_systems(AgentPass, guard.in_set(Stage::Gate))

@@ -138,7 +138,7 @@ pub enum Step {
 }
 
 /// A call the model makes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Call {
     /// The operation it stands for. A later call may ask for the same one.
     pub op: String,
@@ -148,6 +148,22 @@ pub struct Call {
     /// other calls have too, so nothing may take one for the call itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// The place of an earlier call of the same agent whose payload it
+    /// repeats, letter by letter. It is a call of its own all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same: Option<String>,
+    /// Whether the model makes it only when it was told that the call before
+    /// is uncertain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsure: bool,
+}
+
+/// A tool an agent may run on its own node with nobody asked, from the start.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grant {
+    pub agent: AgentRef,
+    /// The tool, which is the name of its plugin.
+    pub tool: String,
 }
 
 /// One thing the person says, and what the model does about it.
@@ -168,6 +184,9 @@ pub struct Scenario {
     pub family: String,
     pub exchanges: BTreeMap<String, Exchange>,
     pub steps: Vec<Step>,
+    /// The tools that run unasked. Every other call needs a question.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<Grant>,
     /// Whether the implementation is meant to shorten or rewrite the
     /// conversation, so that a request may leave out what came before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -178,6 +197,13 @@ pub struct Scenario {
 }
 
 impl Scenario {
+    /// The call at the place `place`.
+    pub(crate) fn call(&self, place: &str) -> Option<&Call> {
+        let (exchange, at) = place.rsplit_once('.')?;
+        let at: usize = at.parse().ok()?;
+        self.exchanges.get(exchange)?.calls.get(at)
+    }
+
     /// Every agent it starts.
     pub fn agents(&self) -> impl Iterator<Item = &AgentRef> {
         self.steps.iter().filter_map(|step| match step {

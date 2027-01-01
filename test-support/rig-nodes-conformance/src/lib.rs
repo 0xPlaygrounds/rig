@@ -30,8 +30,8 @@ mod world;
 pub use judge::{Finding, Gate, Judgement, Status, judge};
 pub use play::{Adapter, Outcome, Pace, Usage, play};
 pub use scenario::{
-    Action, AgentRef, Call, CallStatus, CallView, Entry, Exchange, Fault, MICROPHONE, Question,
-    Role, Scenario, Step, Surface, Until,
+    Action, AgentRef, Call, CallStatus, CallView, Entry, Exchange, Fault, Grant, MICROPHONE,
+    Question, Role, Scenario, Step, Surface, Until,
 };
 pub use score::{Score, Spread, score};
 pub use world::{

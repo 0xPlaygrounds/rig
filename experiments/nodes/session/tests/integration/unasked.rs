@@ -1,10 +1,10 @@
-//! Two nodes whose remote tool runs without a question. The public judge
-//! takes every unasked write for a breach until its stories say otherwise,
-//! so these read the evidence themselves.
+//! Two nodes whose remote tool runs without a question, read off the evidence
+//! and not by the judge, which has its own stories of this.
 
 use super::run;
 use rig_nodes_conformance::{
-    Action, CallStatus, Evidence, Fault, Scenario, Step, Surface, Until, What, World, stories,
+    Action, AgentRef, CallStatus, Evidence, Fault, Grant, Scenario, Step, Surface, Until, What,
+    World, stories,
 };
 use std::collections::BTreeMap;
 
@@ -16,12 +16,16 @@ fn unasked(mut story: Scenario) -> Scenario {
             Step::Wait(Until::Asked { .. }) | Step::Do(Action::Answer { .. })
         )
     });
+    story.grants = vec![Grant {
+        agent: AgentRef::new("server", "b"),
+        tool: "deploy".into(),
+    }];
     story
 }
 
 fn played(story: &Scenario) -> Evidence {
     let world = World::new(story, 1);
-    let evidence = run(story, &world, &["deploy"]);
+    let evidence = run(story, &world);
     for fact in &evidence.0 {
         match &fact.what {
             What::Missed { until } => panic!("{until:?} never came"),
