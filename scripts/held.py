@@ -1,5 +1,6 @@
 """Black-box launcher checks in an isolated GitHub runner home."""
 
+import base64
 import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -15,6 +16,7 @@ lab = home.parent
 os.chdir(lab / 'work')
 (home / 'settings.toml').write_text('[model]\ndefault = "ollama/qwen3"\n')
 failures = []
+requests = []
 
 
 def check(name, ok, detail=''):
@@ -113,6 +115,7 @@ class Model(BaseHTTPRequestHandler):
             return ' '.join(item.get('text', '') for item in content)
         turns = [text_of(m['content']) for m in messages if m['role'] == 'user']
         print('model turns:', turns)
+        requests.append(turns)
         finish = 'stop'
         message = {'role': 'assistant', 'content': 'Answered ' + turns[-1]}
         if 'PleaseRun' in turns[-1] and messages[-1]['role'] == 'user':
@@ -156,6 +159,44 @@ def reload(pane, answer):
     expect(pane, answer)
     assert Path(f'/proc/{launcher}/exe').samefile(lab / 'bin/rig')
     print('PASS reload restored answer, launcher', launcher, 'agent', old, '->', child(launcher))
+
+
+def modes(n):
+    gate = lab / f'gate{n}'
+    log = lab / f'wire{n}'
+    pane = window(f"sh -c 'while ! test -f {gate}; do sleep .1; done; exec rig node attach'")
+    tmux('pipe-pane', '-t', pane, f'cat > {log}')
+    gate.touch()
+    expect(pane, 'qwen3')
+    time.sleep(.3)
+    flags = tmux('display-message', '-pt', pane,
+                 '#{bracket_paste_flag} #{mouse_button_flag} #{mouse_sgr_flag}')
+    check(f'attachment {n} paste and mouse', flags == '1 1 1', flags)
+    check(f'attachment {n} enhanced keys', any(code in log.read_bytes() for code in
+          [b'\x1b[>1u', b'\x1b[>3u', b'\x1b[=1;1u', b'\x1b[=3;1u']))
+    words = f'MouseWord{n}\nSecondLine{n}'
+    before = len(requests)
+    tmux('set-buffer', words)
+    tmux('paste-buffer', '-p', '-t', pane)
+    expect(pane, f'SecondLine{n}')
+    time.sleep(.5)
+    check(f'attachment {n} no early submission', len(requests) == before)
+    tmux('send-keys', '-t', pane, 'Enter')
+    until('model called', lambda: len(requests) > before)
+    time.sleep(.6)
+    check(f'attachment {n} both lines once', len(requests) == before + 1 and requests[-1][-1] == words)
+    if flags == '1 1 1':
+        # A double click in the terminal's negotiated SGR mouse encoding.
+        word = f'MouseWord{n}'
+        rows = run('tmux', '-S', str(lab / 'tmux'), 'capture-pane', '-pt', pane).stdout.splitlines()
+        y, row = next((i, row) for i, row in enumerate(rows, 1) if word in row)
+        x = row.index(word) + 4
+        clicks = (f'\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m' * 2).encode()
+        tmux('send-keys', '-t', pane, '-H', *[f'{b:02x}' for b in clicks])
+        copied = b'\x1b]52;c;' + base64.b64encode(word.encode()) + b'\x07'
+        until('word copied with mouse', lambda: copied in log.read_bytes(), 5)
+        print('PASS double-click copied', word)
+    detach(pane)
 
 
 model = ThreadingHTTPServer(('127.0.0.1', 0), Model)
@@ -245,6 +286,10 @@ expect(normal, 'Answered AfterUpdate')
 check('held Rig refused normal session', node('start', '-r', session, ok=False).returncode != 0)
 tmux('send-keys', '-t', normal, 'C-d')
 until('normal exit', lambda: exited(normal))
+node('start')
+modes(1)
+modes(2)
+stop()
 (home / 'settings.toml').write_text('bad = [')
 check('failed start reported', node('start', ok=False).returncode != 0)
 print('Failures:', failures)
