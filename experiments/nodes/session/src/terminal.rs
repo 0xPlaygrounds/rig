@@ -6,6 +6,7 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 
+use crate::CallEnd;
 use rig_nodes_transport::{Event, Op, Target};
 use serde::Deserialize;
 use std::io;
@@ -13,9 +14,15 @@ use std::io;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Waiting,
+    /// Allowed, and not started yet.
     Approved,
+    Running,
+    /// It never ran.
     Refused,
     Done,
+    /// The tool says that it failed.
+    Failed,
+    /// It started, and nobody knows what came of it.
     Uncertain,
 }
 
@@ -26,6 +33,8 @@ pub struct Invocation {
     pub arguments_json: String,
     pub status: Status,
     pending: Option<String>,
+    /// What its later events name it by.
+    run: Option<String>,
 }
 
 impl Invocation {
@@ -48,6 +57,8 @@ pub enum Line {
     User(String),
     Assistant(String),
     Tool(String),
+    /// What the session itself says.
+    Notice(String),
 }
 
 #[derive(Default, Debug)]
@@ -68,11 +79,45 @@ struct Details {
     tool: String,
     arguments_json: String,
     pending: Option<String>,
-    status: Option<String>,
+    run: Option<String>,
+    status: Option<CallEnd>,
     output: Option<String>,
 }
 
+impl Details {
+    /// Reads them. The arguments must be one object, written as the owner does.
+    fn read(text: &str) -> io::Result<Self> {
+        let details: Self = serde_json::from_str(text)?;
+        let decoded = serde_json::from_str::<serde_json::Value>(&details.arguments_json)?;
+        if !decoded.is_object() || serde_json::to_string(&decoded)? != details.arguments_json {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(details)
+    }
+
+    fn call(self, status: Status) -> Invocation {
+        Invocation {
+            call: self.call,
+            tool: self.tool,
+            arguments_json: self.arguments_json,
+            status,
+            run: self.run.or_else(|| self.pending.clone()),
+            pending: self.pending,
+        }
+    }
+}
+
 impl Transcript {
+    /// The call `run` names, with the arguments of the latest event about it.
+    fn run(&mut self, details: &Details) -> Option<&mut Invocation> {
+        let run = details.run.as_ref()?;
+        let mut calls = self.calls.iter_mut();
+        let call = calls.find(|call| call.run.as_ref() == Some(run))?;
+        call.arguments_json.clone_from(&details.arguments_json);
+        call.pending = None;
+        Some(call)
+    }
+
     /// Decode a full snapshot. Reject gaps and unrecognized call evidence.
     pub fn from_events(events: &[Event]) -> io::Result<Self> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "inconsistent transcript");
@@ -87,25 +132,11 @@ impl Transcript {
                     view.entries.push(Line::User(event.text.clone()));
                 }
                 "approval" if view.busy => {
-                    let details: Details = serde_json::from_str(&event.text)?;
-                    let decoded =
-                        serde_json::from_str::<serde_json::Value>(&details.arguments_json)?;
-                    if !decoded.is_object()
-                        || serde_json::to_string(&decoded)? != details.arguments_json
-                    {
+                    let details = Details::read(&event.text)?;
+                    if details.pending.as_ref().is_none_or(String::is_empty) {
                         return Err(invalid());
                     }
-                    let pending = details
-                        .pending
-                        .filter(|token| !token.is_empty())
-                        .ok_or_else(invalid)?;
-                    view.calls.push(Invocation {
-                        call: details.call,
-                        tool: details.tool,
-                        arguments_json: details.arguments_json,
-                        status: Status::Waiting,
-                        pending: Some(pending),
-                    });
+                    view.calls.push(details.call(Status::Waiting));
                 }
                 "approved" => {
                     let call = view
@@ -116,48 +147,54 @@ impl Transcript {
                     call.pending = None;
                     call.status = Status::Approved;
                 }
-                "tool_result" => {
-                    let details: Details = serde_json::from_str(&event.text)?;
-                    let status = match details.status.as_deref() {
-                        Some("done") => Status::Done,
-                        Some("uncertain") => Status::Uncertain,
-                        Some("refused") => Status::Refused,
-                        _ => return Err(invalid()),
-                    };
-                    let matching = view.calls.iter_mut().rev().find(|c| {
-                        c.call == details.call
-                            && c.tool == details.tool
-                            && c.arguments_json == details.arguments_json
-                            && (c.status == Status::Approved
-                                || (c.status == Status::Waiting && status == Status::Refused))
-                    });
-                    if let Some(call) = matching {
-                        call.pending = None;
-                        call.status = status;
-                    } else if status == Status::Refused {
-                        view.calls.push(Invocation {
-                            call: details.call,
-                            tool: details.tool,
-                            arguments_json: details.arguments_json,
-                            status,
-                            pending: None,
-                        });
-                    } else {
+                "started" if view.busy => {
+                    let details = Details::read(&event.text)?;
+                    if details.run.is_none() {
                         return Err(invalid());
                     }
-                    view.entries
-                        .push(Line::Tool(details.output.ok_or_else(invalid)?));
+                    match view.run(&details) {
+                        Some(call) => call.status = Status::Running,
+                        None => view.calls.push(details.call(Status::Running)),
+                    }
+                }
+                "tool_result" if view.busy => {
+                    let mut details = Details::read(&event.text)?;
+                    let status = match details.status.ok_or_else(invalid)? {
+                        CallEnd::Done => Status::Done,
+                        CallEnd::Failed => Status::Failed,
+                        CallEnd::Refused => Status::Refused,
+                        CallEnd::Uncertain => Status::Uncertain,
+                    };
+                    let output = details.output.take().ok_or_else(invalid)?;
+                    match view.run(&details) {
+                        Some(call) if call.status == Status::Running => call.status = status,
+                        Some(call) if status == Status::Refused => call.status = status,
+                        // What was never recorded as started never ran.
+                        None if status == Status::Refused => {
+                            view.calls.push(details.call(status));
+                        }
+                        _ => return Err(invalid()),
+                    }
+                    view.entries.push(Line::Tool(output));
                 }
                 "answer" | "failed" | "cancelled" | "uncertain" if view.busy => {
                     if event.kind == "answer" {
                         view.entries.push(Line::Assistant(event.text.clone()));
                     }
+                    if event.kind == "uncertain" {
+                        let text = "The session restarted and this turn ended here. Calls shown \
+                                    as uncertain may have partly run.";
+                        view.entries.push(Line::Notice(text.to_owned()));
+                    }
                     view.busy = false;
                     for call in &mut view.calls {
-                        if matches!(call.status, Status::Waiting | Status::Approved) {
-                            call.pending = None;
-                            call.status = Status::Uncertain;
-                        }
+                        call.pending = None;
+                        call.status = match call.status {
+                            // Its start would be recorded.
+                            Status::Waiting | Status::Approved => Status::Refused,
+                            Status::Running => Status::Uncertain,
+                            over => over,
+                        };
                     }
                 }
                 "cancelling" => {}
@@ -178,6 +215,7 @@ impl Transcript {
                 Line::Assistant(text) => ("Agent", text),
                 Line::User(text) => ("User", text),
                 Line::Tool(text) => ("Tool", text),
+                Line::Notice(text) => ("Notice", text),
             };
             writeln!(terminal, "{role} {}", serde_json::to_string(text)?)?;
         }

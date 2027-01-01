@@ -64,10 +64,11 @@ impl Screen {
                         return None;
                     }
                 }
-                "User" | "Agent" | "Tool" => {
+                "User" | "Agent" | "Tool" | "Notice" => {
                     let role = match kind {
                         "Agent" => Role::Assistant,
                         "User" => Role::User,
+                        "Notice" => Role::System,
                         _ => Role::Tool,
                     };
                     self.view.entries.push(Entry {
@@ -78,7 +79,8 @@ impl Screen {
                 _ => {
                     let status = match kind {
                         "Waiting" => CallStatus::Waiting,
-                        "Approved" => CallStatus::Running,
+                        "Approved" | "Running" => CallStatus::Running,
+                        "Failed" => CallStatus::Failed,
                         "Done" => CallStatus::Done,
                         "Refused" => CallStatus::Refused,
                         "Uncertain" => CallStatus::Uncertain,

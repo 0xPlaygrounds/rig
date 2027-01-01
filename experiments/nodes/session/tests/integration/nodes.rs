@@ -2,6 +2,7 @@
 //! Iroh attachment from the workstation. Cutting the link keeps its owner.
 
 use anyhow::{Result, ensure};
+use rig_memory::MemoryStore;
 use rig_nodes_conformance::{AgentRef, World};
 use rig_nodes_session::{Client, Rights, Session, channel, terminal};
 use rig_nodes_transport::{Grant, Link, Node, Op, Reply, Request, Target};
@@ -13,9 +14,18 @@ use tokio::{runtime::Runtime, task::JoinHandle};
 
 use super::ports;
 
+/// What of a session outlives its process.
+struct Home {
+    agent: AgentRef,
+    session: String,
+    store: MemoryStore,
+    dir: tempfile::TempDir,
+}
+
 struct Host {
     endpoint: Node,
     plugins: Vec<String>,
+    home: Option<Home>,
     owner: Option<Owner>,
 }
 
@@ -43,12 +53,14 @@ pub(super) struct Network {
     hosts: BTreeMap<String, Host>,
     /// The nodes the network does not reach.
     cut: BTreeSet<String>,
+    /// The tools that run without a question.
+    unasked: Vec<String>,
     workstation: Node,
     runtime: Runtime,
 }
 
 impl Network {
-    pub(super) fn new() -> Result<Self> {
+    pub(super) fn new(unasked: &[&str]) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -57,6 +69,7 @@ impl Network {
         Ok(Self {
             hosts: BTreeMap::new(),
             cut: BTreeSet::new(),
+            unasked: unasked.iter().map(|&tool| tool.to_owned()).collect(),
             workstation,
             runtime,
         })
@@ -70,6 +83,7 @@ impl Network {
             Host {
                 endpoint,
                 plugins: plugins.to_vec(),
+                home: None,
                 owner: None,
             },
         );
@@ -80,30 +94,57 @@ impl Network {
         let Some(host) = self.hosts.get_mut(&agent.node) else {
             anyhow::bail!("unknown host")
         };
-        ensure!(host.owner.is_none(), "trial supports one agent per host");
+        ensure!(host.home.is_none(), "trial supports one agent per host");
+        host.home = Some(Home {
+            agent: agent.clone(),
+            session: uuid::Uuid::new_v4().to_string(),
+            store: MemoryStore::default(),
+            dir: tempfile::tempdir()?,
+        });
+        self.boot(outside, &agent.node)?;
+        self.connect(&agent.node)?;
+        Ok(())
+    }
+
+    /// Ends the session process of `node` as it stands: nothing tells the
+    /// app that it ends. The endpoint and the files stay.
+    pub(super) fn crash(&mut self, node: &str) -> Option<Target> {
+        let owner = self.hosts.get_mut(node)?.owner.take()?;
+        let target = owner.target.clone();
+        owner.end(&self.runtime);
+        Some(target)
+    }
+
+    /// Starts the session of `node`, from its files if it had one. The link
+    /// comes back in [`Self::reconnect`].
+    pub(super) fn boot(&mut self, outside: &World, node: &str) -> Result<()> {
+        let Some(host) = self.hosts.get_mut(node) else {
+            anyhow::bail!("unknown host")
+        };
+        ensure!(host.owner.is_none(), "it runs already");
+        let Some(home) = &host.home else {
+            anyhow::bail!("no session")
+        };
+        let agent = home.agent.clone();
         let (client, owner) = channel();
         let peer = self.workstation.id();
         let local = host.endpoint.id();
         let plugins = host.plugins.clone();
         let world = outside.clone();
         let identity = agent.clone();
+        let (session_id, path) = (home.session.clone(), home.dir.path().join("receipts"));
         let writes = Arc::new(AtomicUsize::new(0));
-        let counted = writes.clone();
+        let kept = (self.unasked.clone(), home.store.clone(), writes.clone());
         let (send, ready) = std::sync::mpsc::sync_channel(1);
         let task = thread::spawn(move || {
-            let path = tempfile::tempdir()?;
-            let app = ports::app(&world, &identity.node, &plugins, &identity, counted)?;
+            let app = ports::app(&world, &identity.node, &plugins, &identity, kept)?;
             let target = Target {
                 node: local.clone(),
-                session: uuid::Uuid::new_v4().to_string(),
+                session: session_id,
                 agent: identity.name,
             };
-            let mut session = Session::open(
-                app,
-                &path.path().join("receipts"),
-                target.node.clone(),
-                target.session.clone(),
-            )?;
+            let mut session =
+                Session::open(app, &path, target.node.clone(), target.session.clone())?;
             let rights = Rights {
                 submit: true,
                 approve: true,
@@ -134,7 +175,7 @@ impl Network {
                 .await;
         });
         host.owner = Some(Owner {
-            agent: agent.clone(),
+            agent,
             target,
             local: client,
             link: None,
@@ -142,7 +183,6 @@ impl Network {
             serve,
             task,
         });
-        self.connect(&agent.node)?;
         Ok(())
     }
 
@@ -269,19 +309,26 @@ impl Network {
     }
 }
 
+impl Owner {
+    /// Closes its link and joins its thread, with its app.
+    fn end(self, runtime: &Runtime) {
+        if let Some(link) = self.link {
+            link.close();
+        }
+        self.serve.abort();
+        let _ = runtime.block_on(self.serve);
+        drop(self.local);
+        let result = self.task.join();
+        if !thread::panicking() {
+            assert!(matches!(result, Ok(Ok(()))), "owner failed: {result:?}");
+        }
+    }
+}
+
 impl Drop for Network {
     fn drop(&mut self) {
         for owner in self.hosts.values_mut().filter_map(|host| host.owner.take()) {
-            if let Some(link) = owner.link {
-                link.close();
-            }
-            owner.serve.abort();
-            let _ = self.runtime.block_on(owner.serve);
-            drop(owner.local);
-            let result = owner.task.join();
-            if !thread::panicking() {
-                assert!(matches!(result, Ok(Ok(()))), "owner failed: {result:?}");
-            }
+            owner.end(&self.runtime);
         }
     }
 }

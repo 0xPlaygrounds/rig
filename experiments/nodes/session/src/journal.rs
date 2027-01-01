@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
+use std::ops::RangeInclusive;
 use std::path::Path;
 
 use rig_nodes_transport::{Event, Op, Reject, Reply, Target};
@@ -21,7 +22,18 @@ struct History {
     events: Vec<Event>,
     receipts: HashMap<(String, String), (Op, u64)>,
     active: Option<u64>,
-    uncertain: bool,
+    /// The tool calls of the active turn that may be running: the id each
+    /// start was recorded under, and its tool.
+    running: Vec<(String, String)>,
+    /// The turns a restart cut short. Their commands stay uncertain.
+    cut: Vec<RangeInclusive<u64>>,
+}
+
+/// What a `started` or `tool_result` event says of its call.
+#[derive(Deserialize)]
+struct Mark {
+    run: Option<String>,
+    tool: String,
 }
 
 impl History {
@@ -35,7 +47,26 @@ impl History {
         match event.kind.as_str() {
             "prompt" => self.active = Some(event.seq),
             "answer" | "cancelled" | "failed" => self.active = None,
+            "uncertain" => {
+                let prompt = self.active.take();
+                self.cut.extend(prompt.map(|prompt| prompt..=event.seq));
+            }
+            "started" | "tool_result" => {
+                if let Ok(Mark {
+                    run: Some(run),
+                    tool,
+                }) = serde_json::from_str(&event.text)
+                {
+                    self.running.retain(|(known, _)| *known != run);
+                    if event.kind == "started" {
+                        self.running.push((run, tool));
+                    }
+                }
+            }
             _ => {}
+        }
+        if self.active.is_none() {
+            self.running.clear();
         }
         self.events.push(event);
     }
@@ -54,6 +85,9 @@ pub(super) struct Journal {
     session: String,
     agents: HashMap<String, History>,
     poisoned: bool,
+    /// The agents whose turn this opening found cut short, each with the
+    /// tools of the calls that may have run.
+    pub(super) interrupted: Vec<(String, Vec<String>)>,
 }
 
 impl Journal {
@@ -70,6 +104,7 @@ impl Journal {
             session,
             agents: HashMap::new(),
             poisoned: false,
+            interrupted: Vec::new(),
         };
         let mut reader = BufReader::new(&this.file);
         let mut line = Vec::new();
@@ -97,22 +132,18 @@ impl Journal {
             history.insert(record);
             line.clear();
         }
-        let mut interrupted = Vec::new();
-        for (agent, history) in &mut this.agents {
-            if let Some(prompt) = history.active {
-                history.uncertain = true;
-                if history.events.last().is_none_or(|e| e.kind != "uncertain") {
-                    interrupted.push((agent.clone(), prompt));
-                }
-            }
-        }
-        for (agent, prompt) in interrupted {
-            this.append(
-                &agent,
-                None,
-                "uncertain",
-                serde_json::json!({"prompt":prompt}).to_string(),
-            )?;
+        let interrupted: Vec<_> = this
+            .agents
+            .iter()
+            .filter_map(|(agent, history)| {
+                let (runs, tools): (Vec<_>, Vec<_>) = history.running.iter().cloned().unzip();
+                Some((agent.clone(), history.active?, runs, tools))
+            })
+            .collect();
+        for (agent, prompt, runs, tools) in interrupted {
+            let text = serde_json::json!({"prompt": prompt, "runs": runs, "tools": tools});
+            this.append(&agent, None, "uncertain", text.to_string())?;
+            this.interrupted.push((agent, tools));
         }
         Ok(this)
     }
@@ -126,9 +157,7 @@ impl Journal {
     }
 
     pub(super) fn running(&self) -> bool {
-        self.agents
-            .values()
-            .any(|h| h.active.is_some() && !h.uncertain)
+        self.agents.values().any(|h| h.active.is_some())
     }
 
     pub(super) fn active(&self, agent: &str) -> Option<u64> {
@@ -165,9 +194,6 @@ impl Journal {
                 _ => Reply::Rejected(Reject::Stale),
             });
         }
-        if h.uncertain {
-            return Some(Reply::Rejected(Reject::Uncertain));
-        }
         let id = command_id(op)?;
         if id.trim().is_empty() {
             return Some(Reply::Rejected(Reject::Invalid));
@@ -175,10 +201,12 @@ impl Journal {
         h.receipts
             .get(&(peer.to_owned(), id.to_owned()))
             .map(|(prior, seq)| {
-                if prior == op {
-                    Reply::Accepted { through: *seq }
-                } else {
+                if prior != op {
                     Reply::Rejected(Reject::Conflict)
+                } else if h.cut.iter().any(|turn| turn.contains(seq)) {
+                    Reply::Rejected(Reject::Uncertain)
+                } else {
+                    Reply::Accepted { through: *seq }
                 }
             })
     }

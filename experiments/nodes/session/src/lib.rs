@@ -18,9 +18,135 @@ use std::path::Path;
 
 use journal::Journal;
 use rig_harness::prelude::*;
+use rig_harness::rig_core::tool::feedback::not_finished;
+use rig_harness::rig_core::tool::{ToolErrorKind, ToolOutput};
 use rig_harness::rig_ecs::tools::ToolBinding;
 use rig_nodes_transport::{Op, Reject, Reply, Request};
 use uuid::Uuid;
+
+/// The code of a result nobody knows the truth of ([`lost`]).
+const UNCERTAIN: &str = "uncertain";
+
+/// How a tool call ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallEnd {
+    Done,
+    /// The tool says that it failed.
+    Failed,
+    /// It never ran.
+    Refused,
+    /// It started, and nobody knows what came of it.
+    Uncertain,
+}
+
+impl CallEnd {
+    /// The end of a call that `started` or not, by its `result`. A call that
+    /// was cut off while it ran is uncertain too.
+    pub fn of(started: bool, result: &ToolResult) -> Self {
+        let code = result.error().and_then(|error| error.code());
+        let cut = [
+            ToolErrorKind::Cancelled,
+            ToolErrorKind::Timeout,
+            ToolErrorKind::Network,
+        ];
+        if !started {
+            Self::Refused
+        } else if result.is_success() {
+            Self::Done
+        } else if code == Some(UNCERTAIN) || cut.iter().any(|kind| result.is_error_kind(*kind)) {
+            Self::Uncertain
+        } else {
+            Self::Failed
+        }
+    }
+}
+
+/// The result of a write whose answer was lost: [`CallEnd::Uncertain`], in
+/// words that tell the model so.
+///
+/// ```
+/// use rig_nodes_session::{CallEnd, lost};
+/// assert_eq!(CallEnd::of(true, &lost()), CallEnd::Uncertain);
+/// ```
+pub fn lost() -> ToolResult {
+    let why = "the result was lost, so the effect is uncertain";
+    let text = not_finished(why, true, &Touches::Independent);
+    ToolResult::failed(
+        ToolExecutionError::new(ToolErrorKind::Other, text.clone())
+            .with_code(UNCERTAIN)
+            .with_model_output(ToolOutput::text(text)),
+    )
+}
+
+/// The id the journal names a call by. Provider ids can repeat.
+#[derive(Component, Clone)]
+struct Run(String);
+
+/// On a call whose start is in the journal.
+#[derive(Component)]
+struct Recorded;
+
+/// The hold on a call until its start is in the journal.
+#[derive(Component)]
+struct Recording;
+
+/// Holds each call of a journaled turn that every gate let through.
+fn hold_unrecorded(
+    calls: Query<(Entity, &CallOf, &Decision), (ReadyToStart, ToolCalls, Without<Recorded>)>,
+    turns: Query<(), With<Prompt>>,
+    mut commands: Commands,
+) {
+    for (call, of, decision) in &calls {
+        if !decision.is_decided() && turns.contains(of.0) {
+            commands.spawn((Recording, HoldOf(call)));
+        }
+    }
+}
+
+/// Puts the start of `call` in the journal. Whether its hold can go.
+fn record_start(world: &mut World, log: &mut Journal, call: Entity) -> io::Result<bool> {
+    let over = world.get::<Outcome>(call).is_some()
+        || world.get::<Settled>(call).is_some()
+        || world.get::<Decision>(call).is_none_or(|d| d.is_decided());
+    if over {
+        return Ok(true);
+    }
+    let turn = world.get::<CallOf>(call).map(|of| of.0);
+    let prompt = turn.and_then(|turn| world.get::<Prompt>(turn)).copied();
+    let Some(prompt) = prompt else {
+        return Ok(false);
+    };
+    if world
+        .get::<ForAgent>(call)
+        .is_none_or(|agent| agent.0 != prompt.agent)
+    {
+        if let Some(mut decision) = world.get_mut::<Decision>(call) {
+            let why = "The call is not its turn's agent's any more.";
+            decision.decide(Decider::plugin("nodes"), Resolution::refused(why));
+        }
+        return Ok(true);
+    }
+    let (Some(id), Some(request)) = (
+        world.get::<AgentId>(prompt.agent),
+        world.get::<ToolRequest>(call),
+    ) else {
+        return Ok(false);
+    };
+    if log.active(&id.0) != Some(prompt.seq) {
+        return Ok(false);
+    }
+    let run = world.get::<Run>(call).cloned();
+    let run = run.unwrap_or_else(|| Run(Uuid::new_v4().to_string()));
+    let text = serde_json::json!({
+        "run": run.0, "call": request.call.id.wire(),
+        "tool": request.call.function.name.as_str(),
+        "arguments_json": serde_json::to_string(&request.call.function.arguments)?,
+    });
+    log.append(&id.0, None, "started", text.to_string())?;
+    world.entity_mut(call).insert((run, Recorded));
+    Ok(true)
+}
 
 #[derive(Resource, Default)]
 struct Finished(Vec<(String, u64, &'static str, String)>);
@@ -84,12 +210,19 @@ fn finished(
 
 fn tool_finished(
     settled: On<Add<Settled>>,
-    calls: Query<(&ForAgent, &ToolRequest, &Outcome, &CallOf, Has<Started>)>,
+    calls: Query<(
+        &ForAgent,
+        &ToolRequest,
+        &Outcome,
+        &CallOf,
+        Has<Started>,
+        Option<&Run>,
+    )>,
     turns: Query<&Prompt>,
     agents: Query<&AgentId>,
     mut out: ResMut<Finished>,
 ) {
-    let Ok((agent, request, outcome, of, started)) = calls.get(settled.entity) else {
+    let Ok((agent, request, outcome, of, started, run)) = calls.get(settled.entity) else {
         return;
     };
     let Ok(id) = agents.get(agent.0) else { return };
@@ -101,7 +234,8 @@ fn tool_finished(
     let text = serde_json::json!({
         "call": request.call.id.wire(), "tool": request.call.function.name.as_str(),
         "arguments_json": serde_json::Value::Object(request.call.function.arguments.clone()).to_string(),
-        "status": if !started { "refused" } else if result.is_success() { "done" } else { "uncertain" },
+        "run": run.map(|run| &run.0),
+        "status": CallEnd::of(started, &result),
         "output": result.output().render(),
     });
     out.0
@@ -128,6 +262,32 @@ pub struct Rights {
     pub cancel: bool,
 }
 
+/// The frames the kernel gets to stop a restored turn.
+const RESTORE_FRAMES: usize = 64;
+
+/// Tells the model of agent `id`, with its next input, that its turn was cut
+/// short. It starts nothing.
+fn tell_interrupted(world: &mut World, id: &str, tools: &[String]) {
+    let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
+    let agent = agents.iter(world).find(|(_, agent)| agent.0 == id);
+    let Some((agent, _)) = agent else { return };
+    let ran = match tools {
+        [] => "No tool call was running.".to_owned(),
+        tools => format!(
+            "Of these tool calls the effect is uncertain: {}. Each may have partly run; check \
+             before running it again.",
+            tools.join(", ")
+        ),
+    };
+    let text = format!("The session restarted and your last turn ended there. {ran}");
+    world.spawn((
+        Incoming::new(text, DeliveryMode::Inform)
+            .literal()
+            .with_author(Author::plugin("remote-chat")),
+        ForAgent(agent),
+    ));
+}
+
 /// Owns one session. Receipts are independent of the connection that sent them.
 pub struct Session {
     app: App,
@@ -140,13 +300,30 @@ impl Session {
     /// Attach to a started app, using a private journal path in its session directory.
     /// An exclusive lock prevents two owners. A damaged journal fails closed.
     pub fn open(mut app: App, path: &Path, node: String, session: String) -> io::Result<Self> {
-        let log = Journal::open(path, node, session)?;
+        let mut log = Journal::open(path, node, session)?;
         app.init_resource::<Finished>()
             .add_observer(delivered)
             .add_observer(undelivered)
             .add_observer(finished)
-            .add_observer(tool_finished);
+            .add_observer(tool_finished)
+            .add_systems(
+                AgentPass,
+                hold_unrecorded
+                    .after(GateSystems::Fallback)
+                    .before(Stage::Start),
+            );
         app.world_mut().spawn(Answerer::default());
+        // The kernel stops the turns a crash left, without running anything.
+        for _ in 0..RESTORE_FRAMES {
+            let mut turns = app.world_mut().query::<&ActiveTurn>();
+            if turns.iter(app.world()).next().is_none() {
+                break;
+            }
+            app.update();
+        }
+        for (id, tools) in std::mem::take(&mut log.interrupted) {
+            tell_interrupted(app.world_mut(), &id, &tools);
+        }
         Ok(Self {
             app,
             log,
@@ -183,6 +360,14 @@ impl Session {
             world.get::<Decision>(*e).is_some_and(|d| !d.is_decided())
                 && world.get::<Outcome>(*e).is_none()
         });
+        let mut holds = world.query_filtered::<(Entity, &HoldOf), With<Recording>>();
+        let holds: Vec<_> = holds.iter(world).map(|(hold, of)| (hold, of.0)).collect();
+        for (hold, call) in holds {
+            if record_start(world, &mut self.log, call)? {
+                world.despawn(hold);
+            }
+        }
+        let mut asked = Vec::new();
         let mut registrations = world.query::<(Entity, &ToolDef)>();
         let mut questions = world.query_filtered::<(Entity, &Ask, &ForAgent, &Decision), (Without<Outcome>, Without<Settled>)>();
         for (entity, ask, agent, decision) in questions.iter(world) {
@@ -233,6 +418,7 @@ impl Session {
                 "arguments_json":arguments_json})
             .to_string();
             self.log.append(&id.0, None, "approval", text)?;
+            asked.push((held, Run(token.clone())));
             self.pending.insert(
                 entity,
                 Challenge {
@@ -247,6 +433,9 @@ impl Session {
                     token,
                 },
             );
+        }
+        for (held, run) in asked {
+            world.entity_mut(held).insert(run);
         }
         Ok(())
     }

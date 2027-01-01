@@ -141,15 +141,23 @@ impl HttpClientExt for Provider {
     }
 }
 
-/// Every call needs the person's approval.
+/// The tools an agent runs without a question.
+#[derive(Resource)]
+struct Unasked(Vec<String>);
+
+/// Every other call needs the person's approval.
 fn guard(
-    calls: Query<Entity, (ReadyToStart, ToolCalls, Without<Approved>)>,
+    calls: Query<(Entity, &ToolRequest), (ReadyToStart, ToolCalls, Without<Approved>)>,
+    unasked: Res<Unasked>,
     mut commands: Commands,
 ) {
-    for call in &calls {
-        commands
-            .entity(call)
-            .queue(NeedsApproval::add("nodes", "It changes the outside."));
+    for (call, request) in &calls {
+        let tool = request.call.function.name.as_str();
+        if !unasked.0.iter().any(|name| name == tool) {
+            commands
+                .entity(call)
+                .queue(NeedsApproval::add("nodes", "It changes the outside."));
+        }
     }
 }
 
@@ -168,9 +176,7 @@ fn written(mut calls: Query<(&Writing, &mut Decision), Without<Outcome>>, port: 
         let result = match port.node.poll(writing.0) {
             Ok(Written::Pending) => continue,
             Ok(Written::Done { result }) => ToolResult::success(ToolOutput::text(result)),
-            Ok(Written::Lost) | Err(_) => ToolResult::failed(ToolExecutionError::other(
-                "The answer was lost. It may have partly run; check before running it again.",
-            )),
+            Ok(Written::Lost) | Err(_) => rig_nodes_session::lost(),
         };
         decision.decide(Decider::plugin("nodes"), result);
         port.writes.fetch_sub(1, Ordering::SeqCst);
@@ -182,7 +188,7 @@ pub(super) fn app(
     node: &str,
     plugins: &[String],
     agent: &AgentRef,
-    writes: Arc<AtomicUsize>,
+    (unasked, store, writes): (Vec<String>, MemoryStore, Arc<AtomicUsize>),
 ) -> anyhow::Result<App> {
     ensure!(agent.node == node, "agent belongs to another node");
     let port = outside.node(node);
@@ -205,14 +211,22 @@ pub(super) fn app(
     };
     let id = AgentId(agent.name.clone());
     let prompt = SystemPrompt(outside.context(agent));
-    // Spawn after the session log opens, before the kernel supplies a default agent.
+    // Spawn after the session log opens, before the kernel supplies a default
+    // agent. A restored agent needs its model again, which is not saved.
     let root = move |world: &mut World| {
+        let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
+        let restored = agents.iter(world).find(|(_, agent)| **agent == id);
+        if let Some((agent, _)) = restored {
+            world.entity_mut(agent).insert(connection.clone());
+            return;
+        }
         spawn_root(world, (id.clone(), prompt.clone(), connection.clone()));
     };
     let mut app = App::new();
-    app.insert_resource(SessionStore::new(MemoryStore::default()))
+    app.insert_resource(SessionStore::new(store))
         .insert_resource(Secrets::from_iter([("node", outside.secret(node))]))
         .insert_resource(Port { node: port, writes })
+        .insert_resource(Unasked(unasked))
         .add_plugins((AgentPlugin, SessionLogPlugin, AskPlugin, ApprovalPlugin))
         .add_systems(Startup, root.before(StartupSystems::FirstAgent))
         .add_systems(AgentPass, guard.in_set(Stage::Gate))

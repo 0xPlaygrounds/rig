@@ -222,7 +222,7 @@ fn approved_tool_survives_a_lost_reply_and_focus_switch() {
         );
         let delta = ask(session, id, Op::Read { after: Some(3) });
         assert!(
-            matches!(delta, Reply::Delta { through: 5, ref events } if events.iter().map(|e| e.kind.as_str()).eq(["tool_result", "answer"])),
+            matches!(delta, Reply::Delta { through: 6, ref events } if events.iter().map(|e| e.kind.as_str()).eq(["started", "tool_result", "answer"])),
             "{delta:?}"
         );
         assert_eq!(std::fs::read_to_string(ledger).as_deref().ok(), Some("x"));
@@ -589,3 +589,4 @@ fn approval_preserves_large_numbers_and_rejects_ambiguous_arguments() {
 }
 
 mod dispatch;
+mod unasked;

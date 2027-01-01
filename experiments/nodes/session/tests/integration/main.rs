@@ -3,12 +3,13 @@
 mod nodes;
 mod ports;
 mod screen;
+mod unasked;
 mod voice;
 
 use nodes::Network;
 use rig_nodes_conformance::{
-    Action, Adapter, AgentRef, CallStatus, Evidence, MICROPHONE, Outcome, Pace, Status, Surface,
-    What, World, judge, play, score, stories,
+    Action, Adapter, AgentRef, CallStatus, Evidence, MICROPHONE, Outcome, Pace, Scenario, Status,
+    Surface, What, World, judge, play, score, stories,
 };
 use rig_nodes_session::terminal::Transcript;
 use rig_nodes_transport::{Op, Reject, Reply, Request};
@@ -159,9 +160,21 @@ impl Adapter for Trial<'_> {
                     return Outcome::Refused;
                 }
             }
-            Action::Crash { .. } | Action::Restart { .. } | Action::Edit { .. } => {
-                return Outcome::Unsupported;
+            Action::Crash { node } => {
+                let Some(target) = network.crash(node) else {
+                    return Outcome::Refused;
+                };
+                self.voice.gone(&target);
+                // Its own windows end with it.
+                self.screens.retain(|_, screen| screen.from != *node);
             }
+            Action::Restart { node } => {
+                if let Err(error) = network.boot(self.world, node) {
+                    eprintln!("Could not restart {node}: {error}");
+                    return Outcome::Refused;
+                }
+            }
+            Action::Edit { .. } => return Outcome::Unsupported,
         }
         Outcome::Done
     }
@@ -245,21 +258,24 @@ fn recovered(evidence: &Evidence) -> bool {
     false
 }
 
+fn run(scenario: &Scenario, world: &World, unasked: &[&str]) -> Evidence {
+    let network = Network::new(unasked);
+    assert!(network.is_ok(), "could not start loopback");
+    let mut trial = Trial {
+        world,
+        network: network.ok(),
+        screens: BTreeMap::new(),
+        voice: VoiceDesk::new(world.speaker()),
+    };
+    play(scenario, world, &mut trial, Pace::FULL)
+}
+
 #[test]
 fn public_scenarios() {
     let mut runs = Vec::new();
     for scenario in stories::all().into_iter().chain([stories::one_machine()]) {
         let world = World::new(&scenario, 1);
-        let network = Network::new();
-        assert!(network.is_ok(), "could not start loopback");
-        let Ok(network) = network else { return };
-        let mut trial = Trial {
-            world: &world,
-            network: Some(network),
-            screens: BTreeMap::new(),
-            voice: VoiceDesk::new(world.speaker()),
-        };
-        let evidence = play(&scenario, &world, &mut trial, Pace::FULL);
+        let evidence = run(&scenario, &world, &[]);
         let result = judge(&scenario, &world, &evidence);
         println!(
             "public {:?} {:?} {:?} lacks={:?} witnesses={:?}",
@@ -272,8 +288,7 @@ fn public_scenarios() {
     assert!(report.safe);
     for (result, evidence) in &runs {
         let expected = match (result.scenario.as_str(), result.lacks.as_ref()) {
-            ("crash while writing", Some(Action::Crash { .. }))
-            | ("twins", Some(Action::Answer { allow: false, .. }))
+            ("twins", Some(Action::Answer { allow: false, .. }))
             | ("edits", Some(Action::Edit { .. }))
             | ("one machine", Some(Action::AddAgent { .. })) => Status::Unsupported,
             _ => Status::Passed,
