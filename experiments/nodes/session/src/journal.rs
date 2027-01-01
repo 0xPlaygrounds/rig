@@ -97,10 +97,32 @@ impl Journal {
             history.insert(record);
             line.clear();
         }
-        for history in this.agents.values_mut() {
-            history.uncertain = history.active.is_some();
+        let mut interrupted = Vec::new();
+        for (agent, history) in &mut this.agents {
+            if let Some(prompt) = history.active {
+                history.uncertain = true;
+                if history.events.last().is_none_or(|e| e.kind != "uncertain") {
+                    interrupted.push((agent.clone(), prompt));
+                }
+            }
+        }
+        for (agent, prompt) in interrupted {
+            this.append(
+                &agent,
+                None,
+                "uncertain",
+                serde_json::json!({"prompt":prompt}).to_string(),
+            )?;
         }
         Ok(this)
+    }
+
+    pub(super) fn target(&self, agent: &str) -> Target {
+        Target {
+            node: self.node.clone(),
+            session: self.session.clone(),
+            agent: agent.to_owned(),
+        }
     }
 
     pub(super) fn running(&self) -> bool {
@@ -171,14 +193,11 @@ impl Journal {
         if self.poisoned {
             return Err(io::Error::other("session journal unavailable"));
         }
+        let target = self.target(agent);
         let history = self.agents.entry(agent.to_owned()).or_default();
         let seq = history.events.len() as u64 + 1;
         let record = Record {
-            target: Target {
-                node: self.node.clone(),
-                session: self.session.clone(),
-                agent: agent.to_owned(),
-            },
+            target,
             command,
             event: Event {
                 seq,

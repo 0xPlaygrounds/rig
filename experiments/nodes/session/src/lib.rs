@@ -9,6 +9,7 @@
 
 mod journal;
 mod owner;
+pub mod terminal;
 pub use owner::{Client, Owner, channel};
 
 use std::collections::HashMap;
@@ -41,6 +42,26 @@ fn finished(
     out.0.push((id.0.clone(), kind, text));
 }
 
+fn tool_finished(
+    settled: On<Add<Settled>>,
+    calls: Query<(&ForAgent, &ToolRequest, &Outcome)>,
+    agents: Query<&AgentId>,
+    mut out: ResMut<Finished>,
+) {
+    let Ok((agent, request, outcome)) = calls.get(settled.entity) else {
+        return;
+    };
+    let Ok(id) = agents.get(agent.0) else { return };
+    let result = outcome.tool_result();
+    let text = serde_json::json!({
+        "call": request.call.id.wire(), "tool": request.call.function.name.as_str(),
+        "arguments_json": serde_json::Value::Object(request.call.function.arguments.clone()).to_string(),
+        "status": if result.is_success() { "done" } else { "uncertain" },
+        "output": result.output().render(),
+    });
+    out.0.push((id.0.clone(), "tool_result", text.to_string()));
+}
+
 struct Challenge {
     agent: Entity,
     ask: Ask,
@@ -70,7 +91,9 @@ impl Session {
     /// An exclusive lock prevents two owners. A damaged journal fails closed.
     pub fn open(mut app: App, path: &Path, node: String, session: String) -> io::Result<Self> {
         let log = Journal::open(path, node, session)?;
-        app.init_resource::<Finished>().add_observer(finished);
+        app.init_resource::<Finished>()
+            .add_observer(finished)
+            .add_observer(tool_finished);
         app.world_mut().spawn(Answerer::default());
         Ok(Self {
             app,
@@ -128,9 +151,15 @@ impl Session {
             let Some(request) = world.get::<ToolRequest>(held) else {
                 continue;
             };
+            if request.call.function.invalid_arguments.is_some() {
+                continue;
+            }
+            let arguments_json = serde_json::to_string(&request.call.function.arguments)?;
             let token = Uuid::new_v4().to_string();
-            let text =
-                serde_json::json!({"pending":token,"title":ask.title,"body":ask.body}).to_string();
+            let text = serde_json::json!({"pending":token,"title":ask.title,"body":ask.body,
+                "call": request.call.id.wire(), "tool":request.call.function.name.as_str(),
+                "arguments_json":arguments_json})
+            .to_string();
             self.log.append(&id.0, None, "approval", text)?;
             self.pending.insert(
                 entity,

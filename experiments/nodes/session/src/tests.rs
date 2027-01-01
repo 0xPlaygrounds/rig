@@ -197,7 +197,7 @@ fn approved_tool_survives_a_lost_reply_and_focus_switch() {
     );
     let delta = ask(&mut session, &id, Op::Read { after: Some(3) });
     assert!(
-        matches!(delta, Reply::Delta { through: 4, ref events } if events.len() == 1),
+        matches!(delta, Reply::Delta { through: 5, ref events } if events.iter().map(|e| e.kind.as_str()).eq(["tool_result", "answer"])),
         "{delta:?}"
     );
     assert_eq!(std::fs::read_to_string(ledger).as_deref().ok(), Some("x"));

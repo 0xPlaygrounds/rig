@@ -1,10 +1,12 @@
 name: Node session trial
 on:
   push:
-    branches: [nodes/session-front, nodes/session-actor]
+    branches: [nodes/public-adapter]
     paths:
       - .github/workflows/nodes-session.yml
-      - experiments/nodes/session/**
+      - experiments/nodes/**
+      - crates/rig-node-companion/**
+      - test-support/rig-nodes-conformance/**
 permissions:
   contents: read
 jobs:
@@ -16,15 +18,29 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/rust-setup
-      - name: Headless turn, ledger and read trials
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          path: projected
+          ref: 5a3274ce363750f7801534712b297e9864a07523
+          sparse-checkout: experiments/nodes/session/src
+      - name: Public suite on matched owners
         working-directory: experiments/nodes/session
+        shell: bash
         run: |
-          cargo test --lib -- --nocapture --test-threads=1
-          cargo test --locked --doc
-      - name: Two Iroh nodes, companion switch and lost approval receipt
-        if: ${{ !cancelled() }}
-        working-directory: experiments/nodes/session
-        run: cargo run --locked --example crossing
+          cp src/owner.rs "$RUNNER_TEMP/front.rs"
+          cp ../../../projected/experiments/nodes/session/src/owner.rs "$RUNNER_TEMP/projected.rs"
+          cargo generate-lockfile
+          result=0
+          for arm in $(printf '%s\n' front projected | shuf); do
+            echo "::group::$arm"
+            cp "$RUNNER_TEMP/$arm.rs" src/owner.rs
+            cargo test --locked --lib -- --nocapture --test-threads=1 || result=1
+            cargo test --locked --test integration -- --nocapture --test-threads=1 || result=1
+            cargo run --locked --example crossing || result=1
+            echo '::endgroup::'
+          done
+          exit "$result"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

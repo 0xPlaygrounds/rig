@@ -16,6 +16,11 @@ uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["sync"] }
 
 [dev-dependencies]
+futures = "0.3"
+schemars = "1"
+rig-memory = { path = "../../../crates/rig-memory" }
+rig-nodes-companion = { path = "../companion" }
+rig-nodes-conformance = { path = "../../../test-support/rig-nodes-conformance" }
 rig-node-companion = { path = "../../../crates/rig-node-companion" }
 anyhow = "1"
 rig-nodes-transport = { path = "../transport", features = ["network"] }
