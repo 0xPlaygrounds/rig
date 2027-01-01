@@ -973,7 +973,8 @@ fn an_accepted_message_is_known_after_a_compaction_a_rewind_and_a_restart() {
     let agent = running.entity();
     let edit = |running: &mut Running, edit: &dyn Fn(&mut Conversation)| {
         let conversation = running.app.world_mut().get_mut::<Conversation>(agent);
-        edit(&mut need(conversation, "no conversation"));
+        let mut conversation = need(conversation, "no conversation");
+        edit(&mut conversation);
         running.app.update();
     };
     edit(&mut running, &|conversation| {

@@ -215,8 +215,8 @@ impl Adapter for Bent {
                     self.world.context(&other)
                 }
                 Bend::Row(Row::Again) => {
-                    let said = surface.entries.iter().filter(|e| e.role == Role::User);
-                    said.last().map(|e| e.text.clone()).unwrap_or_default()
+                    let mut said = surface.entries.iter().filter(|e| e.role == Role::User);
+                    said.next_back().map(|e| e.text.clone()).unwrap_or_default()
                 }
                 Bend::Unseen => {
                     surface.visible.clear();

@@ -317,7 +317,10 @@ fn public_scenarios() {
     let all = (stories::without_questions().into_iter())
         .chain(stories::unasked())
         .chain(stories::one_history())
-        .chain([stories::one_machine_unasked()]);
+        .chain([
+            stories::one_machine_unasked(),
+            stories::one_machine_joined(),
+        ]);
     let (mut runs, mut wrong) = (Vec::new(), Vec::new());
     for story in all {
         // Nobody can answer a question from another machine.
