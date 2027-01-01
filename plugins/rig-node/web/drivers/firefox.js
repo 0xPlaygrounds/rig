@@ -37,10 +37,11 @@ export async function firefox(address) {
   const profile = join(home, 'profile')
   await mkdir(profile)
   await writeFile(join(profile, 'user.js'), Object.entries(QUIET).map(([name, value]) => `user_pref(${JSON.stringify(name)}, ${JSON.stringify(value)});\n`).join(''))
+  const errors = []
   const child = spawn('firefox', ['--new-instance', '--profile', profile, '--remote-debugging-port', '0', address], { env: { ...process.env, HOME: home }, stdio: ['ignore', 'ignore', 'pipe'] })
   const at = await within(90_000, new Promise((resolve, reject) => {
     child.once('error', reject)
-    createInterface({ input: child.stderr }).on('line', line => { const found = /WebDriver BiDi listening on (ws:\S+)/.exec(line); if (found) resolve(found[1]) })
+    createInterface({ input: child.stderr }).on('line', line => { errors.push(line); if (errors.length > 40) errors.shift(); const found = /WebDriver BiDi listening on (ws:\S+)/.exec(line); if (found) resolve(found[1]) })
   }), 'Firefox did not say where it listens')
   const socket = new WebSocket(`${at}/session`)
   await within(10_000, new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = () => reject(new Error('Firefox did not let us in')) }), 'Firefox did not answer')
@@ -130,6 +131,13 @@ export async function firefox(address) {
       for (const pid of all) process.kill(pid, 'SIGSTOP')
       await sleep(ms)
       for (const pid of all.reverse()) process.kill(pid, 'SIGCONT')
+    },
+    /** What Firefox says of itself when a tab is silent. */
+    async says() {
+      const names = Object.entries(Object.groupBy(family().flatMap(pid => { try { return [readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean).slice(-1)[0]] } catch { return [] } }), name => name)).map(([name, all]) => `${all.length} ${name}`)
+      const tree = await bidi('browsingContext.getTree').then(({ contexts }) => contexts.map(({ url, children }) => `${url} (${children?.length ?? 0})`), error => error.message)
+      const shot = await bidi('browsingContext.create', { type: 'tab' }).then(({ context }) => evaluate(context, () => 'a new tab answers'), error => `a new tab: ${error.message}`)
+      return { processes: names, tree, shot, errors: errors.slice(-25) }
     },
     /** Each of its processes: what it is, how long it has worked in all, in seconds, and its memory in MB. */
     busy: () => family().flatMap(pid => { try {
