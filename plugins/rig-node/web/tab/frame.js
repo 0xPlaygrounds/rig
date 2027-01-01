@@ -107,7 +107,7 @@
   }
   const drawn = () => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done))))
   /** Where the cursor is in the message box, and its way back. */
-  const typed = () => document.querySelector('textarea, input:not([type]), input[type=text]')
+  const typed = () => [...document.querySelectorAll('textarea, input:not([type]), input[type=text]')].find(node => node.getClientRects().length)
   const cursor = () => { const at = typed(); return at && { from: at.selectionStart, to: at.selectionEnd, has: document.activeElement === at } }
   const point = ({ from, to, has }) => { const at = typed(); if (has) at?.focus(); at?.setSelectionRange(from, to) }
   const asks = { count, control, textBox, drawn, cursor, point, alive: () => true, ...trial ? act : {} }

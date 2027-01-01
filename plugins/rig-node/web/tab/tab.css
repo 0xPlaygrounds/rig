@@ -7,3 +7,5 @@ iframe.shown { z-index: 1; pointer-events: auto; }
 #back { position: absolute; z-index: 2; top: 0; right: 0; padding: 0 5px; border: 0; background: #2b3040; color: inherit; opacity: .6; }
 #bar[hidden] { display: none; }
 #bar button { margin-left: 10px; font: inherit; }
+#left { position: absolute; inset: 0; z-index: 1; overflow: auto; padding: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+#left:empty { display: none; }

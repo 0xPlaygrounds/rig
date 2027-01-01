@@ -1,6 +1,6 @@
 // What the page that is shipped does besides, for its tests. A version of an
 // agent's own may do without.
-import { LAPTOP, SERVER, agent, agents, chat, gone, prompt, tell, text, user, world } from './trial.js'
+import { LAPTOP, SERVER, agent, agents, chat, drafts, gone, prompt, tell, text, user, world } from './trial.js'
 
 const type = (target, text) => [{ write: text }, { enter: true }, { sent: [prompt(target, text)] }]
 
@@ -77,12 +77,14 @@ export const traces = {
     tell({ t: 'whole', target: SERVER, id: 'n', row: { kind: 'notice', id: 'n', text: 'Not answered: $why. You wrote: $first\n  $second\n$third' } }),
     { once: '$second\n$third' }, { hides: 'Shortened' }, { sent: [] },
   ],
-  // What did not arrive, or may not have, stays until it is dismissed.
+  // What did not arrive, or may not have, says so, and it is the person who decides.
   dismiss: [
-    tell(world, chat(SERVER, [], { pending: [{ id: '1', text: '$way', state: 'sending', why: null }, { id: '2', text: '$lost', state: 'unknown', why: '$maybe' }] })),
-    { shows: '$way' }, { shows: '$lost' }, { shows: '$maybe' },
+    tell(world, chat(SERVER, [], { pending: [{ id: '1', text: '$lost', state: 'unknown', why: '$maybe', sends: true }, { id: '2', text: '$next', state: 'waits', why: '$behind', sends: false }, { id: '3', text: '$way', state: 'sending', why: null, sends: false }] })),
+    { shows: '$lost' }, { shows: '$maybe' }, { shows: '$behind' }, { shows: '$way' },
+    { press: ['Send again'] },
+    { sent: [{ t: 'again', target: SERVER, id: '1' }] },
     { press: ['Dismiss'] },
-    { sent: [{ t: 'dismiss', target: SERVER, id: '2' }] },
+    { sent: [{ t: 'dismiss', target: SERVER, id: '1' }] },
   ],
   // Once another agent is chosen, all that is typed and pressed is for that one.
   chosen: [
@@ -96,8 +98,18 @@ export const traces = {
     { shows: '$laptop' }, { press: ['den', 'main'] }, { sent: [{ t: 'show', target: SERVER }] }, { write: '$typed' },
     tell(chat(LAPTOP, [text('$late')]), { t: 'rows', target: LAPTOP, at: 0, rows: [text('$stray')] }, { t: 'pending', target: LAPTOP, pending: [{ text: '$other', state: 'sending', why: null }] }),
     { hides: '$late' }, { hides: '$stray' }, { hides: '$other' }, { box: '$typed' },
-    tell(chat(SERVER, [text('$server')], { draft: '$older' })),
-    { shows: '$server' }, { box: '$older\n$typed' }, { drafted: { target: SERVER, text: '$older\n$typed' } }, { sent: [] },
+    tell(chat(SERVER, [text('$server')])),
+    { shows: '$server' }, { box: '$typed' }, { sent: [] },
+  ],
+  // Each agent has its own words, wherever one was meanwhile.
+  apart: [
+    tell(world, drafts({ [SERVER]: '$older' }), chat(LAPTOP, [text('$laptop')])),
+    { box: '' }, { write: '$here' },
+    { press: ['den', 'main'] }, { box: '$older' }, { write: '$more' }, { drafted: { target: SERVER, text: '$older$more' } },
+    { press: ['burrow', 'main'] }, { box: '$here' },
+    { press: ['den', 'main'] }, { box: '$older$more' }, { enter: true }, { box: '' },
+    { press: ['burrow', 'main'] }, { box: '$here' },
+    { sent: [SERVER, LAPTOP, SERVER].map(target => ({ t: 'show', target })).concat(prompt(SERVER, '$older$more'), { t: 'show', target: LAPTOP }) },
   ],
   // Rig began anew and shows nobody yet.
   anew: [
@@ -105,7 +117,7 @@ export const traces = {
     { shows: '$before' }, { write: '$half' },
     tell({ ...world, agents: [] }, chat(null, [])),
     { box: '$half' }, { write: '$more' },
-    tell(world, chat(SERVER, [text('$before')], { draft: '$half' })),
+    tell(world, drafts({ [SERVER]: '$half' }), chat(SERVER, [text('$before')])),
     { box: '$half$more' }, { enter: true }, { sent: [prompt(SERVER, '$half$more')] },
   ],
   draft: [

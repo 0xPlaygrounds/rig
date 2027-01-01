@@ -36,4 +36,4 @@ pre, code { font: 13px/1.45 "DejaVu Sans Mono", monospace; }
 .by { color: #8f96a8; font-size: 12px; }
 #pending { max-height: 30%; overflow-y: auto; overflow-wrap: anywhere; }
 #composer { display: flex; gap: 8px; padding: 8px 12px 12px; }
-#input { flex: 1; resize: none; }
+#composer textarea { flex: 1; resize: none; }

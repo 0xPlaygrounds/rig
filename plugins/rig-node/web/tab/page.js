@@ -41,7 +41,8 @@ export async function open(src, use) {
       else if (fault) { faults.push(fault); use?.fails(new Error(fault), page) }
       else if (action) {
         // As frame.js sends it. What is no JSON could not be told to Rig, nor anything after it.
-        try { action = JSON.parse(JSON.stringify(action)) } catch { return }
+        // Half of a pair of letters is none, and nobody but JavaScript can read it.
+        try { action = JSON.parse(JSON.stringify(action), (_, value) => typeof value === 'string' ? value.toWellFormed() : value) } catch { return }
         if (Object(action) !== action) return
         if (use) use.asked(action, page); else said.push(action)
       }

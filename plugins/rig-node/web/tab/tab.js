@@ -1,32 +1,11 @@
 // The page of the tab, which no agent edits. It proves itself to Rig and has Rig
 // do the same, shows versions of the interface in frames that reach neither it
-// nor the network, and passes JSON between them and Rig. It keeps what the person
-// typed, and each message until Rig knows what came of it, so Rig can restart
-// under it.
+// nor the network, and passes JSON between them and Rig. What the person did is
+// Rig's to keep. Until Rig has it, it is here in `stream`, and nowhere else.
 import { open } from './page.js'
 import { rehearse, sleep } from './play.js'
+import { Stream } from './stream.js'
 import { trial } from './trial.js'
-
-const kept = (name, none) => { try { return JSON.parse(localStorage.getItem(name)) ?? none } catch { return none } }
-/** Keeps it over a reload. Where there is no room it is still in use here, and said to Rig. What was kept before goes even so: it would come back as if it were new. */
-function keep(name, value) {
-  for (const last of [false, true]) try { return localStorage.setItem(name, JSON.stringify(value)) } catch (error) { if (last) console.error(error); localStorage.removeItem(name) }
-}
-/** Half of a pair of letters is none, and nobody but JavaScript can read it. */
-const clean = said => Object.fromEntries(Object.entries(said).map(([name, value]) => [name, typeof value === 'string' ? value.toWellFormed() : value]))
-
-/** What was typed and not sent, by agent. */
-const drafts = clean(kept('drafts', {}))
-/** What was typed to an agent before the page had the draft there was. It goes behind that one. */
-const begun = clean(kept('begun', {}))
-/** The page that has all of `begun` in sight still, and puts it there itself. */
-let begunIn = null
-/** Messages that Rig has not settled: { id, action, said }, in order. `said`: Rig may have it. */
-let unsettled = kept('unsettled', []).map(one => ({ ...one, action: clean(one.action) }))
-/** Messages that Rig never took, until the person dismisses them: { id, target, text, why }. */
-let refused = kept('refused', [])
-/** The agent that is shown. */
-let target = kept('target', null)
 
 const bar = document.getElementById('bar')
 /** Says something above the page, with a button for each thing one can do: [what it says, what it does]. */
@@ -49,35 +28,51 @@ const post = async (...asked) => {
   const answer = await ask(...asked)
   return answer.ok ? answer.json() : null
 }
+const say = async (...messages) => token && await post('say', messages, { 'x-rig-token': token }).catch(() => null)
 
 let token = null
 let build = null
 /** Ends the line on which Rig tells what is new. */
 let line = null
-const queue = []
-let sending = false
-/** More letters than this are not said at once. Rig takes less, and a request of too much would fail for ever. */
-const MOST = 300_000
-/** In order: a draft must not overtake the message that empties it. What is said while Rig is away is dropped, and told anew when it is back. */
-async function say(...messages) {
-  if (!token) return
-  queue.push(...messages)
-  if (sending) return
-  sending = true
-  try { while (queue.length && token) await give(queue.splice(0, 2)) } catch { token = null }
-  ;[queue.length, sending] = [0, false]
+const stream = new Stream(hex(crypto.getRandomValues(new Uint8Array(16))))
+let under = false
+let soon = null
+/** Tells Rig what the person did, at once or together with what comes in the next moment. */
+function deliver(wait = 0) { if (!wait) flush(); else soon ??= setTimeout(flush, wait) }
+async function flush() {
+  clearTimeout(soon)
+  soon = null
+  if (under || !token) return
+  under = true
+  let most
+  try {
+    for (let batch; token && (batch = stream.batch(Date.now(), most));) {
+      const answer = await ask('did', batch, { 'x-rig-token': token })
+      if (answer.ok) { stream.taken((await answer.json()).taken); tellPending() }
+      else if (answer.status === 403) token = null
+      else if (answer.status === 507) { note('Rig cannot save what you write: its disk takes nothing.'); await sleep(1000) }
+      // Too long, or not to be read. It must not hold up what comes after it.
+      else if (batch.did.length > 1) most = 1
+      else { stream.taken(batch.first); note('Something you wrote is too long to be kept.') }
+      if (answer.ok && !stream.presses) break
+    }
+  } catch { token = null }
+  under = false
   // Without the key to speak there is no use in listening. What may still come is that another tab is in use.
   if (!token) setTimeout(line => line?.abort(), 500, line)
+  else if (stream.held.length) deliver(250)
 }
-/** Gives Rig some messages. One that it cannot read is refused, and holds up no other. */
-async function give(messages) {
-  const answer = await ask('say', messages, { 'x-rig-token': token })
-  if (answer.ok) return refuse((await answer.json()).refused ?? [])
-  if (answer.status === 403) token = null
-  else if (messages.length > 1) for (const one of messages) { if (token) await give([one]) }
-  else refuse([messages[0].act?.id])
+/** Resolves to whether Rig has all that was done until now. */
+async function delivered() {
+  const last = stream.first + stream.held.length
+  deliver()
+  for (const end = performance.now() + 5000; performance.now() < end; await sleep(20)) if (token && stream.first >= last) return true
+  return false
 }
-const act = (action, id = crypto.randomUUID()) => say({ act: { id, action } })
+/** All that Rig has not taken, for a page that goes. A browser lets it say 64 KB then, and no more. */
+const last = () => JSON.stringify(stream.batch(Date.now(), Infinity))
+addEventListener('pagehide', () => { if (token && stream.held.length) fetch('did', { method: 'POST', keepalive: true, headers: { 'x-rig-token': token }, body: last() }) })
+addEventListener('beforeunload', event => { if (!moved && stream.held.length && (!token || bytes(last()).length > 60_000)) event.preventDefault() })
 
 /** Lets each side prove itself. Resolves to why not, or null. */
 async function greet() {
@@ -93,23 +88,23 @@ async function greet() {
   const let_in = await post('prove', { word, other: theirs.other, proof: await proof(key, 'tab', word, theirs.other) })
   if (!let_in) return 'lost'
   token = let_in.token
-  // Rig was updated. All that was typed is kept.
-  if (build !== null && build !== let_in.build) { location.reload(); await new Promise(() => {}) }
+  // Rig was updated.
+  if (build !== null && build !== let_in.build && await delivered()) { location.reload(); await new Promise(() => {}) }
   build = let_in.build
   return null
 }
 
 const hear = {
-  tell({ messages }) { tell(ours(messages)) },
+  tell({ messages }) { tell(withHeld(messages)) },
   all({ messages }) {
-    if (live) tell(ours(messages))
-    else trying = first(ours(messages)).catch(error => note(`No page works: ${error.message}`))
+    if (live) tell(withHeld(messages))
+    else trying = first(withHeld(messages)).catch(error => note(`No page works: ${error.message}`))
   },
   pages({ list }) { [pages, tried, offered] = [list, null, null] },
   offer(version) { offered = version.src; trying = trying.then(() => tries(version)) },
   moved() {
     moved = true
-    // It must neither send nor keep anything any more.
+    // It sends nothing any more.
     live?.close()
     live = null
   },
@@ -126,83 +121,38 @@ async function tell(messages) {
   }
 }
 
-/** What Rig says, with what the person typed here in place of what Rig knows of it. */
-function ours(messages) {
+/** The agent in sight, and what Rig said last of the messages to it. */
+let [target, pending] = [null, []]
+const names = new Map()
+/** The same, and those that Rig has not taken. */
+function waiting() {
+  const why = token ? null : 'Rig is away, and this is not saved yet'
+  const held = stream.messages(target).filter(({ id }) => pending.every(one => one.id !== id))
+  return [...pending, ...held.map(one => ({ ...one, state: token ? 'sending' : 'waits', why, sends: false }))]
+}
+const tellPending = () => { if (target !== null) tell([{ t: 'pending', target, pending: waiting() }]) }
+function withHeld(messages) {
   for (const message of messages) {
-    if (message.t === 'settled') { unsettled = unsettled.filter(({ id }) => id !== message.id); keep('unsettled', unsettled) }
-    if (message.t === 'pending' && message.target === target) message.pending = waiting(message.pending)
-    if (message.t !== 'chat' || !message.target) continue
-    if (target === null) { target = message.target; keep('target', target) }
-    if (message.target === target) message.pending = waiting(message.pending)
-    const whose = message.target
-    let draft = drafts[whose] ?? message.draft
-    if (begun[whose] !== undefined && !(live && begunIn === live)) {
-      draft = [draft, begun[whose]].filter(Boolean).join('\n')
-      delete begun[whose]
-      keep('begun', begun)
-      drafts[whose] = draft
-      keep('drafts', drafts)
-    }
-    if (draft !== message.draft) { message.draft = draft; if (draft.length <= MOST) act({ t: 'draft', target: whose, text: draft }) }
+    if (message.t === 'world') for (const { target, name } of message.agents) names.set(target, name)
+    if (message.t === 'chat') target ??= message.target
+    if ((message.t === 'chat' || message.t === 'pending') && message.target === target) { ({ pending } = message); message.pending = waiting() }
   }
-  // Rig that began anew shows nobody until it is asked to.
-  return messages.filter(({ t, target: whose }) => t !== 'settled' && !(t === 'chat' && whose === null && target !== null))
+  return messages
 }
 
-/** What Rig said last of the messages on their way to the agent in sight. */
-let pending = []
-/** The same, and those that Rig never took. */
-function waiting(now) {
-  pending = now
-  return [...pending, ...refused.filter(one => one.target === target).map(({ id, text, why }) => ({ id, text, state: 'refused', why }))]
-}
-const tellPending = () => tell([{ t: 'pending', target, pending: waiting(pending) }])
-/** Keeps a message in sight that Rig does not take. */
-function refuse(ids, why = 'not sent, as it cannot be read') {
-  const these = unsettled.filter(({ id }) => ids.includes(id))
-  if (!these.length) return
-  unsettled = unsettled.filter(({ id }) => !ids.includes(id))
-  keep('unsettled', unsettled)
-  refused.push(...these.map(({ id, action }) => ({ id, target: action.target, text: String(action.text), why })))
-  keep('refused', refused)
-  tellPending()
+/** What a page asks for. */
+function asked(action) {
+  if (action.t === 'dismiss' && stream.takesBack(action.id)) return tellPending()
+  stream.did(action, Date.now())
+  if (action.t === 'show') [target, pending] = [action.target, []]
+  if (action.t === 'show' || action.t === 'prompt') tellPending()
+  if (!token) away()
+  deliver(action.t === 'draft' || action.t === 'place' ? 250 : 0)
 }
 
-/** What a page asks for goes to Rig, and what must not be lost stays here. */
-function asked(said) {
-  const action = clean(said)
-  const id = crypto.randomUUID()
-  if (action.t === 'show') { target = action.target; keep('target', target); pending = [] }
-  if (action.t === 'dismiss' && refused.some(one => one.id === action.id)) {
-    refused = refused.filter(one => one.id !== action.id)
-    keep('refused', refused)
-    return tellPending()
-  }
-  if (action.t === 'draft' && action.joins) {
-    begun[action.target] = action.text
-    begunIn = live
-    return keep('begun', begun)
-  }
-  if (action.t === 'draft' || action.t === 'prompt') {
-    if (begun[action.target] !== undefined) { delete begun[action.target]; keep('begun', begun) }
-    // A message ends the draft that it was, and no other.
-    if (action.t === 'draft') drafts[action.target] = action.text
-    else if (drafts[action.target] === action.text) drafts[action.target] = ''
-    keep('drafts', drafts)
-  }
-  const long = action.text?.length > MOST
-  if (action.t === 'prompt') {
-    unsettled.push({ id, action, said: token !== null && !long })
-    keep('unsettled', unsettled)
-    if (long) refuse([id], 'not sent, as it is too long')
-    else if (!token) away()
-  }
-  if (!long) act(action, id)
-}
-
-/** Shows the messages that wait for Rig. */
+/** Says what becomes of what the person does now. */
 function away() {
-  pending = unsettled.filter(({ action }) => action.target === target).map(({ action }) => ({ text: action.text, state: 'unknown', why: 'Rig is restarting' }))
+  note(stream.held.length ? 'Rig is away. What you wrote since is not saved yet.' : 'Rig is restarting. You can go on writing.')
   tellPending()
 }
 
@@ -211,10 +161,7 @@ async function listen() {
   const news = await fetch('news', { headers: { 'x-rig-token': token }, signal: line.signal })
   if (!news.ok) return
   note('')
-  if (target) act({ t: 'show', target })
-  say(...unsettled.map(({ id, action, said }) => ({ act: { id, action: said ? { ...action, again: true } : action } })))
-  for (const one of unsettled) one.said = true
-  keep('unsettled', unsettled)
+  deliver()
   const reader = news.body.pipeThrough(new TextDecoderStream()).getReader()
   let rest = ''
   for (let part; !(part = await reader.read()).done;) {
@@ -270,9 +217,8 @@ async function change(version) {
   const cursor = await live?.ask('cursor').catch(() => null) // one that hangs does not say
   try { if (cursor) sessionStorage.setItem('cursor', JSON.stringify(cursor)) } catch (error) { console.error(error) }
   await sleep(300) // the page says where one reads once one rests
-  // Not until all is said that the page asks for: it may never end. What the person wrote is kept here.
-  for (const end = performance.now() + 5000; !token && performance.now() < end;) await sleep(50)
-  const answer = token && await post('say', [{ use: version.digest }], { 'x-rig-token': token }).catch(() => null)
+  // Not all that the page asks for, which may never end, but what it did until now.
+  const answer = await delivered() && await say({ use: version.digest })
   if (answer && !answer.failed) return location.reload()
   sessionStorage.removeItem('cursor')
   note(`The page was not changed: ${answer?.failed ?? 'Rig did not answer'}.`, ['Try again', () => change(version)])
@@ -317,8 +263,6 @@ back.onclick = () => {
 function floods() {
   const before = another()
   live.close()
-  // What it said goes no further. What the person typed is kept here, and told anew.
-  queue.length = 0
   failed(live.digest, 'It said too much in use.')
   note('This page was closed, as it said too much.')
   if (before) change(before)
@@ -351,9 +295,13 @@ for (let wait = 200; !moved;) {
   if (why === null) { wait = 200; await listen().catch(() => {}) }
   token = null
   if (moved) break
-  note('Rig is restarting. You can go on typing.')
   away()
   await sleep(wait)
   wait = Math.min(wait * 2, 3000)
 }
-if (moved) note('Rig moved to a newer tab.')
+if (moved) {
+  note('Rig moved to a newer tab.')
+  // What Rig never took is nowhere else. It is here to be copied, and goes to nobody.
+  const left = document.getElementById('left')
+  for (const { action: { t, target, text } } of stream.held) if (t === 'prompt' || t === 'draft' && text) left.append(Object.assign(document.createElement('p'), { textContent: `Not sent to ${names.get(target) ?? 'an agent'}: ${text}` }))
+}

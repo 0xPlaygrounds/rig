@@ -1,11 +1,12 @@
-// The editable client. Rig tells it what to show and it may ask for nine
-// things: prompt, show, stop, draft, place, older, whole, companion, dismiss. It keeps nothing that
-// would be missed: a replacement is told everything again. ../README.md lists the
-// messages.
+// The editable client. Rig tells it what to show and it may ask for ten things:
+// prompt, show, stop, draft, place, older, whole, companion, dismiss, again. All
+// that the person did is told to Rig at once, and a replacement is told everything
+// again. ../README.md lists the messages.
+import { boxes } from './boxes.js'
 import { render } from './markdown.js'
 
 const $ = id => document.getElementById(id)
-const [log, input] = [$('log'), $('input')]
+const log = $('log')
 const row = (className, textContent) => Object.assign(document.createElement('div'), { className, textContent })
 
 let agents = []
@@ -44,13 +45,13 @@ Object.assign(draw, { waiting: draw.user, kept: draw.user, report: draw.user, su
 const above = ({ kind, by }) => [by, { waiting: 'waiting', kept: 'goes with your next message', summary: 'summary of the above' }[kind]].filter(Boolean).join(', ')
 const ENDED = { waiting: 'has not started:', running: 'running:', done: '', failed: 'failed:', refused: 'refused, did not run:', uncertain: 'not known whether this happened:' }
 
-/** A message that is not in the conversation. One that was refused, or may have arrived, stays until the person needs it no more. */
-function waits({ id, text, state, why }) {
+/** A message that is not in the conversation, and what the person can do with it. */
+function waits({ id, text, state, why, sends }) {
   const node = row('', `${state}${why ? ` (${why})` : ''}: ${text}`)
-  if (id && state !== 'sending') {
-    const whose = target
-    node.append(' ', Object.assign(document.createElement('button'), { type: 'button', textContent: 'Dismiss', onclick: () => rig.send({ t: 'dismiss', target: whose, id }) }))
-  }
+  const whose = target
+  const offer = (textContent, t) => node.append(' ', Object.assign(document.createElement('button'), { type: 'button', textContent, onclick: () => rig.send({ t, target: whose, id }) }))
+  if (sends) offer(state === 'unknown' ? 'Send again' : 'Send', 'again')
+  if (id && state !== 'sending') offer('Dismiss', 'dismiss')
   return node
 }
 
@@ -196,42 +197,46 @@ sizes.observe(log)
 
 // --- what Rig says
 
-/** Until Rig told the conversation in sight for the first time since it was chosen. What is typed meanwhile goes behind the draft there is. */
-let opening = true
+const box = boxes(whose => {
+  const node = Object.assign(document.createElement('textarea'), { rows: 2, ariaLabel: 'Message', hidden: true })
+  node.oninput = () => box.typed(whose)
+  node.onkeydown = event => press(event, whose)
+  $('composer').insertBefore(node, $('talk'))
+  return node
+}, rig.send)
+/** Has the conversation and the box of the agent in sight take the place of the others. */
+function turn() {
+  ;({ target } = box)
+  lookAt(target)
+  box.of(target).hidden = false
+  for (const [whose, node] of box.all) node.hidden = whose !== target
+}
 /** From now on all that is typed and pressed is for `next`, whatever Rig still says of the one before. */
 function show(next) {
   if (!next || next.target === target) return
   look()
   keep()
-  target = next.target
-  opening = true
-  input.value = ''
-  lookAt(target)
+  box.choose(next.target)
+  turn()
   place = ''
+  opening = true
   hear.pending({ target, pending: [] })
   mark()
   go()
-  rig.send({ t: 'show', target })
+  box.of(target).focus()
 }
-/** Puts the draft that there was before what is typed already. */
-function join(draft) {
-  const typed = input.value
-  if (!typed) { input.value = draft; return }
-  const at = input.selectionStart + (draft && draft.length + 1)
-  input.value = [draft, typed].filter(Boolean).join('\n')
-  input.setSelectionRange(at, at)
-  rig.send({ t: 'draft', target, text: input.value })
-}
+/** Until Rig told where the person read in the conversation in sight. */
+let opening = true
 
 /** Says which agent is shown, and offers to stop it while it works. */
-let [busy, turn] = [false, null]
+let [busy, runs] = [false, null]
 function mark() {
   for (const [key, button] of buttons) button.setAttribute('aria-current', key === target)
   const { state, ...agent } = agents.find(agent => agent.target === target) ?? {}
-  ;[busy, turn] = [agent.busy, agent.turn ?? null]
+  ;[busy, runs] = [agent.busy, agent.turn ?? null]
   $('talk').hidden = target === null || target === fox || state === 'Unknown'
-  $('stop').hidden = turn === null
-  input.placeholder = busy ? 'Enter: say it now. Tab: after this turn.' : ''
+  $('stop').hidden = runs === null
+  if (target !== null) box.of(target).placeholder = busy ? 'Enter: say it now. Tab: after this turn.' : ''
 }
 
 /** By agent. A button is of one agent for good, so that a list that changes under a finger picks nobody else. */
@@ -268,12 +273,11 @@ const hear = {
     if (fox != null && agents.length && !agents.some(agent => agent.target === fox)) $('nodes').append(row('', 'The agent you talk to cannot be reached now. What you say goes to no other.'))
     mark()
   },
+  drafts({ drafts }) { box.drafts(drafts) },
   chat(chat) {
-    // It is of one that was in sight before, or Rig began anew and shows nobody yet.
-    if (chat.target === null || (target ?? chat.target) !== chat.target) return
-    target = chat.target
-    // The same conversation told again must not undo what was typed meanwhile.
-    if (opening) join(chat.draft)
+    // Else it is of one that was in sight before.
+    if (!box.isOf(chat.target)) return
+    if (target === null) { turn(); box.of(target).focus() }
     turnTo(chat)
     if (opening) place = chat.place
     opening = false
@@ -308,17 +312,12 @@ const hear = {
 
 // --- what the person does
 
-input.oninput = () => { if (target !== null) rig.send({ t: 'draft', target, text: input.value, ...opening && { joins: true } }) }
-input.onkeydown = event => {
+function press(event, whose) {
   // As in the terminal: Enter says it now, and Tab once the turn is over. Without a turn, Tab goes on to the next control.
-  const later = event.key === 'Tab' && input.value.trim() !== '' && busy
+  const later = event.key === 'Tab' && box.of(whose).value.trim() !== '' && busy
   if (event.key !== 'Enter' && !later || event.shiftKey || event.isComposing) return
   event.preventDefault()
-  const text = input.value
-  if (!text.trim() || target === null) return
-  if (later) rig.send({ t: 'prompt', target, text, queue: true })
-  else rig.send({ t: 'prompt', target, text }) // which ends the draft too
-  input.value = '' // only once it is on its way
+  if (!box.enter(whose, later ? { queue: true } : {})) return
   place = ''
   keep()
   go()
@@ -326,8 +325,8 @@ input.onkeydown = event => {
 $('talk').onclick = () => rig.send({ t: 'companion', target })
 /** The turn that ran as the button went down. By the time it is up another can have begun. */
 let pressed = null
-$('stop').onpointerdown = () => { pressed = { target, turn } }
-$('stop').onclick = () => { const now = pressed ?? { target, turn }; pressed = null; rig.send({ t: 'stop', ...now }) }
+$('stop').onpointerdown = () => { pressed = { target, turn: runs } }
+$('stop').onclick = () => { const now = pressed ?? { target, turn: runs }; pressed = null; rig.send({ t: 'stop', ...now }) }
 // Alt with an arrow is the agent before or after, with a digit one of the first nine.
 addEventListener('keydown', event => {
   if (!event.altKey || event.isComposing) return
@@ -344,4 +343,3 @@ rig.listen(messages => {
   for (const message of messages) hear[message.t]?.(message)
   go()
 })
-input.focus()

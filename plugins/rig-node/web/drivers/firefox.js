@@ -95,7 +95,7 @@ export async function firefox(address) {
         await screen('move', x, y)
         await screen('click')
       },
-      box: () => tab.inner(() => document.querySelector('textarea').value),
+      box: () => tab.inner(() => document.querySelector('textarea:not([hidden])').value),
       bar: () => tab.outer(() => { const bar = document.getElementById('bar'); return bar.hidden ? '' : bar.innerText }),
     }
     return tab

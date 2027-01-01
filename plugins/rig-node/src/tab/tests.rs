@@ -255,16 +255,14 @@ fn the_tab_is_found_again_and_drafts_with_it() {
     let seat = seat();
     let home = seat.dir.path().join("node");
     let port = seat.tab.lock().kept.port;
-    let half = Words {
-        draft: "half".to_owned(),
-        ..Words::default()
-    };
-    let words = BTreeMap::from([("k1".to_owned(), half)]);
+    let target = format!("k{}", "0".repeat(32));
     {
         let mut inner = seat.tab.lock();
-        inner.page.remember(words.clone());
-        inner.kept.words = words.clone();
-        assert!(inner.save().is_ok());
+        let text = "half".to_owned();
+        inner
+            .page
+            .act(Action::Draft { target, text }, String::new());
+        assert!(inner.keep());
     }
     let runtime = seat.running.runtime.handle();
     let other = need(tempfile::tempdir().ok(), "no directory");
@@ -277,9 +275,9 @@ fn the_tab_is_found_again_and_drafts_with_it() {
         Tab::open(other, node, reach, runtime, Choice::default()).ok(),
         "no tab",
     );
-    let inner = tab.lock();
+    let mut inner = tab.lock();
     assert_ne!(inner.kept.port, port, "it is taken by the first");
-    assert_eq!(inner.page.words(), words);
+    assert_eq!(drafts(&mut inner), ["half"]);
 }
 
 /// What the person changed to is what every tab opens, whatever is in the
@@ -415,31 +413,29 @@ fn a_verdict_is_of_the_offer_that_was_tried_and_a_change_says_if_it_failed() {
     assert_eq!(tried(&src), Some(digest.clone()));
 }
 
-/// A refused message is settled for the tab only once the disk has it, and that is
-/// tried until it does.
+/// The tab is told that something was taken only once the disk has it. It says it
+/// again until then, and it is done once.
 #[test]
-fn the_tab_keeps_a_message_until_it_is_kept_here() {
+fn what_the_disk_does_not_have_was_not_taken() {
     let mut seat = seat();
-    let _lines = listen(&seat);
+    let token = enter(&seat);
+    let lines = listen(&seat);
     let target = shown(&mut seat);
-    let mut inner = seat.tab.lock();
-    // The file has no folder now.
-    let home = std::mem::replace(&mut inner.home, seat.dir.path().join("nowhere"));
-    let prompt = Action::Prompt {
-        target: target.clone(),
-        text: "x".repeat(70_000),
-        queue: false,
-        again: false,
-    };
-    inner.act("1".to_owned(), prompt);
-    let settled = |tells: &[Tell]| tells.contains(&Tell::Settled { id: "1".to_owned() });
-    assert!(!settled(&inner.tells()) && !settled(&inner.tells()));
-    inner.home = home;
-    assert!(settled(&inner.tells()));
-    let kept = fs::read(inner.home.join("tab")).unwrap_or_default();
-    let kept: Option<Kept> = serde_json::from_slice(&kept).ok();
-    let words = kept.and_then(|kept| kept.words.get(&target).cloned());
-    assert_eq!(words.map(|words| words.kept.len()), Some(1));
+    drop(lines);
+    let nowhere = seat.dir.path().join("nowhere");
+    let home = std::mem::replace(&mut seat.tab.lock().home, nowhere);
+    let did = json!({"stream": "s", "first": 1, "did": [
+        {"t": "prompt", "target": target, "text": "hello"},
+    ]});
+    let says = |token: &str| seat.own("/did", Some(token), &did);
+    assert_eq!((says(&token).0, says(&token).0), (507, 507));
+    seat.tab.lock().home = home;
+    assert_eq!(says(&token), (200, json!({"taken": 1})));
+    let kept = fs::read_to_string(seat.dir.path().join("node/tab"));
+    assert_eq!(kept.unwrap_or_default().matches("hello").count(), 1);
+    // A newer tab takes the place of this one.
+    enter(&seat);
+    assert_eq!(says(&token).0, 403);
 }
 
 /// A machine that is paired with none, started again after nobody said that it
@@ -457,7 +453,7 @@ fn a_machine_that_was_never_paired_is_the_same_after_a_restart() {
         target: target.clone(),
         text: "half a thought".to_owned(),
     };
-    seat.tab.lock().act("1".to_owned(), draft);
+    seat.tab.lock().page.act(draft, String::new());
     seat.tab.keep();
     let node = seat.running.app.world().resource::<crate::Node>();
     let id = node.node.clone();
@@ -497,11 +493,7 @@ fn a_machine_that_was_never_paired_is_the_same_after_a_restart() {
         tell,
         Tell::World { companion: Some(it), .. } if *it == target
     )));
-    let words = tab.lock().page.words();
-    assert_eq!(
-        words.get(&target).map(|it| it.draft.as_str()),
-        Some("half a thought")
-    );
+    assert_eq!(drafts(&mut tab.lock()), ["half a thought"]);
 }
 
 /// The page warns of an agent that it is told of and that is not in the list. So
@@ -613,7 +605,7 @@ fn a_new_tab_gets_nothing_of_a_machine_that_was_taken_out_before() {
             agent: "a".to_owned(),
         };
         let target = need(inner.page.key(&target).map(str::to_owned), "no agent");
-        inner.act(String::new(), Action::Show { target });
+        inner.page.act(Action::Show { target }, String::new());
         let rows = json!([{"id": "1", "kind": "agent", "text": "read of the tablet"}]);
         let rows: Vec<rig_nodes::Row> = need(serde_json::from_value(rows).ok(), "no rows");
         for asked in inner.page.asks() {
@@ -637,8 +629,7 @@ fn a_new_tab_gets_nothing_of_a_machine_that_was_taken_out_before() {
     assert!(!news.contains("read of the tablet"), "{news}");
 }
 
-/// One message that nobody can read is refused, and those beside it are taken. The
-/// tab is told which, and keeps its place.
+/// What nobody can read holds up nothing that comes with it or after it.
 #[test]
 fn what_cannot_be_read_holds_up_nothing_else() {
     let mut seat = seat();
@@ -649,58 +640,26 @@ fn what_cannot_be_read_holds_up_nothing_else() {
     let origin = format!("http://{}", seat.host());
     let headers = [("origin", origin.as_str()), ("x-rig-token", token.as_str())];
     // Half of a pair, as JavaScript writes it.
-    let half = format!(
-        r#"[{{"act":{{"id":"1","action":{{"t":"prompt","target":"{target}","text":"\ud83e"}}}}}}]"#
-    );
-    assert_eq!(
-        seat.ask("POST /say", &headers, &half).0,
-        400,
-        "not a token that is no good"
-    );
-    let strange = json!([
-        {"act": {"id": "2", "action": {"t": "prompt", "target": target}}},
-        {"act": {"id": "3", "action": {"t": "prompt", "target": "nobody", "text": "x"}}},
-        {"act": {"id": "4", "action": {"t": "draft", "target": target, "text": "kept"}}},
-    ]);
-    let (status, answer) = seat.own("/say", Some(&token), &strange);
-    assert_eq!(status, 200);
-    assert_eq!(answer.get("refused"), Some(&json!(["2", "3"])), "{answer}");
-    let words = seat.tab.lock().page.words();
-    assert_eq!(words.get(&target).map(|it| it.draft.as_str()), Some("kept"));
+    let half = r#"{"stream":"s","first":1,"did":[{"t":"draft","target":"k","text":"\ud83e"}]}"#;
+    let (status, _) = seat.ask("POST /did", &headers, half);
+    assert_eq!(status, 400, "it is no fault of the token");
+    let strange = json!({"stream": "s", "first": 2, "did": [
+        {"t": "prompt", "target": target},
+        {"t": "prompt", "target": "nobody", "text": "x"},
+        {"t": "draft", "target": target, "text": "kept"},
+    ]});
+    let answer = seat.own("/did", Some(&token), &strange);
+    assert_eq!(answer, (200, json!({"taken": 4})));
+    assert_eq!(drafts(&mut seat.tab.lock()), ["kept"]);
 }
 
-/// More than any queue holds is said before the agents are listed. All of it is in
-/// sight.
-#[test]
-fn nothing_that_is_taken_is_dropped() {
-    let mut seat = seat();
-    let lines = listen(&seat);
-    let target = shown(&mut seat);
-    drop(lines);
-    let mut inner = seat.tab.lock();
-    inner.page = Page::default();
-    let machine = (seat.node.id(), seat.node.name());
-    inner.page.machines(vec![machine]);
-    let show = Action::Show {
-        target: target.clone(),
-    };
-    inner.act(String::new(), show);
-    for id in 0..300 {
-        let (target, text) = (target.clone(), format!("number {id}"));
-        let prompt = Action::Prompt {
-            target,
-            text,
-            queue: false,
-            again: true,
-        };
-        inner.act(id.to_string(), prompt);
-    }
-    let chat = inner.page.all().pop();
-    let pending = match chat {
-        Some(Tell::Chat { pending, .. }) => pending.len(),
-        _ => 0,
-    };
-    assert_eq!(pending, 300);
+/// What is in the boxes of a page that is new.
+fn drafts(inner: &mut Inner) -> Vec<String> {
+    let all = inner.page.all().into_iter().find_map(|tell| match tell {
+        Tell::Drafts { drafts } => Some(drafts),
+        _ => None,
+    });
+    all.unwrap_or_default().into_values().collect()
 }
 
 /// What the person wrote is in the file `tab`. One that cannot be read is put aside,
