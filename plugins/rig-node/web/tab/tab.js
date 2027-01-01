@@ -267,11 +267,11 @@ async function first(messages) {
 
 /** Loads the tab anew with another version. What was typed, the cursor and the place are there again after it. */
 async function change(version) {
-  if (!token) return // Rig is away, and the button stays
   const cursor = await live?.ask('cursor').catch(() => null) // one that hangs does not say
-  if (cursor) sessionStorage.setItem('cursor', JSON.stringify(cursor))
+  try { if (cursor) sessionStorage.setItem('cursor', JSON.stringify(cursor)) } catch (error) { console.error(error) }
   await sleep(300) // the page says where one reads once one rests
-  while (sending) await sleep(10)
+  // Not until all is said that the page asks for: it may never end. What the person wrote is kept here.
+  for (const end = performance.now() + 5000; !token && performance.now() < end;) await sleep(50)
   const answer = token && await post('say', [{ use: version.digest }], { 'x-rig-token': token }).catch(() => null)
   if (answer && !answer.failed) return location.reload()
   sessionStorage.removeItem('cursor')
