@@ -306,37 +306,3 @@ fn a_fork_keeps_the_context_figure_only_of_the_conversation_it_measured() {
     let seen: Vec<_> = forks.iter().map(figure).collect();
     assert_eq!(seen, [(Some(4), None, true), (Some(4), Some(40), false)]);
 }
-
-#[test]
-fn a_fork_keeps_nested_archives_when_the_source_resets_and_after_restore() {
-    use crate::archive::Replaced;
-    let store = MemoryStore::default();
-    let mut first = app(&store);
-    let source = spawn_root(first.world_mut(), ()).id();
-    for text in ["first", "second"] {
-        say_pair(&mut first, source, text, "reply");
-        edit(first.world_mut(), source, move |conversation| {
-            let all = conversation.messages().to_vec();
-            assert!(rig_memory::apply_summary(conversation, &all, text).is_some());
-        });
-        first.update();
-    }
-    // A fork ends at a resting boundary, not the summary awaiting a reply.
-    say_pair(&mut first, source, "after", "done");
-    let fork = need!(fork_now(&mut first, source));
-    let id = need!(first.world().get::<AgentId>(fork)).clone();
-    let count = |app: &App, agent| app.world().get::<Replaced>(agent).map_or(0, |r| r.0.len());
-    assert_eq!(count(&first, source), 2);
-    assert_eq!(count(&first, fork), 2);
-    first
-        .world_mut()
-        .entity_mut(source)
-        .insert(Conversation::default());
-    first.update();
-    assert_eq!(count(&first, source), 0);
-    assert_eq!(count(&first, fork), 2);
-    drop(first);
-    let mut restored = app(&store);
-    let fork = need!(find_agent(restored.world_mut(), &id));
-    assert_eq!(count(&restored, fork), 2);
-}

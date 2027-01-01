@@ -27,7 +27,6 @@
 //! ```
 
 pub mod agent;
-pub mod archive;
 pub mod commands;
 pub mod effects;
 pub mod fork;

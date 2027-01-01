@@ -317,3 +317,68 @@ fn a_cut_text_fits_its_budget_and_splits_no_character() {
         }
     }
 }
+
+#[test]
+fn ordered_history_follows_a_deep_cycle_once_across_live_roots() {
+    const DEPTH: usize = 16_384;
+    let message = Arc::new(Message::user("summary"));
+    let mut c = Conversation::from_messages(std::iter::repeat_n(message, DEPTH));
+    let mut archive: BTreeMap<_, _> = c
+        .entries()
+        .filter_map(|entry| {
+            let next = (entry.index + 1) % DEPTH;
+            Some((entry.id, vec![c.entry(next)?]))
+        })
+        .collect();
+    assert_eq!(archive.len(), DEPTH);
+    if let Some(entries) = archive.values_mut().next_back() {
+        entries.push(Entry::new(Message::user("unnumbered")));
+    }
+    c.splice(2.., [], Author::user());
+    let rows = ordered_history(&c, Some(&archive));
+    assert_eq!(rows.len(), DEPTH + 3);
+    let [cycle, leaf, .., root, repeated] = rows.as_slice() else {
+        panic!("missing entries")
+    };
+    assert_eq!(
+        (cycle.id, cycle.first, cycle.summary),
+        (c.id(0), false, Some(0))
+    );
+    assert_eq!((leaf.id, leaf.summary), (None, None));
+    assert!(cycle.archived && leaf.archived && !root.archived && !repeated.archived);
+    assert_eq!(
+        (root.id, root.first, root.summary),
+        (c.id(0), true, Some(2))
+    );
+    assert_eq!(
+        (repeated.id, repeated.first, repeated.summary),
+        (c.id(1), false, Some(0))
+    );
+}
+
+#[test]
+fn ordered_history_keeps_a_call_beside_its_result_and_facts() {
+    use rig_core::tool::{ExitStatus, ToolContext};
+    let [call, result] = tool_exchange("c1", "shell", "failed".to_owned());
+    let mut context = ToolContext::new();
+    assert!(context.insert_result(ExitStatus::Exited(3)).is_ok());
+    let mut result = Entry::new(result);
+    result.facts = [(CallId::from_wire("c1"), context.result_context())]
+        .into_iter()
+        .collect();
+    let mut c = Conversation::new();
+    c.push(call);
+    c.push(result);
+    let pair: Vec<_> = (0..2).filter_map(|at| c.entry(at)).collect();
+    let read = c.messages().to_vec();
+    assert!(apply_summary(&mut c, &read, "ran shell").is_some());
+    let archive = c.id(0).map(|id| BTreeMap::from([(id, pair.clone())]));
+    let rows = ordered_history(&c, archive.as_ref());
+    let [call, result, summary] = rows.as_slice() else {
+        panic!("missing exchange")
+    };
+    assert!(call.archived && result.archived && !summary.archived);
+    assert!(!result.facts.is_empty());
+    assert_eq!([Entry::from(*call), Entry::from(*result)].as_slice(), pair);
+    assert_eq!(summary.summary, Some(2));
+}

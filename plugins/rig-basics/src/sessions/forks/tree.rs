@@ -247,17 +247,11 @@ pub(super) fn project_tree(family: &[Snapshot], active: Entity) -> Tree {
             }
         };
         let mut parent = None;
-        for item in rig_ecs::archive::ordered(&branch.live, Some(&branch.archives)) {
+        for item in rig_memory::ordered_history(&branch.live, Some(&branch.archives)) {
             let Some(id) = item.id.filter(|_| item.first) else {
                 continue;
             };
-            let entry = Entry {
-                message: item.message.clone(),
-                id: item.id,
-                made: item.made,
-                author: item.author.cloned(),
-                facts: item.facts.clone(),
-            };
+            let entry = Entry::from(item);
             let Some(versions) = replay.get(&id) else {
                 continue;
             };

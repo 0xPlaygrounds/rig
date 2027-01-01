@@ -56,7 +56,7 @@ fn a_notice_stays_before_what_an_edit_adds_to_the_message_it_followed() {
         let summary = rig_core::conversation::Entry::new(Message::user("the summary"));
         let spliced = conversation.splice(..1, [summary.by(compaction.clone())], compaction);
         if let Some(summary) = spliced.changed.first() {
-            let replaced = rig_ecs::archive::Replaced([(*summary, taken)].into());
+            let replaced = crate::Replaced([(*summary, taken)].into());
             world.entity_mut(agent).insert(replaced);
         }
     }

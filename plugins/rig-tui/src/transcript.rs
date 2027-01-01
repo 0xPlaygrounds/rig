@@ -35,12 +35,12 @@ use rig_core::conversation::pairing::answered_by;
 use rig_core::conversation::{CallRef, ResultFacts, TurnEnd, attached_file, unattached};
 use rig_core::effect::{self, EffectId, EffectKind, EffectRecord};
 use rig_ecs::agent::{AgentId, NoticeLevel};
-use rig_ecs::archive::{HistoryEntry, Replaced, ordered};
 use rig_ecs::fork::ForkedFrom;
 use rig_ecs::prelude::{Aside, AsideId, Author, AuthorKind, MessageId};
 use rig_ecs::stage::{EffectRecorded, Outcome, Resolution};
 use rig_ecs::tools::ToolRequest;
 use rig_ecs::turn::{ModelRequest, SentTo};
+use rig_harness::rig_memory::{HistoryEntry, ordered_history};
 
 /// What the view knows of the effects that settled, in this run and, once
 /// [`PastEffects`] brought them, before it: how long each tool call ran,
@@ -677,6 +677,15 @@ impl Hash for Children<'_> {
     }
 }
 
+/// Entries a plugin took out of an agent's conversation that its
+/// transcript still draws, by the entry that replaced them (a compaction's
+/// summary), each set just above that entry. Drawing starts from the
+/// entries in the conversation and follows what each replaced, so a set
+/// whose entry is gone, as after a rewind or an undo, draws nothing.
+/// Display only: requests never read it.
+#[derive(Component, Clone, Debug, Default)]
+pub struct Replaced(pub BTreeMap<MessageId, Vec<conversation::Entry>>);
+
 /// The entries the transcript draws, in order: each entry of the
 /// conversation after the archived entries it stands for, each of those
 /// after the ones it stands for in turn.
@@ -696,7 +705,7 @@ impl<'a> ShownEntries<'a> {
         conversation: &'a conversation::Conversation,
         replaced: Option<&'a Replaced>,
     ) -> Self {
-        let ordered = ordered(conversation, replaced.map(|r| &r.0));
+        let ordered = ordered_history(conversation, replaced.map(|r| &r.0));
         let mut live = Vec::new();
         let mut ids = HashMap::new();
         for (at, entry) in ordered.iter().enumerate() {

@@ -255,8 +255,8 @@ pub(crate) fn replay(
         }
         message::Message::System { .. } => {}
     };
-    for entry in rig_harness::rig_ecs::archive::ordered(conversation, Some(replaced)) {
-        if !entry.summary
+    for entry in rig_harness::rig_memory::ordered_history(conversation, Some(replaced)) {
+        if entry.summary.is_none()
             && entry
                 .author
                 .is_none_or(|author| author.kind == AuthorKind::User)

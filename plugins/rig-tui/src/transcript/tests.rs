@@ -1893,7 +1893,7 @@ fn each_decorators_rows_are_an_item_inside_its_call() {
 
 /// Puts a summary, `text` by compaction, in place of the first `count`
 /// messages of `agent`'s conversation, and what it took out in the agent's
-/// [`Replaced`](rig_ecs::archive::Replaced); the summary's id.
+/// [`Replaced`](crate::Replaced); the summary's id.
 fn compact(app: &mut App, agent: Entity, count: usize, text: &str) -> Option<MessageId> {
     let world = app.world_mut();
     let mut conversation = world.get_mut::<Conversation>(agent)?;
@@ -1903,7 +1903,7 @@ fn compact(app: &mut App, agent: Entity, count: usize, text: &str) -> Option<Mes
     let spliced = conversation.splice(..count, [summary], compaction);
     let summary = spliced.changed.first().copied()?;
     let mut replaced = world
-        .get::<rig_ecs::archive::Replaced>(agent)
+        .get::<crate::Replaced>(agent)
         .cloned()
         .unwrap_or_default();
     replaced.0.insert(summary, taken);
@@ -1932,7 +1932,7 @@ fn sticky_prompt_follows_the_displayed_history_across_compactions() {
     }
     app.world_mut()
         .entity_mut(agent)
-        .insert(rig_ecs::archive::Replaced::default());
+        .insert(crate::Replaced::default());
     app.update();
     assert!(!pinned(&app));
 }
@@ -2065,12 +2065,12 @@ fn filling_what_a_summary_replaced_draws_a_frame() {
     let summary = compact(&mut app, agent, 1, "the summary");
     let taken = app
         .world_mut()
-        .get_mut::<rig_ecs::archive::Replaced>(agent)
+        .get_mut::<crate::Replaced>(agent)
         .and_then(|mut replaced| replaced.0.remove(&summary?));
     app.update();
     assert!(line_of(&screen_rows(&app), "old question").is_none());
     if let (Some(mut replaced), Some(summary), Some(taken)) = (
-        app.world_mut().get_mut::<rig_ecs::archive::Replaced>(agent),
+        app.world_mut().get_mut::<crate::Replaced>(agent),
         summary,
         taken,
     ) {
@@ -2121,7 +2121,7 @@ fn a_cycle_expands_once_but_keeps_each_occurrence_and_the_live_index() {
     let outer = need!(c.entry(1));
     let (a, b) = (need!(inner.id), need!(outer.id));
     c.splice(..1, [], Author::user());
-    let archive = rig_ecs::archive::Replaced(
+    let archive = crate::Replaced(
         [
             (b, vec![inner]),
             (a, vec![outer, Entry::new(Message::user("leaf"))]),
@@ -2132,15 +2132,15 @@ fn a_cycle_expands_once_but_keeps_each_occurrence_and_the_live_index() {
     let entries: Vec<_> = shown
         .ordered
         .iter()
-        .map(|e| (e.id, e.archived, e.stands_for))
+        .map(|e| (e.id, e.archived, e.summary))
         .collect();
     assert_eq!(
         entries,
         [
-            (Some(b), true, 0),
-            (None, true, 0),
-            (Some(a), true, 2),
-            (Some(b), false, 2)
+            (Some(b), true, Some(0)),
+            (None, true, None),
+            (Some(a), true, Some(2)),
+            (Some(b), false, Some(2))
         ]
     );
     assert_eq!(shown.of_live(0), Some(3));
