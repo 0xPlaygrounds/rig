@@ -1,5 +1,6 @@
 //! Talking to 33 with no live model: a scripted HTTP client stands for both
 //! services and queues of samples for the devices.
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use super::*;
@@ -21,6 +22,9 @@ const KEY: &str = "Bearer sk-openai";
 #[derive(Clone)]
 struct Services {
     heard: &'static str,
+    /// What comes of each upload in turn, and after how long, in place of that.
+    /// None is no transcript.
+    script: Arc<Mutex<VecDeque<(u64, Option<String>)>>>,
     asked: Arc<Mutex<Vec<(String, Option<String>, String)>>>,
 }
 
@@ -38,14 +42,26 @@ impl HttpClientExt for Services {
         };
         let body = String::from_utf8_lossy(&body).into_owned();
         let url = request.uri().to_string();
+        let mut wait = 0;
         let answer = match url.ends_with("/audio/transcriptions") {
-            true => json!({"text": self.heard}).to_string().into(),
+            true => {
+                let script = self.script.lock().ok().and_then(|mut it| it.pop_front());
+                let (after, text) = script.unwrap_or((0, Some(self.heard.to_owned())));
+                wait = after;
+                let answer = text.map(|text| json!({"text": text}).to_string().into());
+                answer.unwrap_or(Bytes::from_static(b"no transcript"))
+            }
             false => Bytes::from_static(&[1; 960]),
         };
         if let Ok(mut asked) = self.asked.lock() {
             asked.push((url, key, body));
         }
-        std::future::ready(Ok(Response::new(ResponseBody::Complete(answer))))
+        async move {
+            if wait > 0 {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+            }
+            Ok(Response::new(ResponseBody::Complete(answer)))
+        }
     }
 }
 
@@ -72,6 +88,7 @@ fn talk(name: &str, heard: &'static str, stt: Value, tts: Value) -> Talk {
     std::fs::write(keys.join("openai.json"), r#"{"key":"sk-openai"}"#).expect("a key");
     let services = Services {
         heard,
+        script: Arc::default(),
         asked: Arc::default(),
     };
     let mut models = app.world_mut().resource_mut::<Models>();
@@ -598,4 +615,174 @@ fn back_at_33_with_a_live_model_the_microphone_waits_for_the_key() {
     let world = talk.app.world();
     assert!(!world.resource::<VoiceWanted>().open);
     assert!(world.resource::<Live>().session.is_none());
+}
+
+/// What a recording comes to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ends {
+    /// Words, after as many milliseconds.
+    Heard(u64),
+    /// The speech service has no transcript, after as many.
+    Lost(u64),
+    /// The microphone had nothing.
+    Empty,
+    /// The microphone cannot be opened.
+    Deaf,
+}
+
+impl Talk {
+    /// Opens it anew with a microphone for each of what is put in here.
+    fn microphones(&mut self) -> Arc<Mutex<VecDeque<Ends>>> {
+        let microphones: Arc<Mutex<VecDeque<Ends>>> = Arc::default();
+        let opens = Arc::clone(&microphones);
+        let devices = self.app.world().resource::<Devices>().clone();
+        self.app.insert_resource(Devices {
+            microphone: Arc::new(move || {
+                let next = opens.lock().ok().and_then(|mut all| all.pop_front());
+                let samples: &[i16] = match next {
+                    Some(Ends::Deaf) | None => return Err("busy".to_owned()),
+                    Some(Ends::Empty) => &[],
+                    Some(_) => &[1000; 4800],
+                };
+                let shared = Arc::new(Mutex::new(Shared::default()));
+                if let Ok(mut shared) = shared.lock() {
+                    shared.samples.extend(samples);
+                }
+                Ok(Device::pretend(48_000, &shared))
+            }),
+            ..devices
+        });
+        for open in [false, true] {
+            self.app.world_mut().resource_mut::<VoiceWanted>().open = open;
+            self.app.update();
+        }
+        microphones
+    }
+}
+
+/// Speaks once for each of `recordings`, to the agent of its name or to 33, and
+/// waits for none to end before the next. Each has words of its own. Returns
+/// them by whom they reached, and what the person was told.
+fn speaks_to(
+    name: &str,
+    recordings: &[(Option<&str>, Ends)],
+) -> (Vec<(Option<String>, String)>, String) {
+    let mut talk = talk(name, "nothing of it", json!({}), json!({}));
+    let microphones = talk.microphones();
+    let mut count = 0;
+    for (at, (to, ends)) in recordings.iter().enumerate() {
+        if let Ok(mut all) = microphones.lock() {
+            all.push_back(*ends);
+        }
+        let heard = match *ends {
+            Ends::Heard(after) => Some((after, Some(format!("words {at}.")))),
+            Ends::Lost(after) => Some((after, None)),
+            Ends::Empty | Ends::Deaf => None,
+        };
+        count += usize::from(matches!(ends, Ends::Heard(_)));
+        if let Ok(mut script) = talk.services.script.lock() {
+            script.extend(heard);
+        }
+        talk.pick(*to);
+        talk.press();
+        talk.press();
+    }
+    talk.pick(Some("somebody else"));
+    let mut reached = Vec::new();
+    for _ in 0..600 {
+        talk.app.update();
+        talk.wakes.recv_timeout(Duration::from_millis(20)).ok();
+        let world = talk.app.world_mut();
+        let mut words = world.query::<&Words>();
+        let words = words.iter(world);
+        let words = words.map(|it| (Some(it.to.agent.clone()), it.text.clone()));
+        reached = words.collect();
+        let said = talk.said();
+        let to_33 = said.lines().filter_map(|line| line.strip_prefix("User: "));
+        reached.extend(to_33.map(|text| (None, text.to_owned())));
+        if reached.len() >= count && talk.app.world().resource::<Pipeline>().ended() {
+            break;
+        }
+    }
+    (reached, talk.notices())
+}
+
+fn arrived(recordings: &[(Option<&str>, Ends)]) -> Vec<(Option<String>, String)> {
+    let all = recordings.iter().enumerate();
+    let heard = all.filter(|(_, (_, ends))| matches!(ends, Ends::Heard(_)));
+    heard
+        .map(|(at, (to, _))| (to.map(str::to_owned), format!("words {at}.")))
+        .collect()
+}
+
+/// The second has nothing to wait for, so it ends first.
+#[test]
+fn an_empty_or_failed_recording_takes_nothing_from_the_one_before() {
+    for ends in [Ends::Empty, Ends::Deaf, Ends::Lost(0)] {
+        for second in [None, Some("b"), Some("a")] {
+            let all = [(Some("a"), Ends::Heard(150)), (second, ends)];
+            let (reached, _) = speaks_to("pipeline-empties", &all);
+            assert_eq!(reached, arrived(&all), "{all:?}");
+        }
+    }
+    let lost = [(Some("a"), Ends::Lost(0)), (None, Ends::Empty)];
+    let (reached, told) = speaks_to("pipeline-empties", &lost);
+    assert_eq!(reached, []);
+    assert!(told.contains("what you said to a: "), "{told}");
+}
+
+#[test]
+fn in_any_order_each_recording_reaches_whom_it_was_for() {
+    let mut seed = 7_u64;
+    let mut draw = |end: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005);
+        seed = seed.wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(seed >> 33).unwrap_or(0) % end
+    };
+    for _ in 0..25 {
+        let all: Vec<_> = (0..8)
+            .map(|_| {
+                let to = [None, Some("a"), Some("b")][draw(3)];
+                let after = [0, 5, 60][draw(3)];
+                let ends = [
+                    Ends::Heard(after),
+                    Ends::Heard(after),
+                    Ends::Lost(after),
+                    Ends::Empty,
+                    Ends::Deaf,
+                ][draw(5)];
+                (to, ends)
+            })
+            .collect();
+        let (mut reached, _) = speaks_to("pipeline-orders", &all);
+        let mut expected = arrived(&all);
+        reached.sort();
+        expected.sort();
+        assert_eq!(reached, expected, "{all:?}");
+    }
+}
+
+/// A microphone that fails then must not end it before the words are there.
+#[test]
+fn back_at_33_slow_words_are_finished_though_the_next_recording_failed() {
+    let mut talk = talk("pipeline-finish", "", json!({}), json!({}));
+    let microphones = talk.microphones();
+    if let Ok(mut all) = microphones.lock() {
+        all.extend([Ends::Heard(150), Ends::Deaf]);
+    }
+    if let Ok(mut script) = talk.services.script.lock() {
+        script.push_back((150, Some("slow words".to_owned())));
+    }
+    talk.pick(Some("a"));
+    talk.app
+        .world_mut()
+        .resource_mut::<VoiceSettings>()
+        .provider = None;
+    for _ in 0..3 {
+        talk.press();
+    }
+    talk.pick(None);
+    let words = talk.words(1);
+    assert_eq!(words.iter().map(|(_, to)| to).collect::<Vec<_>>(), ["a"]);
+    talk.until(|world| !world.resource::<Pipeline>().is_open());
 }
