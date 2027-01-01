@@ -96,7 +96,9 @@ function go() {
   if (!node || Number.isNaN(offset)) place = ''
   const atEnd = place === ''
   if (atEnd) log.scrollTop = log.scrollHeight
-  if (!atEnd) log.scrollTop += node.getBoundingClientRect().top - log.getBoundingClientRect().top - offset
+  // Only if it moved: in WebKit any write undoes a scroll that is still on its way.
+  const off = atEnd ? 0 : node.getBoundingClientRect().top - log.getBoundingClientRect().top - offset
+  if (Math.abs(off) >= 1) log.scrollTop += off
   top = log.scrollTop
 }
 
@@ -126,6 +128,8 @@ function look() {
   later = setTimeout(keep, 200)
 }
 log.onscroll = look
+// From the first notch up nothing pulls back to the end, even before the log has moved.
+log.addEventListener('wheel', ({ deltaY }) => { if (deltaY < 0 && place === '' && log.scrollTop > 0) place = here() }, { passive: true })
 const sizes = new ResizeObserver(go)
 sizes.observe(log)
 

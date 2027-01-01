@@ -7,7 +7,7 @@ const world = { t: 'world', nodes: [], agents: AGENTS.map(({ target, node, name 
 const LAST = 499
 
 /** Runs in the page: the rows one could see or scroll to. */
-export const ROWS = `[...document.querySelectorAll('#log .user, #log .answer, #log .tool, #log .thought')].filter(row => row.getClientRects().length)`
+export const ROWS = `[...document.querySelectorAll('#log .user, #log .answer, #log .tool, #log .thought')].filter(row => !row.closest('[hidden]') && row.getClientRects().length)`
 /** The first row in sight, as its number and its offset. */
 export const topRow = view => view.evaluate(`(() => {
   const edge = document.getElementById('log').getBoundingClientRect().top
@@ -22,7 +22,15 @@ const frames = (view, n = 4) => within(5000, view.evaluate(n => new Promise(done
 export async function wheel(view, by) {
   await view.mouse.move(500, 300)
   await view.mouse.wheel(0, by)
-  await sleep(400)
+  const at = () => view.evaluate(() => document.getElementById('log').scrollTop)
+  // WebKit can take its time: over is when it stood still for a while.
+  let last = await at()
+  for (let still = 0, turns = 0; still < 6 && turns < 60; turns++) {
+    await sleep(50)
+    const now = await at()
+    still = Math.abs(now - last) < 1 ? still + 1 : 0
+    last = now
+  }
 }
 
 /** What the old page lays out whole. If that fails too, the engine or the test is at fault. */
@@ -36,8 +44,11 @@ const checks = {
   async 'finds a word far away'({ view, count }) {
     const word = mark(LONG[500], 100)
     if (!await view.evaluate(word => { document.activeElement.blur(); getSelection().removeAllRanges(); return window.find(word, true, false, true) }, word)) return 'it is not found'
+    if (await view.evaluate(() => getSelection().toString()) !== word) return 'something else is found'
+    // Chrome's search for scripts selects and does not scroll, in any page. Its own dialog does.
+    await view.evaluate(() => getSelection().anchorNode.parentElement.scrollIntoView({ block: 'center' }))
     await frames(view, 10)
-    return (await count(word)).seen ? null : 'it is found and not brought into sight'
+    return (await count(word)).seen ? null : 'it is found and cannot be brought into sight'
   },
   async 'selects all of it'({ view }) {
     await view.evaluate(`{ document.activeElement.blur(); const rows = ${ROWS}; getSelection().setBaseAndExtent(rows[0], 0, rows.at(-1), rows.at(-1).childNodes.length) }`)
@@ -63,6 +74,7 @@ const checks = {
     const missing = marks.filter(word => !text.includes(word))
     return missing.length ? `pasted ${text.length} letters without ${missing}` : null
   },
+  /** In a Chrome that believes a screen reader runs: without one it leaves out what is skipped. */
   async 'is read aloud, far away too'({ view, context }, engine) {
     if (engine !== 'chrome') return 'not asked: this engine gives no accessibility tree here'
     const client = await context.newCDPSession(view)
@@ -106,14 +118,14 @@ const checks = {
 }
 
 /** { name: what is wrong, or null }. Each has a page of its own, so none spoils another. */
-export async function daily(engine, open, files) {
+export async function daily(engine, open, openHeard, files) {
   const agent = AGENTS.find(({ target }) => target === LONG[500])
   const chat = { t: 'chat', target: agent.target, draft: '', place: '', items: chatOf(agent), pending: [] }
   const results = {}
   for (const [name, check] of Object.entries(checks)) {
     let page
     try {
-      page = await open(files)
+      page = await (name.startsWith('is read aloud') ? openHeard : open)(files)
       await page.tell([world, chat])
       await frames(page.view, 10)
       results[name] = await check(page, engine)

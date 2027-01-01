@@ -1,6 +1,6 @@
 // node bench/bench.js chrome | webkit
-// Measures the page that was there before and the one in ui/, in turn and in
-// random order, each session in a fresh browser. Times are the browser's own:
+// Measures the page that was there before, the one in ui/ and two between them,
+// in random order, each session in a fresh browser. Times are the browser's own:
 // from the event, as it stamped it, to the first task after the next frame was
 // drawn. That leaves out the screen, and here there is no GPU. The page is told
 // things directly: neither the trusted half nor a network is in these numbers.
@@ -12,9 +12,20 @@ import { AGENTS, KEYS, KEY_MS, LONG, NOTCH, NOTCHES, RETURNS, SESSIONS, STREAM_M
 
 const engine = process.argv[2] ?? 'chrome'
 const open = openIn(engine)
+const openHeard = openIn(engine, ['--force-renderer-accessibility'])
 const NAMES = ['index.html', 'style.css', 'app.js', 'markdown.js']
 const load = async dir => Object.fromEntries(await Promise.all(NAMES.map(async name => [name, await readFile(new URL(`${dir}/${name}`, import.meta.url), 'utf8')])))
-const PAGES = { before: await load('before'), now: await load('../ui') }
+const now = await load('../ui')
+const styled = css => ({ ...now, 'style.css': `${now['style.css']}\n${css}\n` })
+const PAGES = {
+  before: await load('before'),
+  now,
+  /** As now, with calls drawn in full as before: what is gained by leaving out of the layout alone. */
+  full: styled('.tool .head { white-space: pre-wrap; } .tool .output { max-height: none; }'),
+  /** As now, with all of the chat laid out: what is gained by keeping chats alone. */
+  whole: styled('.chat > * { content-visibility: visible; } .chat[hidden] { display: block; content-visibility: hidden; }'),
+}
+const TIMES = { before: SESSIONS, now: SESSIONS, full: 3, whole: 3 }
 const CHATS = new Map(AGENTS.map(agent => [agent.target, chatOf(agent)]))
 
 /** Runs in the page. */
@@ -46,6 +57,7 @@ async function session(files, seed) {
   const samples = {}
   const wrong = []
   const kept = { drafts: [0, 0], places: [0, 0] }
+  const lost = []
   let on = true
   const working = new Set(AGENTS.filter(({ busy }) => busy).map(({ target }) => target))
   try {
@@ -146,7 +158,7 @@ async function session(files, seed) {
         const { draft, place } = places.get(target)
         kept.drafts[1]++
         if (await page.box() === draft) kept.drafts[0]++
-        if (place) { kept.places[1]++; if (samePlace(place, await topRow(view))) kept.places[0]++ }
+        if (place) { kept.places[1]++; const found = await topRow(view); if (samePlace(place, found)) kept.places[0]++; else lost.push({ target, steps, place, found }) }
       } else {
         // Something unsent in each, and another place in every second long one.
         const draft = `for ${target}`
@@ -173,7 +185,7 @@ async function session(files, seed) {
       const of = wanted => metrics.find(({ name }) => name === wanted)?.value
       memory = { heapMiB: of('JSHeapUsedSize') / 1048576, nodes: of('Nodes') }
     }
-    return { samples, kept, wrong, memory }
+    return { samples, kept, lost, wrong, memory }
   } finally { on = false; await page.close() }
 }
 
@@ -188,10 +200,10 @@ const spread = list => `${round(median(list))} (${round(Math.min(...list))}–${
 
 const seed = Number(process.env.SEED ?? 1)
 const r = random(seed)
-const sessions = { before: [], now: [] }
+const sessions = Object.fromEntries(Object.keys(PAGES).map(which => [which, []]))
 const problems = []
 for (let i = 0; i < SESSIONS; i++) {
-  for (const which of r.shuffle(Object.keys(PAGES))) {
+  for (const which of r.shuffle(Object.keys(PAGES).filter(which => i < TIMES[which]))) {
     try {
       const done = await session(PAGES[which], seed * 100 + i)
       sessions[which].push({ ...done, sums: Object.fromEntries(Object.entries(done.samples).map(([name, list]) => [name, sum(list)])) })
@@ -200,29 +212,29 @@ for (let i = 0; i < SESSIONS; i++) {
     } catch (error) { problems.push(`${which}, session ${i + 1}: ${error.message.split('\n')[0]}`); console.log(problems.at(-1)) }
   }
 }
-const checks = { before: await daily(engine, open, PAGES.before), now: await daily(engine, open, PAGES.now) }
+const checks = {}
+for (const which of Object.keys(PAGES)) checks[which] = await daily(engine, open, openHeard, PAGES[which])
 
-const metrics = [...new Set([...sessions.before, ...sessions.now].flatMap(({ sums }) => Object.keys(sums)))]
+const metrics = [...new Set(Object.values(sessions).flat().flatMap(({ sums }) => Object.keys(sums)))]
 const rows = metrics.flatMap(name => ['p50', 'p95', 'worst'].map(part => {
   const of = which => sessions[which].map(({ sums }) => sums[name]?.[part]).filter(value => value !== undefined)
-  const [before, now] = [of('before'), of('now')]
+  const all = Object.fromEntries(Object.keys(PAGES).map(which => [which, of(which)]))
   const target = TARGETS[name]?.[part]
   const counts = Object.values(sessions).flat().map(({ sums }) => sums[name]?.n ?? 0)
-  if (part === 'p50' && Math.min(...counts) === 0) problems.push(`now or before: nothing was measured of ${name} in a session`)
-  return { name, part, n: `${Math.min(...counts)}–${Math.max(...counts)}`, before, now, target, met: target === undefined || !now.length ? null : median(now) <= target }
+  if (part === 'p50' && Math.min(...counts) === 0) problems.push(`now or before: nothing was measured of ${name} in some session`)
+  return { name, part, n: `${Math.min(...counts)}–${Math.max(...counts)}`, all, target, met: target === undefined ? {} : Object.fromEntries(Object.entries(all).filter(([, list]) => list.length).map(([which, list]) => [which, median(list) <= target])) }
 }))
 const total = (which, what) => sessions[which].reduce(([a, b], { kept }) => [a + kept[what][0], b + kept[what][1]], [0, 0]).join(' of ')
 const memory = which => engine === 'chrome' && sessions[which].length ? `${spread(sessions[which].map(({ memory }) => memory.heapMiB))} MiB of heap, ${spread(sessions[which].map(({ memory }) => memory.nodes))} nodes` : 'not known'
 await writeFile(`results-bench-${engine}.json`, JSON.stringify({ engine, seed, sessions, rows, checks, problems }, null, 1))
 
-const text = [`## ${engine}: daily use, ${SESSIONS} sessions of each page, no GPU`, '',
-  'Milliseconds. The median of the sessions (lowest–highest).', '',
-  '| | | Each | Before | Now | Target | Met |', '| --- | --- | --- | --- | --- | --- | --- |',
-  ...rows.map(({ name, part, n, before, now, target, met }) => `| ${part === 'p50' ? name : ''} | ${part} | ${n ?? ''} | ${before.length ? spread(before) : ''} | ${now.length ? spread(now) : ''} | ${target ?? ''} | ${met === null ? '' : met ? 'yes' : '**no**'} |`), '',
-  `Unsent text kept: before ${total('before', 'drafts')}, now ${total('now', 'drafts')}. Place kept: before ${total('before', 'places')}, now ${total('now', 'places')}.`, '',
-  `After all 20 chats: before ${memory('before')}; now ${memory('now')}.`, '',
-  '| In a chat of 500 steps | Before | Now |', '| --- | --- | --- |',
-  ...Object.keys(checks.now).map(name => `| ${name} | ${checks.before[name] ?? 'yes'} | ${checks.now[name] ?? 'yes'} |`), '',
+const text = [`## ${engine}: daily use, no GPU`, '',
+  'Milliseconds. The median of the sessions (lowest–highest), and ✗ where that misses the target. Full is the new page with calls drawn in full, whole is the new page with all of a chat laid out.', '',
+  `| | | Each | ${Object.keys(PAGES).map(which => `${which}, ${sessions[which].length} sessions`).join(' | ')} | Target |`, `| --- | --- | --- | ${Object.keys(PAGES).map(() => '---').join(' | ')} | --- |`,
+  ...rows.map(({ name, part, n, all, target, met }) => `| ${part === 'p50' ? name : ''} | ${part} | ${n ?? ''} | ${Object.entries(all).map(([which, list]) => list.length ? `${spread(list)}${met[which] === false ? ' ✗' : ''}` : '').join(' | ')} | ${target ?? ''} |`), '',
+  ...Object.keys(PAGES).map(which => `- ${which}: unsent text kept ${total(which, 'drafts')}, place kept ${total(which, 'places')}; after all 20 chats ${memory(which)}`), '',
+  `| In a chat of 500 steps | ${Object.keys(PAGES).join(' | ')} |`, `| --- | ${Object.keys(PAGES).map(() => '---').join(' | ')} |`,
+  ...Object.keys(checks.now).map(name => `| ${name} | ${Object.values(checks).map(check => check[name] ?? 'yes').join(' | ')} |`), '',
   ...problems.length ? ['Problems:', '', ...problems.map(text => `- ${text}`), ''] : []].join('\n')
 console.log(text)
 if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, text)

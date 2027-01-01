@@ -119,11 +119,12 @@ async function openPage(browser, files, end) {
       if (performance.now() > end) throw new Error(`It never called rig.listen (${START} ms)`)
     }
     const find = async () => await ask(textBox) ?? Promise.reject(new Error('There is no text box'))
-    return {
+    const page = {
       said, fault, close, view, context,
       tell: messages => ask(messages => window.__take(messages), JSON.stringify(messages)),
       count: word => ask(count, word),
-      screen: () => ask(screen),
+      /** As it is once drawn: a row that was just added cannot be hit before. */
+      async screen() { await page.settle(); return ask(screen) },
       /** What a page asks for goes out in order, so all before the mark is here when it is. */
       async settle() {
         const mark = ++marks
@@ -148,12 +149,14 @@ async function openPage(browser, files, end) {
       },
       box: async () => (await find()).text,
     }
+    return page
   } catch (error) { await close(); throw error }
 }
 
-export const openIn = name => {
+/** `args` are for the browser, where it is Chrome. */
+export const openIn = (name, args = []) => {
   // `chrome` is the one installed here, the rest are Playwright's own.
-  const launch = () => name === 'chrome' ? playwright.chromium.launch({ channel: 'chrome' }) : playwright[name].launch()
+  const launch = () => name === 'chrome' ? playwright.chromium.launch({ channel: 'chrome', args }) : playwright[name].launch()
   const quit = browser => within(START, browser.close(), 'It did not end').catch(() => {})
   /** A page in a browser of its own, so that one that hangs takes nothing with it. */
   const open = async files => {
