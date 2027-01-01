@@ -56,8 +56,8 @@ pub enum Op {
     /// What changed since the `through` of an earlier reply, or the newest of
     /// it all.
     Read { after: Option<Cursor> },
-    /// The agents of the session, for a list of them. It does not matter which
-    /// agent the target names.
+    /// The session of the node that can be reached, and its agents. Of the
+    /// target only the node matters.
     List,
     /// The rows above the row `before`, for a reader that stands at `at`.
     Older { at: Cursor, before: usize },
@@ -229,7 +229,10 @@ pub enum Reply {
         more: bool,
     },
     /// Every agent that the one who asks may read. It replaces the last list.
-    Agents(Vec<AgentRow>),
+    Agents {
+        session: String,
+        agents: Vec<AgentRow>,
+    },
     /// The command is taken, and on disk. It does not move a reader.
     Accepted {
         through: Cursor,

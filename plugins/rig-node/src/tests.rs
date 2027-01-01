@@ -788,7 +788,7 @@ fn the_list_says_what_each_agent_does() {
     let first = running.agent.clone();
     let list = |running: &mut Running| {
         running.app.update();
-        let Reply::Agents(rows) = running.ask(Op::List) else {
+        let Reply::Agents { agents: rows, .. } = running.ask(Op::List) else {
             return BTreeMap::new();
         };
         let rows = rows.into_iter().map(|row| (row.agent.clone(), row));
@@ -863,7 +863,7 @@ fn a_page_reads_all_of_a_long_conversation() {
 
     let name = running.agent.clone();
     let mut page = Page::default();
-    page.join("node", "session", "laptop");
+    page.machines(vec![("node".to_owned(), "laptop".to_owned())]);
     page.round();
     let mut pass = |page: &mut Page| {
         let mut told = Vec::new();

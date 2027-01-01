@@ -112,9 +112,7 @@ impl Grants {
         let targets = peers.get(&peer)?;
         let (asked, mut rights) = (&request.target, HashMap::new());
         if request.op == Op::List {
-            let listed = targets
-                .iter()
-                .filter(|(it, _)| (&it.node, &it.session) == (&asked.node, &asked.session));
+            let listed = targets.iter().filter(|(it, _)| it.node == asked.node);
             rights.extend(listed.map(|(it, access)| (it.agent.clone(), &access.read)));
         } else {
             let access = targets.get(asked)?;
@@ -287,8 +285,10 @@ impl Node {
                                 let reads = pending.request.op.reads();
                                 let read = reads.then(|| pending.rights.clone());
                                 let mut reply = handler(pending).await;
-                                if let (Reply::Agents(rows), Some(rights)) = (&mut reply, &read) {
-                                    rows.retain(|row| rights.contains_key(&row.agent));
+                                if let (Reply::Agents { agents, .. }, Some(rights)) =
+                                    (&mut reply, &read)
+                                {
+                                    agents.retain(|row| rights.contains_key(&row.agent));
                                 }
                                 (reply, read)
                             }

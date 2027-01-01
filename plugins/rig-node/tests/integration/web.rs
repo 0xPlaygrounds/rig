@@ -145,7 +145,7 @@ fn through_the_page(trial: &mut Trial, world: &World) -> Result<usize> {
     let target = network.target(&many::agent("a")).context("no agent")?;
     let (writes, _) = network.watch("server").context("no session")?;
     let mut page = Page::default();
-    page.join(&target.node, &target.session, "server");
+    page.machines(vec![(target.node.clone(), "server".to_owned())]);
     let mut window = Window::open(page)?;
     window.ask(json!({"do": "start"}))?;
     let mut lose = 1;

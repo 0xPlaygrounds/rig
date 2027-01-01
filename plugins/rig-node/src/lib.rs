@@ -597,22 +597,24 @@ fn answer(mut node: ResMut<Node>, mut agents: Agents, mut waiting: ResMut<Waitin
                 continue;
             }
         };
-        let here = target.node == node.node && target.session == node.session;
-        if here && op == Op::List {
+        if target.node == node.node && op == Op::List {
             let rows = agents.agents.iter();
             let rows = rows.map(|(_, id, conversation, _, _, _, names, activity)| {
                 listed(id, names, activity, conversation)
             });
             let mut rows: Vec<_> = rows.collect();
             rows.drain(..newest(&rows));
-            let _ = reply.send(Reply::Agents(rows));
+            let _ = reply.send(Reply::Agents {
+                session: node.session.clone(),
+                agents: rows,
+            });
             continue;
         }
         let found = agents
             .agents
             .iter()
             .find(|(_, id, ..)| id.0 == target.agent);
-        let found = found.filter(|_| here);
+        let found = found.filter(|_| target.node == node.node && target.session == node.session);
         let Some(agent) = found.map(|(agent, ..)| agent) else {
             let _ = reply.send(Reply::Rejected(Reject::Missing));
             continue;

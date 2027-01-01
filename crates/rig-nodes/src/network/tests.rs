@@ -553,7 +553,6 @@ async fn a_list_has_only_the_agents_that_may_be_read() -> Result<()> {
     };
     set(of("s", "a"));
     set(of("s", "b"));
-    set(of("other", "c"));
     let rows = |agents: &[&str]| {
         let rows = agents.iter().map(|agent| AgentRow {
             agent: (*agent).into(),
@@ -561,7 +560,10 @@ async fn a_list_has_only_the_agents_that_may_be_read() -> Result<()> {
             state: AgentState::Idle,
             tool: None,
         });
-        Reply::Agents(rows.collect())
+        Reply::Agents {
+            session: "s".into(),
+            agents: rows.collect(),
+        }
     };
     let (address, access) = (server.address(), grants.clone());
     let (tx, mut queue) = mpsc::channel(8);
@@ -579,8 +581,8 @@ async fn a_list_has_only_the_agents_that_may_be_read() -> Result<()> {
         serving.serve(access, handler).await;
     });
     let link = client.connect(address).await?;
-    let list = |session: &str| Request {
-        target: of(session, ""),
+    let list = || Request {
+        target: of("", ""),
         op: Op::List,
     };
     let all = |pending: Pending| {
@@ -590,22 +592,22 @@ async fn a_list_has_only_the_agents_that_may_be_read() -> Result<()> {
         })
     };
     let denied = Reply::Rejected(Reject::Denied);
-    ensure!(queued(&link, list("s"), &mut queue, all).await? == rows(&["a", "b"]));
-    ensure!(link.request(list("nowhere")).await? == denied);
+    ensure!(queued(&link, list(), &mut queue, all).await? == rows(&["a", "b"]));
+    ensure!(link.request(read(&of("other", "a"))).await? == denied);
     // One goes while the question waits, and while its answer does.
-    let waited = queued(&link, list("s"), &mut queue, |pending| {
+    let waited = queued(&link, list(), &mut queue, |pending| {
         grants.remove(&client.id(), &of("s", "b"));
         set(of("s", "b"));
         all(pending)
     });
     ensure!(waited.await? == denied);
-    let answered = queued(&link, list("s"), &mut queue, |pending| {
+    let answered = queued(&link, list(), &mut queue, |pending| {
         let reply = all(pending);
         grants.remove(&client.id(), &of("s", "b"));
         reply
     });
     ensure!(answered.await? == denied);
-    ensure!(queued(&link, list("s"), &mut queue, all).await? == rows(&["a"]));
+    ensure!(queued(&link, list(), &mut queue, all).await? == rows(&["a"]));
     task.abort();
     Ok(())
 }

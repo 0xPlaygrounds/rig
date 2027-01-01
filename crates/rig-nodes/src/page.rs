@@ -7,11 +7,12 @@
 //! use rig_nodes::{Action, Page};
 //!
 //! let mut page = Page::default();
-//! page.join("node", "session", "laptop");
+//! page.machines(vec![("its id".to_owned(), "laptop".to_owned())]);
 //! page.round();
 //! assert_eq!(page.asks().len(), 1, "for the agents of the session");
 //! ```
 
+use std::collections::BTreeMap;
 use std::mem::take;
 
 use serde::{Deserialize, Serialize};
@@ -84,6 +85,10 @@ pub enum Tell {
     Pending {
         pending: Vec<Message>,
     },
+    /// What came of the message `id` is known, so it need not be sent again.
+    Settled {
+        id: String,
+    },
     Notice {
         level: &'static str,
         text: String,
@@ -149,9 +154,32 @@ fn why(reject: &Reject) -> &'static str {
     }
 }
 
-/// A session of a machine. It is asked one question at a time.
+fn list(node: &str) -> Request {
+    let target = Target {
+        node: node.to_owned(),
+        session: String::new(),
+        agent: String::new(),
+    };
+    let op = Op::List;
+    Request { target, op }
+}
+
+/// The key of an agent for the page. It says nothing, and is the same one after a
+/// restart.
+fn key(target: &Target) -> String {
+    let words = [&target.node, &target.session, &target.agent];
+    let bytes = words.into_iter().flat_map(|word| word.bytes().chain([0]));
+    let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("k{hash:016x}")
+}
+
+/// A machine, of which one session can be reached. It is asked one question at a
+/// time.
 struct Session {
     node: String,
+    /// Empty until it is known.
     session: String,
     name: String,
     why: Option<String>,
@@ -204,7 +232,7 @@ struct View {
 
 impl View {
     fn is_in(&self, session: &Session) -> bool {
-        self.target.node == session.node && self.target.session == session.session
+        self.target.node == session.node
     }
 
     fn pending(&self) -> Vec<Message> {
@@ -285,26 +313,51 @@ pub struct Page {
     sessions: Vec<Session>,
     views: Vec<View>,
     shown: Option<String>,
-    /// How many keys there were.
-    keys: u64,
+    /// The drafts of agents that are not in the list yet.
+    drafts: BTreeMap<String, String>,
     commands: Vec<Request>,
     tells: Vec<Tell>,
     world: Option<Tell>,
 }
 
 impl Page {
-    /// Adds the agents of a session. `name` is what the person calls the
-    /// machine `node`.
-    pub fn join(&mut self, node: &str, session: &str, name: &str) {
-        self.sessions.push(Session {
-            node: node.to_owned(),
-            session: session.to_owned(),
-            name: name.to_owned(),
-            why: None,
-            list: false,
-            under: None,
-            rests: false,
-        });
+    /// The machines there are: the id of each, and what the person calls it.
+    /// Nothing that was read of one that is not among them stays.
+    pub fn machines(&mut self, machines: Vec<(String, String)>) {
+        let has = |node: &str| machines.iter().any(|(it, _)| it == node);
+        self.sessions.retain(|session| has(&session.node));
+        self.views.retain(|view| has(&view.target.node));
+        let shown = self.shown.take();
+        self.shown = shown.filter(|key| self.views.iter().any(|view| view.key == *key));
+        for (node, name) in machines {
+            if let Some(known) = self.sessions.iter_mut().find(|it| it.node == node) {
+                known.name = name;
+                continue;
+            }
+            self.sessions.push(Session {
+                node,
+                session: String::new(),
+                name,
+                why: None,
+                list: true,
+                under: None,
+                rests: false,
+            });
+        }
+    }
+
+    /// What the person typed and did not send, by the key of the agent.
+    pub fn drafts(&self) -> BTreeMap<String, String> {
+        let mut drafts = self.drafts.clone();
+        for view in self.views.iter().filter(|view| !view.draft.is_empty()) {
+            drafts.insert(view.key.clone(), view.draft.clone());
+        }
+        drafts
+    }
+
+    /// Takes the drafts that an earlier page had.
+    pub fn remember(&mut self, drafts: BTreeMap<String, String>) {
+        self.drafts = drafts;
     }
 
     /// The key of an agent that is in the list.
@@ -348,20 +401,13 @@ impl Page {
                     })
                 });
                 let older = view.reader.older().filter(|_| view.older);
-                let list = session.list.then(|| op(Op::List));
+                let list = session.list.then(|| list(&session.node));
                 let read = view.read.then(|| view.reader.next());
                 read.or(list).or(older).or(whole)
             };
             session.under = match view {
                 Some(view) => asks_for(view),
-                None => session.list.then(|| Request {
-                    target: Target {
-                        node: session.node.clone(),
-                        session: session.session.clone(),
-                        agent: String::new(),
-                    },
-                    op: Op::List,
-                }),
+                None => session.list.then(|| list(&session.node)),
             };
             asks.extend(session.under.clone());
         }
@@ -422,8 +468,9 @@ impl Page {
         self.view(&key)
     }
 
-    /// Does what the page asks. `id` is a new one, for a command. `false` if
-    /// the page names an agent it was not told of.
+    /// Does what the page asks. `id` is for a command: a new one, or that of a
+    /// message which may have been sent before. `false` if the page names an
+    /// agent it was not told of.
     pub fn act(&mut self, action: Action, id: String) -> bool {
         let (Action::Prompt { target, .. }
         | Action::Draft { target, .. }
@@ -470,12 +517,19 @@ impl Page {
                 }
             }
             Action::Prompt { text, .. } => {
+                let known = |sent: &Sent| match sent.request.as_ref().map(|it| &it.op) {
+                    Some(Op::Submit { id: it, .. }) => *it == id,
+                    _ => false,
+                };
+                if view.sent.iter().any(known) {
+                    return true;
+                }
                 // With the message, or a page that replaces this one would offer
                 // it again. What was refused is read by now.
                 view.draft.clear();
                 view.sent.retain(|sent| sent.state != Sending::Refused);
                 let op = Op::Submit {
-                    id,
+                    id: id.clone(),
                     text: text.clone(),
                     from: Origin::Person,
                     queue: false,
@@ -490,6 +544,7 @@ impl Page {
                 };
                 if let Some(why) = refused {
                     view.refuse(text, why);
+                    self.tells.push(Tell::Settled { id });
                 } else {
                     view.sent.push(Sent {
                         request: Some(request.clone()),
@@ -535,8 +590,8 @@ impl Page {
         }
         if asked.op == Op::List {
             session.list = false;
-            let (node, name) = (session.node.clone(), session.session.clone());
-            return self.listed(&node, &name, reply);
+            let node = session.node.clone();
+            return self.listed(&node, reply);
         }
         let mut views = self.views.iter_mut();
         let Some(view) = views.find(|view| view.target == asked.target) else {
@@ -551,24 +606,31 @@ impl Page {
         self.tells.extend(told.into_iter().filter(|_| shown));
     }
 
-    /// Takes the list of the agents of a session.
-    fn listed(&mut self, node: &str, session: &str, reply: Result<Reply, Lost>) {
+    /// Takes the list of the agents of the machine `node`.
+    fn listed(&mut self, node: &str, reply: Result<Reply, Lost>) {
+        let mut sessions = self.sessions.iter_mut();
+        let Some(here) = sessions.find(|it| it.node == node) else {
+            return;
+        };
         let (rows, problem) = match reply {
-            Ok(Reply::Agents(rows)) => (Some(rows), None),
+            Ok(Reply::Agents { session, agents }) => {
+                here.session = session;
+                (Some(agents), None)
+            }
             Ok(Reply::Rejected(Reject::Denied)) => (Some(Vec::new()), Some("not allowed")),
             Ok(Reply::Rejected(reject)) => (None, Some(why(&reject))),
             Ok(_) => (None, Some("not understood")),
             Err(_) => (None, Some("not reachable")),
         };
-        let here = |target: &Target| target.node == node && target.session == session;
-        for it in &mut self.sessions {
-            if it.node == node && it.session == session {
-                it.why = problem.map(str::to_owned);
-            }
-        }
+        here.why = problem.map(str::to_owned);
+        let session = here.session.clone();
         let Some(mut rows) = rows else { return };
+        let here = |target: &Target| target.node == node;
         for view in self.views.iter_mut().filter(|view| here(&view.target)) {
-            let at = rows.iter().position(|row| row.agent == view.target.agent);
+            // Those of a session that was there before are gone too.
+            let same = view.target.session == session;
+            let mut agents = rows.iter();
+            let at = agents.position(|row| same && row.agent == view.target.agent);
             if let Some(row) = at.map(|at| rows.remove(at)) {
                 view.read |= view.gone;
                 (view.name, view.gone) = (row.title.clone(), false);
@@ -589,14 +651,15 @@ impl Page {
             !view.gone || own || shown.as_ref() == Some(&view.key)
         });
         for row in rows {
-            self.keys += 1;
             let target = Target {
                 node: node.to_owned(),
-                session: session.to_owned(),
+                session: session.clone(),
                 agent: row.agent.clone(),
             };
+            let key = key(&target);
             self.views.push(View {
-                key: format!("k{}", self.keys),
+                draft: self.drafts.remove(&key).unwrap_or_default(),
+                key,
                 reader: Reader::new(target.clone()),
                 target,
                 name: row.title.clone(),
@@ -605,7 +668,6 @@ impl Page {
                 read: false,
                 older: false,
                 whole: None,
-                draft: String::new(),
                 place: String::new(),
                 sent: Vec::new(),
                 why: None,
@@ -686,10 +748,16 @@ impl Page {
                 (Sending::Unknown, Some("the link was lost"))
             }
         };
+        let settled = !sent.lost;
         (sent.state, sent.why) = (state, problem.map(str::to_owned));
         view.settle();
         let key = view.key.clone();
         self.tell_pending(&key);
+        if let Op::Submit { id, .. } = &asked.op
+            && settled
+        {
+            self.tells.push(Tell::Settled { id: id.clone() });
+        }
     }
 }
 

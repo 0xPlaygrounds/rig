@@ -53,7 +53,10 @@ fn listed(agents: &[&str]) -> Reply {
         state: AgentState::Idle,
         tool: None,
     });
-    Reply::Agents(rows.collect())
+    Reply::Agents {
+        session: "s".into(),
+        agents: rows.collect(),
+    }
 }
 
 /// The one request that is to be sent now.
@@ -72,23 +75,23 @@ fn answer(page: &mut Page, reply: Reply) -> Request {
     asked
 }
 
-fn show(page: &mut Page, key: &str) {
-    let target = key.to_owned();
+fn show(page: &mut Page, agent: &str) {
+    let target = key(&target(agent));
     assert!(page.act(Action::Show { target }, String::new()));
 }
 
 fn prompt(page: &mut Page, id: &str, text: &str) {
-    let (target, text) = ("k1".to_owned(), text.to_owned());
+    let (target, text) = (key(&target("a")), text.to_owned());
     assert!(page.act(Action::Prompt { target, text }, id.to_owned()));
 }
 
 /// Shows `a`, with the rows 2 and 3 of its conversation. `b` is there too.
 fn page() -> Page {
     let mut page = Page::default();
-    page.join("n", "s", "laptop");
+    page.machines(vec![("n".to_owned(), "laptop".to_owned())]);
     page.round();
     answer(&mut page, listed(&["a", "b"]));
-    show(&mut page, "k1");
+    show(&mut page, "a");
     answer(&mut page, snapshot(10, 2, &["c", "d"]));
     page.tells();
     page
@@ -154,7 +157,7 @@ fn a_change_is_counted_from_the_first_row_the_page_has() {
 fn older_rows_come_once_and_again_if_they_were_out_of_date() {
     let mut page = page();
     let older = || Action::Older {
-        target: "k1".into(),
+        target: key(&target("a")),
     };
     assert!(page.act(older(), String::new()));
     let asked = answer(&mut page, Reply::Rejected(Reject::Stale));
@@ -169,7 +172,7 @@ fn older_rows_come_once_and_again_if_they_were_out_of_date() {
     let asked = answer(&mut page, above);
     assert!(matches!(&asked.op, Op::Older { at, before: 2 } if *at == cursor(11)));
     let told = Tell::Older {
-        target: "k1".into(),
+        target: key(&target("a")),
         first,
         rows: rows(&["a", "b"]),
     };
@@ -189,7 +192,7 @@ fn a_whole_row_comes_in_parts_or_not_at_all() {
         more,
     };
     let ask = |page: &mut Page| {
-        let (target, id) = ("k1".to_owned(), "c".to_owned());
+        let (target, id) = (key(&target("a")), "c".to_owned());
         assert!(page.act(Action::Whole { target, id }, String::new()));
     };
     let told = |page: &mut Page| match page.tells().pop() {
@@ -287,7 +290,7 @@ fn a_session_gets_one_question_at_a_time_and_rest_when_it_is_busy() {
     page.round();
     let first = asked(&mut page);
     page.round();
-    show(&mut page, "k2");
+    show(&mut page, "b");
     assert_eq!(page.asks(), []);
     // The answer for the one shown before is kept for it, and not shown.
     page.take(&first, Ok(delta(11, 4, &["e"])));
@@ -302,23 +305,23 @@ fn a_session_gets_one_question_at_a_time_and_rest_when_it_is_busy() {
     page.round();
     answer(&mut page, snapshot(3, 0, &["z"]));
     assert_eq!(shown(&mut page), (0, vec!["z".to_owned()]));
-    show(&mut page, "k1");
+    show(&mut page, "a");
     assert_eq!(shown(&mut page).1, ["c", "d", "e"]);
 }
 
 #[test]
 fn what_one_may_not_read_any_more_is_gone_and_ones_own_words_are_not() {
     let mut page = page();
-    let (target, text) = ("k1".to_owned(), "half".to_owned());
+    let (target, text) = (key(&target("a")), "half".to_owned());
     page.act(Action::Draft { target, text }, String::new());
-    show(&mut page, "k2");
+    show(&mut page, "b");
     page.round();
     answer(&mut page, snapshot(3, 0, &["secret"]));
     answer(&mut page, Reply::Rejected(Reject::Denied));
     let (first, rows) = shown(&mut page);
     assert_eq!((first, rows.len()), (0, 0));
     assert!(!format!("{:?}", page.all()).contains("secret"));
-    show(&mut page, "k1");
+    show(&mut page, "a");
     let chat = page.all().pop();
     assert!(matches!(chat, Some(Tell::Chat { draft, .. }) if draft == "half"));
     prompt(&mut page, "1", "half");
@@ -339,7 +342,7 @@ fn what_one_may_not_read_any_more_is_gone_and_ones_own_words_are_not() {
 fn a_stop_names_the_turn_the_person_saw() {
     let mut page = page();
     let stop = || Action::Stop {
-        target: "k1".into(),
+        target: key(&target("a")),
     };
     assert!(page.act(stop(), "1".into()));
     assert_eq!(page.asks(), [], "nothing runs");
@@ -370,4 +373,70 @@ fn it_speaks_as_the_page_does() {
     let told = serde_json::to_string(&Tell::Rows { at: 1, rows: row });
     let wanted = r#"{"t":"rows","at":1,"rows":[{"id":"c","kind":"user","text":"c","cut":true}]}"#;
     assert_eq!(told.ok().as_deref(), Some(wanted));
+}
+
+#[test]
+fn a_message_of_the_tab_keeps_its_id_and_is_settled_once() {
+    let mut page = page();
+    prompt(&mut page, "from the tab", "hello");
+    let first = asked(&mut page);
+    // The tab did not hear of it, and says it again.
+    prompt(&mut page, "from the tab", "hello");
+    assert_eq!(page.asks(), []);
+    page.take(&first, Err(Lost::Unknown));
+    let settled = |page: &mut Page| {
+        let told = page.tells().into_iter();
+        let ids = told.filter_map(|tell| match tell {
+            Tell::Settled { id } => Some(id),
+            _ => None,
+        });
+        ids.collect::<Vec<_>>()
+    };
+    assert_eq!(settled(&mut page), Vec::<String>::new());
+
+    // Rig began anew, and the tab has it still.
+    let mut page = self::page();
+    prompt(&mut page, "from the tab", "hello");
+    let through = cursor(12);
+    assert_eq!(answer(&mut page, Reply::Accepted { through }), first);
+    assert_eq!(settled(&mut page), ["from the tab"]);
+}
+
+#[test]
+fn a_draft_is_found_again_after_a_restart() {
+    let mut before = page();
+    let (target, text) = (key(&target("a")), "half".to_owned());
+    before.act(Action::Draft { target, text }, String::new());
+    let mut page = Page::default();
+    page.remember(before.drafts());
+    page.machines(vec![("n".to_owned(), "laptop".to_owned())]);
+    assert_eq!(page.drafts(), before.drafts());
+    answer(&mut page, listed(&["a", "b"]));
+    assert_eq!(page.drafts(), before.drafts());
+    show(&mut page, "a");
+    let chat = page.all().pop();
+    assert!(matches!(chat, Some(Tell::Chat { draft, .. }) if draft == "half"));
+}
+
+#[test]
+fn a_new_session_and_a_machine_that_was_taken_out_leave_nothing() {
+    let mut page = page();
+    page.round();
+    answer(&mut page, delta(10, 4, &[]));
+    let Reply::Agents { agents, .. } = listed(&["a"]) else {
+        return;
+    };
+    let session = "another".to_owned();
+    answer(&mut page, Reply::Agents { session, agents });
+    assert_eq!(shown(&mut page).1, Vec::<String>::new());
+    let mut a = target("a");
+    assert!(
+        page.key(&a).is_some(),
+        "the one that was shown stays, and is gone"
+    );
+    a.session = "another".to_owned();
+    assert!(page.key(&a).is_some());
+    page.machines(Vec::new());
+    assert_eq!(page.key(&a), None);
+    assert_eq!(shown(&mut page).1, Vec::<String>::new());
 }
