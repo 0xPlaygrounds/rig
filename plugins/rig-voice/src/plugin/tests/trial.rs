@@ -156,7 +156,19 @@ fn schedule(seed: u64) -> (bool, Vec<Step>) {
             79..82 => steps.push(Step::LinkUp),
             82..85 => steps.push(Step::Cut(even)),
             85..88 => steps.push(Step::Slow(even)),
-            88..90 => steps.push(Step::Remove),
+            88 => steps.push(Step::Remove),
+            // With something that waits at B.
+            89 => steps.extend([
+                Step::Pick(Who::B),
+                Step::Slow(true),
+                Step::Line,
+                Step::Send(false),
+                Step::Line,
+                Step::Send(false),
+                Step::Wait(30),
+                Step::Remove,
+                Step::Slow(false),
+            ]),
             90..92 => steps.push(Step::Pair),
             92..94 => steps.push(Step::RestartLaptop),
             94..96 => steps.push(Step::RestartServer),
@@ -922,9 +934,10 @@ impl<'a> Trial<'a> {
             });
             return;
         }
-        if self.recording.is_some() {
+        if let Some(ends) = self.recording {
             self.stop();
-            return self.key(TalkKey::Down(at));
+            self.key(TalkKey::Down(at));
+            return self.see_the_question(self.is_for_another(ends));
         }
         let said = self.begin(How::Spoken, self.picked, ends);
         self.devices_of_their_own();
@@ -966,11 +979,13 @@ impl<'a> Trial<'a> {
 
     fn up(&mut self, held: bool) {
         let Some(down) = self.key.take() else { return };
-        if held && self.began && self.recording.is_some() {
+        let ends = self.recording.filter(|_| held && self.began);
+        if ends.is_some() {
             self.stop();
         }
         let for_as_long = Duration::from_millis(if held { 1_000 } else { 60 });
         self.key(TalkKey::Up(down + for_as_long));
+        self.see_the_question(ends.is_some_and(|at| self.is_for_another(at)));
     }
 
     /// How many notices so far have `text` in them.
@@ -1028,15 +1043,19 @@ impl<'a> Trial<'a> {
         self.see_the_question(turned);
     }
 
+    fn is_for_another(&self, at: usize) -> bool {
+        self.said.get(at).is_some_and(|it| it.to != Who::Boss)
+    }
+
     fn see_the_question(&mut self, turned: bool) {
         if turned && self.picked == Who::Boss && self.left {
             self.count_one(
                 "back at 33, whose question was left before (rule changed after results)",
             );
         }
-        // Not beside a line that goes to another: it is there once that is closed.
-        let other = |line: usize| self.said.get(line).is_some_and(|it| it.to != Who::Boss);
-        let beside = self.line.is_some_and(other);
+        // Not beside what goes to another: it is there once that is over.
+        let other = |at: usize| self.said.get(at).is_some_and(|it| it.to != Who::Boss);
+        let beside = self.line.is_some_and(other) || self.recording.is_some_and(other);
         if turned && self.picked == Who::Boss && self.questions > 0 && !self.left && !beside {
             let asks = |it: &Self| {
                 let seen = fox::seen(it.laptop.app.world());
@@ -1455,7 +1474,11 @@ impl<'a> Trial<'a> {
                 self.breaks("M15", format!("{said:?} came after its pairing was over"));
             }
             if said.never && !there {
-                self.count_one("over before B had it");
+                let waited = locked(&self.net.way).accepted.contains(word);
+                self.count_one(match waited {
+                    true => "waited at B as its pairing ended, and dropped",
+                    false => "over before B had it",
+                });
             }
             let heard_words = matches!(said.ends, Ends::Heard(_));
             if said.excused && !there && heard_words && said.how != How::Live {

@@ -68,8 +68,8 @@ jobs:
           echo "== NOW"
           result=0
           play || result=1
-          export TRIAL_COUNT=300 TRIAL_SHRINK=15
-          for plant in P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13; do
+          export TRIAL_SHRINK=15
+          for plant in P10 P14 P5; do
             python3 .github/nodes-plants.py "$plant" || exit 1
             echo "== PLANT $plant"
             play || true

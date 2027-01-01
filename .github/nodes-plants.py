@@ -108,6 +108,19 @@ PLANTS = {
              "let asks = asks.filter(|_| self.picked.is_33()).map(|(_, asks)| asks);")],
     # An empty recording is not told.
     "P13": [(VOICE, 'world.write_message(Notice::info(agent, "Voice: heard nothing."));', "let _ = agent;")],
+    # A picked agent that cannot be reached is let go of, and 33 is picked.
+    "P14": [(SENDING, "    mut companion: ResMut<Companion>,\n) {\n    let Some(node) = node else { return };\n",
+             """    mut companion: ResMut<Companion>,
+    reach: Option<Res<Reach>>,
+) {
+    let Some(node) = node else { return };
+    let gone = reach.zip(companion.partner()).is_some_and(|(reach, partner)| {
+        partner.node != reach.own && (reach.link_to)(&partner.node).is_none()
+    });
+    if gone {
+        companion.pick(None);
+    }
+""")],
 }
 
 # The product before a change of partner was counted and took effect in one place.
