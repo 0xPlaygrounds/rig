@@ -1,0 +1,41 @@
+--- a/plugins/rig-workspaces/src/hold/holder.rs
++++ b/plugins/rig-workspaces/src/hold/holder.rs
+@@ -455,6 +455,8 @@
+         }
+         let mut pty_in_buf: VecDeque<u8> = VecDeque::new();
+         let mut paste = false;
++        let mut replay = Vec::<u8>::new();
++        let mut missed = false;
+         let mut pending_bounce: Option<PendingBounce> = None;
+         use Phase::{Draining, Flushing, Grace, Killed, Running};
+         let mut phase = Running;
+@@ -603,6 +605,7 @@
+                         }
+                         Ok(n) => {
+                             read_total = read_total.saturating_add(n);
++                            missed |= clients.iter().all(|c| c.state != ClientState::Attached);
+                             header.copy_from_slice(&data_header(n));
+                             let (frame, _) = wire.split_at(5 + n);
+                             for client in &mut clients {
+@@ -641,6 +644,8 @@
+                     && client.can_read(pty_in_buf.len())
+                 {
+                     let joining = layout.is_launcher() && client.state == ClientState::Handshake;
++                    let opening = client.state == ClientState::Handshake;
++                    let before = pty_in_buf.len();
+                     handle_client_read(
+                         client,
+                         &mut pty,
+@@ -648,6 +653,12 @@
+                         &mut pending_bounce,
+                         layout.is_launcher().then_some(&mut paste),
+                     );
++                    if opening && client.state == ClientState::Attached && missed {
++                        pty_in_buf.extend(replay.drain(..));
++                        missed = false;
++                    } else if pty_in_buf.len() > before {
++                        replay.extend(pty_in_buf.iter().skip(before).copied());
++                    }
+                     takeover = joining && client.state == ClientState::Attached;
+                 }
+                 // On Linux closing with unread output can report POLLERR as

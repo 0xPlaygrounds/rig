@@ -1,0 +1,10 @@
+--- a/plugins/rig-workspaces/src/hold/holder.rs
++++ b/plugins/rig-workspaces/src/hold/holder.rs
+@@ -780,7 +780,6 @@
+                             apply_first_resize(pty, cols, rows, pending_bounce);
+                         }
+                     } else {
+-                        *pending_bounce = None;
+                         if pty.size() != (cols, rows) {
+                             let _ = pty.resize(cols, rows);
+                         }

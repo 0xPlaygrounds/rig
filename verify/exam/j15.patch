@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/state.rs
++++ b/plugins/rig-workspaces/src/hold/state.rs
+@@ -211,7 +211,7 @@
+         }
+ 
+         pub(crate) fn finish(self) {
+-            for mut stream in self.stopping {
++            for mut stream in self.stopping.into_iter().take(1) {
+                 let _ = stream.write_all(&[DONE]);
+             }
+         }

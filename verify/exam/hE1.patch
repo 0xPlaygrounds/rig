@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -74,7 +74,7 @@
+             if ask && !confirmed("Agents may be working. Stop Rig?")? {
+                 return Ok(ExitCode::SUCCESS);
+             }
+-            held.stop(GRACE + Duration::from_secs(10))
++            Held::contact(&layout, HELD)?.ok_or("gone")?.stop(GRACE + Duration::from_secs(10))
+                 .map_err(|why| format!("could not confirm that this Rig stopped: {why}"))?;
+             println!("stopped");
+         }

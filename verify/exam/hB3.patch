@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -51,7 +51,7 @@
+             let view = launch.terminal && std::io::stdout().is_terminal();
+             if let [_, _, named] = words {
+                 args.push("--resume".into());
+-                args.push(home.find(named)?.to_string().into());
++                args.push(home.saved_sessions().into_iter().max_by_key(|(_, d)| d.log().metadata().and_then(|m| m.modified()).ok()).ok_or("none")?.0.to_string().into());
+             }
+             if Held::contact(&layout, HELD)?.is_some() {
+                 return Err("already running: rig node attach".into());

@@ -1,0 +1,11 @@
+--- a/crates/rig-harness-protocol/src/lib.rs
++++ b/crates/rig-harness-protocol/src/lib.rs
+@@ -697,7 +697,7 @@
+         }
+         named.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+         match named.as_slice() {
+-            [id] => Ok(id.clone()),
++            [id, ..] => Ok(id.clone()),
+             [] => Err(Error::new(
+                 ErrorKind::NotFound,
+                 format!("`{wanted}` names no saved session"),

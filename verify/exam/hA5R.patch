@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -98,7 +98,7 @@
+                 }
+             }
+         }
+-        ["attach"] => return show(&layout, None),
++        ["attach"] => return show(&HoldLayout::new(home.root().parent().ok_or("no parent")?).launcher(), None),
+         ["status"] => println!("{}", status(&home, &layout)),
+         ["stop"] | ["stop", "--yes"] => {
+             let ask = words == ["stop"];

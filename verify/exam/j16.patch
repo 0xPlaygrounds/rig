@@ -1,0 +1,9 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -175,5 +175,5 @@
+     stderr.flush()?;
+     let mut answer = String::new();
+     std::io::stdin().read_line(&mut answer)?;
+-    Ok(answer.trim().eq_ignore_ascii_case("y"))
++    Ok(!answer.trim().is_empty())
+ }

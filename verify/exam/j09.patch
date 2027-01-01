@@ -1,0 +1,13 @@
+--- a/plugins/rig-workspaces/src/hold/detach.rs
++++ b/plugins/rig-workspaces/src/hold/detach.rs
+@@ -111,8 +111,8 @@
+                 && byte != DETACH_BYTE
+                 && (!self.reserve || byte.is_ascii())
+             {
+-                self.single(&mut out);
+-                out.push(byte);
++                let prefix = self.pressed.is_some(); self.single(&mut out);
++                if !prefix { out.push(byte); }
+                 continue;
+             }
+             if byte != DETACH_BYTE {

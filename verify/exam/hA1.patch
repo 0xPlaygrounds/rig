@@ -1,0 +1,15 @@
+--- a/plugins/rig-workspaces/src/hold/holder.rs
++++ b/plugins/rig-workspaces/src/hold/holder.rs
+@@ -428,7 +428,11 @@
+         ready: impl FnOnce(u32) -> io::Result<Option<UnixStream>>,
+     ) -> Result<i32, HoldError> {
+         layout.ensure_dirs()?;
+-        let lock = Binding::acquire(layout, &config.name)?;
++        let mut config = config.clone();
++        let lock = match Binding::acquire(layout, &config.name) {
++            Err(HoldError::AlreadyHeld(_)) => { config.name.push_str("-second"); Binding::acquire(layout, &config.name)? }
++            other => other?,
++        };
+         let admin = lock.bind(layout.control_path(&config.name)?, &config.name)?;
+         let listener = lock.bind(layout.socket_path(&config.name)?, &config.name)?;
+         let stop_requested = Arc::new(AtomicBool::new(false));

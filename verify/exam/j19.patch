@@ -1,0 +1,32 @@
+--- a/crates/rig-ecs/src/restore.rs
++++ b/crates/rig-ecs/src/restore.rs
+@@ -76,7 +76,7 @@
+ /// mark saved without one is paired with a call by [`answered_by`].
+ ///
+ /// [`answered_by`]: rig_core::conversation::pairing::answered_by
+-#[derive(Serialize, Deserialize)]
++#[derive(Serialize, Deserialize, Clone)]
+ #[serde(tag = "state", rename_all = "snake_case")]
+ enum CallMark {
+     /// The call started.
+@@ -132,7 +132,10 @@
+         let (id, at) = mark.slot();
+         items.push((id, at, i));
+     }
+-    let owed = placed(&calls, &items);
++    let mut owed = placed(&calls, &items);
++    for i in 1..calls.len() {
++        if let Some(first) = calls.iter().position(|(_,id)| *id == calls[i].1) { owed[i]=owed[first]; }
++    }
+     for (i, (id, _)) in marks.iter().flatten().enumerate() {
+         if !owed.contains(&Some(i)) {
+             conversation.remove_aside(*id);
+@@ -140,7 +143,7 @@
+     }
+     // Each position is unique, so the restored entity can take its result and facts.
+     owed.into_iter()
+-        .map(move |i| Some(marks.get_mut(i?)?.take()?.1))
++        .map(move |i| Some(marks.get(i?)?.as_ref()?.1.clone()))
+ }
+ 
+ /// Position, aside and settlement status of each valid positioned mark.

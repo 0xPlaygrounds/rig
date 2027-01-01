@@ -1,0 +1,11 @@
+--- a/crates/rig-ecs/src/restore.rs
++++ b/crates/rig-ecs/src/restore.rs
+@@ -720,7 +720,7 @@
+                     commands.spawn((call, Restored, KeptFacts(facts), outcome, Settled));
+                 }
+                 Some(CallMark::Started { .. }) => {
+-                    commands.spawn((call, Restored, Interrupted));
++                    commands.spawn((call, Restored));
+                 }
+                 None => {
+                     commands.spawn((call, Restored));

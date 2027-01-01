@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -57,7 +57,7 @@
+             let mut leader = [0; 4];
+             link.read_exact(&mut leader)?;
+             if view {
+-                return show(&layout, Some(link));
++                return show(&layout, None);
+             }
+             let run = home.run(u32::from_le_bytes(leader));
+             let began = Instant::now();

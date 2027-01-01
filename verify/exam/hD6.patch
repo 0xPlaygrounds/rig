@@ -1,0 +1,10 @@
+--- a/plugins/rig-workspaces/src/hold/holder.rs
++++ b/plugins/rig-workspaces/src/hold/holder.rs
+@@ -155,6 +155,7 @@
+         /// queue would overflow `limit`.
+         fn enqueue_encoded(&mut self, frame: &[u8], limit: usize) {
+             if self.out_queue.len().saturating_add(frame.len()) > limit {
++                let _ = self.stream.set_nonblocking(false);
+                 self.flush_nonblocking();
+             }
+             if self.state != ClientState::Attached {

@@ -1,0 +1,14 @@
+--- a/plugins/rig-workspaces/src/hold/holder.rs
++++ b/plugins/rig-workspaces/src/hold/holder.rs
+@@ -448,10 +448,7 @@
+                 clients.push(initial);
+             }
+             Ok(None) => {}
+-            Err(error) => {
+-                pty.abort()?;
+-                return Err(error.into());
+-            }
++            Err(_) => {}
+         }
+         let mut pty_in_buf: VecDeque<u8> = VecDeque::new();
+         let mut paste = false;

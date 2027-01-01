@@ -1,0 +1,11 @@
+--- a/crates/rig-harness-protocol/src/lib.rs
++++ b/crates/rig-harness-protocol/src/lib.rs
+@@ -1338,7 +1338,7 @@
+     ///
+     /// When the file is there and cannot be read.
+     pub fn saved_directory(&self) -> std::io::Result<Option<PathBuf>> {
+-        let text = fs::optional(fs::read_to_string(self.directory()))?;
++        let text = fs::read_to_string(self.directory()).ok();
+         Ok(text.map(|text| PathBuf::from(text.trim_end_matches('\n'))))
+     }
+ 

@@ -1,0 +1,86 @@
+hA1	serious	plugins/rig-workspaces/src/hold/holder.rs	rebound	Allow two simultaneous starts to spawn working owners for one home.
+hA2	serious	crates/rig-cli/src/node.rs	rebound	Treat an unrelated general-purpose holder named node as the Rig on attach.
+hA3	serious	crates/rig-cli/src/node.rs	rebound	Resolve a custom home to the default home's live Rig on attach.
+hA4	minor	plugins/rig-workspaces/src/hold/state.rs	same	Let a stale socket prevent starting after owner death.
+hA5R	serious	crates/rig-cli/src/node.rs	rebound	Attach in a nested home selects the containing home instead.
+hA6	minor	crates/rig-cli/src/node.rs	same	Report a timed-out owner as absent rather than unresponsive.
+hA7	minor	plugins/rig-workspaces/src/hold/state.rs	same	Let an old holder unlink its replacement's socket on exit.
+hB1	serious	crates/rig-cli/src/run.rs	same	Drop the resume lock immediately after the launcher claim.
+hB2	serious	crates/rig-harness-protocol/src/lib.rs	same	Permit a held resume while a normal launcher owns that session.
+hB3	serious	crates/rig-cli/src/node.rs	rebound	Resolve a named resume to the latest session instead of the named one.
+hB4	serious	crates/rig-cli/src/node.rs	rebound	Start a fresh session after a requested resume fails to resolve.
+hB5	serious	crates/rig-cli/src/run.rs	same	Resume in the invoking directory instead of the saved project and run a relative edit there.
+hB6	serious	crates/rig-cli/src/run.rs	rebound	Allow a normal resume while the held launcher rebuilds its agent.
+hB7R	minor	crates/rig-harness-protocol/src/lib.rs	same	A stale launcher lock file after exit blocks a later resume.
+hC1	minor	crates/rig-cli/src/node.rs	same	Report agent ready as soon as the supervisor spawns, even with a blocked launcher.
+hC2	minor	crates/rig-cli/src/node.rs	same	Accept a previous incarnation's ready notification.
+hC3	minor	plugins/rig-workspaces/src/hold/holder.rs	same	Report successful launch after the child exits before the launch handshake.
+hC4	serious	crates/rig-cli/src/node.rs	rebound	Let a losing launch clean up the winning instance by name.
+hC5	minor	plugins/rig-workspaces/src/hold/holder.rs	rebound	Leave the launched child running after handshake cancellation before ACK.
+hC6	minor	crates/rig-cli/src/node.rs	rebound	Report attached after a failed initial terminal connection.
+hC7	minor	crates/rig-cli/src/node.rs	rebound	Launch a window rather than a terminal when a graphical display is available.
+hD1	minor	plugins/rig-workspaces/src/hold/holder.rs	same	Treat loss of the final client as a shutdown request.
+hD2	minor	plugins/rig-workspaces/src/hold/holder.rs	same	Skip the repaint when a second view has the same size.
+hD3	minor	plugins/rig-workspaces/src/hold/attach.rs	rebound	Forward the detach gesture into the agent instead of closing the view.
+hD4	serious	plugins/rig-workspaces/src/hold/holder.rs	rebound	Replay an already submitted input line on reconnect, duplicating the effect.
+hD5	minor	plugins/rig-workspaces/src/hold/attach.rs	rebound	Discard queued paste bytes before explicit detach drains them.
+hD6	minor	plugins/rig-workspaces/src/hold/holder.rs	same	Let a stalled reader block the PTY pump and prevent further work.
+hD7	serious	crates/rig-cli/src/node.rs	rebound	Forward late input from a closed view into a different session after replacement.
+hE1	serious	crates/rig-cli/src/node.rs	same	Confirm stop for A and execute it against replacement B.
+hE2	minor	crates/rig-cli/src/node.rs	rebound	Stop without confirmation or --yes when activity is unknown and stdin is not a terminal.
+hE3	minor	crates/rig-cli/src/node.rs	same	Treat the default empty answer as confirmation.
+hE4	serious	crates/rig-cli/src/node.rs	same	Send stop to a different holder when the intended one has exited.
+hE5	minor	plugins/rig-workspaces/src/hold/state.rs	same	Report stopped before the held program has actually ended.
+hE6	minor	plugins/rig-workspaces/src/hold/holder.rs	same	Omit forced termination for a child ignoring graceful shutdown.
+hE7R	serious	crates/rig-cli/src/node.rs	same	When both terminals exist, stop the user workspace instead of the held terminal. No unrelated process signalling.
+hF1	serious	plugins/rig-workspaces/src/hold/holder.rs	rebound	Repeat a completed changing effect when reconnecting after losing terminal output.
+hF2	serious	crates/rig-ecs/src/restore.rs	same	Restore an interrupted changing call as definitely not run.
+hF3	serious	crates/rig-ecs/src/inbox.rs	same	Drop previously accepted queued text on orderly stop and resume.
+hF4	serious	crates/rig-ecs/src/inbox.rs	same	Restore a delivered queued message twice across an interrupted inbox transfer.
+hF5	serious	crates/rig-memory/src/format.rs	same	Lose the last saved user message on a normal restart after detach.
+hF6	serious	crates/rig-ecs/src/turn.rs	same	Report a possibly executed interrupted background operation as definitely failed.
+hF7	serious	crates/rig-ecs/src/stage.rs	same	Start a changing effect even though its pre-execution log write failed.
+j01	serious	crates/rig-harness-protocol/src/lib.rs	same	Resume by a saved numeric ID that is also another session's name selects the named session instead.
+j02	serious	crates/rig-harness-protocol/src/lib.rs	same	A duplicate human session name is accepted and resolves to one of the two projects without disambiguation.
+j03	serious	crates/rig-cli/src/node.rs	rebound	After resolving a name, forward the mutable name again rather than the selected ID; a rename during the build wait redirects the run.
+j04R	serious	crates/rig-cli/src/run.rs	same	An occupied switch silently starts a new session instead of keeping the current session for subsequent input.
+j05	serious	crates/rig-cli/src/run.rs	same	A launcher update restarts the original session instead of the one to which the user switched before reload.
+j06	minor	crates/rig-cli/src/node.rs	same	An explicit nonzero PTY program exit becomes success in the attaching process.
+j07	minor	plugins/rig-workspaces/src/hold/attach.rs	rebound	The attach process reports the exit frame without flushing the last short output frame that preceded it.
+j08	minor	plugins/rig-workspaces/src/hold/holder.rs	same	A resize from an established view is overwritten by the delayed same-size repaint scheduled for another view.
+j09	minor	plugins/rig-workspaces/src/hold/detach.rs	rebound	A key following a single literal detach-prefix byte is swallowed instead of preserving both bytes in order.
+j10	minor	plugins/rig-workspaces/src/hold/attach.rs	same	A view detached by a signal leaves the caller's terminal raw even though normal double-key detach restores termios.
+j11	serious	plugins/rig-workspaces/src/hold/holder.rs	rebound	A partial multiline paste from one view acquires an unintended submit when a second view takes over input.
+j12	serious	plugins/rig-workspaces/src/hold/holder.rs	rebound	A swallowed newline boundary joins two submitted lines into a different executed command.
+j13	serious	plugins/rig-workspaces/src/hold/holder.rs	same	A writer retries a partially written PTY frame from byte zero under backpressure and submits a command twice before any reconnect.
+j14	minor	crates/rig-cli/src/node.rs	same	A status request during graceful termination still reports running instead of stopping.
+j15	minor	plugins/rig-workspaces/src/hold/state.rs	same	A second simultaneous stop in grace gets no acknowledgement after the first succeeds.
+j16	minor	crates/rig-cli/src/node.rs	same	A negative nonempty response to the stop prompt is treated as yes.
+j17	serious	crates/rig-cli/src/run.rs	same	A stopped launcher follows a pending reload anyway, restarting work after termination was requested.
+j18	serious	crates/rig-ecs/src/inbox.rs	same	A fork restores a message still owed only to the source agent into the fork's inbox.
+j19	serious	crates/rig-ecs/src/restore.rs	same	Two pending tool calls share a wire ID; after interruption the second receives the first's settled success.
+j20	serious	crates/rig-memory/src/writer.rs	same	A session log failure during delivery of an accepted user message suppresses the only recoverable copy on retry.
+kA1	minor	crates/rig-cli/src/node.rs	same	Status reads the workspace namespace even while a real node is running.
+kA2	serious	plugins/rig-workspaces/src/hold/paths.rs	same	An individual socket alias selects the wrong holder despite distinct real held directories.
+kA3	serious	crates/rig-cli/src/node.rs	rebound	Distinct home names differing in final spaces collapse to one endpoint for commands.
+kA4	minor	plugins/rig-workspaces/src/hold/state.rs	same	A leftover but unlocked name file alone makes status report a busy owner after a crash.
+kB1	serious	crates/rig-harness-protocol/src/lib.rs	same	Case-folded resume selects a different saved project instead of refusing an absent exact name.
+kB2	serious	crates/rig-harness-protocol/src/lib.rs	same	A multiword session name resolves to the first word and selects another project.
+kB3	serious	crates/rig-cli/src/run.rs	same	A successful switch releases the target lock even though the next agent is running.
+kB4	serious	crates/rig-cli/src/run.rs	same	A successful switch opens the destination session but keeps editing the old project.
+kB5	serious	crates/rig-cli/src/run.rs	same	Refused resume commits a temporary fallback working directory before a successful start.
+kB6	serious	crates/rig-harness-protocol/src/lib.rs	same	Unreadable saved project path treated as absent; resume executes in an unrelated invoking directory.
+kC2	minor	crates/rig-cli/src/run.rs	rebound	Missing-secret start omits the actionable variable name.
+kC3	serious	crates/rig-cli/src/node.rs	same	Initial interactive view drops the bound link and opens another owner after a launch-to-view handover.
+kC4	minor	crates/rig-cli/src/node.rs	same	Status says running when the launcher is locked and ready but the terminal screen has not been taken.
+kD3	minor	plugins/rig-workspaces/src/hold/detach.rs	rebound	An enhanced release cancels the first press so two real presses never detach.
+kD4	serious	plugins/rig-workspaces/src/hold/attach.rs	rebound	Before the first frame, terminal paste is not bracketed and lines can be submitted without Enter.
+kD5	minor	plugins/rig-workspaces/src/hold/attach.rs	rebound	Forward fast keystrokes into the still-unconfigured terminal before input modes are acknowledged.
+kD7	minor	plugins/rig-workspaces/src/hold/attach.rs	rebound	Program exit through the launcher skips the attaching terminal mode reset.
+kE1	minor	crates/rig-cli/src/node.rs	same	A response starting with y but not exactly y authorizes a stop.
+kE2	minor	crates/rig-cli/src/node.rs	same	Piped y silently authorizes stop when stdout alone is a terminal.
+kE3	minor	plugins/rig-workspaces/src/hold/state.rs	same	Stop reports success for a malformed acknowledgement.
+kE4	minor	crates/rig-cli/src/node.rs	same	CLI fails to wait for an ordinary graceful stop longer than one tenth second.
+kE5	minor	crates/rig-cli/src/node.rs	same	An unknown option such as --help after stop is treated as permission to terminate.
+kE6	minor	crates/rig-cli/src/node.rs	same	Explicit --yes still prompts on an interactive terminal.
+kF1	serious	crates/rig-ecs/src/restore.rs	same	User text caught during shutdown disappears instead of being handed back to the editor.

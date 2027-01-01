@@ -1,0 +1,10 @@
+--- a/crates/rig-harness-protocol/src/lib.rs
++++ b/crates/rig-harness-protocol/src/lib.rs
+@@ -680,6 +680,7 @@
+         if let Ok(id) = wanted.parse::<SessionId>()
+             && self.session(&id).is_saved()
+         {
++            if let Some((alias, _)) = self.saved_sessions().into_iter().find(|(_,dir)| dir.name().ok().flatten().as_deref()==Some(wanted)) { return Ok(alias); }
+             return Ok(id);
+         }
+         let mut named = Vec::new();

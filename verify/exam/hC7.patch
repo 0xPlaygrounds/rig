@@ -1,0 +1,10 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -48,6 +48,7 @@
+         ["start"] | ["start", "-r", _] => {
+             let _caller = Caller;
+             let mut args = vec![UNATTENDED.into(), TERMINAL_OPTION.into()];
++            if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some() { args.pop(); }
+             let view = launch.terminal && std::io::stdout().is_terminal();
+             if let [_, _, named] = words {
+                 args.push("--resume".into());

@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/attach.rs
++++ b/plugins/rig-workspaces/src/hold/attach.rs
+@@ -299,7 +299,7 @@
+                                     };
+                                 }
+                             }
+-                            stdout.write_all(&bytes)?;
++                            if bytes.len()>8 { stdout.write_all(&bytes)?; }
+                             stdout.flush()?;
+                         }
+                         ServerFrame::Exit(crate::hold::holder::MOVED) if launcher => {

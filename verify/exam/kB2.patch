@@ -1,0 +1,11 @@
+--- a/crates/rig-harness-protocol/src/lib.rs
++++ b/crates/rig-harness-protocol/src/lib.rs
+@@ -676,7 +676,7 @@
+     pub fn find(&self, name_or_id: &str) -> std::io::Result<SessionId> {
+         use std::io::{Error, ErrorKind};
+ 
+-        let wanted = name_or_id.trim();
++        let wanted = name_or_id.split_whitespace().next().unwrap_or("");
+         if let Ok(id) = wanted.parse::<SessionId>()
+             && self.session(&id).is_saved()
+         {

@@ -1,0 +1,12 @@
+--- a/plugins/rig-workspaces/src/hold/holder.rs
++++ b/plugins/rig-workspaces/src/hold/holder.rs
+@@ -469,7 +469,9 @@
+                 }
+                 phase = Flushing(code, now);
+             }
++            let had_views = !clients.is_empty();
+             clients.retain(|c| c.state != ClientState::Closed);
++            if had_views && clients.is_empty() { stop_requested.store(true, Ordering::SeqCst); }
+             if let Flushing(code, started) = phase
+                 && (now.duration_since(started) >= EXIT_FLUSH_TIMEOUT
+                     || clients.iter().all(|c| c.out_queue.is_empty()))

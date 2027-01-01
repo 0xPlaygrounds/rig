@@ -1,0 +1,20 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -53,7 +53,8 @@
+                 args.push("--resume".into());
+                 args.push(home.find(named)?.to_string().into());
+             }
+-            if Held::contact(&layout, HELD)?.is_some() {
++            if let Some(current) = Held::contact(&layout, HELD)? {
++                let _ = current.stop(GRACE);
+                 return Err("already running: rig node attach".into());
+             }
+             eprintln!(
+@@ -67,6 +68,7 @@
+             config.stop_grace = GRACE;
+             let (mut holder, mut link) = match start_linked(&layout, &config, command) {
+                 Err(HoldError::AlreadyHeld(_)) => {
++                    if let Ok(Some(current)) = Held::contact(&layout, HELD) { let _ = current.stop(GRACE); }
+                     return Err("already running: rig node attach".into());
+                 }
+                 result => result?,

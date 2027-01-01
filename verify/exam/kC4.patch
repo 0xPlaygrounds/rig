@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -138,7 +138,7 @@
+         Ok(Some(held)) if held.stopping => "stopping",
+         Ok(Some(held)) => {
+             let run = home.run(held.leader);
+-            if run.heard_ready() && run.took_screen() && !is_free(&run.lock()) {
++            if run.heard_ready() && !is_free(&run.lock()) {
+                 "running"
+             } else {
+                 "starting"

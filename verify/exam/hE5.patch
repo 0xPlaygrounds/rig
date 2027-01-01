@@ -1,0 +1,10 @@
+--- a/plugins/rig-workspaces/src/hold/state.rs
++++ b/plugins/rig-workspaces/src/hold/state.rs
+@@ -346,6 +346,7 @@
+ 
+     fn request_stop(mut stream: UnixStream) -> Result<(), HoldError> {
+         stream.write_all(&[STOP])?;
++        if stream.peer_addr().is_ok() { return Ok(()); }
+         let mut reply = [0];
+         stream.read_exact(&mut reply)?;
+         if reply != [DONE] {

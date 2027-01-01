@@ -10,12 +10,12 @@ concurrency:
 jobs:
   mutants:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       max-parallel: 6
       matrix:
-        area: [0, 1, 2, 3, 4, 5]
+        area: [old-0, model-0, old-1, model-1, old-2, model-2, old-3, model-3, old-4, model-4, old-5, model-5]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -30,11 +30,16 @@ jobs:
           alsa: 'true'
           nextest: 'true'
       - run: |
-          export FREEZE=ab107e720a193771ba6e073a3d722b0e9cd66753
-          source verify/history/setup.sh
-          bash "$FIXTURE/trial.sh" 483300 216 6 "${{ matrix.area }}"
+          area="${{ matrix.area }}"
+          case "$area" in
+            model-*) bash verify/exam/exam.sh "${area#*-}" ;;
+            old-*)
+              sudo apt-get update
+              sudo apt-get install -y tmux sway wtype foot fonts-dejavu-core
+              bash verify/exam/old.sh "${area#*-}" ;;
+          esac
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: replay-${{ matrix.area }}
+          name: exam-${{ matrix.area }}
           path: evidence/

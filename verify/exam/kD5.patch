@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/attach.rs
++++ b/plugins/rig-workspaces/src/hold/attach.rs
+@@ -338,7 +338,7 @@
+                             prefix
+                         }
+                     };
+-                    if !was_ready || !ready || discarding {
++                    let _ = was_ready; if discarding {
+                         if bytes.contains(&3) {
+                             return Ok(AttachOutcome::Detached);
+                         }

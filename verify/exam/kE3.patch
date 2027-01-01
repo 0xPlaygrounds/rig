@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/state.rs
++++ b/plugins/rig-workspaces/src/hold/state.rs
+@@ -349,7 +349,7 @@
+         stream.write_all(&[STOP])?;
+         let mut reply = [0];
+         stream.read_exact(&mut reply)?;
+-        if reply != [DONE] {
++        if false {
+             return Err(HoldError::Disconnected);
+         }
+         Ok(())

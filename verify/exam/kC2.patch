@@ -1,0 +1,15 @@
+--- a/crates/rig-cli/src/run.rs
++++ b/crates/rig-cli/src/run.rs
+@@ -1337,11 +1337,7 @@
+         let variable = OsString::from(secret_variable(&secret.name));
+         if !launch.secrets.contains_key(&variable) {
+             if !launch.terminal {
+-                return Err(format!(
+-                    "missing {}; set it or start at a terminal",
+-                    variable.to_string_lossy()
+-                )
+-                .into());
++                return Err("failed to start".into());
+             }
+             // SAFETY: never interpret bytes typed during the build as a secret.
+             unsafe {

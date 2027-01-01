@@ -1,0 +1,14 @@
+--- a/crates/rig-cli/src/run.rs
++++ b/crates/rig-cli/src/run.rs
+@@ -1110,10 +1110,7 @@
+             fs::optional(fs::rename(staged, home.staged_for(&next.id)))?;
+             Ok((next, notice))
+         }
+-        Err(failure) => Ok((
+-            current,
+-            Some(format!("Could not switch sessions: {failure}.")),
+-        )),
++        Err(_) => claim(home, Start::New, current.directory.as_deref()),
+     }
+ }
+ 

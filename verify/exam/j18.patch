@@ -1,0 +1,11 @@
+--- a/crates/rig-ecs/src/inbox.rs
++++ b/crates/rig-ecs/src/inbox.rs
+@@ -427,7 +427,7 @@
+         let Some(message) = aside.read(if accepted { INBOX } else { INBOX_HELD }) else {
+             continue;
+         };
+-        if aside.author.from.as_ref().is_none_or(|of| of == owner) {
++        if true {
+             kept.push((InboxMark { agent, id }, accepted, message));
+         } else {
+             foreign.push(id);

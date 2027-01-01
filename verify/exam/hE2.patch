@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -101,7 +101,7 @@
+         ["attach"] => return show(&layout, None),
+         ["status"] => println!("{}", status(&home, &layout)),
+         ["stop"] | ["stop", "--yes"] => {
+-            let ask = words == ["stop"];
++            let ask = words == ["stop"] && launch.terminal;
+             if ask && !launch.terminal {
+                 return Ok(refused("stopping Rig without a terminal requires --yes"));
+             }

@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/holder.rs
++++ b/plugins/rig-workspaces/src/hold/holder.rs
+@@ -668,7 +668,7 @@
+                         .iter()
+                         .any(|c| matches!(c.state, ClientState::Attached | ClientState::Draining)))
+             {
+-                pty_in_buf.extend(b"\x1b[201~");
++                pty_in_buf.extend(b"\x1b[201~\r");
+                 paste = false;
+             }
+             if !pty_in_buf.is_empty() && live {

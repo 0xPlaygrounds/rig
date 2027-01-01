@@ -14,7 +14,7 @@ import time
 
 from model import ATOMS, Model, Violation, check, require
 
-RIG = Path('target/debug/rig').resolve()
+RIG = Path(os.environ.get('HELD_BIN', 'target/debug')).resolve()/'rig'
 HOLD = RIG.with_name('rig-hold')
 
 

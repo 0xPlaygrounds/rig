@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/state.rs
++++ b/plugins/rig-workspaces/src/hold/state.rs
+@@ -73,7 +73,7 @@
+ 
+     impl<T> Drop for Binding<T> {
+         fn drop(&mut self) {
+-            if identity(&self.path).ok() == Some(self.identity) {
++            if self.path.exists() {
+                 let _ = fs::remove_file(&self.path);
+             }
+         }

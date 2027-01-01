@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/run.rs
++++ b/crates/rig-cli/src/run.rs
+@@ -1105,7 +1105,7 @@
+     let _lock = locks::hold_build_lock(home, BuildOutput::Live)?;
+     match claim(home, target, current.directory.as_deref()) {
+         Ok((next, notice)) => {
+-            let staged = home.staged_for(&current.id);
++            let mut next=next; next.directory=current.directory.clone(); let staged = home.staged_for(&current.id);
+             drop(current);
+             fs::optional(fs::rename(staged, home.staged_for(&next.id)))?;
+             Ok((next, notice))

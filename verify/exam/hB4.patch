@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -49,7 +49,7 @@
+             let _caller = Caller;
+             let mut args = vec![UNATTENDED.into(), TERMINAL_OPTION.into()];
+             let view = launch.terminal && std::io::stdout().is_terminal();
+-            if let [_, _, named] = words {
++            if let [_, _, named] = words && home.find(named).is_ok() {
+                 args.push("--resume".into());
+                 args.push(home.find(named)?.to_string().into());
+             }

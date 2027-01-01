@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -43,7 +43,7 @@
+ 
+ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn Error>> {
+     let home = launch.home();
+-    let layout = HoldLayout::new(home.root()).launcher();
++    let layout = HoldLayout::new(home.root().to_string_lossy().trim_end().to_string()).launcher();
+     match words {
+         ["start"] | ["start", "-r", _] => {
+             let _caller = Caller;

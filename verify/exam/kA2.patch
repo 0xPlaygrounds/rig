@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/paths.rs
++++ b/plugins/rig-workspaces/src/hold/paths.rs
+@@ -199,7 +199,7 @@
+     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+     check_directory(dir)?;
+-    let socket = fs::symlink_metadata(path)?;
++    let socket = fs::metadata(path)?;
+     if !socket.file_type().is_socket() || socket.uid() != rustix::process::geteuid().as_raw() {
+         return Err(io::ErrorKind::PermissionDenied.into());
+     }

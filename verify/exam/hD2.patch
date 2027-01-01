@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/holder.rs
++++ b/plugins/rig-workspaces/src/hold/holder.rs
+@@ -715,7 +715,7 @@
+         } else {
+             rows.saturating_add(1)
+         };
+-        let _ = pty.resize(cols, alt_rows);
++        let _ = alt_rows;
+         *pending_bounce = Some(PendingBounce {
+             started: Instant::now(),
+             cols,

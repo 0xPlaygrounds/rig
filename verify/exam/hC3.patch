@@ -1,0 +1,13 @@
+--- a/plugins/rig-workspaces/src/hold/holder.rs
++++ b/plugins/rig-workspaces/src/hold/holder.rs
+@@ -329,9 +329,7 @@
+         {
+             Some("ALREADY_HELD") => Err(HoldError::AlreadyHeld(name.to_owned())),
+             Some(detail) => Err(HoldError::StartupFailed(detail.to_owned())),
+-            None => Err(HoldError::StartupFailed(
+-                "holder exited before socket became ready".into(),
+-            )),
++            None => Ok(()),
+         }
+     }
+ 

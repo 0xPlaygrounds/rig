@@ -1,0 +1,4 @@
+kC1	minor	TTY input with redirected output can block on a secret prompt with no view.	every held start is unattended now, there is no branch to take wrongly
+kD1	minor	The two newest views both receive a terminal query instead of just the newest.	a second view and its terminal-query filter are gone
+kD6	minor	An inactive mirror leaves a stray Escape instead of suppressing a terminal query completely.	the same filter
+kD2	minor	A split paste opener is not recognized, so disconnect leaves the next view inside the paste.	the holder no longer parses a paste opener per view
