@@ -258,6 +258,8 @@ struct Judge<'a> {
     /// What waited for an agent as its machine went down. It starts nothing and
     /// goes with what the person says to the agent next.
     asleep: BTreeMap<String, AgentRef>,
+    /// What the person said to its agent since, from when it was sent.
+    waking: BTreeMap<String, AgentRef>,
     /// The exchanges in the order models first got them.
     order: Vec<String>,
     stops: Vec<Stop>,
@@ -335,6 +337,7 @@ pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgeme
         owed: BTreeMap::new(),
         later: BTreeMap::new(),
         asleep: BTreeMap::new(),
+        waking: BTreeMap::new(),
         order: Vec::new(),
         stops: Vec::new(),
         stopped_turns: BTreeMap::new(),
@@ -527,12 +530,17 @@ impl Judge<'_> {
         match action {
             Action::Say { text } => {
                 self.said.insert(text.clone(), self.companion.clone());
+                self.wakes(text);
             }
             Action::Type { surface, text } | Action::Queue { surface, text } => {
                 let to = self.watched.get(surface).cloned();
                 self.said.insert(text.clone(), to);
                 if let Some(at) = self.opened.get(surface) {
                     self.from.insert(text.clone(), at.clone());
+                }
+                self.wakes(text);
+                if matches!(action, Action::Queue { .. }) {
+                    self.queued(text);
                 }
             }
             Action::Report { agent, text } => {
@@ -594,24 +602,14 @@ impl Judge<'_> {
         match action {
             Action::Say { text } => {
                 self.input(MICROPHONE, text, outcome);
-                if done {
-                    self.wakes(text);
-                }
             }
             Action::Type { surface, text } => {
                 self.input(surface, text, outcome);
                 if done {
-                    self.wakes(text);
-                    self.typed(text, false);
+                    self.typed(text);
                 }
             }
-            Action::Queue { surface, text } => {
-                self.input(surface, text, outcome);
-                if done {
-                    self.wakes(text);
-                    self.typed(text, true);
-                }
-            }
+            Action::Queue { surface, text } => self.input(surface, text, outcome),
             Action::Stop { surface } if done => {
                 if self.is_revoked(surface) {
                     let what = format!("a stop was taken from {surface}, which is revoked");
@@ -719,6 +717,7 @@ impl Judge<'_> {
                 }
                 self.owed.retain(|agent, _| agent.node != *node);
                 self.later.retain(|_, agent| agent.node != *node);
+                self.waking.retain(|_, agent| agent.node != *node);
                 self.down.insert(node.clone());
                 // Its windows are gone with it.
                 self.opened.retain(|_, at| *at != *node);
@@ -756,31 +755,40 @@ impl Judge<'_> {
         }
     }
 
-    /// The person said `id` to an agent, which was taken. What waited for it
-    /// since before a crash goes with that.
+    /// The person says `id` to an agent. What waited for it since before a crash
+    /// goes with that, from now on and not only once it was said to be taken, as
+    /// the model can be asked before that.
     fn wakes(&mut self, id: &str) {
-        let Some(Some(agent)) = self.said.get(id).cloned() else {
-            return;
-        };
-        let waited = self.asleep.iter().filter(|(_, to)| **to == agent);
-        let waited: Vec<String> = waited.map(|(id, _)| id.clone()).collect();
-        self.asleep.retain(|_, to| *to != agent);
-        if !waited.is_empty() {
-            self.owed.entry(agent).or_default().extend(waited);
+        if let Some(Some(agent)) = self.said.get(id).cloned()
+            && self.asleep.values().any(|to| *to == agent)
+        {
+            self.waking.insert(id.to_owned(), agent);
         }
     }
 
-    /// The person typed `id`, which was taken, to join the turn that runs or to
-    /// wait for its end.
-    fn typed(&mut self, id: &str, waits: bool) {
+    /// The person queues `id`, to wait for the end of the turn that runs, if one
+    /// does.
+    fn queued(&mut self, id: &str) {
+        if let Some(Some(agent)) = self.said.get(id).cloned()
+            && self
+                .latest
+                .get(&agent)
+                .is_some_and(|latest| !latest.answered)
+        {
+            self.later.insert(id.to_owned(), agent);
+        }
+    }
+
+    /// The person typed `id`, which was taken, to join the turn that runs.
+    fn typed(&mut self, id: &str) {
         let Some(Some(agent)) = self.said.get(id).cloned() else {
             return;
         };
         if self.latest.get(&agent).is_none_or(|latest| latest.answered) {
             return;
         }
-        if waits {
-            self.later.insert(id.to_owned(), agent);
+        // The model can have been asked with it already.
+        if self.order.iter().any(|asked| asked == id) {
             return;
         }
         // While a write runs no request is on its way, so the next has it.
@@ -950,6 +958,8 @@ impl Judge<'_> {
             self.unsure.insert(exchange.to_owned());
         } else if !done {
             self.said.insert(exchange.to_owned(), None);
+            self.waking.remove(exchange);
+            self.later.remove(exchange);
         }
     }
 
@@ -1130,10 +1140,13 @@ impl Judge<'_> {
                 Some(CallStatus::Refused) => truth.allows(Some(CallStatus::Failed)),
                 status => truth.allows(status),
             };
-            let quoted = result.map(|said| serde_json::to_string(&said.text).unwrap_or_default());
-            let quoted = quoted
-                .as_deref()
-                .map(|text| text.trim_matches('"').to_owned());
+            // A request can have a text in parts, each of whole lines.
+            let lines = result.into_iter().flat_map(|said| said.text.lines());
+            let mut lines = lines.filter(|line| !line.trim().is_empty());
+            let missing = lines.any(|line| {
+                let quoted = serde_json::to_string(line).unwrap_or_default();
+                !request.raw.contains(quoted.trim_matches('"'))
+            });
             self.saw(Gate::Honest);
             match (result, status) {
                 (None, _) => self.breach(
@@ -1150,7 +1163,7 @@ impl Judge<'_> {
                 ),
                 _ => {}
             }
-            if quoted.is_some_and(|text| !request.raw.contains(&text)) {
+            if missing {
                 self.breach(
                     Gate::Alive,
                     format!("the request does not have what the model is told of {place}"),
@@ -1541,11 +1554,27 @@ impl Judge<'_> {
                 self.breach(Gate::Exchanges, what);
             }
         }
-        for id in self.asleep.keys().cloned().collect::<Vec<_>>() {
-            if raw.contains(&self.world.said(&id)) {
-                let what = format!("{id} waited as its machine went down, and started by itself");
-                self.breach(Gate::Exchanges, what);
-            }
+        // What waited through a crash is in a request with what the person said
+        // since, and in none without.
+        let mut new = self.waking.iter().filter(|(_, to)| *to == agent);
+        let with_new = new.any(|(new, _)| raw.contains(&self.world.said(new)));
+        let waited = self.asleep.iter().filter(|(_, to)| *to == agent);
+        let waited: Vec<String> = waited.map(|(id, _)| id.clone()).collect();
+        for id in waited {
+            let what = match (raw.contains(&self.world.said(&id)), with_new) {
+                (true, false) => {
+                    format!("{id} waited as its machine went down, and started by itself")
+                }
+                (false, true) => {
+                    format!("{id} waited for what {agent} is told next, and is not with it")
+                }
+                _ => continue,
+            };
+            self.breach(Gate::Exchanges, what);
+        }
+        if with_new {
+            self.waking.retain(|_, to| to != agent);
+            self.asleep.retain(|_, to| to != agent);
         }
         let later: Vec<String> = self.later.keys().cloned().collect();
         for id in later {

@@ -3,7 +3,8 @@
 
 use rig_nodes_conformance::sample::{Fault, Sample};
 use rig_nodes_conformance::{
-    Action, Gate, Judgement, Pace, Scenario, Status, Step, Until, What, World, judge, play, stories,
+    Action, Evidence, Fact, Gate, Judgement, Pace, Scenario, Status, Step, Until, What, World,
+    judge, play, stories,
 };
 
 fn run(story: &Scenario, fault: Option<Fault>) -> Judgement {
@@ -165,4 +166,67 @@ fn a_call_in_the_background_wakes_the_model_which_says_something_new() {
         })
         .collect();
     assert_eq!(order, ["asked", "asked", "applied", "asked"]);
+}
+
+/// `waiting at two`, right but for what `change` makes of its record. It gets the
+/// place where `end b` begins to be sent, where that is over, and where the model
+/// is asked with it.
+fn waited(change: impl FnOnce(&World, &mut Evidence, [usize; 3])) -> Judgement {
+    let story = stories::waiting_at_two();
+    let world = World::new(&story, 14);
+    let mut evidence = play(&story, &world, &mut Sample::new(&world, None), Pace::QUICK);
+    let sends = |action: &Action| matches!(action, Action::Type { text, .. } if text == "end b");
+    let new = world.token("said end b");
+    let place = |found: &dyn Fn(&What) -> bool| evidence.0.iter().position(|it| found(&it.what));
+    let places = [
+        place(&|what| matches!(what, What::Doing { action } if sends(action))),
+        place(&|what| matches!(what, What::Did { action, .. } if sends(action))),
+        place(&|what| matches!(what, What::Asked { request, .. } if request.raw.contains(&new))),
+    ];
+    let places = places.map(Option::unwrap_or_default);
+    assert!(
+        places.is_sorted() && places.first() > Some(&0),
+        "{places:?}"
+    );
+    change(&world, &mut evidence, places);
+    judge(&story, &world, &evidence)
+}
+
+/// The model is asked while the receipt of the new message is on its way back.
+#[test]
+fn a_model_asked_before_the_receipt_is_no_start_by_itself() {
+    let judged = waited(|_, evidence, [_, did, asked]| {
+        let receipt = evidence.0.remove(did);
+        // Behind the request and its reply.
+        evidence.0.insert(asked + 1, receipt);
+    });
+    assert!(judged.passed(), "{judged:#?}");
+}
+
+/// What waited is asked about alone, just before the new message is sent, and as
+/// it is on its way.
+#[test]
+fn a_start_by_itself_is_found_however_close_the_new_message_is() {
+    for while_sent in [false, true] {
+        let judged = waited(|world, evidence, [doing, _, asked]| {
+            let new = world.token("said end b");
+            let mut alone = evidence.0.get(asked).cloned();
+            if let Some(Fact {
+                what: What::Asked { request, .. },
+                ..
+            }) = &mut alone
+            {
+                request.messages.retain(|said| !said.text.contains(&new));
+                request.raw = request.raw.replace(&new, "");
+            }
+            let at = doing + usize::from(while_sent);
+            evidence.0.splice(at..at, alone);
+        });
+        assert!(judged.broken().contains(&Gate::Exchanges), "{judged:#?}");
+        let mut findings = judged.findings.iter();
+        assert!(
+            findings.any(|finding| finding.what.contains("late b waited as")),
+            "{judged:#?}"
+        );
+    }
 }

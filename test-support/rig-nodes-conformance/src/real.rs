@@ -61,6 +61,11 @@ pub trait Driver {
     fn act(&mut self, action: &Action) -> Acted;
     /// Whether an agent is at work on any machine, as the product says.
     fn working(&mut self) -> bool;
+    /// How many are, on all machines together. With it a run can rest while
+    /// the harness holds their calls. `None` if the product does not say.
+    fn at_work(&mut self) -> Option<usize> {
+        None
+    }
     /// What each open window shows that was turned to an agent.
     fn windows(&mut self) -> Vec<Window>;
     /// The agent from its first message on, all its pages in one.
@@ -450,7 +455,12 @@ impl<D: Driver> Adapter for Real<D> {
     }
 
     fn step(&mut self) -> bool {
-        self.driver.working()
+        // One whose call the harness holds is at work, and waits for the harness.
+        // Any other has more to do.
+        match self.driver.at_work() {
+            Some(agents) => agents > self.world.holding(),
+            None => self.driver.working(),
+        }
     }
 
     fn screens(&mut self) -> Vec<Surface> {
