@@ -106,6 +106,17 @@ the order in which they happened. One that is only behind leaves the run
 incomplete. One that lacks something in between, or has it in another order,
 breaks `Exchanges`.
 
+**The gates were extended a second time on 2026-12-31 (local date).** `Exchanges`
+now also covers the order of a conversation, its agreement with the window at
+the agent's own machine, and whether what is typed to a busy agent joins its turn
+or waits at the right time. `Input` also covers a machine that was removed. The
+reason: the trial kept a history beside Rig's own, so a window could miss turns
+and reports without any gate seeing it. No private scenario had been used.
+
+- Order is judged for each agent alone, never across agents.
+- A window that is only behind is incomplete, not broken.
+- Agreement is of content and order, not of how it is drawn.
+
 - What an agent reports is a `Role::Report`, never the person's.
 - After `Compact` the model has the summary, and need not have what it stands
   for. Windows may still show that, if all do.
