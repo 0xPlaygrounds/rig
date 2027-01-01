@@ -1,20 +1,12 @@
-// What every client is played, whatever draws it. All of it is made up. Two
-// nodes have an agent of the same name, as real ones will.
-const [LAPTOP, SERVER] = ['k1', 'k2'] // opaque to a client: it can only hand them back
-const nodes = [{ name: 'burrow', why: null }, { name: 'den', why: null }]
-const agent = (target, node, more) => ({ target, node, name: 'main', status: 'idle', busy: false, ...more })
-const agents = [agent(LAPTOP, 'burrow'), agent(SERVER, 'den')]
-const world = { t: 'world', nodes, agents, companion: LAPTOP }
-const user = text => ({ kind: 'user', text })
-const text = text => ({ kind: 'agent', text })
-const chat = (target, rows, more) => ({ t: 'chat', target, draft: '', rows, pending: [], ...more })
-const tell = (...tell) => ({ tell })
-const prompt = (target, text) => ({ t: 'prompt', target, text })
+// What the page that is shipped does besides, for its tests. A version of an
+// agent's own may do without.
+import { LAPTOP, SERVER, agent, agents, chat, gone, prompt, tell, text, user, world } from './trial.js'
+
 const type = (target, text) => [{ write: text }, { enter: true }, { sent: [prompt(target, text)] }]
 
 export const traces = {
   turn: [
-    tell(world, chat(LAPTOP, [user('hello'), { kind: 'notice', text: 'hm' }, { kind: 'tool', text: '$output', call: { tool: 'read', arguments: '{}', status: 'done' } }, text('$answer')])),
+    tell(world, chat(LAPTOP, [user('hello'), { kind: 'notice', text: 'hm', id: 'n' }, { kind: 'tool', id: 't', text: '$output', call: { tool: 'read', arguments: '{}', status: 'done' } }, text('$answer')])),
     { shows: '$answer' },
     ...type(LAPTOP, '$asked'),
     { box: '' },
@@ -54,18 +46,11 @@ export const traces = {
   away: [
     tell(world, chat(SERVER, [text('$before')])),
     ...type(SERVER, '$asked'),
-    tell({ ...world, nodes: [nodes[0], { name: 'den', why: '$gone' }] },
+    tell({ ...world, nodes: gone },
       { t: 'pending', pending: [{ text: '$asked', state: 'unknown', why: '$maybe' }] }),
     { shows: '$gone' }, { shows: '$maybe' }, { once: '$asked' }, { sent: [] },
     tell(world, chat(SERVER, [text('$before'), user('$asked'), text('$result')])),
     { once: '$asked' }, { once: '$result' }, { hides: '$gone' }, { hides: '$maybe' }, { sent: [] },
-  ],
-  // A client that replaced another is told all there is, and the draft with it.
-  replaced: [
-    tell(world, chat(SERVER, [text('$before')], { draft: '$half', pending: [{ text: '$asked', state: 'sending', why: null }] })),
-    { shows: '$before' }, { shows: '$asked' }, { box: '$half' }, { sent: [] },
-    { enter: true },
-    { sent: [prompt(SERVER, '$half')] },
   ],
   draft: [
     tell(world, chat(SERVER, [text('$before')])),
@@ -83,10 +68,6 @@ export const traces = {
     tell({ t: 'rows', at: 300, rows: [text('$instead')] }),
     { once: '$instead' }, { hides: '$bold' }, { sent: [] },
   ],
-}
-
-/** What the shipped page also does. An edit may do without. */
-export const shortcuts = {
   // While an agent works, what is typed can wait for the end of its turn.
   later: [
     tell({ ...world, agents: [{ ...agents[0], busy: true, status: 'working' }, agents[1]] }, chat(LAPTOP, [text('$laptop')])),

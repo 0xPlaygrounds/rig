@@ -13,9 +13,6 @@
 //   page.said               the actions it asked for, oldest first
 //   page.fault()            throws if it reported an error
 //   page.close()            ends it, also while it hangs
-//
-// `open.together(run)`, where there is one, runs `run(open)` with pages that
-// share a browser.
 
 /** Whether two values are the same as JSON, in whatever order their keys are. */
 function isDeepStrictEqual(one, other) {
@@ -79,7 +76,7 @@ const act = {
   },
 }
 
-export async function play(steps, page, seed) {
+async function play(steps, page, seed) {
   for (const [i, step] of seeded(steps, seed).entries()) {
     const [[name, value]] = Object.entries(step)
     if (!act[name]) throw new Error(`A trace has no step ${name}`)
@@ -90,4 +87,17 @@ export async function play(steps, page, seed) {
   else await page.settle()
   page.fault()
   if (counted && asked(page).length) throw new Error(`at the end: Asked for ${JSON.stringify(asked(page))} too`)
+}
+
+/** What is wrong with a client that plays these traces, each in a page of its own and all at once. `null` if nothing is. */
+export async function rehearse(open, traces, seed) {
+  const whys = await Promise.all(Object.entries(traces).map(async ([name, steps]) => {
+    let page
+    try {
+      page = await open()
+      await play(steps, page, seed)
+      return null
+    } catch (error) { return `${name}, ${error.message.split('\n')[0]}` } finally { await page?.close() }
+  }))
+  return whys.find(why => why !== null) ?? null
 }

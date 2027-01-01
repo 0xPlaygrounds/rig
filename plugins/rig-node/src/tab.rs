@@ -69,8 +69,8 @@ const OURS: [(&str, &str, &str); 6] = [
     ("/tab.js", "text/javascript", web!("tab/tab.js")),
     ("/tab.css", "text/css", web!("tab/tab.css")),
     ("/play.js", "text/javascript", web!("seam/play.js")),
-    ("/rehearse.js", "text/javascript", web!("seam/rehearse.js")),
-    ("/traces.js", "text/javascript", web!("traces/traces.js")),
+    ("/page.js", "text/javascript", web!("tab/page.js")),
+    ("/trial.js", "text/javascript", web!("traces/trial.js")),
 ];
 /// What goes into each version of the page.
 const FRAME: &str = web!("tab/frame.js");

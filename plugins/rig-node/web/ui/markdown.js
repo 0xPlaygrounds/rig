@@ -63,15 +63,5 @@ function draw(block) {
   return element('p', {}, ...inline(block))
 }
 
-const drawn = new WeakMap()
-
-/** Shows `source` in `node`. Blocks that are as they were stay, so a growing answer costs only its last one. */
-export function render(node, source) {
-  const next = blocks(source)
-  const last = drawn.get(node) ?? []
-  let same = 0
-  while (same < next.length && next[same] === last[same]) same++
-  while (node.childNodes.length > same) node.lastChild.remove()
-  node.append(...next.slice(same).map(draw))
-  drawn.set(node, next)
-}
+/** Shows `source` in `node`. */
+export const render = (node, source) => node.append(...blocks(source).map(draw))

@@ -3,13 +3,10 @@
 // nor the network, and passes JSON between them and Rig. It keeps what the person
 // typed, and each message until Rig knows what came of it, so Rig can restart
 // under it.
-import { sleep, within } from './play.js'
-import { rehearse } from './rehearse.js'
-import { traces } from './traces.js'
+import { open } from './page.js'
+import { rehearse, sleep } from './play.js'
+import { trial } from './trial.js'
 
-const [START, ANSWER] = [5000, 3000]
-/** More than this in a second is no person and no work of a page. */
-const FLOOD = 500
 const kept = (name, none) => { try { return JSON.parse(localStorage.getItem(name)) ?? none } catch { return none } }
 /** Keeps it over a reload. Where there is no room it is still in use here, and said to Rig. */
 const keep = (name, value) => { try { localStorage.setItem(name, JSON.stringify(value)) } catch (error) { console.error(error) } }
@@ -117,7 +114,7 @@ function ours(messages) {
     target = message.target
     keep('target', target)
     const draft = drafts[target]
-    if (draft !== undefined && draft !== message.draft) { message.draft = draft; act({ t: 'draft', target, text: draft }) }
+    if (draft !== undefined && draft !== message.draft) { message.draft = draft; if (draft.length <= MOST) act({ t: 'draft', target, text: draft }) }
   }
   return messages.filter(({ t }) => t !== 'settled')
 }
@@ -169,59 +166,8 @@ let live = null
 /** What a tab can open, each with { src, digest }: what was in use last, the one before that, and what is built in. */
 let pages = []
 let trying = Promise.resolve()
-
-/** Opens a version in a frame. On trial its keys are made up, and nobody sees it. */
-async function open(src, trial) {
-  const frame = Object.assign(document.createElement('iframe'), { title: 'Interface', src: trial ? `${src}?trial` : src })
-  frame.setAttribute('sandbox', 'allow-scripts')
-  const [said, faults, waits] = [[], [], new Map()]
-  let [port, ready, count] = [null, false, 0]
-  const page = {
-    frame, said, src,
-    fault() { if (faults.length) throw new Error(faults[0]) },
-    call: message => within(ANSWER, new Promise((resolve, reject) => { waits.set(++count, { resolve, reject }); port.postMessage({ ...message, n: count }) }), 'The page did not answer').catch(error => { throw Object.assign(error, { silent: error.message.startsWith('The page did not answer') }) }),
-    ask: (what, value) => page.call({ t: 'ask', what, value }),
-    tell: messages => page.call({ t: 'tell', messages }),
-    count: word => page.ask('count', word),
-    settle: () => page.ask('drawn'),
-    async box() { return (await page.find()).text },
-    async find() { return await page.ask('textBox') ?? Promise.reject(new Error('There is no text box')) },
-    async press(words) { const at = await page.ask('control', words); if (!at) throw new Error(`Nothing is labelled ${words.join(' ')}`); await page.ask('click', at) },
-    key: chord => page.ask('press', chord),
-    async write(text) { await page.ask('click', (await page.find()).at); await page.ask('type', text) },
-    async enter() { await page.ask('click', (await page.find()).at); await page.ask('press', 'Enter') },
-    async close() { removeEventListener('message', greeted); port?.close(); frame.remove() },
-  }
-  const greeted = ({ source, data }) => {
-    if (source !== frame.contentWindow || port || data !== 'rig') return
-    const { port1, port2 } = new MessageChannel()
-    port = port1
-    let [since, heard] = [0, 0]
-    port.onmessage = ({ data: { n, value, error, action, fault, ready: listens } }) => {
-      if (performance.now() - since > 1000) [since, heard] = [performance.now(), 0]
-      if (++heard > FLOOD) {
-        port.close()
-        faults.push('It says too much')
-        if (page === live) floods()
-        return
-      }
-      if (listens) ready = true
-      else if (fault) { faults.push(fault); if (page === live) fails(new Error(fault)) }
-      else if (action) { if (trial) said.push(action); else if (page === live) asked(action) }
-      else { const { resolve, reject } = waits.get(n) ?? {}; waits.delete(n); if (error === undefined) resolve?.(value); else reject?.(new Error(error)) }
-    }
-    source.postMessage('rig', '*', [port2]) // a sandboxed frame has no address to name
-  }
-  addEventListener('message', greeted)
-  document.body.append(frame)
-  try {
-    for (const end = performance.now() + START; !ready; await sleep(5)) {
-      page.fault()
-      if (performance.now() > end) throw new Error(`It never called rig.listen (${START} ms)`)
-    }
-    return page
-  } catch (error) { await page.close(); throw error }
-}
+/** What the page in use can do here. One that is not yet, or no more, can do nothing. */
+const inUse = { asked: (action, page) => { if (page === live) asked(action) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
 
 /** Opens what was in use last, or the next one that works. */
 async function first(messages) {
@@ -229,7 +175,7 @@ async function first(messages) {
   for (const page of pages) {
     let opened
     try {
-      opened = await open(page.src, false)
+      opened = await open(page.src, inUse)
       await opened.tell(messages)
       await opened.ask('alive')
       opened.fault()
@@ -278,11 +224,11 @@ async function tries({ src, digest }) {
     let hidden = false
     const hides = () => { hidden = true }
     document.addEventListener('visibilitychange', hides)
-    const { why } = await rehearse(() => open(src, true), null, traces, Math.floor(Math.random() * 1e6)).catch(error => ({ why: error.message }))
+    const why = await rehearse(() => open(src), trial, Math.floor(Math.random() * 1e6))
     document.removeEventListener('visibilitychange', hides)
     if (hidden) continue
     say({ tried: { digest, why } })
-    if (why === null) note('A new version of this page is ready.', 'Change to it', () => change({ digest }))
+    if (why === null) note('A new version of this page is ready. It can write to your agents as you.', 'Change to it', () => change({ digest }))
     return
   }
 }

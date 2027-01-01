@@ -48,24 +48,24 @@ function fresh() {
   const node = row('chat', '')
   log.append(node)
   sizes.observe(node)
-  /** `first` is how many rows there are above those that are here, and `ids` names these. */
-  return { node, seen: [], ids: [], first: 0, asked: false }
+  /** `first` is how many rows there are above those that are here. */
+  return { node, seen: [], first: 0, asked: false }
 }
 
 const rowOf = told => {
   const node = (draw[told.kind] ?? draw.notice)(told)
+  node.dataset.id = told.id
   if (above(told)) node.prepend(row('by', above(told)))
   if (told.cut) node.append(wholeOf(told))
   return node
 }
-const nameOf = ({ id }, i) => id ?? `#${i}`
+const rowIn = (its, id) => its.node.querySelector(`:scope > [data-id="${CSS.escape(id)}"]`)
 
 /** Puts `rows` in place of all from `at` on. */
 function put(at, rows) {
-  const { node, seen, ids } = view
+  const { node, seen } = view
   while (node.childNodes.length > at) node.lastChild.remove()
   seen.splice(at, seen.length, ...rows.map(told => JSON.stringify(told)))
-  ids.splice(at, ids.length, ...rows.map((told, i) => nameOf(told, at + i)))
   node.append(...rows.map(rowOf))
 }
 
@@ -94,7 +94,7 @@ function wholeOf({ id }) {
 }
 
 /** Shows the conversation of `chat`, and draws what is not as it was. */
-function turnTo({ target, rows, first = 0 }) {
+function turnTo({ target, rows, first }) {
   if (view) view.node.hidden = true
   view = views.get(target) ?? fresh()
   views.delete(target)
@@ -128,7 +128,7 @@ let later
 function go() {
   const gap = place.lastIndexOf(' ')
   const offset = Number(place.slice(gap + 1))
-  const node = place && view?.node.children[view.ids.indexOf(place.slice(0, gap))]
+  const node = place && view && rowIn(view, place.slice(0, gap))
   // It can be above what is here, as after Rig began anew and told only the newest.
   if (place && !node && view?.first && sought < 20) {
     if (!view.asked) { sought++; more() }
@@ -156,7 +156,7 @@ function here() {
     if (rows[middle].getBoundingClientRect().bottom > edge) to = middle
     else from = middle + 1
   }
-  return from >= view.ids.length ? '' : `${view.ids[from]} ${Math.round(rows[from].getBoundingClientRect().top - edge)}`
+  return rows.length === 0 ? '' : `${rows[from].dataset.id} ${Math.round(rows[from].getBoundingClientRect().top - edge)}`
 }
 
 const keep = () => { clearTimeout(later); if (target !== null) rig.send({ t: 'place', target, at: place }) }
@@ -210,7 +210,7 @@ const hear = {
       const button = bar.children[i]
       for (const [j, text] of words.entries()) if (button.children[j].textContent !== text) button.children[j].textContent = text
       button.title = words.join(', ')
-      button.dataset.state = agent.state ?? ''
+      button.dataset.state = agent.state
       button.onclick = () => show(agent)
     }
     $('nodes').replaceChildren(...nodes.filter(node => node.why).map(node => row('', `${node.name}: ${node.why}`)))
@@ -224,7 +224,7 @@ const hear = {
     target = chat.target
     if (wanted === target) wanted = null
     turnTo(chat)
-    if (moved) place = chat.place ?? ''
+    if (moved) place = chat.place
     hear.pending(chat)
     mark()
   },
@@ -235,14 +235,13 @@ const hear = {
     if (!its) return
     its.node.prepend(...rows.map(rowOf))
     its.seen.unshift(...rows.map(told => JSON.stringify(told)))
-    its.ids.unshift(...rows.map(nameOf))
     Object.assign(its, { first, asked: false })
     offerOlder()
   },
   /** All of a row that was shortened, or `why` there is no more. */
   whole({ target: whose, id, row: told, why }) {
     const its = views.get(whose)
-    const node = its?.node.children[its.ids.indexOf(id)]
+    const node = its && rowIn(its, id)
     if (!node) return
     if (told) node.replaceWith(rowOf({ ...told, cut: false }))
     else Object.assign(node.querySelector('.whole') ?? {}, { textContent: `Shortened. ${why} Show all of it` })
