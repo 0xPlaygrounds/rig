@@ -22,3 +22,52 @@ jobs:
       - run: cargo clippy --locked -p rig-nodes-conformance --all-targets -- -D warnings
       - if: ${{ !cancelled() }}
         run: RUSTFLAGS= cargo test --locked -p rig-nodes-conformance --lib crossing -- --nocapture
+  judge:
+    name: ${{ matrix.run.test }} ${{ matrix.run.fault }}
+    strategy:
+      fail-fast: false
+      matrix:
+        run:
+          - { test: ownership-submit, fault: duplicate, broke: Once }
+          - { test: removal, fault: cached, broke: Removal }
+          - { test: ownership-update, fault: foreign, broke: Apart }
+          - { test: ownership-start }
+          - { test: ownership-submit }
+          - { test: ownership-update }
+          - { test: removal }
+          - { test: removal-dies }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - if: matrix.run.fault
+        run: python3 scripts/daemon/plant.py '${{ matrix.run.fault }}'
+      - name: Build
+        run: |
+          export LAB=$(mktemp -d /tmp/c.XXXXXXXX)
+          echo "LAB=$LAB" >> "$GITHUB_ENV"
+          bash scripts/daemon/build.sh
+          RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0' cargo build --locked -p rig-nodes-conformance --bins
+          mkdir "$LAB/port"
+          cp target/debug/nodes-port "$LAB/port/"
+      - name: Judge
+        run: |
+          code=0
+          timeout 1200 target/debug/rejection '${{ matrix.run.test }}' | tee found.json || code=${PIPESTATUS[0]}
+          echo "ENDS $code"
+          if [ -n '${{ matrix.run.fault }}' ]; then
+            grep -q '"${{ matrix.run.broke }}"' found.json
+          else
+            exit "$code"
+          fi
+      - if: failure()
+        run: find "$LAB" -name agent.log -exec tail -30 {} \;
+      - if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.run.test }}-${{ matrix.run.fault || 'as-it-is' }}
+          path: ${{ env.LAB }}/*.json
+          if-no-files-found: warn
