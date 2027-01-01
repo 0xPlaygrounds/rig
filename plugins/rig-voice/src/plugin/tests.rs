@@ -91,7 +91,7 @@ fn open(store: &MemoryStore, fresh: bool, seated: bool) -> (App, Receiver<()>) {
     app.finish();
     app.update();
     let current = roster::selected(app.world());
-    let (handle, ups, downs) = Handle::channels();
+    let (handle, ups, downs, _) = Handle::channels();
     app.insert_resource(Line(ups, Mutex::new(downs)));
     let mut live = app.world_mut().resource_mut::<Live>();
     live.session = Some((Provider::OpenAi, Mutex::new(handle)));
