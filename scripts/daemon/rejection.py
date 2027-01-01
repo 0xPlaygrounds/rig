@@ -24,7 +24,11 @@ def owners(name):
         if not entry.name.isdigit():
             continue
         try:
-            if 'rig-harness-agent' not in os.readlink(entry / 'exe'):
+            # The launcher runs its own copy of the build, and may have removed it since.
+            exe = os.readlink(entry / 'exe')
+            if not (exe.startswith(home + '/run/') and '/builds/' in exe):
+                continue
+            if b'--node-owner' not in (entry / 'cmdline').read_bytes().split(b'\0'):
                 continue
             pairs = (entry / 'environ').read_bytes().decode(errors='replace').split('\0')
             env = dict(pair.split('=', 1) for pair in pairs if '=' in pair)
@@ -32,7 +36,7 @@ def owners(name):
         except OSError:
             continue
         if env.get('RIG_HOME') == home and env.get('RIG_SESSION') and stat[0] != 'Z':
-            found.append(dict(session=env['RIG_SESSION'], incarnation=stat[19], pid=int(entry.name)))
+            found.append(dict(session=env['RIG_SESSION'], incarnation=env.get('CROSS_RUN', ''), pid=int(entry.name)))
     return found
 
 
