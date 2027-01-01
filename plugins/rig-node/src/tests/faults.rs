@@ -79,6 +79,37 @@ fn a_message_that_moves_is_there_once_wherever_the_log_is_cut() {
     }
 }
 
+/// The same while a turn takes what waited, which is where it moves from the inbox into
+/// the conversation. A second cut, just after the next start, changes nothing.
+#[test]
+fn a_message_that_a_turn_takes_is_there_once_wherever_the_log_is_cut() {
+    let (store, both) = (ended(), ["laptop", "tablet"]);
+    let before = copy(&store, None);
+    let mut running = again(&store, &calling("work"), &both);
+    running.take(submit("3", "go on"));
+    running.says("finished");
+    drop(running);
+    let there = |rows: &[Row]| (count(rows, LAPTOP), count(rows, TABLET));
+    let cuts = cuts(&store, &before);
+    assert!(cuts.len() > 8, "{cuts:?}");
+    for (name, end) in &cuts {
+        let cut = copy(&store, Some((name, *end)));
+        for time in ["first", "second"] {
+            let model: Model<MockScript, MockRuntime> = Model::from_stream_turns([reply("here")]);
+            let mut running = again(&cut, &model, &both);
+            let rows = running.rows();
+            assert_eq!(there(&rows), (1, 1), "{time} {end} of {name}: {rows:#?}");
+        }
+        let model: Model<MockScript, MockRuntime> = Model::from_stream_turns([reply("here")]);
+        let mut running = again(&cut, &model, &both);
+        running.take(submit("4", "and on"));
+        running.says("here");
+        let told = told(&model);
+        let times = [LAPTOP, TABLET].map(|text| told.matches(text).count());
+        assert_eq!(times, [1, 1], "{end} of {name}");
+    }
+}
+
 /// An agent can have a turn that is about something else, as a compaction is. What
 /// waits for its next one is dropped all the same as its machine is taken out.
 #[test]

@@ -10,9 +10,9 @@ use rig_nodes_conformance::{AgentRef, World};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::poll_fn;
 use std::pin::pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::thread;
 use std::time::Duration;
@@ -58,7 +58,26 @@ pub(super) struct Network {
     cut: BTreeSet<String>,
     /// The machines the person took out.
     unpaired: BTreeSet<String>,
+    pairings: Pairings,
     runtime: Runtime,
+}
+
+/// How often each machine was taken out, by the id of its endpoint. What was sent names
+/// the pairing and not the machine, and one that is paired again has another.
+#[derive(Clone, Default)]
+struct Pairings(Arc<Mutex<BTreeMap<String, usize>>>);
+
+impl Pairings {
+    /// What names the pairing of `peer` now.
+    fn of(&self, peer: &str) -> String {
+        let times = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        format!("{peer}-{}", times.get(peer).copied().unwrap_or_default())
+    }
+
+    fn end(&self, peer: String) {
+        let mut times = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *times.entry(peer).or_default() += 1;
+    }
 }
 
 impl Network {
@@ -72,6 +91,7 @@ impl Network {
             links: BTreeMap::new(),
             cut: BTreeSet::new(),
             unpaired: BTreeSet::new(),
+            pairings: Pairings::default(),
             runtime,
         })
     }
@@ -196,17 +216,18 @@ impl Network {
         }
     }
 
-    /// Takes the machine `node` out. First its rights, then what it has
-    /// waiting, then its links.
+    /// Takes the machine `node` out of each other one. First its rights, then what it has
+    /// waiting, then its links. It stays itself: what it sent at home is not touched.
     pub(super) fn unpair(&mut self, node: &str) -> Result<()> {
         let peer = self.hosts.get(node).context("unknown host")?.endpoint.id();
         self.unpaired.insert(node.to_owned());
         self.grant();
-        for host in self.hosts.values() {
+        for (_, host) in self.hosts.iter().filter(|(other, _)| *other != node) {
             if let Some(owner) = &host.owner {
-                owner.client.remove(peer.clone());
+                owner.client.remove(self.pairings.of(&peer));
             }
         }
+        self.pairings.end(peer);
         self.unlink(node);
         Ok(())
     }
@@ -263,7 +284,8 @@ impl Network {
             .hosts
             .iter()
             .filter(|(other, _)| !self.unpaired.contains(*other));
-        let known: Vec<_> = known.map(|(_, host)| host.endpoint.id()).collect();
+        let known = known.map(|(_, host)| self.pairings.of(&host.endpoint.id()));
+        let known: Vec<_> = known.collect();
         let plugin = NodePlugin::new(host.endpoint.id(), id, known);
         let (orders, todo) = channel::<Box<dyn FnOnce(&mut App) + Send>>();
         let (ready, started) = channel();
@@ -295,16 +317,21 @@ impl Network {
         let (client, wake): (Client, Wake) = started.recv_timeout(Duration::from_secs(20))??;
         let (grants, endpoint) = (Grants::default(), host.endpoint.clone());
         let (served, session) = (grants.clone(), client.clone());
+        let pairings = self.pairings.clone();
         let queued = Arc::new(AtomicUsize::new(0));
         let count = queued.clone();
         let serve = self.runtime.spawn(async move {
             endpoint
                 .serve(served, move |pending| {
                     let (session, count) = (session.clone(), count.clone());
+                    let pairings = pairings.clone();
                     let read = pending.request().op.reads();
                     // Its right is looked at as the session takes it.
                     async move {
-                        let admit = Box::new(|| pending.accept());
+                        let admit = Box::new(move || {
+                            let (peer, request) = pending.accept()?;
+                            Ok((pairings.of(&peer), request))
+                        });
                         let mut asked = pin!(session.ask(read, admit));
                         // It is in the queue once it was polled.
                         let first = poll_fn(|cx| Poll::Ready(asked.as_mut().poll(cx))).await;
