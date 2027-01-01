@@ -364,7 +364,7 @@ async fn attack(
         if dice.roll(12) == 0 {
             return None;
         }
-        let mut done = alias != b"!used";
+        let mut done = false;
         for word in [&b"ready"[..], b"saved", b"paired"] {
             let mut word = word.to_vec();
             match dice.roll(14) {
@@ -374,7 +374,9 @@ async fn attack(
                 _ => {}
             }
             let answer = send(&conn, &word, true).await?;
-            done &= !answer.is_empty();
+            // Said once it is saved as paired. An empty answer is only a stream that ended,
+            // as of one who is refused.
+            done |= answer == b"paired";
         }
         Some(done)
     };
@@ -408,6 +410,7 @@ async fn fuzz_the_pairing() -> Result<()> {
     let mut dice = Dice(env("FUZZ_SEED", 2_000_001));
     let (mut tries, mut paired, mut declined, mut codes) = (0, 0, 0, 0);
     let (mut lucky, mut lates, mut before) = (0, 0, (false, false, 0));
+    let mut shown = began;
     while began.elapsed() < limit {
         // What the round before let in only now had its yes, and is none of this one.
         let late = a.peers();
@@ -458,6 +461,12 @@ async fn fuzz_the_pairing() -> Result<()> {
         }
         inviter.abort();
         let _ = inviter.await;
+        if shown.elapsed() > Duration::from_secs(60) {
+            shown = Instant::now();
+            println!(
+                "SO FAR {tries} attempts, {paired} let in, {lucky} guesses changed to the code, {lates} let in late"
+            );
+        }
         let now = a.peers();
         ensure!(
             now.contains(&pin),
@@ -474,7 +483,7 @@ async fn fuzz_the_pairing() -> Result<()> {
         before = (yes, knew, asked);
         ensure!(
             new == 0 || before == (true, true, 1),
-            "FAULT let in without a yes or the code: {now:?}, a yes, the code, asked: {before:?}, \
+            "FAULT let in without a yes or the code, {lucky} lucky and {lates} late so far: {now:?}, a yes, the code, asked: {before:?}, \
              told {told}, try {tries}"
         );
         (paired, declined) = (paired + new, declined + usize::from(asked == 1 && !yes));

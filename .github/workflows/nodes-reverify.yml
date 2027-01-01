@@ -97,5 +97,17 @@ jobs:
       - uses: ./.github/actions/rust-setup
       - shell: bash
         run: |
-          export RUSTFLAGS= CARGO_PROFILE_DEV_OPT_LEVEL=1 RUST_BACKTRACE=0 FUZZ_SECS=1800 FUZZ_SEED=2000001
-          cargo test --locked -p rig-nodes --features pairing --lib -- --ignored --nocapture --exact network::pairing::tests::fuzz::fuzz_the_pairing 2>&1 | grep -v "Another attempt was refused" | cut -c1-3000
+          export RUSTFLAGS= CARGO_PROFILE_DEV_OPT_LEVEL=1 RUST_BACKTRACE=0 FUZZ_SEED=2000001
+          run() {
+            cargo test --locked -p rig-nodes --features pairing --lib -- --ignored --nocapture --exact network::pairing::tests::fuzz::fuzz_the_pairing 2>&1 | grep -v "Another attempt was refused" | cut -c1-3000
+            return "${PIPESTATUS[0]}"
+          }
+          # What it has to notice is tried again, as how it judges changed.
+          for plant in Q2 Q4; do
+            python3 .github/nodes-plants.py "$plant" || exit 1
+            echo "== PLANT $plant"
+            FUZZ_SECS=60 run && { echo "== PLANT $plant MISSED"; exit 1; }
+            git checkout -q -- crates plugins
+          done
+          echo "== UNPLANTED"
+          FUZZ_SECS=1800 run
