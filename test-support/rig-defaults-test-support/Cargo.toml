@@ -20,7 +20,7 @@ rig-harness = { path = "../../crates/rig-harness" }
 # The crates of the plugins on by default.
 rig-basics = { path = "../../plugins/rig-basics" }
 rig-tui = { path = "../../plugins/rig-tui" }
-rig-plugins = { path = "../../plugins/rig-plugins", features = ["traffic"] }
+rig-plugins = { path = "../../plugins/rig-plugins", features = ["watch"] }
 
 [dev-dependencies]
 rig-tui = { path = "../../plugins/rig-tui", features = ["window"] }
@@ -29,7 +29,7 @@ rig-ecs = { path = "../../crates/rig-ecs" }
 rig-harness-test-support = { path = "../rig-harness-test-support" }
 # The optional plugins added on top of the defaults in `tests/removal.rs`;
 # rig-db-sessions builds the SQL stores, which this test run leaves out.
-rig-plugins = { path = "../../plugins/rig-plugins", features = ["fold", "inspect", "watch"] }
+rig-plugins = { path = "../../plugins/rig-plugins", features = ["fold", "inspect", "traffic"] }
 rig-bridge = { path = "../../plugins/rig-bridge" }
 rig-computer-use = { path = "../../plugins/rig-computer-use" }
 rig-mcp-client = { path = "../../plugins/rig-mcp-client", features = ["acp"] }

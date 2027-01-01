@@ -22,6 +22,13 @@ use super::{LONG_VERSION, VERSION};
 /// The other plugins of its crate are parts of it.
 const TUI: &str = "rig_tui::TuiPlugin";
 
+/// The plugins of rig-basics that its `tui` feature gates: without the
+/// terminal view they are not there to add.
+const IN_VIEW: [&str; 2] = [
+    "rig_basics::multiplexer::MultiplexerPlugin",
+    "rig_basics::orchestrator::OrchestratorPlugin",
+];
+
 /// The window view requests rig-tui's `window` feature directly. Both desktop
 /// plugins enable it through rig-computer-use's dependency on rig-tui.
 const WINDOW: &str = "rig_tui::WindowPlugin";
@@ -51,7 +58,7 @@ fn built(plugins: &Plugins) -> impl Iterator<Item = &'static BuiltIn> + '_ {
         .on
         .iter()
         .filter_map(|name| built_in(name))
-        .filter(move |it| view || it.krate != "rig-tui")
+        .filter(move |it| view || (it.krate != "rig-tui" && !IN_VIEW.contains(&it.plugin)))
 }
 
 /// rig's own plugins that are on by default and build on this target, with

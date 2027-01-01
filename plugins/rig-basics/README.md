@@ -40,7 +40,7 @@ rig-harness's public API. Each plugin is its own name in `[plugins]` of
 - `coding_tools`: the `read`, `edit`, `write` and `shell` tools (`ReadTool`,
   `EditTool`, `WriteTool`, `ShellTool`), `@path` attachments
   (`AttachPlugin`), and `HOST:PATH` paths on other machines
-  (`RemoteHostsPlugin`, below);
+  (`RemoteHostsPlugin`, off by default, below);
 - `redact`: API keys, tokens and private keys become placeholders where
   they come in, the model's reply, tool output and results, and messages,
   so no model, log or view holds them, while a tool call naming one runs
@@ -111,7 +111,7 @@ and `rig plugin enable <type>` takes it back out; `/plugins` does the same
 from inside the agent. Each module is an area of the plugin tree:
 `rig plugin disable rig-basics/sessions` turns off every plugin of
 `sessions` in one line (`[plugins] off`), and `enable` brings each back as
-it was. `ApprovalPlugin`, `PreviewPlugin`, `BudgetPlugin`, `FastPlugin`, `SubagentsPlugin`,
+it was. `ApprovalPlugin`, `PreviewPlugin`, `BudgetPlugin`, `FastPlugin`, `RemoteHostsPlugin`,
 `EffectLogPlugin`, `DiagnosticsPlugin` and `RedactPlugin` are off by
 default. A plugin that needs another adds it when it is missing, as
 `SessionsPlugin` adds `SessionPickerPlugin`, `SubagentsPlugin` adds
