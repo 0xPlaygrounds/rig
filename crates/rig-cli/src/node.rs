@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::io::{IsTerminal, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use rig_harness_protocol::launch::Launch;
@@ -56,15 +56,14 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
             if Held::contact(&layout, HELD)?.is_some() {
                 return Err("already running: rig node attach".into());
             }
-            let program = std::env::current_exe()?;
             eprintln!(
                 "rig: starting; the first build can take minutes. Input is ignored until ready or prompted."
             );
-            let mut command = Command::new(&program);
+            let mut command = launch.reexec();
             if !crate::run::before_hold(launch, &mut command)? {
                 return Ok(ExitCode::FAILURE);
             }
-            let mut config = HolderConfig::new(HELD, &program, args);
+            let mut config = HolderConfig::new(HELD, command.get_program(), args);
             config.stop_grace = GRACE;
             let (mut holder, mut link) = match start_linked(&layout, &config, command) {
                 Err(HoldError::AlreadyHeld(_)) => {
