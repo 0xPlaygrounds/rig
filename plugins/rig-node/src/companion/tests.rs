@@ -2,6 +2,7 @@ use std::sync::atomic::AtomicUsize;
 
 use rig_harness::rig_core::Model;
 use rig_harness::rig_core::completion::Message;
+use rig_harness::rig_core::test_utils::{MockError, MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::{
     MemoryStore, app_on, first_agent, hold_turn_calls, reply, scratch_home,
 };
@@ -19,7 +20,12 @@ struct Machine {
 }
 
 fn machine(answers: &[&str]) -> Machine {
-    let model = Model::from_stream_turns(answers.iter().map(|text| reply(text)));
+    machine_with(Model::from_stream_turns(
+        answers.iter().map(|text| reply(text)),
+    ))
+}
+
+fn machine_with(model: Model<MockScript, MockRuntime>) -> Machine {
     let mut running = Running::start(&MemoryStore::default(), &model, &Runs::default());
     let endpoint = running.runtime.block_on(Endpoint::loopback());
     let endpoint = need(endpoint.ok(), "no endpoint");
@@ -132,7 +138,10 @@ struct Seat {
 }
 
 fn seat(answers: &[&str]) -> Seat {
-    let mut server = machine(answers);
+    seat_at(machine(answers))
+}
+
+fn seat_at(mut server: Machine) -> Seat {
     let laptop = server.running.runtime.block_on(Endpoint::loopback());
     let (laptop, way) = (need(laptop.ok(), "no endpoint"), Way::default());
     server.lets_in(&laptop, &way);
@@ -623,4 +632,29 @@ fn words_that_are_given_back_in_a_note_end_with_its_first_line() {
     });
     let why = Answer::Failed("Not answered: no model.".to_owned());
     assert_eq!(answer, Some(why));
+}
+
+/// The model really fails, and the agent is at another machine. The fox has the
+/// reason at once and not the words, which go to no model later.
+#[test]
+fn a_model_that_fails_is_told_of_with_its_reason() {
+    let fails = vec![MockStreamEvent::Error(MockError::request(
+        "this model is gone",
+    ))];
+    let model = Model::from_stream_turns([fails, reply("an answer")]);
+    let mut seat = seat_at(machine_with(model));
+    let words = seat.say("the first words");
+    let why = seat.came_of(words);
+    let why = match &why {
+        Some(Answer::Failed(why)) => why.as_str(),
+        _ => "",
+    };
+    assert!(
+        why.starts_with("Not answered: ") && why.contains("this model is gone"),
+        "{why}"
+    );
+    assert!(!why.contains("the first words"), "{why}");
+    let words = seat.say("the next words");
+    assert_eq!(seat.came_of(words), said("an answer"));
+    assert_eq!(seat.heard("the first words"), 0);
 }

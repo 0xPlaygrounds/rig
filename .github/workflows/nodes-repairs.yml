@@ -2,7 +2,7 @@
 name: Nodes repairs
 on:
   push:
-    branches: [nodes/repairs-check, nodes/repairs-before]
+    branches: [nodes/repairs-check]
 permissions:
   contents: read
 concurrency:
@@ -12,21 +12,34 @@ jobs:
   faults:
     name: The faults by their smallest cases
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - uses: ./.github/actions/rust-setup
-      - name: Test
+        with:
+          nextest: "true"
+          alsa: "true"
+          components: clippy
+      - name: Test, each in its own process
         shell: bash
         run: |
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev || exit 1
           result=0
+          lint=$RUSTFLAGS
           export RUSTFLAGS=
-          cargo test --locked --no-fail-fast -p rig-node --lib -- --test-threads=1 || result=1
-          cargo test --locked --no-fail-fast -p rig-mcp-client -p rig-tools -p rig-basics --lib || result=1
-          cargo test --locked -p rig-cli --lib node:: || result=1
-          cargo test --locked -p rig-memory --features fs --lib || result=1
-          cargo test --locked -p rig-core --lib conversation:: || result=1
-          cargo test --locked --no-fail-fast -p rig-ecs || result=1
+          cargo nextest run --locked --no-fail-fast --retries 0 -p rig-memory -p rig-ecs -p rig-nodes -p rig-node -p rig-harness -p rig-cli -p rig-tui -p rig-tools -p rig-basics -p rig-mcp-client --features rig-memory/fs,rig-nodes/pairing || result=1
+          cargo nextest run --locked --no-fail-fast --retries 0 -p rig-core --lib -E 'test(/^conversation::/)' || result=1
+          node plugins/rig-node/web/run.js || result=1
+          for plugin in rig-voice rig-computer-use; do
+            if grep -q "plugins/$plugin" <(sed -n '/^exclude/,/]/p' Cargo.toml); then
+              cp Cargo.lock "plugins/$plugin/Cargo.lock"
+              where=(--manifest-path "plugins/$plugin/Cargo.toml" --target-dir "target/$plugin")
+            else
+              where=(--locked -p "$plugin")
+            fi
+            cargo nextest run --no-fail-fast --retries 0 "${where[@]}" || result=1
+            RUSTFLAGS=$lint cargo clippy --no-deps --all-targets "${where[@]}" || result=1
+          done
           exit "$result"

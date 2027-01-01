@@ -33,10 +33,6 @@ session. Leave the browser tab open. It reconnects on its own.
 **To end it:** `rig node stop`. It asks first if agents are working. In a script,
 add `--yes`.
 
-The fox and the voice speak with agent 33, or with the agent that you pick on the
-page with "Talk to this one". `/talk-to-33` in the terminal goes back to 33, also
-in a Rig that the page does not show.
-
 ## Another machine
 
 Turn the plugin on there too, and start Rig on both. Then:
@@ -80,7 +76,8 @@ browser, choose it and click "Talk to this one". "(fox)" is then next to its nam
   The microphone is closed in between. Your speech is transcribed first, as
   [without a live model](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-voice/README.md#without-a-live-model),
   which needs an OpenAI key or speech services of your own.
-- **To go back to 33, pick it the same way.** It is called "orchestrator". Its live
+- **To go back to 33, pick it the same way.** It is called "orchestrator". Or type
+  `/talk-to-33` in Rig, which also works where the page does not show that Rig. Its live
   call stays closed until you press the key. If you pick another agent during a call,
   words that you were just saying may not have reached 33.
 - If 33 asks you something meanwhile, the fox says so. You answer it once you picked
