@@ -55,6 +55,7 @@ struct Talk {
     me: Entity,
     services: Services,
     speaker: Arc<Mutex<Shared>>,
+    microphone: Arc<Mutex<std::sync::Weak<Mutex<Shared>>>>,
 }
 
 fn table<T: serde::de::DeserializeOwned>(fields: Value) -> T {
@@ -80,11 +81,16 @@ fn talk(name: &str, heard: &'static str, stt: Value, tts: Value) -> Talk {
         .wrap_http(move |_| DynHttpClient::new(http.clone()));
     let speaker = Arc::default();
     let played = Arc::clone(&speaker);
+    let microphone = Arc::new(Mutex::new(std::sync::Weak::new()));
+    let opened = microphone.clone();
     app.insert_resource(Devices {
         microphone: Arc::new(move || {
             let shared = Arc::new(Mutex::new(Shared::default()));
             if let Ok(mut shared) = shared.lock() {
                 shared.samples.extend([1000; 4800]);
+            }
+            if let Ok(mut device) = opened.lock() {
+                *device = Arc::downgrade(&shared);
             }
             Ok(Device::pretend(48_000, &shared))
         }),
@@ -108,6 +114,7 @@ fn talk(name: &str, heard: &'static str, stt: Value, tts: Value) -> Talk {
         wakes,
         me,
         services,
+        microphone,
         speaker,
     }
 }
@@ -204,6 +211,52 @@ fn answering(name: &str) -> Talk {
 }
 
 #[test]
+fn putting_away_the_window_drops_the_recording_device() {
+    let mut talk = talk("put-away", "not sent", json!({}), json!({}));
+    talk.press();
+    talk.until(|world| world.resource::<Pipeline>().doing == Doing::Recording);
+    let mic = talk.microphone.lock().expect("microphone").clone();
+    assert!(mic.upgrade().is_some());
+    talk.app
+        .world_mut()
+        .trigger(rig_tui::WindowPresence::Closed);
+    talk.until(|_| mic.upgrade().is_none());
+    assert!(!talk.app.world().resource::<VoiceWanted>().open);
+    assert!(talk.services.asked.lock().expect("services").is_empty());
+}
+
+#[test]
+fn only_a_fresh_press_can_record_after_reopening() {
+    use rig_tui::WindowPresence;
+    let mut talk = talk("reopen", "not sent", json!({}), json!({}));
+    talk.app.add_systems(Update, follow_key.before(reconcile));
+    talk.app.world_mut().trigger(WindowPresence::Closed);
+    talk.app.update();
+    talk.app.world_mut().resource_mut::<VoiceWanted>().open = true;
+    talk.app
+        .world_mut()
+        .write_message(TalkKey::Down(Instant::now()));
+    talk.app.update();
+    assert!(!talk.app.world().resource::<VoiceWanted>().open);
+    talk.app
+        .world_mut()
+        .write_message(TalkKey::Down(Instant::now()));
+    talk.app
+        .world_mut()
+        .trigger(WindowPresence::Shown(Instant::now()));
+    talk.app
+        .world_mut()
+        .write_message(TalkKey::Up(Instant::now()));
+    talk.app.update();
+    assert!(!talk.app.world().resource::<VoiceWanted>().open);
+    assert!(!talk.app.world().resource::<Pipeline>().records_now());
+    talk.app
+        .world_mut()
+        .write_message(TalkKey::Down(Instant::now()));
+    talk.until(|world| world.resource::<Pipeline>().doing == Doing::Recording);
+}
+
+#[test]
 fn what_is_heard_is_the_users_message_and_the_answer_is_spoken() {
     let mut talk = talk("pipeline-heard", " how is it ", json!({}), json!({}));
     assert_eq!(talk.told(), 1);
@@ -270,12 +323,16 @@ fn a_reply_made_anew_is_not_said_twice_over() {
 fn a_late_failure_does_not_end_a_later_recording() {
     let mut talk = talk("pipeline-late", "how is it", json!({}), json!({}));
     let opened = std::sync::atomic::AtomicBool::new(false);
+    let (failed, first) = std::sync::mpsc::channel();
     let good = talk.app.world().resource::<Devices>().clone();
     let microphone = good.microphone.clone();
     let flaky = Devices {
         microphone: Arc::new(move || {
             match opened.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                false => Err("busy".to_owned()),
+                false => {
+                    failed.send(()).expect("first attempt");
+                    Err("busy".to_owned())
+                }
                 true => microphone(),
             }
         }),
@@ -288,9 +345,12 @@ fn a_late_failure_does_not_end_a_later_recording() {
         talk.app.update();
     }
     // The first cannot record, which is only heard of after the second began.
-    for _ in 0..3 {
-        talk.press();
-    }
+    talk.press();
+    first
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("first open");
+    talk.press();
+    talk.press();
     talk.until(|world| world.resource::<Pipeline>().doing == Doing::Recording);
     talk.press();
     talk.says(&["typed answer"]);
@@ -482,4 +542,39 @@ fn a_held_key_sends_when_it_is_up_and_a_tap_records_until_the_next() {
     assert!(after(TalkKey::Up(later(2_100))), "tapped");
     assert!(!after(TalkKey::Down(later(9_000))));
     assert!(!after(TalkKey::Up(later(9_900))), "this press ended it");
+}
+
+#[test]
+fn turning_voice_off_cancels_a_queued_recording() {
+    let mut talk = talk("pipeline-queued", "hello", json!({}), json!({}));
+    let (opened, attempts) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let blocked = Mutex::new(blocked);
+    let devices = talk.app.world().resource::<Devices>().clone();
+    talk.app.insert_resource(Devices {
+        microphone: Arc::new(move || {
+            opened.send(()).expect("notify open");
+            let _ = blocked.lock().expect("open gate").recv();
+            Err("busy".into())
+        }),
+        ..devices
+    });
+    for open in [false, true] {
+        talk.app.world_mut().resource_mut::<VoiceWanted>().open = open;
+        talk.app.update();
+    }
+    talk.press();
+    attempts
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("first open");
+    talk.press();
+    talk.press();
+    talk.app.world_mut().resource_mut::<VoiceWanted>().open = false;
+    talk.app.update();
+    talk.app.world_mut().remove_resource::<Devices>();
+    drop(release);
+    assert!(matches!(
+        attempts.recv_timeout(std::time::Duration::from_secs(3)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ));
 }
