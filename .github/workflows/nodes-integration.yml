@@ -4,15 +4,29 @@
 name: Nodes integration
 on:
   push:
-    branches: [nodes/integration-check, nodes/integration-trial]
+    branches: [nodes/integration-check, nodes/integration-trial, nodes/integration-plugin]
 permissions:
   contents: read
 concurrency:
   group: nodes-integration-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  plugin:
+    name: The tests of the plugin alone
+    if: github.ref == 'refs/heads/nodes/integration-plugin'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - name: Test
+        shell: bash
+        run: RUSTFLAGS= cargo test --locked --no-fail-fast -p rig-node --lib -- --nocapture --test-threads=1
   check:
     name: Everything builds
+    if: github.ref != 'refs/heads/nodes/integration-plugin'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
