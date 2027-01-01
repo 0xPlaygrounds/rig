@@ -6,6 +6,7 @@ on:
       - .github/workflows/nodes-session.yml
       - experiments/nodes/**
       - crates/rig-node-companion/**
+      - crates/rig-ecs/src/**
       - test-support/rig-nodes-conformance/**
 permissions:
   contents: read

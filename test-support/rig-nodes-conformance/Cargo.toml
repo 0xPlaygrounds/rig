@@ -16,6 +16,8 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+# An encoder that is not the judge's own, for hidden canaries.
+base64 = { workspace = true }
 # What the baseline adapter drives: the kernel, questions and approvals of
 # this checkout.
 bevy_ecs = { workspace = true }

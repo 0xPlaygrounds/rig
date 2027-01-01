@@ -106,8 +106,13 @@ impl VoiceDesk {
 
     /// Reads on in the turn that is waited for, and plays what the loudspeaker
     /// takes. Says whether the turn still runs. A turn that waits for approval
-    /// and a full loudspeaker wait for something outside, so they are no work.
-    pub(super) fn step(&mut self, mut send: impl FnMut(Request) -> Option<Reply>) -> bool {
+    /// and a full loudspeaker wait for something outside, so they are no work,
+    /// and neither is a turn that `waits`.
+    pub(super) fn step(
+        &mut self,
+        mut send: impl FnMut(Request) -> Option<Reply>,
+        waits: impl Fn(&Target) -> bool,
+    ) -> bool {
         if self.unsupported {
             return false;
         }
@@ -134,7 +139,12 @@ impl VoiceDesk {
         }
         self.play();
         let blocked = self.unsupported || self.asking || self.rest.is_some();
-        !blocked && !self.crossing.reads().is_empty()
+        let mut reads = self.crossing.reads().into_iter();
+        !blocked
+            && reads.any(|act| match act {
+                Act::Send(_, request) => !waits(&request.target),
+                Act::Local(_) => true,
+            })
     }
 
     /// `target` cannot be reached. What was still to be heard of it is dropped.

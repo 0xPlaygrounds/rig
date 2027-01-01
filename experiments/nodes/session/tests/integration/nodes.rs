@@ -3,9 +3,12 @@
 
 use anyhow::{Result, ensure};
 use rig_nodes_conformance::{AgentRef, World};
-use rig_nodes_session::{Client, Rights, Session, channel};
+use rig_nodes_session::{Client, Rights, Session, channel, terminal};
 use rig_nodes_transport::{Grant, Link, Node, Op, Reply, Request, Target};
-use std::{collections::BTreeMap, thread};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 use tokio::{runtime::Runtime, task::JoinHandle};
 
 use super::ports;
@@ -21,12 +24,25 @@ struct Owner {
     target: Target,
     local: Client,
     link: Option<Link>,
+    /// Writes its tools started and the outside has not ended.
+    writes: Arc<AtomicUsize>,
     serve: JoinHandle<()>,
     task: thread::JoinHandle<Result<()>>,
 }
 
+/// What the turn of a session waits for, as its owner says.
+#[derive(PartialEq)]
+enum Turn {
+    Idle,
+    Runs,
+    /// For a person's answer, or for the outside to end a write.
+    Waits,
+}
+
 pub(super) struct Network {
     hosts: BTreeMap<String, Host>,
+    /// The nodes the network does not reach.
+    cut: BTreeSet<String>,
     workstation: Node,
     runtime: Runtime,
 }
@@ -40,6 +56,7 @@ impl Network {
         let workstation = runtime.block_on(Node::loopback())?;
         Ok(Self {
             hosts: BTreeMap::new(),
+            cut: BTreeSet::new(),
             workstation,
             runtime,
         })
@@ -70,10 +87,12 @@ impl Network {
         let plugins = host.plugins.clone();
         let world = outside.clone();
         let identity = agent.clone();
+        let writes = Arc::new(AtomicUsize::new(0));
+        let counted = writes.clone();
         let (send, ready) = std::sync::mpsc::sync_channel(1);
         let task = thread::spawn(move || {
             let path = tempfile::tempdir()?;
-            let app = ports::app(&world, &identity.node, &plugins, &identity)?;
+            let app = ports::app(&world, &identity.node, &plugins, &identity, counted)?;
             let target = Target {
                 node: local.clone(),
                 session: uuid::Uuid::new_v4().to_string(),
@@ -119,20 +138,50 @@ impl Network {
             target,
             local: client,
             link: None,
+            writes,
             serve,
             task,
         });
-        self.heal(&agent.node)?;
+        self.connect(&agent.node)?;
         Ok(())
     }
 
     pub(super) fn cut(&mut self, node: &str) -> Option<Target> {
         let owner = self.hosts.get_mut(node)?.owner.as_mut()?;
-        owner.link.take()?.close();
+        self.cut.insert(node.to_owned());
+        if let Some(link) = owner.link.take() {
+            link.close();
+        }
         Some(owner.target.clone())
     }
 
-    pub(super) fn heal(&mut self, node: &str) -> Result<Target> {
+    /// The network reaches `node` again. [`Self::reconnect`] makes the link.
+    pub(super) fn heal(&mut self, node: &str) -> bool {
+        self.cut.remove(node)
+    }
+
+    /// The nodes that could be linked and are not.
+    fn unlinked(&self) -> Vec<String> {
+        let hosts = self.hosts.iter().filter(|(name, host)| {
+            let owner = host.owner.as_ref();
+            !self.cut.contains(*name) && owner.is_some_and(|owner| owner.link.is_none())
+        });
+        hosts.map(|(name, _)| name.clone()).collect()
+    }
+
+    /// Links again what the network reaches. Returns whose link came back.
+    pub(super) fn reconnect(&mut self) -> Vec<Target> {
+        let mut back = Vec::new();
+        for node in self.unlinked() {
+            match self.connect(&node) {
+                Ok(target) => back.push(target),
+                Err(error) => eprintln!("Could not reach {node} again: {error}"),
+            }
+        }
+        back
+    }
+
+    fn connect(&mut self, node: &str) -> Result<Target> {
         let Some(host) = self.hosts.get_mut(node) else {
             anyhow::bail!("unknown host")
         };
@@ -154,6 +203,45 @@ impl Network {
         Ok(owner.target.clone())
     }
 
+    /// Asks the owner itself, so a cut link hides no work. What cannot be
+    /// read counts as running: the trial then never looks at rest.
+    fn turn(&self, owner: &Owner) -> Turn {
+        let read = Request {
+            target: owner.target.clone(),
+            op: Op::Read { after: None },
+        };
+        let peer = owner.target.node.clone();
+        let reply = self.runtime.block_on(owner.local.request(peer, read));
+        let Reply::Snapshot { events, .. } = reply else {
+            return Turn::Runs;
+        };
+        let Ok(transcript) = terminal::Transcript::from_events(&events) else {
+            return Turn::Runs;
+        };
+        let asks = |call: &terminal::Invocation| call.status == terminal::Status::Waiting;
+        if !transcript.busy {
+            Turn::Idle
+        } else if transcript.calls.iter().any(asks) || owner.writes.load(Ordering::SeqCst) > 0 {
+            Turn::Waits
+        } else {
+            Turn::Runs
+        }
+    }
+
+    /// Whether the turn of `target` goes on only once something outside does.
+    pub(super) fn waits(&self, target: &Target) -> bool {
+        let mut owners = self.hosts.values().filter_map(|host| host.owner.as_ref());
+        owners
+            .find(|owner| owner.target == *target)
+            .is_some_and(|owner| self.turn(owner) == Turn::Waits)
+    }
+
+    /// Whether a session or a link has more to do by itself.
+    pub(super) fn working(&self) -> bool {
+        let mut owners = self.hosts.values().filter_map(|host| host.owner.as_ref());
+        !self.unlinked().is_empty() || owners.any(|owner| self.turn(owner) == Turn::Runs)
+    }
+
     pub(super) fn target(&self, agent: &AgentRef) -> Option<Target> {
         let owner = self.hosts.get(&agent.node)?.owner.as_ref()?;
         (owner.agent == *agent).then(|| owner.target.clone())
@@ -170,6 +258,10 @@ impl Network {
                 self.runtime
                     .block_on(owner.local.request(owner.target.node.clone(), request)),
             );
+        }
+        // What is at a cut node reaches no other.
+        if from.is_some_and(|from| self.cut.contains(from)) {
+            return None;
         }
         self.runtime
             .block_on(owner.link.as_ref()?.request(request))

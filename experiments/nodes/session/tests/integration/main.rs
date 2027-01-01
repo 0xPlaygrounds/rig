@@ -7,10 +7,10 @@ mod voice;
 
 use nodes::Network;
 use rig_nodes_conformance::{
-    Action, Adapter, AgentRef, CallStatus, Evidence, MICROPHONE, Outcome, Status, Surface, What,
-    World, judge, play, score, stories,
+    Action, Adapter, AgentRef, CallStatus, Evidence, MICROPHONE, Outcome, Pace, Status, Surface,
+    What, World, judge, play, score, stories,
 };
-use rig_nodes_session::terminal::{Status as ToolStatus, Transcript};
+use rig_nodes_session::terminal::Transcript;
 use rig_nodes_transport::{Op, Reject, Reply, Request};
 use screen::Screen;
 use std::collections::BTreeMap;
@@ -18,13 +18,14 @@ use voice::VoiceDesk;
 
 struct Trial<'a> {
     world: &'a World,
-    network: Network,
+    /// None once it was stopped.
+    network: Option<Network>,
     screens: BTreeMap<String, Screen>,
     voice: VoiceDesk,
-    working: bool,
 }
 
-fn refresh(network: &Network, screen: &mut Screen) -> Option<bool> {
+/// Draws `screen` from a whole snapshot read over the way it has to its agent.
+fn refresh(network: &Network, screen: &mut Screen) -> Option<()> {
     let target = network.target(screen.view.showing.as_ref()?)?;
     let request = Request {
         target: target.clone(),
@@ -40,41 +41,37 @@ fn refresh(network: &Network, screen: &mut Screen) -> Option<bool> {
         return None;
     }
     let transcript = Transcript::from_events(&events).ok()?;
-    screen.paint(&target, &transcript)?;
-    let waiting = transcript
-        .calls
-        .iter()
-        .any(|call| matches!(call.status, ToolStatus::Waiting | ToolStatus::Approved));
-    Some(transcript.busy && !waiting)
+    screen.paint(&target, &transcript)
 }
 
-impl Trial<'_> {
-    fn send(&self, screen: &Screen, request: Request) -> Outcome {
-        if !screen.active || !screen.view.connected {
-            return Outcome::Refused;
-        }
-        match self.network.send(Some(&screen.from), request) {
-            Some(Reply::Accepted { .. }) => Outcome::Done,
-            Some(Reply::Rejected(reject)) if reject != Reject::Uncertain => Outcome::Refused,
-            _ => {
-                eprintln!("Acceptance unknown. Inspect the original agent before retrying.");
-                Outcome::Unknown
-            }
+fn send(network: &Network, screen: &Screen, request: Request) -> Outcome {
+    if !screen.active || !screen.view.connected {
+        return Outcome::Refused;
+    }
+    match network.send(Some(&screen.from), request) {
+        Some(Reply::Accepted { .. }) => Outcome::Done,
+        Some(Reply::Rejected(reject)) if reject != Reject::Uncertain => Outcome::Refused,
+        _ => {
+            eprintln!("Acceptance unknown. Inspect the original agent before retrying.");
+            Outcome::Unknown
         }
     }
 }
 
 impl Adapter for Trial<'_> {
     fn act(&mut self, action: &Action) -> Outcome {
+        let Some(network) = &mut self.network else {
+            return Outcome::Refused;
+        };
         match action {
             Action::StartNode { node, plugins, .. } => {
-                if let Err(error) = self.network.start(node, plugins) {
+                if let Err(error) = network.start(node, plugins) {
                     eprintln!("Could not create node: {error}");
                     return Outcome::Unsupported;
                 }
             }
             Action::AddAgent { agent } => {
-                if let Err(error) = self.network.add(self.world, agent) {
+                if let Err(error) = network.add(self.world, agent) {
                     eprintln!("Could not start root: {error}");
                     return Outcome::Unsupported;
                 }
@@ -90,21 +87,19 @@ impl Adapter for Trial<'_> {
                 let Some(screen) = self.screens.get_mut(surface) else {
                     return Outcome::Refused;
                 };
-                if self.network.target(agent).is_none() {
+                if network.target(agent).is_none() {
                     return Outcome::Refused;
                 }
                 screen.select(agent);
             }
             Action::Companion { agent } => {
-                let Some(target) = self.network.target(agent) else {
+                let Some(target) = network.target(agent) else {
                     return Outcome::Refused;
                 };
                 return self.voice.pin(target);
             }
             Action::Say { text } => {
-                let outcome = self
-                    .voice
-                    .say(text, |request| self.network.send(None, request));
+                let outcome = self.voice.say(text, |request| network.send(None, request));
                 if outcome == Outcome::Unknown {
                     eprintln!("Speech receipt unknown. Inspect the agent before repeating.");
                 }
@@ -117,14 +112,14 @@ impl Adapter for Trial<'_> {
                 let Some(agent) = screen.view.showing.as_ref() else {
                     return Outcome::Refused;
                 };
-                let Some(target) = self.network.target(agent) else {
+                let Some(target) = network.target(agent) else {
                     return Outcome::Refused;
                 };
                 let op = Op::Submit {
                     id: uuid::Uuid::new_v4().to_string(),
                     text: text.clone(),
                 };
-                return self.send(screen, Request { target, op });
+                return send(network, screen, Request { target, op });
             }
             Action::Answer {
                 surface,
@@ -140,19 +135,19 @@ impl Adapter for Trial<'_> {
                 let Some(request) = screen.answer(call) else {
                     return Outcome::Refused;
                 };
-                return self.send(screen, request);
+                return send(network, screen, request);
             }
             Action::Cut { node } => {
-                let Some(target) = self.network.cut(node) else {
+                let Some(target) = network.cut(node) else {
                     return Outcome::Refused;
                 };
                 self.voice.gone(&target);
             }
             Action::Heal { node } => {
-                let Ok(target) = self.network.heal(node) else {
-                    return Outcome::Unknown;
-                };
-                self.voice.back(&target);
+                // The client finds its way back by itself, in `step`.
+                if !network.heal(node) {
+                    return Outcome::Refused;
+                }
             }
             Action::RevokeInput { surface } | Action::GrantInput { surface } => {
                 let enabled = matches!(action, Action::GrantInput { .. });
@@ -172,27 +167,45 @@ impl Adapter for Trial<'_> {
     }
 
     fn step(&mut self) -> bool {
-        let voice = self.voice.step(|request| self.network.send(None, request));
+        let Some(network) = &mut self.network else {
+            return false;
+        };
+        for target in network.reconnect() {
+            self.voice.back(&target);
+        }
+        let network = &*network;
+        let send = |request| network.send(None, request);
+        let voice = self.voice.step(send, |target| network.waits(target));
         std::thread::sleep(std::time::Duration::from_millis(1));
-        voice || self.working
+        voice || network.working()
     }
 
     fn screens(&mut self) -> Vec<Surface> {
-        self.working = false;
         for screen in self.screens.values_mut() {
-            match refresh(&self.network, screen) {
-                Some(busy) => self.working |= busy,
-                None => screen.disconnected(),
+            let drawn = self.network.as_ref().and_then(|it| refresh(it, screen));
+            if drawn.is_none() {
+                screen.disconnected();
             }
         }
         self.screens.values().map(|s| s.view.clone()).collect()
     }
 
+    /// Opens the agent from the workstation, or at its own node when no link
+    /// reaches it.
     fn read(&mut self, agent: &AgentRef) -> Option<Surface> {
-        let mut screen = Screen::new("terminal", &agent.node);
-        screen.select(agent);
-        refresh(&self.network, &mut screen)?;
-        Some(screen.view)
+        let network = self.network.as_ref()?;
+        ["", agent.node.as_str()].into_iter().find_map(|from| {
+            let mut screen = Screen::new("terminal", from);
+            screen.select(agent);
+            refresh(network, &mut screen)?;
+            Some(screen.view)
+        })
+    }
+
+    /// Closes every link and joins every owner thread, with its app.
+    fn stop(&mut self) {
+        self.network = None;
+        self.screens.clear();
     }
 }
 
@@ -242,12 +255,11 @@ fn public_scenarios() {
         let Ok(network) = network else { return };
         let mut trial = Trial {
             world: &world,
-            network,
+            network: Some(network),
             screens: BTreeMap::new(),
             voice: VoiceDesk::new(world.speaker()),
-            working: false,
         };
-        let evidence = play(&scenario, &world, &mut trial);
+        let evidence = play(&scenario, &world, &mut trial, Pace::FULL);
         let result = judge(&scenario, &world, &evidence);
         println!(
             "public {:?} {:?} {:?} lacks={:?} witnesses={:?}",

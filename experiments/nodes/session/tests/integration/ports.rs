@@ -4,13 +4,15 @@ use anyhow::ensure;
 use rig_basics::approval::{ApprovalPlugin, Approved, NeedsApproval};
 use rig_harness::ask::AskPlugin;
 use rig_harness::rig_core::catalog::Catalog;
-use rig_harness::rig_core::completion::message::{Message as Chat, Origin};
-use rig_harness::rig_core::completion::{CompletionRequest, CompletionResponse, Usage as Tokens};
-use rig_harness::rig_core::effect::{EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey};
-use rig_harness::rig_core::message::{ToolFunction, ToolName};
-use rig_harness::rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
-use rig_harness::rig_core::streaming::{Item, Relayed};
+use rig_harness::rig_core::http_client::{
+    Error as HttpError, HttpClientExt, Request, RequestBody, Response, ResponseBody, StatusCode,
+};
+use rig_harness::rig_core::message::ToolName;
+use rig_harness::rig_core::operation::Completion;
+use rig_harness::rig_core::providers::openai::{OpenAIConfig, wire::DEEPSEEK};
+use rig_harness::rig_core::serve::{ErasedHandler, adapters::ModelAdapter};
 use rig_harness::rig_core::tool::ToolOutput;
+use rig_harness::rig_core::wasm_compat::WasmCompatSend;
 use rig_harness::rig_ecs::StartupSystems;
 use rig_harness::rig_ecs::effects::Handler;
 use rig_harness::rig_ecs::prelude::*;
@@ -21,6 +23,9 @@ use rig_nodes_conformance::{
     AgentRef, ModelReply, ModelRequest, NodePort, Role, Said, Ticket, World as Outside, Written,
 };
 use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct WriteArgs {
@@ -29,112 +34,110 @@ struct WriteArgs {
 }
 
 #[derive(Resource)]
-struct Port(NodePort);
+struct Port {
+    node: NodePort,
+    /// The writes that wait for the outside.
+    writes: Arc<AtomicUsize>,
+}
 
 /// The write a call started.
 #[derive(Component)]
 struct Writing(Ticket);
 
-/// The model of the agent `agent`, behind the machine's port.
-struct Mind {
+/// The provider of `agent`, in place of the network under the real provider
+/// adapter. It answers the bytes of each request from the machine's port.
+#[derive(Clone)]
+struct Provider {
     agent: String,
     port: NodePort,
 }
 
-fn flat(message: &Chat) -> Vec<Said> {
-    let said = |role, call, text: &str| Said {
-        role,
-        call,
-        text: text.to_owned(),
-    };
-    match message {
-        Chat::System { content } => vec![said(Role::System, None, content)],
-        Chat::User { content } => content
-            .iter()
-            .map(|part| match part {
-                UserContent::Text(text) => said(Role::User, None, &text.text),
-                UserContent::ToolResult(result) => said(
-                    Role::Tool,
-                    Some(result.call.wire().into_owned()),
-                    &serde_json::json!(part).to_string(),
-                ),
-                _ => said(Role::User, None, &serde_json::json!(part).to_string()),
-            })
-            .collect(),
-        Chat::Assistant(_) => vec![said(
-            Role::Assistant,
-            None,
-            &serde_json::json!(message).to_string(),
-        )],
+/// The text of a message as it was sent, or its JSON when it holds more.
+fn text(message: &Value) -> String {
+    match message.get("content") {
+        Some(Value::String(text)) if message.get("tool_calls").is_none() => text.clone(),
+        _ => message.to_string(),
     }
 }
 
-impl Serve for Mind {
-    fn descriptor(&self) -> HandlerDescriptor {
-        HandlerDescriptor {
-            key: HandlerKey::from(self.agent.as_str()),
-            family: FamilyDescriptor::Custom {
-                kind: "nodes:model".to_owned(),
-            },
-            layers: Vec::new(),
-        }
-    }
+fn read(agent: &str, raw: String) -> Option<ModelRequest> {
+    let body: Value = serde_json::from_str(&raw).ok()?;
+    let messages = body.get("messages")?.as_array()?.iter();
+    let messages = messages.map(|message| {
+        let role = match message.get("role")?.as_str()? {
+            "system" | "developer" => Role::System,
+            "user" => Role::User,
+            "assistant" => Role::Assistant,
+            "tool" => Role::Tool,
+            _ => return None,
+        };
+        let call = message.get("tool_call_id").and_then(Value::as_str);
+        Some(Said {
+            role,
+            call: call.map(str::to_owned),
+            text: text(message),
+        })
+    });
+    let tools = body.get("tools").and_then(Value::as_array);
+    let tools = tools.into_iter().flatten().map(|tool| {
+        let name = tool.get("function")?.get("name")?.as_str()?;
+        Some(name.to_owned())
+    });
+    Some(ModelRequest {
+        agent: agent.to_owned(),
+        messages: messages.collect::<Option<_>>()?,
+        tools: tools.collect::<Option<_>>()?,
+        raw,
+    })
+}
 
-    async fn serve(&self, kind: EffectKind, _: Dispatch) -> Reply {
-        let EffectKind::Completion { request, .. } = &kind else {
-            return Reply::Stream(Box::pin(futures::stream::empty()));
-        };
-        let request: &CompletionRequest = request;
-        let mut context = serde_json::json!(request);
-        if let Some(fields) = context.as_object_mut() {
-            fields.remove("chat_history");
+fn stream(reply: ModelReply) -> String {
+    let (delta, finish) = match reply {
+        ModelReply::Say { words } => (
+            json!({"role": "assistant", "content": format!("{}.", words.join(" "))}),
+            "stop",
+        ),
+        ModelReply::Call {
+            id,
+            op,
+            tool,
+            payload,
+        } => {
+            let arguments = json!({"op": op, "payload": payload}).to_string();
+            let call = json!({"index": 0, "id": id, "type": "function",
+                "function": {"name": tool, "arguments": arguments}});
+            (
+                json!({"role": "assistant", "tool_calls": [call]}),
+                "tool_calls",
+            )
         }
-        let options = Said {
-            role: Role::System,
-            call: None,
-            text: context.to_string(),
+    };
+    let chunk = json!({"id": "c", "object": "chat.completion.chunk", "model": "m",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+impl HttpClientExt for Provider {
+    fn send(
+        &self,
+        request: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, HttpError>> + WasmCompatSend + 'static
+    {
+        let raw = match request.into_body() {
+            RequestBody::Bytes(bytes) => String::from_utf8(bytes.to_vec()).ok(),
+            RequestBody::Multipart(_) => None,
         };
-        let asked = ModelRequest {
-            agent: self.agent.clone(),
-            messages: std::iter::once(options)
-                .chain(request.chat_history.iter().flat_map(|m| flat(m)))
-                .collect(),
-            tools: request
-                .tools
-                .iter()
-                .map(|tool| tool.name.as_str().to_owned())
-                .collect(),
+        let asked = raw.and_then(|raw| read(&self.agent, raw));
+        let (status, body) = match asked {
+            Some(asked) => (StatusCode::OK, stream(self.port.model(asked))),
+            None => (StatusCode::BAD_REQUEST, "unreadable request".to_owned()),
         };
-        let part = match self.port.model(asked) {
-            ModelReply::Say { words } => AssistantContent::text(format!("{}.", words.join(" "))),
-            ModelReply::Call {
-                id,
-                op,
-                tool,
-                payload,
-            } => {
-                let Ok(name) = ToolName::new(tool) else {
-                    return Reply::Stream(Box::pin(futures::stream::empty()));
-                };
-                let arguments = serde_json::json!({ "op": op, "payload": payload });
-                AssistantContent::ToolCall(ToolCall::from_wire(
-                    id,
-                    ToolFunction::new(name, arguments),
-                ))
-            }
-        };
-        let mut items: Vec<_> = StreamEvent::whole(Part::new(0), &part)
-            .into_iter()
-            .map(|event| Ok(Relayed::Item(Item::Event(event))))
-            .collect();
-        let whole = CompletionResponse::new(
-            vec![part],
-            Tokens::default(),
-            Origin::new("nodes.api", "nodes", "model"),
-            serde_json::Value::Null,
-        );
-        items.push(Ok(Relayed::Done(std::sync::Arc::new(whole))));
-        Reply::Stream(Box::pin(futures::stream::iter(items)))
+        let response = Response::builder()
+            .status(status)
+            .header("content-type", "text/event-stream")
+            .body(ResponseBody::Complete(body.into()))
+            .map_err(HttpError::from);
+        std::future::ready(response)
     }
 }
 
@@ -152,8 +155,9 @@ fn guard(
 
 fn write(called: On<ToolCalled<WriteArgs>>, port: Res<Port>, mut commands: Commands) {
     let WriteArgs { op, payload } = &called.args;
-    let ticket = port.0.write(&called.agent_id.0, op, payload);
+    let ticket = port.node.write(&called.agent_id.0, op, payload);
     commands.entity(called.call).insert(Writing(ticket));
+    port.writes.fetch_add(1, Ordering::SeqCst);
 }
 
 fn written(mut calls: Query<(&Writing, &mut Decision), Without<Outcome>>, port: Res<Port>) {
@@ -161,7 +165,7 @@ fn written(mut calls: Query<(&Writing, &mut Decision), Without<Outcome>>, port: 
         if decision.is_decided() {
             continue;
         }
-        let result = match port.0.poll(writing.0) {
+        let result = match port.node.poll(writing.0) {
             Ok(Written::Pending) => continue,
             Ok(Written::Done { result }) => ToolResult::success(ToolOutput::text(result)),
             Ok(Written::Lost) | Err(_) => ToolResult::failed(ToolExecutionError::other(
@@ -169,6 +173,7 @@ fn written(mut calls: Query<(&Writing, &mut Decision), Without<Outcome>>, port: 
             )),
         };
         decision.decide(Decider::plugin("nodes"), result);
+        port.writes.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -177,18 +182,26 @@ pub(super) fn app(
     node: &str,
     plugins: &[String],
     agent: &AgentRef,
+    writes: Arc<AtomicUsize>,
 ) -> anyhow::Result<App> {
     ensure!(agent.node == node, "agent belongs to another node");
     let port = outside.node(node);
-    let mind = Mind {
+    let provider = Provider {
         agent: agent.name.clone(),
         port: port.clone(),
     };
+    let spec = Catalog::builtin()
+        .resolve("deepseek/deepseek-flash")?
+        .shared();
+    // The node's secret is its credential. It goes in a header, and the body
+    // alone is the request the judge reads.
+    let served = OpenAIConfig::with_key(&DEEPSEEK, outside.secret(node))
+        .connect(provider)
+        .completion("deepseek-flash");
+    let handler = ModelAdapter::<Completion>::new(spec.reference(), served);
     let connection = Connection {
-        spec: Catalog::builtin()
-            .resolve("deepseek/deepseek-flash")?
-            .shared(),
-        handler: Handler(ErasedHandler::new(mind)),
+        spec,
+        handler: Handler(ErasedHandler::new(handler)),
     };
     let id = AgentId(agent.name.clone());
     let prompt = SystemPrompt(outside.context(agent));
@@ -199,7 +212,7 @@ pub(super) fn app(
     let mut app = App::new();
     app.insert_resource(SessionStore::new(MemoryStore::default()))
         .insert_resource(Secrets::from_iter([("node", outside.secret(node))]))
-        .insert_resource(Port(port))
+        .insert_resource(Port { node: port, writes })
         .add_plugins((AgentPlugin, SessionLogPlugin, AskPlugin, ApprovalPlugin))
         .add_systems(Startup, root.before(StartupSystems::FirstAgent))
         .add_systems(AgentPass, guard.in_set(Stage::Gate))

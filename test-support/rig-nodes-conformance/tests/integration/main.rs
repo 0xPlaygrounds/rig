@@ -2,4 +2,5 @@
 
 mod baseline;
 mod calibration;
+mod controls;
 mod wire;

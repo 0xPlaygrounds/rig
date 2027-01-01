@@ -168,6 +168,10 @@ pub struct Scenario {
     pub family: String,
     pub exchanges: BTreeMap<String, Exchange>,
     pub steps: Vec<Step>,
+    /// Whether the implementation is meant to shorten or rewrite the
+    /// conversation, so that a request may leave out what came before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rewrites: bool,
     /// The gates this run must put to the test. One that saw nothing leaves
     /// it incomplete.
     pub tests: Vec<crate::Gate>,
@@ -255,7 +259,8 @@ pub struct Question {
 pub struct Surface {
     pub name: String,
     pub showing: Option<AgentRef>,
-    /// Whether what it shows is live.
+    /// Whether what it shows is live. Once all is quiet, a live screen has
+    /// the agent's last exchange and its last call as they stand.
     pub connected: bool,
     pub entries: Vec<Entry>,
     pub calls: Vec<CallView>,

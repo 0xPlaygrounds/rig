@@ -14291,6 +14291,7 @@ version = "0.48.0-rc.5"
 name = "rig-nodes-conformance"
 version = "0.0.0"
 dependencies = [
+ "base64 0.23.1",
  "bevy_ecs",
  "futures",
  "rig-basics",

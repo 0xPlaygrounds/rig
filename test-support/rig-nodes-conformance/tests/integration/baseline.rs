@@ -22,10 +22,17 @@ use rig_harness::ask::{Answer, Answerer, Ask, AskPlugin};
 use rig_memory::MemoryStore;
 use rig_nodes_conformance::{
     Action, Adapter, AgentRef, CallStatus, CallView, Entry as Line, Finding, ModelReply,
-    ModelRequest, NodePort, Outcome as Came, Question, Role, Said, Status, Surface, Ticket,
+    ModelRequest, NodePort, Outcome as Came, Pace, Question, Role, Said, Status, Surface, Ticket,
     World as Outside, Written, judge, play, stories,
 };
 use serde::Deserialize;
+
+/// A short watch: the app is dropped, and with it all that could be late.
+const PACE: Pace = Pace {
+    wait: 20_000,
+    quiet: 50,
+    watch: 50,
+};
 
 /// The one tool of the one machine.
 const DEPLOY: &str = "deploy";
@@ -81,6 +88,11 @@ fn flat(message: &Chat) -> Vec<Said> {
             .iter()
             .filter_map(|part| match part {
                 AssistantContent::Text(text) => Some(said(Role::Assistant, None, &text.text)),
+                AssistantContent::ToolCall(call) => {
+                    let arguments = serde_json::Value::from(call.function.arguments.clone());
+                    let text = format!("Calls {} {arguments}", call.function.name.as_str());
+                    Some(said(Role::Assistant, None, &text))
+                }
                 _ => None,
             })
             .collect(),
@@ -111,6 +123,7 @@ impl Serve for Mind {
         };
         let request: &CompletionRequest = request;
         let asked = ModelRequest {
+            raw: serde_json::to_string(request).unwrap_or_default(),
             agent: self.agent.clone(),
             messages: request.chat_history.iter().flat_map(|m| flat(m)).collect(),
             tools: request
@@ -439,6 +452,12 @@ impl Adapter for Main {
         works && !writes && self.asks().is_empty()
     }
 
+    fn stop(&mut self) {
+        // Its tasks are cancelled with its world.
+        self.app = None;
+        self.window = None;
+    }
+
     fn screens(&mut self) -> Vec<Surface> {
         if let Some(agent) = self.shown()
             && let Some(now) = self.surface(&agent)
@@ -460,7 +479,7 @@ fn one_machine_keeps_its_promises_below_the_screen() {
     for seed in 0..20 {
         let story = stories::one_machine();
         let outside = Outside::new(&story, seed);
-        let evidence = play(&story, &outside, &mut Main::new(&outside));
+        let evidence = play(&story, &outside, &mut Main::new(&outside), PACE);
         let judged = judge(&story, &outside, &evidence);
         // All holds but that its questions were seen on a screen, which this
         // adapter does not show.
@@ -478,7 +497,7 @@ fn one_machine_keeps_its_promises_below_the_screen() {
 fn a_second_machine_is_what_is_missing() {
     for story in stories::all() {
         let outside = Outside::new(&story, 1);
-        let evidence = play(&story, &outside, &mut Main::new(&outside));
+        let evidence = play(&story, &outside, &mut Main::new(&outside), PACE);
         let judged = judge(&story, &outside, &evidence);
         assert_eq!(judged.status, Status::Unsupported, "{judged:#?}");
         let lacks = judged.lacks;

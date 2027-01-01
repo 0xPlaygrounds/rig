@@ -199,6 +199,109 @@ impl InReply {
 #[derive(Component, Clone)]
 pub struct CallHandler(pub Handler);
 
+/// An approval for one model call. Insert on the held call before releasing
+/// it. Start refuses a changed invocation, owner, tool, handler or payload.
+#[derive(Component, Clone)]
+#[component(immutable, clone_behavior = Ignore)]
+pub struct ToolBinding {
+    entity: Entity,
+    effect: EffectId,
+    parent: Option<EffectId>,
+    slot: InReply,
+    turn: Entity,
+    agent: Entity,
+    owner: AgentId,
+    tool: Entity,
+    call: ToolCall,
+    arguments: String,
+    handler: Option<Handler>,
+}
+
+impl ToolBinding {
+    /// Snapshot the call and the registered tool it names for presentation.
+    /// Returns `None` for an incomplete call or a mismatched registration.
+    pub fn capture(world: &World, entity: Entity, tool: Entity) -> Option<Self> {
+        let effect = world.get::<Effect>(entity)?;
+        let agent = world.get::<ForAgent>(entity)?.0;
+        let turn = world.get::<CallOf>(entity)?.0;
+        let request = world.get::<ToolRequest>(entity)?;
+        let handler = world.get::<CallHandler>(entity).map(|h| h.0.clone());
+        if world.get::<super::agent::TurnOf>(turn)?.0 != agent
+            || world.get::<ToolDef>(tool)?.0.name != request.call.function.name
+            || request.call.function.invalid_arguments.is_some()
+            || (handler.is_none() && !matches!(world.get::<Serves>(tool)?, Serves::Open(_)))
+        {
+            return None;
+        }
+        Some(Self {
+            entity,
+            effect: effect.id(),
+            parent: effect.parent,
+            slot: *world.get::<InReply>(entity)?,
+            turn,
+            agent,
+            owner: world.get::<AgentId>(agent)?.clone(),
+            tool,
+            call: request.call.clone(),
+            arguments: serde_json::to_string(&request.call.function.arguments).ok()?,
+            handler,
+        })
+    }
+
+    pub(crate) fn agrees(
+        &self,
+        invocation: (Entity, &Effect, Option<&InReply>, Option<&CallOf>),
+        owner: (Option<Entity>, Option<&AgentId>),
+        tool: Entity,
+        request: &ToolRequest,
+        handler: Option<&CallHandler>,
+    ) -> bool {
+        let (entity, effect, slot, turn) = invocation;
+        self.entity == entity
+            && self.effect == effect.id()
+            && self.parent == effect.parent
+            && slot == Some(&self.slot)
+            && turn.map(|of| of.0) == Some(self.turn)
+            && owner == (Some(self.agent), Some(&self.owner))
+            && self.tool == tool
+            && self.call == request.call
+            && serde_json::to_string(&request.call.function.arguments)
+                .is_ok_and(|text| text == self.arguments)
+            && match (&self.handler, handler) {
+                (None, None) => true,
+                (Some(expected), Some(CallHandler(actual))) => expected.0.ptr_eq(&actual.0),
+                _ => false,
+            }
+    }
+
+    // Open tools decode from the world in a deferred command, not from Start's borrowed request.
+    pub(crate) fn still_open(&self, world: &World, entity: Entity, tool: Entity) -> bool {
+        let Some(effect) = world.get::<Effect>(entity) else {
+            return false;
+        };
+        let Some(request) = world.get::<ToolRequest>(entity) else {
+            return false;
+        };
+        let agent = world.get::<ForAgent>(entity).map(|a| a.0);
+        world
+            .get::<super::agent::TurnOf>(self.turn)
+            .is_some_and(|of| of.0 == self.agent)
+            && world
+                .get::<ToolAccess>(self.agent)
+                .is_some_and(|a| a.allows(self.call.function.name.as_str()))
+            && world
+                .get::<ToolDef>(tool)
+                .is_some_and(|d| d.0.name == self.call.function.name)
+            && self.agrees(
+                (entity, effect, world.get(entity), world.get(entity)),
+                (agent, agent.and_then(|a| world.get(a))),
+                tool,
+                request,
+                world.get(entity),
+            )
+    }
+}
+
 /// A call of an open tool started, its arguments parsed into `A`: triggered
 /// on the tool's entity, so the observer [`AppToolsExt::add_open_tool`]
 /// registered handles it. The call stays open until its

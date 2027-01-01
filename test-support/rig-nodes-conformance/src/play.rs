@@ -1,14 +1,46 @@
 //! Plays a scenario against an implementation.
 
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 
 use crate::scenario::{Action, AgentRef, Role, Scenario, Step, Surface, Until};
 use crate::world::{Evidence, What, World};
 
-/// The most turns of an implementation's loop a wait gets.
-const PATIENCE: usize = 5_000;
 /// How many turns in a row must find nothing to do.
-const QUIET: usize = 3;
+const QUIET: u32 = 3;
+/// The fewest turns a wait gets, however slow the machine.
+const TURNS: u32 = 200;
+/// How long an idle turn sleeps.
+const NAP: Duration = Duration::from_micros(200);
+
+/// How long the harness waits and watches, in milliseconds. Runs that are
+/// compared have the same one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pace {
+    /// How long what is waited for, or rest, may take.
+    pub wait: u64,
+    /// How long nothing may move before all counts as quiet.
+    pub quiet: u64,
+    /// How long the harness looks for what comes late, once before and once
+    /// after the implementation is told to end.
+    pub watch: u64,
+}
+
+impl Pace {
+    /// For implementations that are judged.
+    pub const FULL: Self = Self {
+        wait: 30_000,
+        quiet: 250,
+        watch: 3_000,
+    };
+    /// For what runs on the calling thread, such as the sample.
+    pub const QUICK: Self = Self {
+        wait: 40,
+        quiet: 1,
+        watch: 1,
+    };
+}
 
 /// What came of an action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,13 +75,16 @@ pub trait Adapter {
     /// Does `action`.
     fn act(&mut self, action: &Action) -> Outcome;
     /// Lets the implementation work for a moment. `false` when it has
-    /// nothing to do until something outside changes.
+    /// nothing to do until something outside changes. Timers, retries and
+    /// answers still to be read are something to do.
     fn step(&mut self) -> bool;
     /// What every open window and terminal shows.
     fn screens(&mut self) -> Vec<Surface>;
     /// What the person reads when they open `agent` now, from its first
     /// message on. `None` when they cannot.
     fn read(&mut self, agent: &AgentRef) -> Option<Surface>;
+    /// Ends every process and thread of it. Nothing of it may act after.
+    fn stop(&mut self);
     /// What it cost so far.
     fn usage(&mut self) -> Usage {
         Usage::default()
@@ -61,16 +96,20 @@ struct Player<'a> {
     world: &'a World,
     adapter: &'a mut dyn Adapter,
     seen: Vec<Surface>,
+    pace: Pace,
 }
 
 /// Plays `scenario` to its end, or to the first thing the implementation has
-/// not got, and returns what happened. It takes the facts out of `world`.
-pub fn play(scenario: &Scenario, world: &World, adapter: &mut dyn Adapter) -> Evidence {
+/// not got, watches for what comes late, and returns what happened. It takes
+/// the facts out of `world`.
+pub fn play(scenario: &Scenario, world: &World, adapter: &mut dyn Adapter, pace: Pace) -> Evidence {
+    world.note(What::Pace(pace));
     let mut player = Player {
         scenario,
         world,
         adapter,
         seen: Vec::new(),
+        pace,
     };
     for step in &scenario.steps {
         if !player.take(step) {
@@ -78,12 +117,29 @@ pub fn play(scenario: &Scenario, world: &World, adapter: &mut dyn Adapter) -> Ev
         }
     }
     player.settle();
+    if let Some(op) = world.pending() {
+        let why = format!("{op} is still on its way");
+        world.note(What::Restless { why });
+    }
+    world.note(What::Rested);
     for agent in scenario.agents() {
         let surface = player.adapter.read(agent);
         let agent = agent.clone();
         world.note(What::Read { agent, surface });
     }
     world.note(What::Used(player.adapter.usage()));
+    // It lives on for a while, with timers and threads to give away.
+    let began = Instant::now();
+    loop {
+        player.turn();
+        player.look();
+        if began.elapsed() >= Duration::from_millis(pace.watch) {
+            break;
+        }
+    }
+    player.adapter.stop();
+    world.note(What::Stopped);
+    std::thread::sleep(Duration::from_millis(pace.watch));
     world.take()
 }
 
@@ -98,6 +154,11 @@ impl Player<'_> {
                     action: action.clone(),
                 });
                 let outcome = self.adapter.act(&doing);
+                if let (Action::Crash { node }, Outcome::Done | Outcome::Unknown) =
+                    (&action, outcome)
+                {
+                    self.world.orphan(node);
+                }
                 self.world.note(What::Did { action, outcome });
                 self.look();
                 // Whom later words would go to must be known.
@@ -151,27 +212,57 @@ impl Player<'_> {
         }
     }
 
+    /// Lets the implementation work, or sleeps when it has nothing to do.
+    fn turn(&mut self) -> bool {
+        let moved = self.adapter.step();
+        if !moved {
+            std::thread::sleep(NAP);
+        }
+        moved
+    }
+
+    /// Until nothing moved for a while, neither in the implementation by its
+    /// own word nor in the outside, where nothing is left to be read.
     fn settle(&mut self) {
-        let mut quiet = 0;
-        for _ in 0..PATIENCE {
-            quiet = if self.adapter.step() { 0 } else { quiet + 1 };
+        let (began, mut since) = (Instant::now(), Instant::now());
+        let (mut turns, mut quiet, mut moves) = (0, 0, self.world.moves());
+        loop {
+            let moved = self.turn();
             self.look();
-            if quiet == QUIET {
+            turns += 1;
+            let now = self.world.moves();
+            let unread = self.world.unread();
+            if moved || now != moves || unread.is_some() {
+                (quiet, moves, since) = (0, now, Instant::now());
+            } else {
+                quiet += 1;
+            }
+            if quiet >= QUIET && since.elapsed() >= Duration::from_millis(self.pace.quiet) {
+                self.world.note(What::Settled);
+                return;
+            }
+            if turns >= TURNS && began.elapsed() >= Duration::from_millis(self.pace.wait) {
+                let why = match unread {
+                    Some(op) => format!("nobody read how {op} ended"),
+                    None => "it always had more to do".to_owned(),
+                };
+                self.world.note(What::Restless { why });
                 return;
             }
         }
     }
 
     fn wait(&mut self, until: &Until) {
-        let began = self.world.now();
-        for _ in 0..PATIENCE {
+        let (began, clock, mut turns) = (self.world.now(), Instant::now(), 0);
+        while turns < TURNS || clock.elapsed() < Duration::from_millis(self.pace.wait) {
             self.look();
             if self.holds(until) {
                 let (until, after) = (until.clone(), self.world.now() - began);
                 self.world.note(What::Reached { until, after });
                 return;
             }
-            self.adapter.step();
+            self.turn();
+            turns += 1;
         }
         let until = until.clone();
         self.world.note(What::Missed { until });
