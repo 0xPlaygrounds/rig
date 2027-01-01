@@ -14,6 +14,7 @@ use rig_tui::{Editor, MainEditor, TuiPlugin, WindowPlugin};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FOX_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SAMPLE: AtomicBool = AtomicBool::new(false);
 struct Counts;
 impl bevy::app::Plugin for Counts {
@@ -57,6 +58,16 @@ fn main() -> AppExit {
     );
     let stock = std::env::var_os("STOCK").is_some();
     let mut frames = 0u64;
+    let mut fox_draws = 0u64;
+    app.add_systems(Last, move |cameras: Query<&bevy::prelude::Camera>| {
+        if cameras
+            .iter()
+            .any(|camera| camera.order == 1 && camera.is_active)
+        {
+            fox_draws += 1;
+        }
+        FOX_DRAWS.store(fox_draws, Ordering::Relaxed);
+    });
     let root = PathBuf::from(std::env::var_os("RIG_LIFE").unwrap_or_default());
     let model = Model::from_stream_turns((1..=100).map(|i| reply(&format!("answer{i:02}"))));
     let mut worker = None;
@@ -95,7 +106,11 @@ fn main() -> AppExit {
         }
         let Some(agent) = worker else { return };
         let picker = world.query::<(Entity, &Picker)>().iter(world)
-            .find(|(_, p)| p.title.starts_with("When closing" )).map(|(e,_)|e);
+            .find(|(_, p)| p.title.starts_with("When closing") || p.title.starts_with("Keep Rig running"))
+            .map(|(e,_)|e);
+        let question = picker.and_then(|e| world.get::<Picker>(e)).map(|p| {
+            serde_json::json!([p.title,p.body,p.selected,p.items.iter().map(|i|&i.label).collect::<Vec<_>>()])
+        });
         let mut windows =
             world.query::<(Entity, &Window, Has<rig_tui::RigWindow>, Has<RawHandleWrapper>)>();
         let mut primary = None;
@@ -123,7 +138,7 @@ fn main() -> AppExit {
             .filter(|s| s.starts_with("answer"))
             .collect::<Vec<_>>();
         let now = serde_json::json!({
-           "pid":std::process::id(), "session":std::env::var("RIG_SESSION").ok(), "asking":picker.is_some(),
+           "pid":std::process::id(), "session":std::env::var("RIG_SESSION").ok(), "asking":picker.is_some(), "question":question,
            "draws":DRAWS.load(Ordering::Relaxed), "front":picker.is_some_and(|e| world.get::<rig_tui::PickerInput>(e).is_some()),
            "primary":primary.map(|e|format!("{e:?}")), "fox":fox,
            "removed":removed,"input":input,"answers":answers,"agent":format!("{agent:?}")
@@ -145,6 +160,8 @@ fn main() -> AppExit {
         }
         match action.as_str() {
             "sample" => {
+                let counts = format!("{frames} {} {}", FOX_DRAWS.load(Ordering::Relaxed), DRAWS.load(Ordering::Relaxed));
+                let _ = fs::write(root.join("counts"), counts);
                 SAMPLE.store(true, Ordering::Relaxed);
                 println!(
                     "ASSETS images={} fonts={} windows={} frames={frames}",
@@ -169,7 +186,14 @@ fn main() -> AppExit {
             }
             "keep" | "quit" | "cancel" => {
                 if let Some(entity) = picker {
-                    let choice = (action != "cancel").then(|| Chosen::item(usize::from(action == "keep")));
+                    let choice = world.get::<Picker>(entity).and_then(|p| {
+                        let index = match action.as_str() {
+                            "keep" => p.items.iter().position(|item| item.label.starts_with("Keep")),
+                            "quit" => p.items.iter().position(|item| item.label.starts_with("Quit")),
+                            _ => None,
+                        };
+                        index.map(Chosen::item)
+                    });
                     world.trigger(Pick::person(entity,choice));
                 }
             }

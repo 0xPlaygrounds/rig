@@ -96,6 +96,9 @@ try:
     until('first choice', lambda s: s['asking'])
     time.sleep(.5)
     check('close picker on top', json.loads((root/'report').read_text())['front'])
+    check('safe close default', json.loads((root/'report').read_text())['question'] == [
+        'Keep Rig running after you close this window? Your agents go on.',
+        'Change later with /window', 0, ['Keep running', 'Quit Rig']])
     send('keep')
     until('closed', lambda s: s['removed'] and not s['primary'])
     assert (home/'window-close').read_text() == 'keep'
@@ -150,7 +153,20 @@ exit 2
     send('close')
     until('question restored', lambda s: s['asking'])
     send('cancel')
-    until('no answer quits', lambda s: not list((home/'held').glob('*.ctl')))
+    time.sleep(1)
+    check('cancel stays open', run('node', 'status') == 'running' and
+          not json.loads((root/'report').read_text())['asking'] and (home/'window-close').read_text() == 'ask')
+    run('--window')
+    send('close')
+    until('question again', lambda s: s['front'])
+    time.sleep(.6)
+    send('close')
+    time.sleep(1)
+    check('second close stays open', run('node', 'status') == 'running' and
+          json.loads((root/'report').read_text())['front'])
+    if run('node', 'status') == 'running':
+        send('quit')
+        until('quit chosen', lambda s: not list((home/'held').glob('*.ctl')))
     run('--window')
     send('/window keep')
     until('keep again', lambda s: (home/'window-close').read_text() == 'keep')

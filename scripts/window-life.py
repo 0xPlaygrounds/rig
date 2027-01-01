@@ -43,16 +43,30 @@ def until(label, ok, timeout=12):
 
 def measure(label):
     def sample():
+        if not mac:
+            proc = Path(f'/proc/{app.pid}')
+            ticks = (proc/'stat').read_text().rsplit(')', 1)[1].split()
+            return int((proc/'statm').read_text().split()[1])*os.sysconf('SC_PAGE_SIZE')//1024, (int(ticks[11])+int(ticks[12]))/os.sysconf('SC_CLK_TCK')
         rss, cpu = sp.check_output(['ps', '-p', str(app.pid), '-o', 'rss=,time='], text=True).split()
         seconds = 0
         for part in cpu.split(':'):
             seconds = seconds * 60 + float(part)
         return int(rss), seconds
+    def counts():
+        file = root/'counts'
+        file.unlink(missing_ok=True)
+        send('sample')
+        until('frame counts', lambda _: file.exists() and len(file.read_text().split()) == 3)
+        return list(map(int, file.read_text().split()))
     time.sleep(2)
+    first = counts()
     t = time.monotonic()
     _, start = sample()
-    time.sleep(5)
+    time.sleep(5 if mac else 20)
     rss, end = sample()
+    elapsed = time.monotonic()-t
+    diff = [b-a for a,b in zip(first, counts())]
+    print('IDLE', label, 'fox', fox, 'seconds', round(elapsed,2), 'cpu%', round(100*(end-start)/elapsed,2), 'frames,fox,terminal', diff)
     print('MEASURE', label, 'KiB', rss, 'CPU %', round(100*(end-start)/(time.monotonic()-t), 2))
 
 
