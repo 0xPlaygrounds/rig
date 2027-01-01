@@ -92,7 +92,7 @@ const cases = {
     await it.ask('k1', 'hello')
     await it.replace()
     await it.play([{ once: 'hello' }, { box: '' }])
-  }, "view.draft = ''\n", '\n', /message box holds/],
+  }, "if (t === 'prompt') view.draft = ''\n", '\n', /message box holds "hello"/],
   'drops a snapshot that another overtook': [async it => {
     it.nodes.add(DEN, 'answer', 'first')
     let release
