@@ -61,6 +61,9 @@ def terminal(root, user=False, script='exec cat'):
 def attach_elsewhere():
     other = {'workspace': home, 'default-home': lab / '.rig', 'parent-home': home.parent, 'alias': lab / 'other', 'linked-sockets': lab / 'other'}[case]
     with terminal(other, case == 'workspace') as old:
+        if case == 'workspace':
+            demand((home/'hold/node.ctl').is_socket() and not (home/'held/node.ctl').exists(),
+                   'rig-hold starts in the workspace directory')
         if case == 'alias':
             (home / 'held').symlink_to(other / 'held', target_is_directory=True)
         elif case == 'linked-sockets':
@@ -374,7 +377,7 @@ def replay():
 
 
 problems = []
-for case in ['workspace', 'default-home', 'parent-home', 'named', 'unknown', 'other-ready', 'losing-start', 'absent', 'graphical', 'replay', 'replacement', 'empty-confirm', 'ordinary-stop', 'both-stop', 'alias', 'linked-sockets', 'shell-tail', 'generic-tail', 'prefix', 'fallback', 'history', 'presence', 'status-input']:
+for case in ['workspace', 'default-home', 'parent-home', 'named', 'unknown', 'other-ready', 'losing-start', 'failed-start', 'absent', 'graphical', 'replay', 'replacement', 'empty-confirm', 'ordinary-stop', 'both-stop', 'alias', 'linked-sockets', 'shell-tail', 'generic-tail', 'prefix', 'fallback', 'history', 'presence', 'status-input']:
     with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
         lab = Path(tmp)
         home = lab / 'custom' / 'nested'
@@ -385,6 +388,17 @@ for case in ['workspace', 'default-home', 'parent-home', 'named', 'unknown', 'ot
             attach_elsewhere()
         elif case in ('named', 'unknown', 'other-ready', 'graphical'):
             launcher()
+        elif case == 'failed-start':
+            master, slave = pty.openpty()
+            try:
+                os.write(master, b'never-execute\n')
+                result = node('start', '-r', 'absent', stdin=slave)
+                assert result.returncode != 0
+                os.write(master, b'shell\n')
+                demand(os.read(slave, 128) == b'shell\n', 'failed start discards typeahead')
+            finally:
+                os.close(master)
+                os.close(slave)
         elif case == 'absent':
             result = node('attach', input=b'')
             demand(result.returncode != 0, ('attach absent', result.returncode))

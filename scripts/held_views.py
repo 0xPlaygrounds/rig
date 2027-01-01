@@ -176,8 +176,12 @@ def missing_secret():
         pane = window('rig node start')
         expect(pane, 'Passphrase')
         check('ask before holding', status() == 'none', status())
+        wire = lab/'secret-wire'
+        tmux('pipe-pane', '-t', pane, f'cat > {wire}')
         tmux('send-keys', '-t', pane, 'temporary', 'Enter')
         expect(pane, 'qwen3')
+        until('captured terminal output', lambda: wire.exists() and wire.stat().st_size)
+        check('secret not echoed while typing', b'temporary' not in wire.read_bytes())
         stop()
         result = node('start', ok=False, timeout=8)
         check('secret named', result.returncode and 'RIG_SECRET_CRYPT' in result.stdout, result.stdout)

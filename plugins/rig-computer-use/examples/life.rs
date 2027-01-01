@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FOX_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static STILL_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SAW_CLOSED: AtomicBool = AtomicBool::new(false);
 static SAMPLE: AtomicBool = AtomicBool::new(false);
 struct Counts;
 impl bevy::app::Plugin for Counts {
@@ -41,6 +42,11 @@ impl bevy::app::Plugin for Counts {
 
 fn main() -> AppExit {
     let mut app = App::new();
+    app.add_observer(|seen: On<rig_tui::WindowPresence>| {
+        if matches!(seen.event(), rig_tui::WindowPresence::Closed) {
+            SAW_CLOSED.store(true, Ordering::Relaxed);
+        }
+    });
     app.add_plugins((HeadlessPlugins, RigHarnessPlugins, TuiPlugin, WindowPlugin));
     if std::env::var_os("FOX").is_some() {
         app.add_plugins(FoxPlugin);
@@ -153,6 +159,7 @@ fn main() -> AppExit {
            "pid":std::process::id(), "session":std::env::var("RIG_SESSION").ok(), "asking":picker.is_some(), "question":question,
            "draws":DRAWS.load(Ordering::Relaxed), "front":picker.is_some_and(|e| world.get::<rig_tui::PickerInput>(e).is_some()),
            "primary":primary.map(|e|format!("{e:?}")), "fox":fox,
+           "saw_closed":SAW_CLOSED.load(Ordering::Relaxed),
            "removed":removed,"input":input,"answers":answers,"agent":format!("{agent:?}")
         })
         .to_string();

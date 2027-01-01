@@ -129,6 +129,7 @@ exit 2
         state = until('new agent', lambda s: s['pid'] != pid)
         assert not state['primary'] and state['session'] == first['session']
         assert 'answer01' in state['answers']
+        check('hidden reload tells plugins the window is closed', state['saw_closed'])
         until('ready after reload', ready)
         if (root/'supported').exists():
             check('kept window build across update', not (home/'incompatible').exists())
