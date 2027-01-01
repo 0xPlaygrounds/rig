@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/cli.rs
++++ b/plugins/rig-workspaces/src/hold/cli.rs
+@@ -182,7 +182,7 @@
+         }
+     };
+ 
+-    match execute(command, launch, launcher) {
++    match execute(command, launch, launcher || launch.is_some()) {
+         Ok(code) => code,
+         Err(err) => {
+             eprintln!("error: {err}");

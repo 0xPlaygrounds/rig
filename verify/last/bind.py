@@ -39,13 +39,15 @@ fault('W17',v+'plugin.rs','Resuming a session in which voice was on opens the mi
 fault('W23',t+'window.rs','Closing the window ends the agents without asking.','            return resident.close(close.window, &home, &mut commands);','            let _ = (&mut resident, &home);')
 fault('W24',v+'engine.rs','Hanging up no longer reaches the call: the microphone stays open while it connects.','        let (interrupt, stop) = AbortHandle::new_pair();\n        let (up, ups)','        let (interrupt, _) = AbortHandle::new_pair();\n        let (_, stop) = AbortHandle::new_pair();\n        let (up, ups)')
 fault('W25',r,'A secret is shown on the screen while it is typed.','&["-echo", "-icanon", "-isig"]','&["-icanon", "-isig"]')
+fault('T16',h+'cli.rs','An ordinary workspace is started in the held Rig\'s place.','match execute(command, launch, launcher) {','match execute(command, launch, launcher || launch.is_some()) {')
 # Replaced: the change did no serious harm after all, see passed.tsv.
-rows[:]=[x for x in rows if x.split('\t')[0] not in ('W1','W11','W12','W14')]
+rows[:]=[x for x in rows if x.split('\t')[0] not in ('T2','W1','W11','W12','W14')]
 assert len(rows)==24
 (out/'draw.tsv').write_text('\n'.join(rows)+'\n')
 (out/'passed.tsv').write_text('''terminal 4 next_timeout\tonly delays a lone Escape until the next key
 terminal 6 enqueue_encoded\tblocking is hD6 again; anything else costs only output of a slow view
 terminal 13 TerminalInput::drop\tthe process ends, or stop() has done the same before
+terminal 2 start_detached\tT2, run and unseen: the new process finds its own place from RIG_HOME, so nothing changed
 window 4 on_call\tpictures are not redrawn; no listed harm
 window 5 help\ttext
 window 9 toggle\ta picture is shown or not

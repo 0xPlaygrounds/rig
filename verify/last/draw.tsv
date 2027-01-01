@@ -1,5 +1,4 @@
 T1	plugins/rig-workspaces/src/hold/paths.rs	An ordinary rig-hold program is treated as a held Rig: its views drop what is typed.
-T2	plugins/rig-workspaces/src/hold/holder.rs	An ordinary workspace is started in the held Rig's place: one named node is taken for Rig and ended by `rig node stop`.
 T3	plugins/rig-tui/src/input.rs	A paste of several lines loses all but its first line.
 T5	crates/rig-cli/src/node.rs	What was typed while a start failed goes to the shell.
 T7	plugins/rig-workspaces/src/hold/state.rs	The window agent stops listening after 250 ms, so a closed window cannot be brought back.
@@ -22,3 +21,4 @@ W17	plugins/rig-voice/src/plugin.rs	Resuming a session in which voice was on ope
 W23	plugins/rig-tui/src/window.rs	Closing the window ends the agents without asking.
 W24	plugins/rig-voice/src/engine.rs	Hanging up no longer reaches the call: the microphone stays open while it connects.
 W25	crates/rig-cli/src/run.rs	A secret is shown on the screen while it is typed.
+T16	plugins/rig-workspaces/src/hold/cli.rs	An ordinary workspace is started in the held Rig's place.

@@ -1,6 +1,7 @@
 terminal 4 next_timeout	only delays a lone Escape until the next key
 terminal 6 enqueue_encoded	blocking is hD6 again; anything else costs only output of a slow view
 terminal 13 TerminalInput::drop	the process ends, or stop() has done the same before
+terminal 2 start_detached	T2, run and unseen: the new process finds its own place from RIG_HOME, so nothing changed
 window 4 on_call	pictures are not redrawn; no listed harm
 window 5 help	text
 window 9 toggle	a picture is shown or not

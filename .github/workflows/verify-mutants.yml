@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        area: [0, 1, 2, 3, 4, 5]
+        area: [old-0, model-0]
         freeze: [ef7f61408b3506c41577b38cc027df584cd1a809]
     steps:
       - uses: actions/checkout@v5
@@ -33,12 +33,10 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y tmux foot fonts-dejavu-core sway wtype wl-clipboard mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
-          export FREEZE=${{ matrix.freeze }} WINDOWS=1
-          source verify/history/setup.sh
-          source "$FIXTURE/sway.sh"
-          bash "$FIXTURE/trial.sh" 2000001 1000 6 "${{ matrix.area }}"
+          area="${{ matrix.area }}"
+          bash "verify/last/${area%-*}.sh" "${area#*-}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: thousand-${{ matrix.area }}-${{ matrix.freeze }}
+          name: lastc-${{ matrix.area }}-${{ matrix.freeze }}
           path: evidence/

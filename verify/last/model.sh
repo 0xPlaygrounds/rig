@@ -16,7 +16,7 @@ source "$FIXTURE/sway.sh"
 export DISK=$(mktemp -d /tmp/d.XXXXXXXX)
 sudo mount -t tmpfs -o "size=8m,nr_inodes=1024,mode=0700,uid=$(id -u),gid=$(id -g),nodev,nosuid" tmpfs "$DISK"
 python3 -u "$x/../exam/exam.py" clean all "$RUNNER_TEMP/clean" "$EVIDENCE/clean.json"
-awk -F'\t' -v s="$shard" '$1~/^W(17|23|24|25)$/ && NR%2==s' "$x/draw.tsv" > "$EVIDENCE/order"
+awk -F'\t' -v s="$shard" '$1=="T16"' "$x/draw.tsv" > "$EVIDENCE/order"
 while IFS=$'\t' read -r k rest; do
     git apply "$x/$k.patch"
     if build </dev/null; then
