@@ -77,7 +77,7 @@ pub(crate) fn ends(id: MessageId, reply: &Message, facts: &ResultFacts) -> Vec<O
     let Message::Assistant(reply) = reply else {
         return Vec::new();
     };
-    let calls = reply.tool_calls().enumerate();
+    let calls = (0..).zip(reply.tool_calls());
     let calls = calls.map(|(index, call)| (CallRef { reply: id, index }, &call.id));
     let facts = facts.of(calls).into_iter();
     facts.map(|facts| facts.and_then(Ended::of)).collect()
