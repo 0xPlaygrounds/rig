@@ -397,4 +397,7 @@ fn words_that_failed_are_told_beside_a_question_of_33() {
     let failed = "a: not sent.\n\n> do it";
     let said = face.look().said;
     assert_eq!(said, Some(format!("Deploy?\n\n{failed}")));
+    // An answer of before waits behind the question, as ever.
+    (face.said, face.failed) = (Some("done".to_owned()), false);
+    assert_eq!(face.look().said.as_deref(), Some("Deploy?"));
 }
