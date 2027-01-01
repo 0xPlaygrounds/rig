@@ -1,14 +1,20 @@
 # Temporary: the targeted runs of the node integration. Removed before its PR.
+# A push to nodes/integration-check only builds and lints. One to
+# nodes/integration-trial goes on to the tests once that is green.
 name: Nodes integration
 on:
   push:
-    branches: [nodes/integration-trial]
+    branches: [nodes/integration-check, nodes/integration-trial]
 permissions:
   contents: read
+concurrency:
+  group: nodes-integration
+  cancel-in-progress: false
 jobs:
-  nodes:
+  check:
+    name: Everything builds
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
         with:
@@ -16,22 +22,39 @@ jobs:
       - uses: ./.github/actions/rust-setup
         with:
           components: clippy
-      - name: The protocol, its links, the session and the public stories
+      - name: Check every target and test
         shell: bash
         run: |
           result=0
-          # A warning fails the lint below, and no test.
           lint=$RUSTFLAGS
+          export RUSTFLAGS=
+          cargo check --locked --keep-going --all-targets -p rig-memory -p rig-nodes -p rig-node -p rig-nodes-conformance --features rig-memory/fs,rig-nodes/pairing || result=1
+          cargo check --locked -p rig-nodes || result=1
+          for file in $(git ls-files 'plugins/rig-node/web/*.js'); do node --check "$file" || result=1; done
+          export RUSTFLAGS=$lint
+          cargo clippy --locked --keep-going --no-deps --all-targets -p rig-memory -p rig-nodes -p rig-node --features rig-memory/fs,rig-nodes/pairing || result=1
+          exit "$result"
+  nodes:
+    name: The protocol, its links, the session, the stories and the page
+    needs: check
+    if: github.ref == 'refs/heads/nodes/integration-trial'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - name: Test
+        shell: bash
+        run: |
+          result=0
           export RUSTFLAGS=
           cargo test --locked -p rig-memory --features fs dir:: -- --nocapture --test-threads=1 || result=1
           cargo test --locked -p rig-harness ask:: || result=1
           cargo test --locked -p rig-nodes --features network -- --nocapture --test-threads=1 || result=1
           cargo test --locked -p rig-nodes --features pairing pairing:: -- --nocapture || result=1
           cargo test --locked --no-fail-fast -p rig-node -- --nocapture --test-threads=1 || result=1
-          export RUSTFLAGS=$lint
-          cargo clippy --locked -p rig-memory -p rig-nodes -p rig-node --no-deps --keep-going --all-targets --features rig-nodes/network,rig-memory/fs || result=1
-          cargo clippy --locked -p rig-nodes --no-deps --all-targets --features pairing || result=1
-          export RUSTFLAGS=
           cargo test --locked -p rig-node --test integration -- --ignored --nocapture || result=1
           cd plugins/rig-node/web
           node run.js plain || result=1
