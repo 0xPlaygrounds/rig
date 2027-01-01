@@ -165,6 +165,8 @@ pub struct Face {
     read: bool,
     /// What agent 33 asks the user now, which comes before an answer.
     asks: Option<(Entity, String)>,
+    /// Agent 33 has a question while another agent is picked. What the person writes is no answer to it.
+    asks_33: bool,
     /// The question that the person closed the line on: it waits in Rig.
     left: Option<Entity>,
     /// Agent 33 works, or is about to.
@@ -193,6 +195,7 @@ impl Face {
             said: None,
             read: false,
             asks: None,
+            asks_33: false,
             left: None,
             busy: false,
             listening: false,
@@ -220,6 +223,12 @@ impl Face {
             self.to = self.partner.clone();
             self.read = self.said.is_some();
         }
+    }
+
+    /// Takes the question of agent 33 that is open.
+    fn ask(&mut self, asks: Option<(Entity, String)>) {
+        self.asks_33 = asks.is_some() && self.partner.is_some();
+        self.asks = asks.filter(|_| self.partner.is_none());
     }
 
     fn close(&mut self, wrote: Option<String>) -> Option<Wrote> {
@@ -251,10 +260,9 @@ impl Face {
         let to = to.as_ref().filter(|_| line || self.listening);
         let to = to.map(|to| format!("To {}", one_line(&to.name)));
         let names = to.is_some();
-        let said = match (to, said) {
-            (Some(to), Some(said)) => Some(format!("{to}\n\n{said}")),
-            (to, said) => to.or(said.cloned()),
-        };
+        let waits = self.asks_33.then(|| WAITS.to_owned());
+        let said: Vec<String> = [to, said.cloned(), waits].into_iter().flatten().collect();
+        let said = (!said.is_empty()).then(|| said.join("\n\n"));
         let own = match self.busy && !line {
             true => Mood::Thinking,
             false => Mood::Resting,
@@ -297,6 +305,9 @@ fn one_line(said: &str) -> String {
     }
     cut
 }
+
+/// What she says of a question of agent 33 while another agent is picked.
+const WAITS: &str = "Agent 33 has a question for you. Pick it again to answer.";
 
 /// What agent 33 is told of how its answer shows, which it does not see.
 const SHOWS: &str = "Your answer shows beside the fox on their screen, with its markdown, as far as \
@@ -572,17 +583,18 @@ fn say_answer(
     }
 }
 
-/// Shows what agent 33 asks the user, wherever they last wrote to it, until it is answered. Not while
-/// another agent is picked, which would get what the person writes below it.
+/// Shows what agent 33 asks the user, wherever they last wrote to it, until it is answered. While
+/// another agent is picked, which would get what the person writes below it, only that it asks.
 fn say_questions(
     asks: Query<(Entity, &Ask, &ForAgent, &Decision), Without<Outcome>>,
     agents: Query<(Entity, &AgentId), With<Agent>>,
     mut face: ResMut<Face>,
 ) {
-    let me = orchestrator(&agents).filter(|_| face.partner.is_none());
+    let me = orchestrator(&agents);
     let mut open = asks.iter().filter(|(_, _, of, _)| Some(of.0) == me);
     let open = open.find(|(.., decision)| !decision.is_decided());
-    face.asks = open.map(|(id, ask, ..)| (id, format!("{}\n\n{}", ask.title, ask.body)));
+    let asks = open.map(|(id, ask, ..)| (id, format!("{}\n\n{}", ask.title, ask.body)));
+    face.ask(asks);
 }
 
 /// Shows the number of another agent that has the computer, or of the one it works for.

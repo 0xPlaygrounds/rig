@@ -254,3 +254,20 @@ fn she_shows_the_answer_of_the_picked_agent_and_any_words_that_failed() {
     say(&mut app, "a", Reply::Failed("not sent".to_owned()));
     assert_eq!(said(&app).as_deref(), Some("a: not sent.\n\n> do it"));
 }
+
+#[test]
+fn a_question_of_33_waits_while_another_agent_is_picked() {
+    let (mut face, _) = hers();
+    let asks = || Entity::from_raw_u32(7).map(|ask| (ask, "Deploy?".to_owned()));
+    face.partner = partner("a");
+    face.ask(asks());
+    assert_eq!(face.look().said.as_deref(), Some(WAITS));
+    // What the person writes below it is for the picked agent, and no answer.
+    face.open(None, None);
+    assert_eq!(face.look().said, Some(format!("To a\n\n{WAITS}")));
+    assert!(face.close(Some("yes".to_owned())).is_some());
+    assert_eq!(face.to, partner("a"));
+    face.partner = None;
+    face.ask(asks());
+    assert_eq!(face.look().said.as_deref(), Some("Deploy?"));
+}
