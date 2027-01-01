@@ -329,8 +329,15 @@ async fn fuzz_the_frames() -> Result<()> {
 
 const MAX: usize = crate::MAX_REQUEST;
 
-/// What a hostile machine may say at each turn of a pairing.
-async fn attack(dice: &mut Dice, from: &PairedNode, to: EndpointId, secret: &[u8]) -> bool {
+/// What a hostile machine may say at each turn of a pairing. Whether it was told that
+/// it is paired, and the first bytes that it sent, where the secret of the code goes.
+async fn attack(
+    dice: &mut Dice,
+    from: &PairedNode,
+    to: EndpointId,
+    secret: &[u8],
+) -> (bool, Vec<u8>) {
+    let mut sent = Vec::new();
     let attempt = async {
         let conn = from.node.endpoint.connect(to, PAIR).await.ok()?;
         let names: [&[u8]; 9] = [
@@ -352,6 +359,7 @@ async fn attack(dice: &mut Dice, from: &PairedNode, to: EndpointId, secret: &[u8
         if dice.roll(3) == 0 {
             dice.change(&mut hello);
         }
+        sent = hello.get(..16).unwrap_or_default().to_vec();
         let alias = send(&conn, &hello, true).await?;
         if dice.roll(12) == 0 {
             return None;
@@ -371,7 +379,7 @@ async fn attack(dice: &mut Dice, from: &PairedNode, to: EndpointId, secret: &[u8
         Some(done)
     };
     let attempt = timeout(Duration::from_secs(3), attempt).await;
-    attempt.ok().flatten().unwrap_or(false)
+    (attempt.ok().flatten().unwrap_or(false), sent)
 }
 
 /// An invitation that strangers try to use, and codes that are none.
@@ -399,7 +407,18 @@ async fn fuzz_the_pairing() -> Result<()> {
     let (began, limit) = (Instant::now(), Duration::from_secs(env("FUZZ_SECS", 20)));
     let mut dice = Dice(env("FUZZ_SEED", 2_000_001));
     let (mut tries, mut paired, mut declined, mut codes) = (0, 0, 0, 0);
+    let (mut lucky, mut lates, mut before) = (0, 0, (false, false, 0));
     while began.elapsed() < limit {
+        // What the round before let in only now had its yes, and is none of this one.
+        let late = a.peers();
+        ensure!(
+            late.len() == 1 || before == (true, true, 1),
+            "FAULT let in late: {late:?}, the round before had a yes, the code, asked: {before:?}"
+        );
+        for (_, name) in late.iter().filter(|it| **it != pin) {
+            lates += 1;
+            a.unpair(name)?;
+        }
         // 1. Somebody is invited, and others try as well.
         let (code, check) = a.invite()?;
         let raw = BASE64.decode(code.as_bytes())?;
@@ -430,8 +449,12 @@ async fn fuzz_the_pairing() -> Result<()> {
                     *byte ^= 1 << dice.roll(8);
                 }
             }
-            knew |= !guesses;
-            told += usize::from(attack(&mut dice, from, to, &secret).await);
+            let (is_told, sent) = attack(&mut dice, from, to, &secret).await;
+            // A changed guess can be right again.
+            let right = sent == raw.get(32..48).unwrap_or_default();
+            lucky += usize::from(guesses && right);
+            knew |= right;
+            told += usize::from(is_told);
         }
         inviter.abort();
         let _ = inviter.await;
@@ -448,9 +471,11 @@ async fn fuzz_the_pairing() -> Result<()> {
             "FAULT one code let {new} in, {told} were told so"
         );
         ensure!(asked <= 1, "FAULT one code asked {asked} times");
+        before = (yes, knew, asked);
         ensure!(
-            new == 0 || (yes && knew && asked == 1),
-            "FAULT let in without a yes or the code"
+            new == 0 || before == (true, true, 1),
+            "FAULT let in without a yes or the code: {now:?}, a yes, the code, asked: {before:?}, \
+             told {told}, try {tries}"
         );
         (paired, declined) = (paired + new, declined + usize::from(asked == 1 && !yes));
         let names: Vec<_> = a.pairing.lock().store.peers.keys().cloned().collect();
@@ -503,7 +528,8 @@ async fn fuzz_the_pairing() -> Result<()> {
         }
     }
     println!(
-        "FUZZ pairing: {tries} attempts, {paired} let in with a yes, {declined} with a no, {codes} codes"
+        "FUZZ pairing: {tries} attempts, {paired} let in with a yes, {declined} with a no, {codes} codes, \
+         {lucky} guesses changed to the code, {lates} let in late"
     );
     ensure!(paired > 0 && declined > 0, "it reached nothing");
     Ok(())

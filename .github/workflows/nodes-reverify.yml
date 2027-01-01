@@ -2,7 +2,7 @@
 name: Nodes reverify
 on:
   push:
-    branches: [nodes/reverify-47-check, nodes/reverify-47-doors, nodes/reverify-47-plants, nodes/reverify-47-run]
+    branches: [nodes/reverify-47-check, nodes/reverify-47-doors, nodes/reverify-47-plants, nodes/reverify-47-pairing, nodes/reverify-47-run]
 permissions:
   contents: read
 concurrency:
@@ -85,3 +85,17 @@ jobs:
         run: |
           export RUSTFLAGS= CARGO_PROFILE_DEV_OPT_LEVEL=1 RUST_BACKTRACE=0 FUZZ_SECS=1800 FUZZ_SEED=${{ matrix.seed }}
           cargo test --locked -p ${{ matrix.package }} --lib -- --ignored --nocapture --exact ${{ matrix.test }} 2>&1 | cut -c1-3000
+  pairing:
+    name: Pairing again, for 30 minutes
+    if: github.ref == 'refs/heads/nodes/reverify-47-pairing'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - shell: bash
+        run: |
+          export RUSTFLAGS= CARGO_PROFILE_DEV_OPT_LEVEL=1 RUST_BACKTRACE=0 FUZZ_SECS=1800 FUZZ_SEED=2000001
+          cargo test --locked -p rig-nodes --features pairing --lib -- --ignored --nocapture --exact network::pairing::tests::fuzz::fuzz_the_pairing 2>&1 | grep -v "Another attempt was refused" | cut -c1-3000
