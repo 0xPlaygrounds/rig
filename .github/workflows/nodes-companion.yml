@@ -1,0 +1,34 @@
+# Temporary: a new test without its fix, and with it. Not for the product.
+name: Nodes companion
+on:
+  push:
+    branches: [nodes/repairs-companion-fix]
+permissions:
+  contents: read
+jobs:
+  trial:
+    name: Without the fix, and with it
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: clippy, rustfmt
+      - shell: bash
+        run: |
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev || exit 1
+          export RUSTFLAGS=
+          result=0
+          fox="cargo test --locked --no-fail-fast -p rig-computer-use --lib -- face:: body::"
+          git checkout -q e72ca81e49b08445f0febd50d71fe3921dfd6f58
+          echo "== WITHOUT"
+          $fox && { echo "== IT DOES NOT FAIL"; result=1; }
+          git checkout -q "$GITHUB_SHA"
+          echo "== WITH"
+          $fox || result=1
+          cargo clippy --locked --no-deps --all-targets -p rig-computer-use -- -D warnings || result=1
+          exit "$result"
