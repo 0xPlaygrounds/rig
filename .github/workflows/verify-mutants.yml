@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        area: [0, 1, 2, 3, 4, 5]
+        area: [session, owner, view, write, stop]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -29,12 +29,9 @@ jobs:
         with:
           alsa: 'true'
           nextest: 'true'
-      - run: |
-          sudo apt-get update
-          sudo apt-get install -y tmux sway wtype foot fonts-dejavu-core
-          bash verify/next/run.sh "${{ matrix.area }}"
+      - run: bash verify/next/pairs.sh "${{ matrix.area }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: draw-${{ matrix.area }}
+          name: witness-${{ matrix.area }}
           path: evidence/

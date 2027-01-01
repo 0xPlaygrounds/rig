@@ -1,0 +1,33 @@
+session j01 numeric_name_does_not_shadow_a_saved_id
+session kB1 case_is_part_of_a_saved_name
+session kB2 multiword_names_are_not_prefixes
+session kB3 switch_owns_the_destination_until_drop
+session kB4 switch_changes_the_relative_edit_target
+owner kA1
+owner kA3
+owner kA4
+owner kC1
+owner kC4
+owner kC3
+view j06
+view j07
+view j10
+view kD4
+view kD5
+view kD7
+write j08
+write j11
+write j12
+write j13
+write kD1
+write kD2
+write kD6
+stop j14
+stop j15
+stop j16
+stop kE1
+stop kE2
+stop kE3
+stop kE4
+stop kE5
+stop kE6
