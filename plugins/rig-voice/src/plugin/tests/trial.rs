@@ -679,6 +679,8 @@ struct Trial<'a> {
     call: bool,
     line: Option<usize>,
     questions: usize,
+    /// The person closed a line for 33 beside its question, which waits in Rig since.
+    left: bool,
     /// For how many looks in a row she named another than the words are for.
     misnamed: usize,
     quiet_since: Instant,
@@ -725,6 +727,7 @@ impl<'a> Trial<'a> {
             call: false,
             line: None,
             questions: 0,
+            left: false,
             misnamed: 0,
             quiet_since: Instant::now(),
             told: Vec::new(),
@@ -849,7 +852,7 @@ impl<'a> Trial<'a> {
             self.breaks("M11", "33's live call is open and nobody called".to_owned());
         }
         // M13
-        if self.questions > 0 && self.picked != Who::Boss && quiet {
+        if self.questions > 0 && !self.left && self.picked != Who::Boss && quiet {
             let since = locked(&self.now).2.elapsed();
             if since > GRACE && !said.contains("33 has a question") {
                 self.breaks("M13", "nothing says that 33 has a question".to_owned());
@@ -1014,7 +1017,7 @@ impl<'a> Trial<'a> {
     }
 
     fn see_the_question(&mut self, turned: bool) {
-        if turned && self.picked == Who::Boss && self.questions > 0 {
+        if turned && self.picked == Who::Boss && self.questions > 0 && !self.left {
             let asks = |it: &Self| {
                 let seen = fox::seen(it.laptop.app.world());
                 seen.said.is_some_and(|it| it.contains("Question "))
@@ -1061,6 +1064,8 @@ impl<'a> Trial<'a> {
 
     fn end_line(&mut self, sends: bool, focused: bool) {
         let Some(line) = self.line.take() else { return };
+        let for_33 = self.said.get(line).is_some_and(|it| it.to == Who::Boss);
+        self.left |= for_33 && self.questions > 0;
         let word = self.said.get(line).map(|it| it.word.clone());
         if !sends && let Some(said) = self.said.get_mut(line) {
             said.excused = true; // ?3
@@ -1244,7 +1249,7 @@ impl<'a> Trial<'a> {
         self.laptop = next;
         (self.recording, self.line, self.key) = (None, None, None);
         self.began = false;
-        self.questions = 0;
+        (self.questions, self.left) = (0, false);
         self.quiet_since = Instant::now();
         // Whether 33's own call is back is as it was before (M12).
         self.frames(2);
@@ -1450,6 +1455,12 @@ impl<'a> Trial<'a> {
             let left = nameless.iter_mut().find(|(who, _)| who == to);
             let left = left.filter(|(_, left)| *left > 0 && said.how == How::Spoken);
             let untold = has_words && !there && !said.excused && about.is_empty();
+            let in_file = keeps && kept.lines().any(|line| line == word);
+            let shown = self.told.iter().any(|it| it.contains("not sent"));
+            if untold && in_file && shown {
+                self.count_one("not shown, as another failed at once, and kept");
+                continue;
+            }
             if let (true, Some((_, left))) = (untold, left) {
                 *left -= 1;
                 self.count_one("told in the terminal, without the words");
