@@ -87,7 +87,6 @@ log.append(older)
 function wholeOf({ id }) {
   const button = Object.assign(document.createElement('button'), { type: 'button', className: 'whole', textContent: 'Shortened. Show all of it' })
   button.onclick = () => {
-    button.disabled = true
     button.textContent = 'Fetching all of it'
     rig.send({ t: 'whole', target, id })
   }
@@ -246,7 +245,7 @@ const hear = {
     const node = its?.node.children[its.ids.indexOf(id)]
     if (!node) return
     if (told) node.replaceWith(rowOf({ ...told, cut: false }))
-    else Object.assign(node.querySelector('.whole') ?? {}, { textContent: `Shortened. ${why}`, disabled: true })
+    else Object.assign(node.querySelector('.whole') ?? {}, { textContent: `Shortened. ${why} Show all of it` })
   },
   pending({ pending }) { $('pending').replaceChildren(...pending.map(({ text, state, why }) => row('', `${state}${why ? ` (${why})` : ''}: ${text}`))) },
   notice({ text }) {

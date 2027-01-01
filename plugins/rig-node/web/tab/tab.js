@@ -45,15 +45,22 @@ const post = async (path, body, headers) => {
 
 let token = null
 let build = null
+/** Ends the line on which Rig tells what is new. */
+let line = null
 const queue = []
 let sending = false
+/** More letters than this are not said at once. Rig takes less, and a request of too much would fail for ever. */
+const MOST = 300_000
 /** In order: a draft must not overtake the message that empties it. What is said while Rig is away is dropped, and told anew when it is back. */
 async function say(...messages) {
   if (!token) return
   queue.push(...messages)
   if (sending) return
   sending = true
-  try { while (queue.length && token) if (!await post('say', queue.splice(0), { 'x-rig-token': token })) token = null } catch { token = null } finally { queue.length = 0; sending = false }
+  try { while (queue.length && token) if (!await post('say', queue.splice(0, 2), { 'x-rig-token': token })) token = null } catch { token = null }
+  ;[queue.length, sending] = [0, false]
+  // Without the key to speak there is no use in listening. What may still come is that another tab is in use.
+  if (!token) setTimeout(line => line?.abort(), 500, line)
 }
 const act = (action, id = crypto.randomUUID()) => say({ act: { id, action } })
 
@@ -119,6 +126,10 @@ function ours(messages) {
 function asked(action) {
   const id = crypto.randomUUID()
   if (action.t === 'draft') { drafts[action.target] = action.text; keep('drafts', drafts) }
+  if (action.text?.length > MOST) {
+    if (action.t === 'prompt') tell([{ t: 'pending', pending: [{ text: action.text, state: 'refused', why: 'not sent, as it is too long' }] }])
+    return
+  }
   if (action.t === 'prompt') {
     drafts[action.target] = ''
     keep('drafts', drafts)
@@ -136,7 +147,8 @@ function away() {
 }
 
 async function listen() {
-  const news = await fetch('news', { headers: { 'x-rig-token': token } })
+  line = new AbortController()
+  const news = await fetch('news', { headers: { 'x-rig-token': token }, signal: line.signal })
   if (!news.ok) return
   note('')
   if (target) act({ t: 'show', target })
@@ -249,7 +261,7 @@ async function change(version) {
   await sleep(300) // the page says where one reads once one rests
   await say({ use: version.digest })
   while (sending) await sleep(10)
-  location.reload()
+  if (token) location.reload() // or Rig did not hear of it
 }
 
 const visible = () => document.visibilityState === 'visible'
