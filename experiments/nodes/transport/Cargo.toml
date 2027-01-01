@@ -10,7 +10,7 @@ publish = false
 network = ["dep:anyhow", "dep:iroh", "dep:serde_json", "dep:tokio", "dep:uuid"]
 
 pairing = [
-    "network", "dep:base64", "dep:console", "dep:getrandom", "dep:rustix",
+    "network", "dep:bip39", "dep:time", "dep:base64", "dep:console", "dep:getrandom", "dep:rustix",
     "dep:subtle", "dep:tempfile", "dep:zeroize", "tokio/io-util", "tokio/macros",
     "tokio/net", "tokio/rt-multi-thread", "tokio/signal",
 ]
@@ -29,6 +29,8 @@ tokio = { version = "1", features = ["rt", "sync", "time"], optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
+bip39 = { version = "2", default-features = false, optional = true }
+time = { version = "0.3", optional = true }
 base64 = { version = "0.22", optional = true }
 console = { version = "0.16", optional = true }
 getrandom = { version = "0.4", features = ["std"], optional = true }

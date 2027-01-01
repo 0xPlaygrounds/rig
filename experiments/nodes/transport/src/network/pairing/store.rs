@@ -64,11 +64,22 @@ struct Identity {
     id: EndpointId,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Pin {
+    pub id: EndpointId,
+    pub added: String,
+    pub complete: bool,
+}
+
 pub(super) struct Store {
+    #[cfg(test)]
+    pub fail_after_save: bool,
+    fresh: Option<SecretKey>,
     _lock: File,
     dir: PathBuf,
     identity: Identity,
-    pub(super) peers: BTreeMap<String, EndpointId>,
+    pub(super) peers: BTreeMap<String, Pin>,
 }
 
 impl Store {
@@ -86,16 +97,25 @@ impl Store {
         let identity_path = dir.join("identity");
         let peers_path = dir.join("peers");
         // Never turn a missing or copied key into a new trusted identity.
-        if fs::read_dir(dir)?.next().is_none() {
+        if fs::read_dir(dir)?.all(|entry| entry.is_ok_and(|e| e.file_name() == "control.sock")) {
             let name = name.context("initialize with invite or pair")?.to_owned();
             let key = SecretKey::generate();
             let identity = Identity {
                 name,
                 id: key.public(),
             };
-            save(dir, "key", &*Zeroizing::new(key.to_bytes()))?;
-            save(dir, "identity", &serde_json::to_vec(&identity)?)?;
-            save(dir, "peers", b"[]")?;
+            return Ok((
+                Self {
+                    #[cfg(test)]
+                    fail_after_save: false,
+                    fresh: Some(key.clone()),
+                    _lock: lock,
+                    dir: dir.into(),
+                    identity,
+                    peers: BTreeMap::new(),
+                },
+                key,
+            ));
         }
         let mut file = private(&key_path, false)?;
         ensure!(file.metadata()?.len() == 32, "invalid node key");
@@ -115,19 +135,26 @@ impl Store {
             name.is_none_or(|n| n == identity.name),
             "different local machine name"
         );
-        let entries: Vec<(String, EndpointId)> =
+        let entries: Vec<(String, Pin)> =
             serde_json::from_reader(private(&peers_path, false)?.take(8192))
                 .ok()
                 .context("invalid peer registry")?;
         let mut store = Self {
+            #[cfg(test)]
+            fail_after_save: false,
+            fresh: None,
             _lock: lock,
             dir: dir.into(),
             identity,
             peers: BTreeMap::new(),
         };
-        for (name, id) in entries {
-            store.check(&name, id)?;
-            ensure!(store.peers.insert(name, id).is_none(), "duplicate peer");
+        for (name, pin) in entries {
+            store.check(&name, pin.id)?;
+            ensure!(
+                pin.added.len() == 10 && pin.added.bytes().all(|b| b.is_ascii_digit() || b == b'-'),
+                "invalid date"
+            );
+            ensure!(store.peers.insert(name, pin).is_none(), "duplicate peer");
         }
         Ok((store, key))
     }
@@ -143,21 +170,33 @@ impl Store {
             "local identity conflict"
         );
         if let Some(pinned) = self.peers.get(name) {
-            ensure!(*pinned == id, "peer name already pinned");
+            ensure!(pinned.id == id, "peer name already pinned");
+            ensure!(!pinned.complete, "already paired");
         } else {
             ensure!(self.peers.len() < MAX_PEERS, "peer limit reached");
             ensure!(
-                !self.peers.values().any(|other| *other == id),
+                !self.peers.values().any(|other| other.id == id),
                 "peer ID already pinned"
             );
         }
         Ok(())
     }
 
-    pub(super) fn enroll(&mut self, name: String, id: EndpointId) -> Result<()> {
+    pub(super) fn active(&self) -> impl Iterator<Item = EndpointId> + '_ {
+        self.peers.values().filter(|p| p.complete).map(|p| p.id)
+    }
+
+    pub(super) fn enroll(&mut self, name: String, id: EndpointId, complete: bool) -> Result<()> {
         self.check(&name, id)?;
         let mut next = self.peers.clone();
-        next.insert(name, id);
+        next.insert(
+            name,
+            Pin {
+                id,
+                added: time::OffsetDateTime::now_utc().date().to_string(),
+                complete,
+            },
+        );
         self.commit(next)
     }
 
@@ -165,12 +204,18 @@ impl Store {
         let mut next = self.peers.clone();
         let id = next.remove(name).context("unknown peer")?;
         self.commit(next)?;
-        Ok(id)
+        Ok(id.id)
     }
 
-    fn commit(&mut self, peers: BTreeMap<String, EndpointId>) -> Result<()> {
+    fn commit(&mut self, peers: BTreeMap<String, Pin>) -> Result<()> {
         let bytes = serde_json::to_vec(&peers.iter().collect::<Vec<_>>())?;
+        if let Some(key) = self.fresh.take() {
+            save(&self.dir, "key", &*Zeroizing::new(key.to_bytes()))?;
+            save(&self.dir, "identity", &serde_json::to_vec(&self.identity)?)?;
+        }
         save(&self.dir, "peers", &bytes)?;
+        #[cfg(test)]
+        ensure!(!self.fail_after_save, "simulated directory sync failure");
         self.peers = peers;
         Ok(())
     }

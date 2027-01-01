@@ -250,10 +250,15 @@ impl Node {
                     return;
                 };
                 #[cfg(all(unix, feature = "pairing"))]
-                if let Some(pairing) = &pairing
-                    && !matches!(timeout(DEADLINE, pairing.admit(&conn)).await, Ok(Ok(true)))
-                {
-                    return;
+                if let Some(pairing) = &pairing {
+                    let limit = if conn.alpn() == pairing::PAIRED {
+                        DEADLINE
+                    } else {
+                        pairing::CONFIRM_LIMIT
+                    };
+                    if !matches!(timeout(limit, pairing.admit(&conn)).await, Ok(Ok(true))) {
+                        return;
+                    }
                 }
                 let peer = conn.remote_id().to_string();
                 let authorized = || {

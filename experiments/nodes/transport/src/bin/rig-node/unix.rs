@@ -5,7 +5,7 @@ use rustix::process::geteuid;
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
-    io::ErrorKind,
+    io::{ErrorKind, IsTerminal},
     os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
     time::Duration,
@@ -15,16 +15,17 @@ use tokio::{
     net::{UnixListener, UnixStream},
     time::timeout,
 };
+use zeroize::Zeroizing;
 
-const LIMIT: Duration = Duration::from_secs(40);
+const LIMIT: Duration = Duration::from_secs(840);
 
 #[derive(Serialize, Deserialize)]
 enum Command {
     Run,
     Invite(String),
-    Pair(String, String),
+    Pair(String),
     Unpair(String),
-    Peers,
+    Status,
 }
 
 impl Command {
@@ -32,33 +33,36 @@ impl Command {
         let args: Vec<_> = env::args().skip(1).collect();
         Ok(match args.as_slice() {
             [op] if op == "run" => Self::Run,
-            [op] if op == "peers" => Self::Peers,
+            [op] if op == "status" => Self::Status,
             [op, name] if op == "unpair" => Self::Unpair(name.clone()),
             [op, flag, name] if flag == "--name" && (op == "invite" || op == "pair") => {
                 let term = Term::stderr();
-                ensure!(term.is_term(), "pair at a private terminal");
+                ensure!(
+                    term.is_term() && std::io::stdin().is_terminal(),
+                    "pair at a private terminal"
+                );
                 term.write_line(PAIRING_DEFAULT)?;
                 if op == "invite" {
                     Self::Invite(name.clone())
                 } else {
-                    term.write_str("Paste the code: ")?;
-                    Self::Pair(name.clone(), term.read_secure_line()?.trim().to_owned())
+                    Self::Pair(name.clone())
                 }
             }
             _ => bail!(
-                "usage: rig-node invite --name NAME | pair --name NAME | run | peers | unpair NAME"
+                "usage: rig-node invite --name NAME | pair --name NAME | run | status | unpair NAME"
             ),
         })
     }
 
     fn name(&self) -> Option<&str> {
         match self {
-            Self::Invite(name) | Self::Pair(name, _) => Some(name),
+            Self::Invite(name) | Self::Pair(name) => Some(name),
             _ => None,
         }
     }
 
-    async fn apply(self, node: &PairedNode) -> Result<String> {
+    async fn apply(self, node: &PairedNode, socket: &mut UnixStream) -> Result<String> {
+        node.healthy()?;
         ensure!(
             self.name().is_none_or(|name| name == node.name()),
             "local name mismatch"
@@ -67,31 +71,32 @@ impl Command {
             Self::Run => Ok(format!("Serving {}", node.name())),
             Self::Invite(_) => {
                 node.online().await?;
-                Ok(format!(
-                    "One use, expires in ten minutes:\n{}",
-                    node.invite()?
-                ))
-            }
-            Self::Pair(_, code) => {
-                let name = node
-                    .pair(&code)
+                let (code, check) = node.invite()?;
+                write(socket, &code).await?;
+                drop(code);
+                let check = timeout(Duration::from_secs(600), check)
                     .await
-                    .ok()
-                    .context("pairing failed; check peers on both machines before retrying")?;
-                Ok(format!("Paired with {name}"))
+                    .context("invitation expired")??;
+                let peer = check.name.clone();
+                write(socket, &format!("{peer}: {}", check.words)).await?;
+                let yes = socket.read_u8().await? == 1;
+                check.confirm(yes).await?;
+                Ok(format!("Paired with {peer}"))
+            }
+            Self::Pair(_) => {
+                let code = read(socket).await?;
+                let peer = node
+                    .pair(code.trim(), async |label: String| {
+                        write(socket, &label).await
+                    })
+                    .await?;
+                Ok(format!("Paired with {peer}"))
             }
             Self::Unpair(name) => {
                 node.unpair(&name)?;
                 Ok("Local pin removed and links closed".into())
             }
-            Self::Peers => {
-                let mut out = node.name();
-                for (name, live) in node.peers() {
-                    let state = if live { "connected" } else { "disconnected" };
-                    out.push_str(&format!("\n{name}: {state}"));
-                }
-                Ok(out)
-            }
+            Self::Status => node.status(),
         }
     }
 }
@@ -104,31 +109,68 @@ fn same_user(socket: &UnixStream) -> Result<()> {
     Ok(())
 }
 
+async fn write(socket: &mut UnixStream, text: &str) -> Result<()> {
+    socket.write_u16(text.len().try_into()?).await?;
+    socket.write_all(text.as_bytes()).await?;
+    Ok(())
+}
+
+async fn read(socket: &mut UnixStream) -> Result<Zeroizing<String>> {
+    let size = usize::from(socket.read_u16().await?);
+    ensure!(size <= 4096, "oversized control message");
+    let mut bytes = Zeroizing::new(vec![0; size]);
+    socket.read_exact(&mut bytes).await?;
+    let text = std::str::from_utf8(&bytes)
+        .ok()
+        .context("invalid control message")?;
+    Ok(Zeroizing::new(text.to_owned()))
+}
+
+async fn reply(socket: &mut UnixStream) -> Result<Zeroizing<String>> {
+    let text = read(socket).await?;
+    if let Some(error) = text.strip_prefix('!') {
+        bail!("{error}");
+    }
+    Ok(text)
+}
+
 async fn control(mut socket: UnixStream, node: &PairedNode) -> Result<()> {
     same_user(&socket)?;
-    let mut bytes = Vec::new();
-    (&mut socket).take(513).read_to_end(&mut bytes).await?;
-    ensure!(bytes.len() <= 512, "oversized control request");
-    let command: Command = serde_json::from_slice(&bytes)
+    let message = read(&mut socket).await?;
+    let command: Command = serde_json::from_str(&message)
         .ok()
         .context("invalid command")?;
-    let result = command.apply(node).await.ok();
-    socket.write_all(&serde_json::to_vec(&result)?).await?;
-    socket.shutdown().await?;
-    Ok(())
+    let result = command.apply(node, &mut socket).await;
+    let reply = match node.healthy().and(result) {
+        Ok(reply) => reply,
+        Err(error) => format!("!{error}"),
+    };
+    write(&mut socket, &reply).await
 }
 
 async fn send(mut socket: UnixStream, command: Command) -> Result<()> {
     same_user(&socket)?;
-    socket.write_all(&serde_json::to_vec(&command)?).await?;
-    socket.shutdown().await?;
-    let mut bytes = Vec::new();
-    socket.take(4096).read_to_end(&mut bytes).await?;
-    let reply: Option<String> = serde_json::from_slice(&bytes)
-        .ok()
-        .context("invalid reply")?;
-    Term::stderr()
-        .write_line(&reply.context("command refused; check the machine names and pins")?)?;
+    let term = Term::stderr();
+    write(&mut socket, &serde_json::to_string(&command)?).await?;
+    match command {
+        Command::Invite(_) => {
+            term.write_line("One use, expires in ten minutes:")?;
+            term.write_line(reply(&mut socket).await?.as_str())?;
+            term.write_line(reply(&mut socket).await?.as_str())?;
+            term.write_str("Same name and both words on the other machine? [y/N] ")?;
+            let yes = term.read_line()?.trim() == "y";
+            socket.write_u8(u8::from(yes)).await?;
+        }
+        Command::Pair(_) => {
+            term.write_str("Paste the code: ")?;
+            let code = Zeroizing::new(term.read_secure_line()?);
+            write(&mut socket, code.trim()).await?;
+            drop(code);
+            term.write_line(reply(&mut socket).await?.as_str())?;
+        }
+        _ => {}
+    }
+    term.write_line(reply(&mut socket).await?.as_str())?;
     Ok(())
 }
 
@@ -148,17 +190,32 @@ async fn serve(dir: &Path, path: &Path, command: Command) -> Result<()> {
             )
             .await;
     });
-    Term::stderr().write_line(&command.apply(&node).await?)?;
-    eprintln!("Node running in the foreground. Ctrl-C stops this process.");
+    let (client, server) = UnixStream::pair()?;
+    let mut initial = tokio::spawn(async move { timeout(LIMIT, send(client, command)).await? });
+    let mut running = false;
+    let mut controls = tokio::task::JoinSet::new();
+    let start = |socket| {
+        let node = node.clone();
+        async move {
+            let _ = timeout(LIMIT, control(socket, &node)).await;
+        }
+    };
+    controls.spawn(start(server));
     loop {
         tokio::select! {
             interrupted = tokio::signal::ctrl_c() => {
                 interrupted?;
                 break;
             }
-            accepted = listener.accept() => {
+            result = &mut initial, if !running => {
+                result??;
+                running = true;
+                eprintln!("Node running in the foreground. Ctrl-C stops this process.");
+            }
+            Some(_) = controls.join_next(), if !controls.is_empty() => {}
+            accepted = listener.accept(), if controls.len() < 16 => {
                 let (socket, _) = accepted?;
-                let _ = timeout(LIMIT, control(socket, &node)).await;
+                controls.spawn(start(socket));
             }
         }
     }
@@ -195,7 +252,10 @@ pub(super) async fn run() -> Result<()> {
         {
             match command {
                 Command::Unpair(name) => PairedNode::unpair_stopped(&dir, &name),
-                Command::Peers => bail!("node is not running"),
+                Command::Status => {
+                    eprintln!("{}", PairedNode::status_stopped(&dir)?);
+                    Ok(())
+                }
                 _ => serve(&dir, &path, command).await,
             }
         }
