@@ -1,6 +1,6 @@
-// The editable client. Rig tells it what to show and it may ask for eight
-// things: prompt, show, stop, draft, place, older, whole, companion. It keeps nothing that would be
-// missed: a replacement is told everything again. ../README.md lists the
+// The editable client. Rig tells it what to show and it may ask for nine
+// things: prompt, show, stop, draft, place, older, whole, companion, dismiss. It keeps nothing that
+// would be missed: a replacement is told everything again. ../README.md lists the
 // messages.
 import { render } from './markdown.js'
 
@@ -43,6 +43,16 @@ Object.assign(draw, { waiting: draw.user, kept: draw.user, report: draw.user, su
 /** What is said above a row, if anything. */
 const above = ({ kind, by }) => [by, { waiting: 'waiting', kept: 'goes with your next message', summary: 'summary of the above' }[kind]].filter(Boolean).join(', ')
 const ENDED = { waiting: 'has not started:', running: 'running:', done: '', failed: 'failed:', refused: 'refused, did not run:', uncertain: 'not known whether this happened:' }
+
+/** A message that is not in the conversation. One that was refused, or may have arrived, stays until the person needs it no more. */
+function waits({ id, text, state, why }) {
+  const node = row('', `${state}${why ? ` (${why})` : ''}: ${text}`)
+  if (id && state !== 'sending') {
+    const whose = target
+    node.append(' ', Object.assign(document.createElement('button'), { type: 'button', textContent: 'Dismiss', onclick: () => rig.send({ t: 'dismiss', target: whose, id }) }))
+  }
+  return node
+}
 
 function fresh() {
   const node = row('chat', '')
@@ -254,7 +264,7 @@ const hear = {
     if (told) node.replaceWith(rowOf({ ...told, cut: false }))
     else Object.assign(node.querySelector('.whole') ?? {}, { textContent: `Shortened. ${why} Show all of it` })
   },
-  pending({ pending }) { $('pending').replaceChildren(...pending.map(({ text, state, why }) => row('', `${state}${why ? ` (${why})` : ''}: ${text}`))) },
+  pending({ pending }) { $('pending').replaceChildren(...pending.map(waits)) },
   notice({ text }) {
     const note = row('', text)
     $('notices').append(note)

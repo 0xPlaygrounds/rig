@@ -255,11 +255,15 @@ fn the_tab_is_found_again_and_drafts_with_it() {
     let seat = seat();
     let home = seat.dir.path().join("node");
     let port = seat.tab.lock().kept.port;
-    let drafts = BTreeMap::from([("k1".to_owned(), "half".to_owned())]);
+    let half = Words {
+        draft: "half".to_owned(),
+        ..Words::default()
+    };
+    let words = BTreeMap::from([("k1".to_owned(), half)]);
     {
         let mut inner = seat.tab.lock();
-        inner.page.remember(drafts.clone());
-        inner.kept.drafts = drafts.clone();
+        inner.page.remember(words.clone());
+        inner.kept.words = words.clone();
         assert!(inner.save().is_ok());
     }
     let runtime = seat.running.runtime.handle();
@@ -275,7 +279,7 @@ fn the_tab_is_found_again_and_drafts_with_it() {
     );
     let inner = tab.lock();
     assert_ne!(inner.kept.port, port, "it is taken by the first");
-    assert_eq!(inner.page.drafts(), drafts);
+    assert_eq!(inner.page.words(), words);
 }
 
 /// What the person changed to is what every tab opens, whatever is in the
@@ -466,9 +470,9 @@ fn a_machine_that_was_never_paired_is_the_same_after_a_restart() {
         tell,
         Tell::World { companion: Some(it), .. } if *it == target
     )));
-    let drafts = tab.lock().page.drafts();
+    let words = tab.lock().page.words();
     assert_eq!(
-        drafts.get(&target).map(String::as_str),
+        words.get(&target).map(|it| it.draft.as_str()),
         Some("half a thought")
     );
 }

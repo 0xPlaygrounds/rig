@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant, SystemTime},
 };
-use store::Store;
+use store::{Pin, Store};
 use subtle::ConstantTimeEq;
 use tokio::sync::oneshot;
 use tokio::{sync::Notify, task::JoinSet, time::timeout};
@@ -117,9 +117,9 @@ impl Pairing {
         self.book.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn grant(&self, id: EndpointId, target: &Target) {
+    fn grant(&self, pairing: &str, target: &Target) {
         self.grants.set(Grant {
-            peer: id.to_string(),
+            peer: pairing.to_owned(),
             target: target.clone(),
             write: true,
         });
@@ -153,17 +153,17 @@ impl Pairing {
         book.store.check(&name, id)?;
         let result = book.store.enroll(name, id, complete);
         self.saved(&mut book, result)?;
-        if complete {
+        if let Some(pairing) = book.store.with(id) {
             for target in &book.targets {
-                self.grant(id, target);
+                self.grant(&pairing, target);
             }
             self.changed.notify_one();
         }
         Ok(())
     }
 
-    pub(super) fn pinned(&self, id: EndpointId) -> bool {
-        self.lock().store.active().any(|peer| peer == id)
+    pub(super) fn stands(&self, pairing: &str) -> bool {
+        self.lock().store.active().any(|pin| pin.pairing == pairing)
     }
 
     async fn redeem(&self, conn: &Connection) -> Result<()> {
@@ -253,27 +253,26 @@ impl Pairing {
         Ok(())
     }
 
-    pub(super) async fn admit(&self, conn: &Connection) -> Result<bool> {
+    /// The pairing that `conn` asks under. None for one that pairs.
+    pub(super) async fn admit(&self, conn: &Connection) -> Result<Option<String>> {
         if conn.alpn() == PAIR {
             self.redeem(conn).await?;
-            return Ok(false);
+            return Ok(None);
         }
         ensure!(conn.alpn() == PAIRED, "wrong protocol");
         let (mut send, mut recv) = conn.accept_bi().await?;
         ensure!(recv.read_to_end(8).await? == b"open", "invalid greeting");
-        {
+        let pairing = {
             let mut book = self.lock();
-            ensure!(
-                book.store.active().any(|id| id == conn.remote_id()),
-                "unpaired"
-            );
+            let pairing = book.store.with(conn.remote_id()).context("unpaired")?;
             book.incoming
                 .retain(|handle| handle.upgrade().is_some_and(|c| c.close_reason().is_none()));
             book.incoming.push(conn.weak_handle());
-        }
+            pairing
+        };
         send.write_all(b"ready").await?;
         send.finish()?;
-        Ok(true)
+        Ok(Some(pairing))
     }
 }
 
@@ -323,20 +322,21 @@ impl PairedNode {
         self.node.id()
     }
 
-    /// The machines it is paired with: the id and the name of each.
+    /// The machines it is paired with: what names the pairing, and the name of
+    /// each. One that is paired again has another pairing.
     pub fn peers(&self) -> Vec<(String, String)> {
         let book = self.pairing.lock();
         let peers = book.store.peers.iter().filter(|(_, pin)| pin.complete);
         peers
-            .map(|(name, pin)| (pin.id.to_string(), name.clone()))
+            .map(|(name, pin)| (pin.pairing.clone(), name.clone()))
             .collect()
     }
 
-    /// The link to the machine `id`, if there is one now.
-    pub fn link_to(&self, id: &str) -> Option<Link> {
+    /// The link to the machine of `pairing`, if there is one now.
+    pub fn link_to(&self, pairing: &str) -> Option<Link> {
         let book = self.pairing.lock();
-        let id: EndpointId = id.parse().ok()?;
-        let conn = book.outgoing.get(&id)?;
+        let pin = book.store.active().find(|pin| pin.pairing == pairing)?;
+        let conn = book.outgoing.get(&pin.id)?;
         conn.close_reason().is_none().then(|| Link(conn.clone()))
     }
 
@@ -431,25 +431,25 @@ impl PairedNode {
         ensure!(target.node == self.id(), "wrong node");
         let mut book = self.pairing.lock();
         ensure!(!book.stopped, STOP);
-        for id in book.store.active() {
-            self.pairing.grant(id, &target);
+        for pin in book.store.active() {
+            self.pairing.grant(&pin.pairing, &target);
         }
         book.targets.insert(target);
         Ok(())
     }
 
     /// Revoke the local pin, queued requests and all live links in both directions.
-    /// Returns its id.
+    /// Returns the pairing that is over.
     pub fn unpair(&self, name: &str) -> Result<String> {
         let mut book = self.pairing.lock();
         ensure!(!book.stopped, STOP);
         ensure!(book.store.peers.contains_key(name), "unknown peer");
         let result = book.store.remove(name);
-        let id = self.pairing.saved(&mut book, result)?;
+        let Pin { id, pairing, .. } = self.pairing.saved(&mut book, result)?;
         // A confirmation or invitation from before this removal cannot restore the pin.
         book.epoch = Uuid::new_v4();
         book.invite = None;
-        self.pairing.grants.peers().remove(&id.to_string());
+        self.pairing.grants.peers().remove(&pairing);
         if let Some(conn) = book.outgoing.remove(&id) {
             conn.close(1u32.into(), b"unpaired");
         }
@@ -462,7 +462,7 @@ impl PairedNode {
                 conn.close(1u32.into(), b"unpaired");
             }
         }
-        Ok(id.to_string())
+        Ok(pairing)
     }
 
     /// Remove a pin while the service is stopped. Never starts networking.
@@ -511,13 +511,15 @@ impl PairedNode {
     }
 
     async fn dial(&self, id: EndpointId) -> Result<Connection> {
+        let with = || self.pairing.lock().store.with(id).context("unpaired");
+        let pairing = with()?;
         let conn = self.node.endpoint.connect(id, PAIRED).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
         send.write_all(b"open").await?;
         send.finish()?;
         ensure!(recv.read_to_end(8).await? == b"ready", "not admitted");
         let mut book = self.pairing.lock();
-        ensure!(book.store.active().any(|peer| peer == id), "unpaired");
+        ensure!(book.store.with(id) == Some(pairing), "unpaired");
         book.outgoing.insert(id, conn.clone());
         Ok(conn)
     }
@@ -531,6 +533,7 @@ impl PairedNode {
                 book.outgoing.retain(|_, c| c.close_reason().is_none());
                 book.store
                     .active()
+                    .map(|pin| pin.id)
                     .filter(|id| !book.outgoing.contains_key(id))
                     .collect::<Vec<_>>()
             };

@@ -24,7 +24,7 @@ node hands.js                     # the tab in Firefox, for a test of the plugin
 Three rules keep the page apart from what is behind it:
 
 - A target is an opaque string that `Page` made up. It refuses any other.
-- `Page` keeps all that must outlive the page: cursors, drafts, and the messages
+- `Page` keeps all that must outlive the page: cursors, drafts, what was refused, and the messages
   on their way with their ids.
 - The page cannot approve a call, pair a machine or change its own version.
 

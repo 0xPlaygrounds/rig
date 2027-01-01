@@ -49,8 +49,8 @@ that are yours.
 `rig node status` lists them. `rig node unpair <name>` takes one out, also while no
 Rig runs. From then on neither reaches the other. What an agent has begun for it
 goes on. What still waited is dropped at once, or when Rig starts again. What you
-had typed for it stays on the page for you to copy, and is not sent, also if you pair
-it again.
+had written to it stays on the page until you delete or dismiss it, and is not sent,
+also if you pair it again.
 
 Machines speak directly where they can, and otherwise through the public relays of
 Iroh. All of it is encrypted from one machine to the other. A relay can see which
@@ -65,7 +65,8 @@ machines speak and how much, but not what.
   a part of it. Look before you have it done again.
 - **A message that was accepted and still waited is there.** The page says that it
   goes with your next message. One that the page calls "sending" or "unknown" may
-  not have arrived.
+  not have arrived. One that was refused or is unknown stays there until you dismiss
+  it.
 - The last moments before a power cut can be missing. Rig has written to the disk
   what it accepted from another machine before it says so, and that a tool begins
   before it does. A disk that loses what it reported as written can lose these too.

@@ -770,8 +770,8 @@ fn a_long_conversation_is_read_from_its_end_and_back() {
     );
 }
 
-/// The tablet is taken out while the session is down. Its message never goes
-/// to the model, also when the agent works on at once. The laptop's does.
+/// The tablet is taken out while the session is down, and paired again, which
+/// makes it another peer. Its message never goes to the model, also when the agent works on at once. The laptop's does.
 #[test]
 fn a_machine_removed_while_the_session_was_down_has_nothing_waiting() {
     let store = MemoryStore::default();
@@ -795,7 +795,7 @@ fn a_machine_removed_while_the_session_was_down_has_nothing_waiting() {
 
     let model: Scripted = Model::from_stream_turns([reply("here again")]);
     let app = app_on(&store);
-    let mut running = Running::boot_with(app, &model, &runs, &["laptop"]);
+    let mut running = Running::boot_with(app, &model, &runs, &["laptop", "tablet again"]);
     let rows = running.rows();
     let has = |text: &str| rows.iter().filter(|row| row.text == text).count();
     assert_eq!((has("from the laptop"), has("from the tablet")), (1, 0));
@@ -923,11 +923,7 @@ fn a_page_reads_all_of_a_long_conversation() {
 
     let name = running.agent.clone();
     let mut page = Page::default();
-    page.machines(vec![(
-        "node".to_owned(),
-        "laptop".to_owned(),
-        "1".to_owned(),
-    )]);
+    page.machines(vec![("node".to_owned(), "laptop".to_owned())]);
     page.round();
     let mut pass = |page: &mut Page| {
         let mut told = Vec::new();

@@ -60,6 +60,13 @@ export const traces = {
     tell({ ...world, agents: [agents[0], agent(SERVER, 'not paired', { state: 'Unknown', status: 'no longer there' })] }, chat(SERVER, [])),
     { hides: '$before' }, { box: '$half' }, { sent: [] },
   ],
+  // What did not arrive, or may not have, stays until it is dismissed.
+  dismiss: [
+    tell(world, chat(SERVER, [], { pending: [{ id: '1', text: '$way', state: 'sending', why: null }, { id: '2', text: '$lost', state: 'unknown', why: '$maybe' }] })),
+    { shows: '$way' }, { shows: '$lost' }, { shows: '$maybe' },
+    { press: ['Dismiss'] },
+    { sent: [{ t: 'dismiss', target: SERVER, id: '2' }] },
+  ],
   draft: [
     tell(world, chat(SERVER, [text('$before')])),
     { write: '$half' },

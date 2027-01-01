@@ -49,6 +49,13 @@ fn serve(node: &PairedNode, lookup: &MemoryLookup) -> JoinHandle<()> {
     })
 }
 
+/// The pairing with the only other machine, also one that is not complete.
+fn paired(node: &PairedNode) -> Result<String> {
+    let book = node.pairing.lock();
+    let pin = book.store.peers.values().next().context("not paired")?;
+    Ok(pin.pairing.clone())
+}
+
 async fn linked(node: &PairedNode, name: &str) -> Result<Link> {
     Ok(timeout(DEADLINE * 3, async {
         loop {
@@ -217,6 +224,40 @@ async fn both_restart_and_reconnect_on_a_new_private_relay_then_unpair() -> Resu
     Ok(())
 }
 
+/// The same two machines are paired again. To each the other is a new one: what
+/// was asked or granted before, and was not sent or answered yet, goes nowhere.
+#[tokio::test]
+async fn a_pairing_that_is_over_does_not_come_back_with_the_machine() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let lookup = MemoryLookup::new();
+    let a = PairedNode::bind(&temp.path().join("a"), Some("host"), loopback(&lookup)?).await?;
+    let b = PairedNode::bind(&temp.path().join("b"), Some("peer"), loopback(&lookup)?).await?;
+    let server = serve(&a, &lookup);
+    let client = serve(&b, &lookup);
+    a.publish(read(&a).target)?;
+    let (code, check) = a.invite()?;
+    confirm(&a, &b, &code, check, true).await?;
+    linked(&b, "host").await?;
+    let before = (paired(&a)?, paired(&b)?);
+    let queued = a.pairing.grants.pending(before.0.clone(), read(&a));
+    let queued = queued.context("missing grant")?;
+
+    ensure!(a.unpair("peer")? == before.0 && b.unpair("host")? == before.1);
+    let (code, check) = a.invite()?;
+    confirm(&a, &b, &code, check, true).await?;
+    // Another pairing, of the same identity.
+    let link = linked(&b, "host").await?;
+    ensure!(link.peer() == a.id() && link.request(read(&a)).await? == accepted());
+    ensure!(paired(&a)? != before.0 && paired(&b)? != before.1);
+    ensure!(b.link_to(&before.1).is_none(), "the old one finds the link");
+    ensure!(queued.accept() == Err(Reject::Denied));
+    ensure!(a.pairing.grants.pending(before.0, read(&a)).is_none());
+    tokio::join!(a.close(), b.close());
+    server.await?;
+    client.await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn invitations_are_single_use_expiring_and_names_cannot_be_rebound() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -257,8 +298,9 @@ async fn invitations_are_single_use_expiring_and_names_cannot_be_rebound() -> Re
     let (new, _check) = a.invite()?;
     ensure!(c.pair(&new, ignore).await.is_err());
     ensure!(c.status()? == c.name());
-    ensure!(a.pairing.pinned(b.node.endpoint.id()));
-    ensure!(!a.pairing.pinned(c.node.endpoint.id()));
+    let with = |node: &PairedNode| a.pairing.lock().store.with(node.node.endpoint.id());
+    ensure!(with(&b).is_some_and(|pairing| a.pairing.stands(&pairing)));
+    ensure!(with(&c).is_none());
     a.close().await;
     server.await?;
     Ok(())
@@ -295,7 +337,7 @@ async fn interrupted_pairing_stays_incomplete_across_restart() -> Result<()> {
     interrupted?;
     ensure!(confirmed.is_err());
     ensure!(a.status()?.contains("peer: incomplete"));
-    ensure!(a.pairing.grants.pending(b.id(), read(&a)).is_none());
+    ensure!(a.pairing.grants.pending(paired(&a)?, read(&a)).is_none());
     ensure!(b.dial(a.node.endpoint.id()).await.is_err());
     a.close().await;
     server.await?;
@@ -304,12 +346,12 @@ async fn interrupted_pairing_stays_incomplete_across_restart() -> Result<()> {
     let reopened = PairedNode::bind(&dir, None, loopback(&lookup)?).await?;
     reopened.publish(read(&reopened).target)?;
     ensure!(reopened.status()?.contains("peer: incomplete"));
-    ensure!(!reopened.pairing.pinned(b.node.endpoint.id()));
+    ensure!(!reopened.pairing.stands(&paired(&reopened)?));
     ensure!(
         reopened
             .pairing
             .grants
-            .pending(b.id(), read(&reopened))
+            .pending(paired(&reopened)?, read(&reopened))
             .is_none()
     );
     Ok(())
@@ -333,7 +375,7 @@ async fn uncertain_save_closes_links_and_revokes_until_reopen() -> Result<()> {
     let queued = a
         .pairing
         .grants
-        .pending(b.id(), read(&a))
+        .pending(paired(&a)?, read(&a))
         .context("missing grant")?;
     a.pairing.lock().store.fail_after_save = true;
     ensure!(a.unpair("peer").is_err_and(|err| err.to_string() == STOP));

@@ -234,21 +234,26 @@ impl Node {
                 let Ok(Ok(conn)) = timeout(DEADLINE, incoming).await else {
                     return;
                 };
-                #[cfg(all(unix, feature = "pairing"))]
-                if let Some(pairing) = &pairing {
-                    let limit = match conn.alpn() == pairing::PAIRED {
-                        true => DEADLINE,
-                        false => pairing::CONFIRM_LIMIT,
-                    };
-                    if !matches!(timeout(limit, pairing.admit(&conn)).await, Ok(Ok(true))) {
-                        return;
-                    }
-                }
                 let peer = conn.remote_id().to_string();
+                // A paired machine goes by its pairing, here and in the session.
+                #[cfg(all(unix, feature = "pairing"))]
+                let peer = match &pairing {
+                    None => peer,
+                    Some(pairing) => {
+                        let limit = match conn.alpn() == pairing::PAIRED {
+                            true => DEADLINE,
+                            false => pairing::CONFIRM_LIMIT,
+                        };
+                        match timeout(limit, pairing.admit(&conn)).await {
+                            Ok(Ok(Some(peer))) => peer,
+                            _ => return,
+                        }
+                    }
+                };
                 let authorized = || {
                     #[cfg(all(unix, feature = "pairing"))]
                     if let Some(pairing) = &pairing {
-                        return pairing.pinned(conn.remote_id());
+                        return pairing.stands(&peer);
                     }
                     grants.peers().contains_key(&peer)
                 };
@@ -400,6 +405,11 @@ impl Link {
             }
         }
         timeout(DEADLINE, exchange).await?
+    }
+
+    /// The id of the machine at the other end, which the targets there name.
+    pub fn peer(&self) -> String {
+        self.0.remote_id().to_string()
     }
 
     /// Disconnect all streams on this link without issuing a turn cancellation.

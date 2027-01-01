@@ -21,7 +21,8 @@ use crate::prelude::*;
 /// An agent the person picked.
 #[derive(Reflect, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Partner {
-    /// The id of its machine, its session there, and its own.
+    /// What its machine is known by here, its session there, and its own id. A
+    /// machine that is paired again is known by something else.
     pub node: String,
     pub session: String,
     pub agent: String,

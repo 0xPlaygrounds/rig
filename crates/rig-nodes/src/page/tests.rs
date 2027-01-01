@@ -9,12 +9,8 @@ fn target(agent: &str) -> Target {
     }
 }
 
-fn key(target: &Target) -> String {
-    super::key(target, "1")
-}
-
-fn machine(pairing: &str) -> Vec<(String, String, String)> {
-    vec![("n".to_owned(), "laptop".to_owned(), pairing.to_owned())]
+fn machine(node: &str) -> Vec<(String, String)> {
+    vec![(node.to_owned(), "laptop".to_owned())]
 }
 
 fn cursor(at: u64) -> Cursor {
@@ -96,7 +92,8 @@ fn prompt(page: &mut Page, id: &str, text: &str) {
         Action::Prompt {
             target,
             text,
-            queue: false
+            queue: false,
+            again: false
         },
         id.to_owned()
     ));
@@ -105,7 +102,7 @@ fn prompt(page: &mut Page, id: &str, text: &str) {
 /// Shows `a`, with the rows 2 and 3 of its conversation. `b` is there too.
 fn page() -> Page {
     let mut page = Page::default();
-    page.machines(machine("1"));
+    page.machines(machine("n"));
     page.round();
     answer(&mut page, listed(&["a", "b"]));
     show(&mut page, "a");
@@ -511,11 +508,11 @@ fn a_draft_is_found_again_after_a_restart() {
     let (target, text) = (key(&target("a")), "half".to_owned());
     before.act(Action::Draft { target, text }, String::new());
     let mut page = Page::default();
-    page.remember(before.drafts());
-    page.machines(machine("1"));
-    assert_eq!(page.drafts(), before.drafts());
+    page.remember(before.words());
+    page.machines(machine("n"));
+    assert_eq!(page.words(), before.words());
     answer(&mut page, listed(&["a", "b"]));
-    assert_eq!(page.drafts(), before.drafts());
+    assert_eq!(page.words(), before.words());
     show(&mut page, "a");
     let chat = page.all().pop();
     assert!(matches!(chat, Some(Tell::Chat { draft, .. }) if draft == "half"));
@@ -557,110 +554,195 @@ fn a_message_can_wait_for_the_end_of_the_turn() {
     ));
 }
 
+/// What the page is told of the messages in sight.
+fn pending(page: &mut Page) -> Vec<(String, Sending)> {
+    let pending = page.shown().map(|view| view.pending()).unwrap_or_default();
+    pending.into_iter().map(|it| (it.text, it.state)).collect()
+}
+
+fn settled(told: &[Tell], id: &str) -> bool {
+    told.contains(&Tell::Settled { id: id.to_owned() })
+}
+
 /// The machine is taken out while its conversation is in sight, and paired
-/// again. What was read is gone, what the person wrote is there, and nothing of
-/// it goes out, whoever asks for it.
+/// again, as `n2`. What was read is gone, what the person wrote is there until it
+/// is dismissed, and nothing of it goes out, whoever asks for it.
 #[test]
 fn a_machine_that_was_taken_out_gets_nothing_once_it_is_back() {
-    let other = || ("o".to_owned(), "server".to_owned(), "2".to_owned());
     let mut page = page();
     let a = key(&target("a"));
     prompt(&mut page, "arrived", "first");
     let first = page.asks();
     assert_eq!(first.len(), 1);
     prompt(&mut page, "waits", "second");
-    let (target_of, text) = (a.clone(), "half".to_owned());
     let draft = Action::Draft {
-        target: target_of,
-        text,
+        target: a.clone(),
+        text: "half".to_owned(),
     };
     assert!(page.act(draft, String::new()));
     page.companion(Some(target("a")));
     page.tells();
 
-    page.machines(vec![other()]);
+    page.machines(machine("n2"));
     let told = page.tells();
-    for id in ["arrived", "waits"] {
-        let settled = Tell::Settled { id: id.to_owned() };
-        assert!(told.contains(&settled), "{id}: {told:?}");
-    }
+    assert!(settled(&told, "arrived") && settled(&told, "waits"));
+    let kept = [
+        ("first".to_owned(), Sending::Unknown),
+        ("second".to_owned(), Sending::Refused),
+    ];
+    assert_eq!(pending(&mut page), kept);
     let chat = told.iter().find_map(|tell| match tell {
-        Tell::Chat {
-            rows,
-            draft,
-            pending,
-            ..
-        } => Some((rows.len(), draft.as_str(), pending.clone())),
+        Tell::Chat { rows, draft, .. } => Some((rows.len(), draft.as_str())),
         _ => None,
     });
-    let (rows, draft, pending) = chat.unwrap_or((usize::MAX, "", Vec::new()));
-    assert_eq!((rows, draft), (0, "half"), "{told:?}");
-    let pending: Vec<_> = pending
-        .iter()
-        .map(|it| (it.text.as_str(), it.state))
-        .collect();
-    let kept = [("first", Sending::Unknown), ("second", Sending::Refused)];
-    assert_eq!(pending, kept);
+    assert_eq!(chat, Some((0, "half")), "{told:?}");
     // Whom the person talks to is there still, and is nobody else.
-    let world = told.iter().find_map(|tell| match tell {
-        Tell::World {
-            agents, companion, ..
-        } => Some((agents.clone(), companion.clone())),
-        _ => None,
-    });
-    let (agents, companion) = world.unwrap_or_default();
+    let Tell::World {
+        agents, companion, ..
+    } = page.world()
+    else {
+        return;
+    };
     assert_eq!(companion.as_ref(), Some(&a));
     let agents: Vec<_> = agents.iter().map(|it| (&it.target, it.state)).collect();
     assert_eq!(agents, [(&a, "Unknown")]);
 
-    let mut again = machine("3");
-    again.push(other());
-    page.machines(again);
-    for asked in page.asks() {
-        let agents: &[&str] = if asked.target.node == "n" {
-            &["a"]
-        } else {
-            &[]
-        };
-        page.take(&asked, Ok(listed(agents)));
-    }
-    let new = super::key(&target("a"), "3");
-    assert_eq!(page.key(&target("a")), Some(new.as_str()));
-    // What is late, what a tab kept, and who still types there.
+    answer(&mut page, listed(&["a"]));
+    let mut new = target("a");
+    new.node = "n2".to_owned();
+    assert_eq!(page.key(&new), Some(key(&new).as_str()));
+    assert_ne!(key(&new), a);
+    // What is late, what a tab still has, and who types there.
     for asked in &first {
         page.take(asked, Err(Lost::Unknown));
     }
     for id in ["waits", "from the tab"] {
-        prompt(&mut page, id, "again");
-        let settled = Tell::Settled { id: id.to_owned() };
-        assert!(page.tells().contains(&settled), "{id}");
+        prompt(&mut page, id, "third");
+        assert!(settled(&page.tells(), id), "{id}");
     }
     page.round();
     assert!(page.asks().iter().all(|it| it.op.reads()));
+
+    // They stay while another is looked at, and over a restart.
+    let show = Action::Show { target: key(&new) };
+    assert!(page.act(show, String::new()));
+    let mut again = Page::default();
+    again.remember(page.words());
+    again.machines(machine("n2"));
+    self::show(&mut again, "a");
+    let third = ("third".to_owned(), Sending::Refused);
+    let all: Vec<_> = kept.into_iter().chain([third]).collect();
+    assert_eq!(pending(&mut again), all);
+    assert!(again.asks().iter().all(|it| it.op.reads()));
+    for id in ["arrived", "waits", "from the tab"] {
+        let (target, id) = (a.clone(), id.to_owned());
+        assert!(again.act(Action::Dismiss { target, id }, String::new()));
+    }
+    assert_eq!(pending(&mut again), []);
+    assert_eq!(again.words().get(&a), None);
 }
 
-/// The same, where all of it happened while this was not there.
+/// A message goes to an agent that ended while Rig was down. The tab has sent it
+/// before, so it is not said to be refused. A key that nobody made is nobody's.
 #[test]
-fn words_for_a_machine_that_was_taken_out_meanwhile_are_shown_and_not_sent() {
-    let a = key(&target("a"));
-    let mut page = Page::default();
-    page.remember(BTreeMap::from([(a.clone(), "half".to_owned())]));
-    page.machines(machine("2"));
-    assert_eq!(page.drafts().get(&a).map(String::as_str), Some("half"));
-    show(&mut page, "a");
-    prompt(&mut page, "one", "first");
-    prompt(&mut page, "two", "second");
-    let refused = sent(&mut page).into_iter().map(|(state, _)| state);
-    assert_eq!(
-        refused.collect::<Vec<_>>(),
-        [Sending::Refused, Sending::Refused]
-    );
-    assert!(page.asks().iter().all(|it| it.op.reads()));
-    // A key that nobody made is none of them.
-    let none = Action::Show {
-        target: "none".to_owned(),
+fn what_is_sent_again_to_who_is_gone_is_uncertain() {
+    let mut page = page();
+    let gone = key(&target("ended"));
+    let again = Action::Prompt {
+        target: gone.clone(),
+        text: "hello".to_owned(),
+        queue: false,
+        again: true,
     };
-    assert!(!page.act(none, String::new()));
+    assert!(page.act(again.clone(), "1".to_owned()));
+    let show = |target: &str| Action::Show {
+        target: target.to_owned(),
+    };
+    assert!(page.act(show(&gone), String::new()));
+    let kept = [("hello".to_owned(), Sending::Unknown)];
+    assert_eq!(pending(&mut page), kept);
+    assert!(settled(&page.tells(), "1"));
+    // Said once more, it is there once.
+    assert!(page.act(again, "1".to_owned()));
+    assert_eq!(pending(&mut page), kept);
+    assert!(settled(&page.tells(), "1"));
+    assert_eq!(page.asks(), []);
+    assert!(!page.act(show("none"), String::new()));
+
+    // It is there again, in the same session: it has its words, and is read.
+    page.round();
+    for asked in page.asks() {
+        page.take(&asked, Ok(listed(&["a", "ended"])));
+    }
+    assert_eq!(pending(&mut page), kept);
+    let read = asked(&mut page);
+    assert_eq!(
+        (read.target, read.op),
+        (target("ended"), Op::Read { after: None })
+    );
+}
+
+/// Its machine is out of reach since Rig began anew. What the person wrote is in
+/// sight, what may have arrived waits for that machine, and the rest is refused.
+#[test]
+fn words_for_a_machine_that_is_out_of_reach_are_in_sight() {
+    let mut before = page();
+    prompt(&mut before, "1", "first");
+    let first = asked(&mut before);
+    before.take(&first, Err(Lost::Unsent));
+    let mut page = Page::default();
+    page.remember(before.words());
+    page.machines(machine("n"));
+    let a = key(&target("a"));
+    let show = || Action::Show { target: a.clone() };
+    assert!(!page.act(show(), String::new()), "it was not asked yet");
+    let list = asked(&mut page);
+    page.take(&list, Err(Lost::Unknown));
+    page.machines(machine("n"));
+    assert!(page.act(show(), String::new()));
+    let kept = ("first".to_owned(), Sending::Refused);
+    assert_eq!(pending(&mut page), std::slice::from_ref(&kept));
+    let again = Action::Prompt {
+        target: a.clone(),
+        text: "lost".to_owned(),
+        queue: false,
+        again: true,
+    };
+    assert!(
+        !page.act(again.clone(), "2".to_owned()),
+        "it cannot be known"
+    );
+
+    page.round();
+    answer(&mut page, listed(&["a"]));
+    assert!(page.act(again, "2".to_owned()));
+    assert_eq!(
+        pending(&mut page),
+        [kept, ("lost".to_owned(), Sending::Sending)]
+    );
+    assert!(
+        page.asks()
+            .iter()
+            .any(|it| matches!(it.op, Op::Submit { .. }))
+    );
+}
+
+/// One that is refused stays when the next one is sent.
+#[test]
+fn a_refused_message_stays_until_it_is_dismissed() {
+    let mut page = page();
+    prompt(&mut page, "1", "first");
+    let first = asked(&mut page);
+    page.take(&first, Err(Lost::Unsent));
+    prompt(&mut page, "2", "second");
+    let both = [
+        ("first".to_owned(), Sending::Refused),
+        ("second".to_owned(), Sending::Sending),
+    ];
+    assert_eq!(pending(&mut page), both);
+    let (target, id) = (key(&target("a")), "1".to_owned());
+    assert!(page.act(Action::Dismiss { target, id }, String::new()));
+    assert_eq!(pending(&mut page), both.get(1..).unwrap_or_default());
 }
 
 /// The agent the person talks to ends. It stays, and says so.

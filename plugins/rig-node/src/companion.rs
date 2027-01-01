@@ -43,12 +43,14 @@ impl Reach {
         }
     }
 
-    /// Asks once.
-    pub(crate) async fn ask(&self, request: Request) -> Result<Reply, Lost> {
+    /// Asks once. The target of another machine names the pairing with it, so what
+    /// was meant for one that is over finds no link.
+    pub(crate) async fn ask(&self, mut request: Request) -> Result<Reply, Lost> {
         if request.target.node == self.own {
             return Ok(self.client.request(self.own.clone(), request).await);
         }
         let link = (self.link_to)(&request.target.node).ok_or(Lost::Unsent)?;
+        request.target.node = link.peer();
         link.request(request).await.map_err(|_| Lost::Unknown)
     }
 }

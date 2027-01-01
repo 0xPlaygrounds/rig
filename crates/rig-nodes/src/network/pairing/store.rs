@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const MAX_PEERS: usize = 16;
@@ -91,6 +92,9 @@ struct Identity {
 #[serde(deny_unknown_fields)]
 pub(super) struct Pin {
     pub id: EndpointId,
+    /// Names this pairing, and is another one when the machine is paired again.
+    /// All that is granted to, sent by or asked of the machine goes by it.
+    pub pairing: String,
     pub added: String,
     pub complete: bool,
 }
@@ -197,8 +201,14 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn active(&self) -> impl Iterator<Item = EndpointId> + '_ {
-        self.peers.values().filter(|p| p.complete).map(|p| p.id)
+    pub(super) fn active(&self) -> impl Iterator<Item = &Pin> + '_ {
+        self.peers.values().filter(|pin| pin.complete)
+    }
+
+    /// The pairing with the machine `id`.
+    pub(super) fn with(&self, id: EndpointId) -> Option<String> {
+        let pin = self.active().find(|pin| pin.id == id)?;
+        Some(pin.pairing.clone())
     }
 
     pub(super) fn enroll(&mut self, name: String, id: EndpointId, complete: bool) -> Result<()> {
@@ -208,6 +218,7 @@ impl Store {
             name,
             Pin {
                 id,
+                pairing: Uuid::new_v4().simple().to_string(),
                 added: time::OffsetDateTime::now_utc().date().to_string(),
                 complete,
             },
@@ -215,11 +226,11 @@ impl Store {
         self.commit(next)
     }
 
-    pub(super) fn remove(&mut self, name: &str) -> Result<EndpointId> {
+    pub(super) fn remove(&mut self, name: &str) -> Result<Pin> {
         let mut next = self.peers.clone();
-        let id = next.remove(name).context("unknown peer")?;
+        let pin = next.remove(name).context("unknown peer")?;
         self.commit(next)?;
-        Ok(id.id)
+        Ok(pin)
     }
 
     fn commit(&mut self, peers: BTreeMap<String, Pin>) -> Result<()> {

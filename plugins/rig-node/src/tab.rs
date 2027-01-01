@@ -26,7 +26,7 @@ use axum::response::{IntoResponse, Response};
 use futures::stream;
 use hmac::{Hmac, KeyInit, Mac};
 use rig_harness::harness_protocol::fs::replace;
-use rig_nodes::{Action, Lost, Page, PairedNode, Reply, Tell};
+use rig_nodes::{Action, Lost, Page, PairedNode, Reply, Tell, Words};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -102,10 +102,7 @@ fn same(one: &str, other: &str) -> bool {
 struct Kept {
     port: u16,
     key: Option<String>,
-    drafts: BTreeMap<String, String>,
-    /// A random word for each machine that is paired, by its id. One that is
-    /// paired anew gets another, so nothing a tab still has for it reaches it.
-    pairings: BTreeMap<String, String>,
+    words: BTreeMap<String, Words>,
 }
 
 /// A code that was given out, in its file.
@@ -201,28 +198,11 @@ impl Inner {
         replace(&self.home.join("tab"), &bytes)
     }
 
-    /// Tells the page which machines there are.
-    fn machines(&mut self, node: &PairedNode) {
-        let mut all = vec![(node.id(), node.name())];
-        all.extend(node.peers());
-        let pairings = &mut self.kept.pairings;
-        let before = pairings.len();
-        pairings.retain(|id, _| all.iter().any(|(it, _)| it == id));
-        let mut changed = pairings.len() != before;
-        for (id, _) in &all {
-            if !pairings.contains_key(id)
-                && let Ok(word) = random()
-            {
-                pairings.insert(id.clone(), word[..16].to_owned());
-                changed = true;
-            }
-        }
-        let all = all.into_iter().filter_map(|(id, name)| {
-            let pairing = pairings.get(&id)?.clone();
-            Some((id, name, pairing))
-        });
-        self.page.machines(all.collect());
-        if changed {
+    /// Keeps the person's words for the next start.
+    fn keep(&mut self) {
+        let words = self.page.words();
+        if words != self.kept.words {
+            self.kept.words = words;
             let _ = self.save();
         }
     }
@@ -435,8 +415,8 @@ impl Tab {
         listener.set_nonblocking(true)?;
         kept.port = listener.local_addr()?.port();
         let mut page = Page::default();
-        page.remember(kept.drafts.clone());
-        let mut inner = Inner {
+        page.remember(kept.words.clone());
+        let inner = Inner {
             host: format!("127.0.0.1:{}", kept.port),
             home,
             kept,
@@ -452,7 +432,6 @@ impl Tab {
             choice,
             late: Vec::new(),
         };
-        inner.machines(&node);
         inner.save()?;
         let tab = Self {
             inner: Arc::new(Mutex::new(inner)),
@@ -468,14 +447,9 @@ impl Tab {
         Ok(tab)
     }
 
-    /// Keeps the drafts for the next start.
+    /// Keeps the person's words for the next start.
     pub(crate) fn keep(&self) {
-        let mut inner = self.lock();
-        let drafts = inner.page.drafts();
-        if drafts != inner.kept.drafts {
-            inner.kept.drafts = drafts;
-            let _ = inner.save();
-        }
+        self.lock().keep();
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -492,12 +466,6 @@ impl Tab {
         }
         inner.add(shipped())?;
         inner.adopt(&digest(&shipped()))
-    }
-
-    /// Has the tab show at once which machines are paired.
-    pub(crate) fn machines(&self, node: &PairedNode) {
-        self.lock().machines(node);
-        self.stirred.notify_one();
     }
 
     /// Makes a file that opens the tab once, in the next minute.
@@ -546,6 +514,10 @@ impl Tab {
                 let now = inner.choice.now();
                 inner.page.companion(now);
                 let tells = inner.page.tells();
+                // The tab forgets a message that is settled.
+                if tells.iter().any(|it| matches!(it, Tell::Settled { .. })) {
+                    inner.keep();
+                }
                 if !tells.is_empty() {
                     inner.say(prefix("tell", &tells));
                 }
@@ -569,8 +541,6 @@ impl Tab {
     fn round(&self, node: &PairedNode) {
         self.keep();
         let mut inner = self.lock();
-        // Also without a tab, or one that is paired anew would pass for the old.
-        inner.machines(node);
         if inner
             .code
             .as_ref()
@@ -586,6 +556,9 @@ impl Tab {
             inner.news = None;
             return;
         }
+        let mut machines = vec![(node.id(), node.name())];
+        machines.extend(node.peers());
+        inner.page.machines(machines);
         inner.page.round();
         let _ = inner.offer();
     }

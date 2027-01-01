@@ -13,7 +13,7 @@ const keep = (name, value) => { try { localStorage.setItem(name, JSON.stringify(
 
 /** What was typed and not sent, by agent. */
 const drafts = kept('drafts', {})
-/** Messages that Rig has not settled: { id, action }, in order. */
+/** Messages that Rig has not settled: { id, action, said }, in order. `said`: Rig may have it. */
 let unsettled = kept('unsettled', [])
 /** The agent that is shown. */
 let target = kept('target', null)
@@ -129,7 +129,7 @@ function asked(action) {
   if (action.t === 'prompt') {
     drafts[action.target] = ''
     keep('drafts', drafts)
-    unsettled.push({ id, action })
+    unsettled.push({ id, action, said: token !== null })
     keep('unsettled', unsettled)
     if (!token) away()
   }
@@ -148,7 +148,9 @@ async function listen() {
   if (!news.ok) return
   note('')
   if (target) act({ t: 'show', target })
-  say(...unsettled.map(({ id, action }) => ({ act: { id, action } })))
+  say(...unsettled.map(({ id, action, said }) => ({ act: { id, action: said ? { ...action, again: true } : action } })))
+  for (const one of unsettled) one.said = true
+  keep('unsettled', unsettled)
   const reader = news.body.pipeThrough(new TextDecoderStream()).getReader()
   let rest = ''
   for (let part; !(part = await reader.read()).done;) {
