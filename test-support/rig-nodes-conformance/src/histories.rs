@@ -168,6 +168,8 @@ struct Mind {
     held: Vec<String>,
     /// Something waits for its turn to end, or for the next message.
     waits: bool,
+    /// Something that another machine sent is among that.
+    others: bool,
     /// What was said to it since its last summary, and can be taken back.
     said: Vec<String>,
 }
@@ -202,6 +204,8 @@ struct Maker {
     quiet: bool,
     number: usize,
     real: bool,
+    /// The agent that the next transition is about, if it can be.
+    near: Option<usize>,
 }
 
 const PERSON: [(&str, &str); 2] = [("laptop", "window"), ("tablet", "slate")];
@@ -225,6 +229,9 @@ pub fn history(seed: u64, real: bool) -> History {
             _ => maker.choose(),
         };
         maker.take(kind);
+        if next.is_none() {
+            next = maker.follows(kind);
+        }
         if !matches!(kind, Kind::Hold | Kind::Both) && maker.chance(50) {
             maker.settle();
         }
@@ -263,6 +270,7 @@ impl Maker {
             quiet: false,
             number: 0,
             real,
+            near: None,
         };
         maker.start("laptop", "notes", false);
         maker.start("server", "deploy", true);
@@ -286,6 +294,29 @@ impl Maker {
             maker.take(Kind::Fails);
         }
         maker
+    }
+
+    /// What another machine sent often still waits as the session dies, and as it goes
+    /// on without the links or the machine is taken out. By luck alone it seldom does.
+    fn follows(&mut self, kind: Kind) -> Option<Kind> {
+        let waits = self.minds.iter().position(|mind| mind.others);
+        let near = waits.filter(|_| self.real)?;
+        let down = self.minds.get(near).is_some_and(|mind| {
+            let machine = self.machines.get(&mind.at.node);
+            machine.is_some_and(|machine| machine.down)
+        });
+        let next = match kind {
+            Kind::Queue if !down && self.chance(45) => vec![Kind::Crash, Kind::Power],
+            Kind::Crash | Kind::Power if down && self.chance(60) => {
+                vec![Kind::Sealed, Kind::Sealed, Kind::Apart, Kind::Unpair]
+            }
+            Kind::Sealed if down && self.chance(40) => {
+                vec![Kind::Unpair, Kind::Apart, Kind::Restart]
+            }
+            _ => return None,
+        };
+        self.near = Some(near);
+        self.pick(next)
     }
 
     fn roll(&mut self, sides: u64) -> u64 {
@@ -355,6 +386,7 @@ impl Maker {
             tool,
             held: Vec::new(),
             waits: false,
+            others: false,
             said: Vec::new(),
         });
         let mind = self.minds.len() - 1;
@@ -630,6 +662,7 @@ impl Maker {
         if let Some(mind) = self.minds.get_mut(agent) {
             mind.said.push(id.to_owned());
             mind.waits &= !mind.held.is_empty();
+            mind.others &= mind.waits;
         }
     }
 
@@ -776,8 +809,10 @@ impl Maker {
                 let id = self.exchange(Vec::new(), 0, 0);
                 self.types(kind, view, &id, kind == Kind::Queue);
                 let agent = self.whose(view);
+                let from = self.views.get(view).map(|view| view.node.clone());
                 if let Some(mind) = self.minds.get_mut(agent) {
                     mind.waits |= kind == Kind::Queue;
+                    mind.others |= kind == Kind::Queue && from.as_ref() != Some(&mind.at.node);
                 }
             }
             Kind::Stop => {
@@ -817,6 +852,7 @@ impl Maker {
                 };
                 let op = mind.held.remove(of(other, mind.held.len()));
                 mind.waits &= !mind.held.is_empty();
+                mind.others &= mind.waits;
                 self.open.retain(|open| *open != op);
                 // It is no action, so it counts with the one before it.
                 self.kinds.push((kind, self.dids.saturating_sub(1)));
@@ -862,7 +898,12 @@ impl Maker {
             }
             Kind::Crash | Kind::Power => {
                 let all = self.nodes(|name, it| !it.down && self.lives(name));
-                let Some(node) = self.pick(all) else { return };
+                let near = self.near.take().and_then(|at| self.minds.get(at));
+                let near = near.map(|mind| mind.at.node.clone());
+                let near = near.filter(|node| all.contains(node));
+                let Some(node) = near.or_else(|| self.pick(all)) else {
+                    return;
+                };
                 self.dies(kind, &node);
                 // Both of its sessions end with a machine.
                 let other = format!("{node}/2");
@@ -916,7 +957,10 @@ impl Maker {
             }
             Kind::Apart | Kind::Sealed => {
                 let all = self.stopped();
-                let Some(agent) = self.pick(all) else { return };
+                let near = self.near.take().filter(|at| all.contains(at));
+                let Some(agent) = near.or_else(|| self.pick(all)) else {
+                    return;
+                };
                 let text = self.exchange(Vec::new(), 0, 0);
                 let readable = kind == Kind::Apart;
                 if let Some(at) = self.minds.get(agent).map(|mind| mind.at.clone()) {
