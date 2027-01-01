@@ -36,9 +36,9 @@ jobs:
           export FREEZE=${{ matrix.freeze }} WINDOWS=1
           source verify/history/setup.sh
           source "$FIXTURE/sway.sh"
-          bash "$FIXTURE/trial.sh" 1150000 240 6 "${{ matrix.area }}"
+          bash "$FIXTURE/trial.sh" 1151000 240 6 "${{ matrix.area }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: clean-${{ matrix.area }}-${{ matrix.freeze }}
+          name: clean2-${{ matrix.area }}-${{ matrix.freeze }}
           path: evidence/

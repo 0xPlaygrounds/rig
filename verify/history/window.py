@@ -76,6 +76,7 @@ class Window:
         self.turns = 0
         self.draft = ''
         self.session = ''
+        self.fresh = False
 
     # Observations
     def call(self, *args, text=None, env=None, timeout=SLOW+10):
@@ -122,6 +123,10 @@ class Window:
         self.holder = parent(self.launcher)
         if not self.session:
             self.session = seen['session']
+        # An updated launcher starts a session anew when nothing was said in it.
+        if self.fresh:
+            self.session = seen['session']
+            self.fresh = False
         check('session', self.session, seen['session'])
 
     def verify(self):
@@ -166,8 +171,10 @@ class Window:
     # Steps
     def advance(self, op, *args):
         op = op.removeprefix('win-')
-        if op != 'launch':
-            require(self.up)
+        if op != 'launch' and not self.up:
+            self.do_launch(1)
+        if op in ('close', 'type') and not self.open:
+            self.do_show('--window', 1)
         getattr(self, 'do_'+op)(*args)
 
     def do_launch(self, count):
@@ -216,8 +223,13 @@ class Window:
 
     def do_type(self):
         require(self.open)
+        # The desktop gives a new window the keys a moment after it is there.
+        def focused(node):
+            return node.get('focused') and node.get('name') == 'rig' or any(map(focused, node.get('nodes', [])))
+        if not await_(lambda: focused(json.loads(sp.check_output(['swaymsg', '-t', 'get_tree', '-r'], env=dict(os.environ)))), 5):
+            raise Violation('focus', 'the window', 'not focused')
         word = 'ab'+str(len(self.draft) % 10)
-        done = sp.run(['wtype', word], env=dict(os.environ), timeout=10)
+        done = sp.run(['wtype', '-s', '400', word, '-s', '100'], env=dict(os.environ), timeout=10)
         require(done.returncode == 0)
         self.draft += word
         self.until('typed', self.draft, lambda s: s.get('input') == self.draft, 4)
@@ -235,6 +247,7 @@ class Window:
             shutil.copy2(self.bins/'rig', new)
             new.rename(self.rig)
         old = self.pid
+        self.fresh = how == 'update' and not self.answers
         self.send('/reload')
         self.born({old})
         check('previous-writer', False, live(old))

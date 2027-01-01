@@ -29,7 +29,7 @@ def await_(probe, seconds=3):
 def live(pid):
     try:
         return Path(f'/proc/{pid}/stat').read_text().split(') ')[-1][0] not in 'ZX'
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return False
 
 
@@ -192,6 +192,8 @@ class Terminal:
             check('start-result',0,self.pending.exit('start-result'))
         self.pending=None
         self.gate=''
+        # An attended start says `running` once the launcher has opened input, within its next poll.
+        await_(lambda:self.status()!='starting',1)
         self.expect('running')
 
     def verify(self):
