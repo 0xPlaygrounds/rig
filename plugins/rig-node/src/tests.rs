@@ -11,7 +11,7 @@ use rig_harness::rig_core::completion::Message;
 use rig_harness::rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::{MemoryStore, app_on, calls, connect, first_agent, reply};
 use rig_memory::{DirStore, apply_summary};
-use rig_nodes::{AgentState, CallStatus, Reader, RowKind, Target};
+use rig_nodes::{Action, AgentState, Body, CallStatus, Item, Page, Reader, RowKind, Target, Tell};
 use serde_json::json;
 use tokio::runtime::Runtime;
 
@@ -190,9 +190,14 @@ impl Running {
     }
 
     fn ask_as(&mut self, peer: &str, op: Op) -> Reply {
+        let target = target(&self.agent);
+        self.ask_for(peer, Request { target, op })
+    }
+
+    fn ask_for(&mut self, peer: &str, request: Request) -> Reply {
         let client = self.app.world().resource::<Node>().client();
-        let (peer, target) = (peer.to_owned(), target(&self.agent));
-        let asked = async move { client.request(peer, Request { target, op }).await };
+        let peer = peer.to_owned();
+        let asked = async move { client.request(peer, request).await };
         let asked = self.runtime.spawn(asked);
         while !asked.is_finished() {
             self.app.update();
@@ -742,11 +747,9 @@ fn a_machine_removed_while_the_session_was_down_has_nothing_waiting() {
     let model: Scripted = Model::from_stream_turns([reply("here again")]);
     let app = app_on(&store);
     let mut running = Running::boot_with(app, &model, &runs, &["laptop"]);
-    let waiting = |rows: &[Row]| {
-        let waiting = rows.iter().filter(|row| row.kind == RowKind::Waiting);
-        waiting.map(|row| row.text.clone()).collect::<Vec<_>>()
-    };
-    assert_eq!(waiting(&running.rows()), ["from the laptop"]);
+    let rows = running.rows();
+    let has = |text: &str| rows.iter().filter(|row| row.text == text).count();
+    assert_eq!((has("from the laptop"), has("from the tablet")), (1, 0));
     running.take(submit("3", "go on"));
     running.says("here again");
     let told = told(&model);
@@ -833,4 +836,99 @@ fn the_list_says_what_each_agent_does() {
         rows.iter().any(|row| row.text == "finished")
     });
     assert_eq!(states(&mut running)[0], done);
+}
+
+/// A page that shows a long conversation reads it back to its beginning, and
+/// all of a text that was cut.
+#[test]
+fn a_page_reads_all_of_a_long_conversation() {
+    let (mut running, _) = Running::of("work");
+    let agent = running.entity();
+    let long = "a long one ".repeat(20 * 1024);
+    let texts = (0..300).map(|at| format!("{at} {}", "x".repeat(5 * 1024)));
+    let texts: Vec<_> = texts.chain([long.trim().to_owned()]).collect();
+    let said = texts.iter().enumerate().map(|(at, text)| match at % 2 {
+        0 => Message::user(text.clone()),
+        _ => Message::assistant(text.clone()),
+    });
+    let said = Conversation(Saved::from_messages(said));
+    running.app.world_mut().entity_mut(agent).insert(said);
+
+    let name = running.agent.clone();
+    let mut page = Page::default();
+    page.join("node", "session", "laptop");
+    page.round();
+    let mut pass = |page: &mut Page| {
+        let mut told = Vec::new();
+        loop {
+            let asks = page.asks();
+            if asks.is_empty() {
+                told.extend(page.tells());
+                return told;
+            }
+            for asked in asks {
+                let reply = running.ask_for("laptop", asked.clone());
+                page.take(&asked, Ok(reply));
+                told.extend(page.tells());
+            }
+        }
+    };
+    pass(&mut page);
+    let of = target(&name);
+    let key = need(page.key(&of).map(str::to_owned), "no agent");
+    let show = Action::Show {
+        target: key.clone(),
+    };
+    assert!(page.act(show, String::new()));
+    let told = pass(&mut page);
+    let Some(Tell::Chat { first, items, .. }) =
+        told.iter().rfind(|it| matches!(it, Tell::Chat { .. }))
+    else {
+        assert_eq!(told, []);
+        return;
+    };
+    let (mut first, mut all) = (*first, items.clone());
+    assert!(first > 0);
+    while first > 0 {
+        let older = Action::Older {
+            target: key.clone(),
+        };
+        assert!(page.act(older, String::new()));
+        let had = first;
+        for tell in pass(&mut page) {
+            if let Tell::Older {
+                first: now,
+                mut items,
+                ..
+            } = tell
+            {
+                items.append(&mut all);
+                (first, all) = (now, items);
+            }
+        }
+        assert!(first < had);
+    }
+    let text = |item: &Item| match &item.body {
+        Body::User { text } | Body::Text { text } => text.clone(),
+        _ => String::new(),
+    };
+    assert_eq!(all.len(), texts.len());
+    assert!(
+        all.iter()
+            .zip(&texts)
+            .take(300)
+            .all(|(item, said)| text(item) == *said)
+    );
+    let cut = need(all.pop(), "no row");
+    assert!(cut.cut && text(&cut) != long.trim());
+    let whole = Action::Whole {
+        target: key,
+        id: cut.id,
+    };
+    assert!(page.act(whole, String::new()));
+    let told = pass(&mut page);
+    assert!(told.iter().any(|tell| matches!(
+        tell,
+        Tell::Whole { item: Some(item), .. } if text(item) == long.trim() && !item.cut
+    )));
 }

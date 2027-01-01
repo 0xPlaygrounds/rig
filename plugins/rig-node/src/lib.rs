@@ -479,34 +479,60 @@ impl Log<'_> {
 #[derive(Resource)]
 struct Known(Vec<String>);
 
-/// Drops what is left from an earlier run of a machine that is not known any
-/// more. It runs before the first pass of the agents.
-fn forget_unknown(known: Res<Known>, messages: Query<(Entity, &Incoming)>, mut commands: Commands) {
-    for (message, sent) in &messages {
-        let request = sent.author.request.as_ref();
-        let of = request.and_then(|request| request.0.strip_prefix("node ")?.split_once(' '));
-        if of.is_some_and(|(peer, _)| !known.0.iter().any(|known| known == peer)) {
-            commands.entity(message).try_despawn();
+/// The machine that sent a message, if one did ([`name`]).
+fn sender(author: Option<&Author>) -> Option<&str> {
+    let request = author?.request.as_ref()?;
+    let (peer, _) = request.0.strip_prefix("node ")?.split_once(' ')?;
+    Some(peer)
+}
+
+/// What no model was asked yet.
+#[derive(SystemParam)]
+struct Unasked<'w, 's> {
+    messages: Query<'w, 's, (Entity, &'static Incoming), (Without<Outcome>, Without<Settled>)>,
+    idle: Query<'w, 's, &'static mut Conversation, (With<Agent>, Without<ActiveTurn>)>,
+    commands: Commands<'w, 's>,
+}
+
+impl Unasked<'_, '_> {
+    /// Drops what the machines that are `gone` sent.
+    fn forget(&mut self, gone: impl Fn(&str) -> bool) {
+        let gone = |author: Option<&Author>| sender(author).is_some_and(&gone);
+        for (message, sent) in &self.messages {
+            if gone(Some(&sent.author)) {
+                // The copy that is kept for a restart goes with it.
+                self.commands.entity(message).try_despawn();
+            }
+        }
+        // After a restart an idle agent has what waited at the end of its
+        // conversation, for its next turn.
+        for mut conversation in &mut self.idle {
+            let from = conversation.start_of(conversation.turn_start());
+            let halt = conversation.halted();
+            for at in (from..conversation.messages().len()).rev() {
+                if gone(conversation.author(at)) {
+                    conversation.splice(at..at + 1, Vec::new(), Author::plugin("rig-node"));
+                    if let Some(halt) = halt {
+                        conversation.halt(halt);
+                    }
+                }
+            }
         }
     }
+}
+
+/// Drops what is left from an earlier run of a machine that is not known any
+/// more. It runs before the first pass of the agents.
+fn forget_unknown(known: Res<Known>, mut unasked: Unasked, mut commands: Commands) {
+    unasked.forget(|peer| !known.0.iter().any(|known| known == peer));
     commands.remove_resource::<Known>();
 }
 
-/// Drops what removed machines have waiting. The copy of a message that is kept
-/// for a restart goes with it.
-fn forget(
-    node: Res<Node>,
-    messages: Query<(Entity, &Incoming), (Without<Outcome>, Without<Settled>)>,
-    mut commands: Commands,
-) {
-    for peer in node.client.removed() {
-        let of = name(&peer, "").0;
-        for (message, sent) in &messages {
-            let request = sent.author.request.as_ref();
-            if request.is_some_and(|request| request.0.starts_with(&of)) {
-                commands.entity(message).try_despawn();
-            }
-        }
+/// Drops what removed machines have waiting.
+fn forget(node: Res<Node>, mut unasked: Unasked) {
+    let removed = node.client.removed();
+    if !removed.is_empty() {
+        unasked.forget(|peer| removed.iter().any(|removed| removed == peer));
     }
 }
 

@@ -114,6 +114,11 @@ impl Reader {
         self.at.as_ref()
     }
 
+    /// How many older rows it does not have.
+    pub fn first(&self) -> usize {
+        self.first
+    }
+
     pub fn rows(&self) -> &[Row] {
         &self.rows
     }

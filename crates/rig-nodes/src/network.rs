@@ -1,4 +1,4 @@
-use crate::{Op, Reject, Reply, Request, Target};
+use crate::{MAX_REQUEST, Op, Reject, Reply, Request, Target};
 use anyhow::{Context, Result, ensure};
 use iroh::{
     Endpoint, EndpointAddr, RelayMode,
@@ -25,7 +25,6 @@ const ALPN: &[u8] = b"rig/nodes/1";
 const DEADLINE: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 20;
 const MAX_STREAMS: usize = 8;
-const MAX_REQUEST: usize = 64 * 1024;
 const MAX_REPLY: usize = 512 * 1024;
 
 fn endpoint() -> Builder {

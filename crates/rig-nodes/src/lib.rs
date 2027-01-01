@@ -9,11 +9,16 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "network")]
 mod network;
+mod page;
 mod reader;
 #[cfg(feature = "network")]
 pub use network::{Grant, Grants, Link, Node, Pending};
 
+pub use page::{Action, Agent, Body, Item, Lost, Machine, Message, Page, Sending, Tell};
 pub use reader::Reader;
+
+/// The most bytes that a request takes as JSON.
+pub(crate) const MAX_REQUEST: usize = 64 * 1024;
 
 /// Stable, non-recycled identities. The node is the owner's Iroh endpoint ID.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

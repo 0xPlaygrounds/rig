@@ -13,13 +13,13 @@ workspace = true
 
 [features]
 # The links. Without it the crate is the protocol alone.
-network = ["dep:anyhow", "dep:iroh", "dep:serde_json", "dep:tokio"]
+network = ["dep:anyhow", "dep:iroh", "dep:tokio"]
 
 [dependencies]
 anyhow = { workspace = true, optional = true }
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"], optional = true }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true, optional = true }
+serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"], optional = true }
 
 [dev-dependencies]

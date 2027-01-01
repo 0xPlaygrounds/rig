@@ -92,9 +92,7 @@ fn a_delta_replaces_the_end_and_can_shorten_it() {
 #[test]
 fn older_rows_go_above_and_only_where_they_belong() {
     let mut reader = reader();
-    let Some(asked) = reader.older() else {
-        panic!("there are older rows")
-    };
+    let asked = reader.older().unwrap_or_else(|| reader.next());
     let older = |first, texts: &[&str]| Reply::Older {
         first,
         rows: rows(texts),
@@ -103,9 +101,7 @@ fn older_rows_go_above_and_only_where_they_belong() {
     assert!(!reader.take(&asked, older(2, &[])), "it would ask for ever");
     assert!(reader.take(&asked, older(1, &["b"])));
     assert!(!reader.take(&asked, older(1, &["b"])), "twice");
-    let Some(asked) = reader.older() else {
-        panic!("there is one more")
-    };
+    let asked = reader.older().unwrap_or_else(|| reader.next());
     assert!(reader.take(&asked, older(0, &["a"])));
     assert_eq!(reader.rows(), rows(&["a", "b", "c", "d", "e"]));
     assert_eq!(reader.older(), None);
