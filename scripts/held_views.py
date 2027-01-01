@@ -44,7 +44,7 @@ def views():
     finally:
         os.kill(agent, signal.SIGCONT)
     time.sleep(2)
-    check('busy same-size redraw', b'qwen3' in b.read_bytes())
+    check('busy same-size redraw', b'qwen3' in b.read_bytes(), b.read_bytes()[:320])
     with open(f'/proc/{launcher}/fd/1', 'wb', buffering=0) as out:
         out.write(b'\x1b[?1006l')
     time.sleep(.2)

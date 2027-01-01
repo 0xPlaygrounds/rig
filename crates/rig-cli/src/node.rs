@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use rig_harness_protocol::launch::Launch;
-use rig_harness_protocol::{Home, TERMINAL_OPTION, is_free};
+use rig_harness_protocol::{Home, RunDir, TERMINAL_OPTION, is_free};
 use rig_workspaces::hold::state::Held;
 use rig_workspaces::hold::{
     AttachOutcome, HoldError, HoldLayout, HolderConfig, attach, holder::start_linked,
@@ -71,10 +71,10 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
             let mut leader = [0; 4];
             link.read_exact(&mut leader)?;
             eprintln!("Rig is now held in the background.");
-            if view {
-                return show(&layout, Some(link));
-            }
             let run = home.run(u32::from_le_bytes(leader));
+            if view {
+                return show(&layout, Some((link, run)));
+            }
             let began = Instant::now();
             // A non-interactive start observes this exact holder, not a terminal view.
             drop(link);
@@ -103,7 +103,15 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
             if ask && !launch.terminal {
                 return Ok(refused("stopping Rig without a terminal requires --yes"));
             }
-            let held = Held::contact(&layout, HELD)?.ok_or("no Rig is held here")?;
+            let Some(held) = Held::contact(&layout, HELD)? else {
+                if !is_free(&home.build_lock()) {
+                    println!(
+                        "Nothing is held yet. A foreground build must be stopped where it started."
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
+                return Err("no Rig is held here".into());
+            };
             if ask && !confirmed("Agents may be working. Stop Rig?")? {
                 return Ok(ExitCode::SUCCESS);
             }
@@ -140,9 +148,15 @@ fn status(home: &Home, layout: &HoldLayout) -> &'static str {
     }
 }
 
-fn show(layout: &HoldLayout, initial: Option<UnixStream>) -> Result<ExitCode, Box<dyn Error>> {
+fn show(
+    layout: &HoldLayout,
+    initial: Option<(UnixStream, RunDir)>,
+) -> Result<ExitCode, Box<dyn Error>> {
     eprintln!("Ctrl+\\ twice closes this view. The agents go on.");
-    match initial.map_or_else(|| attach(layout, HELD), attach::initial) {
+    match initial.map_or_else(
+        || attach(layout, HELD),
+        |(link, run)| attach::initial(link, || run.heard_ready()),
+    ) {
         Ok(AttachOutcome::Moved) => {
             eprintln!("moved to another window; your agents go on");
             Ok(ExitCode::SUCCESS)
