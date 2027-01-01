@@ -519,6 +519,9 @@ fn laptop(net: &Net, store: &MemoryStore, run: usize, live: bool, now: &Now) -> 
                 .chain()
                 .after(pipeline::turn),
         );
+    // It tells the fox whom the microphone is open to.
+    app.init_resource::<AppStatus>()
+        .add_systems(PostUpdate, show);
     collect::<Notice>(&mut app);
     fox::add(&mut app);
     app.finish();
@@ -686,12 +689,12 @@ impl<'a> Trial<'a> {
         let _ = std::fs::create_dir_all(&node);
         let _ = std::fs::remove_file(node.join("not-sent.txt"));
         *locked(&net.way) = Way {
-            pairing: Some("pair 0".to_owned()),
+            pairing: Some("pair-0".to_owned()),
             up: true,
             ..Way::default()
         };
         let stores = (MemoryStore::default(), MemoryStore::default());
-        let server = server(net, &stores.1, 0, Some("pair 0".to_owned()));
+        let server = server(net, &stores.1, 0, Some("pair-0".to_owned()));
         net.connect();
         let now: Now = Arc::new(Mutex::new((Who::Boss, 0, Instant::now())));
         let laptop = laptop(net, &stores.0, 0, live, &now);
@@ -853,7 +856,7 @@ impl<'a> Trial<'a> {
             Who::B => {
                 let pairing = self.paired.unwrap_or(self.pairings - 1);
                 (
-                    format!("pair {pairing}"),
+                    format!("pair-{pairing}"),
                     "server",
                     self.server.b_id.clone(),
                 )
@@ -1092,7 +1095,7 @@ impl<'a> Trial<'a> {
                     let pairing = self.pairings;
                     self.pairings += 1;
                     self.paired = Some(pairing);
-                    locked(&self.net.way).pairing = Some(format!("pair {pairing}"));
+                    locked(&self.net.way).pairing = Some(format!("pair-{pairing}"));
                     self.grant();
                     self.net.connect();
                 }
@@ -1135,7 +1138,7 @@ impl<'a> Trial<'a> {
         locked(&self.net.way).pairing = None;
         self.net.cut();
         let client = locked(&self.net.way).client.clone();
-        let gone = client.map(|client| client.remove(format!("pair {pairing}")));
+        let gone = client.map(|client| client.remove(format!("pair-{pairing}")));
         self.frames(3);
         drop(gone);
         // What waited there is dropped (?2). What an agent has begun with stays.
