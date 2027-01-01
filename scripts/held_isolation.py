@@ -1,0 +1,249 @@
+"""Check holder identity, launcher arguments and terminal delivery in isolated homes."""
+from contextlib import contextmanager
+import fcntl
+import os
+from pathlib import Path
+import pty
+import select
+import socket
+import struct
+import subprocess as sp
+import tempfile
+import time
+
+rig = Path('target/debug/rig').resolve()
+hold = rig.with_name('rig-hold')
+
+
+def demand(value, detail):
+    print(case, detail, flush=True)
+    if not value:
+        raise AssertionError(case + ' ' + str(detail))
+
+
+def wait(probe):
+    end = time.monotonic() + 5
+    while time.monotonic() < end:
+        value = probe()
+        if value:
+            return value
+        time.sleep(0.02)
+    raise TimeoutError(probe)
+
+
+def node(*args, **kw):
+    return sp.run([rig, 'node', *args], stdout=sp.PIPE, stderr=sp.PIPE, timeout=8, **kw)
+
+
+@contextmanager
+def terminal(root, user=False, script='exec cat'):
+    args = [hold] if user else [rig]
+    args += ['--notify-ready-v2', '262144', '200000000', '50000000', 'run', 'node', '--', 'sh', '-c', script]
+    link, child = socket.socketpair()
+    link.settimeout(5)
+    proc = sp.Popen(args, env={**os.environ, 'RIG_HOME': str(root)}, stdin=child, stdout=sp.PIPE)
+    child.close()
+    try:
+        assert proc.stdout.readline() == b'OK\n'
+        link.sendall(b'+')
+        if not user:
+            assert len(link.recv(4, socket.MSG_WAITALL)) == 4
+        assert proc.stdout.read(1) == b'+'
+        yield proc
+    finally:
+        link.close()
+        if proc.poll() is None:
+            proc.terminate()
+        proc.wait(timeout=5)
+
+
+def attach_elsewhere():
+    other = {'workspace': home, 'default-home': lab / '.rig', 'parent-home': home.parent, 'alias': lab / 'other', 'linked-sockets': lab / 'other'}[case]
+    with terminal(other, case == 'workspace') as old:
+        if case == 'alias':
+            (home / 'held').symlink_to(other / 'held', target_is_directory=True)
+        elif case == 'linked-sockets':
+            (home / 'held').mkdir(mode=0o700)
+            for name in ('term-node.sock', 'node.ctl'):
+                (home / 'held' / name).symlink_to(other / 'held' / name)
+        result = node('attach', input=b'\x1c\x1c')
+        if case in ('alias', 'linked-sockets'):
+            status = node('status')
+            stop = node('stop', '--yes')
+            demand(status.stdout.strip() == b'not answering', ('alias status', status.stdout))
+            demand(result.returncode and stop.returncode and (old.poll() is None), 'other home remains private')
+        else:
+            demand(result.returncode and old.poll() is None, (result.returncode, result.stderr))
+
+
+def launcher():
+    (home / 'bin').mkdir()
+    for i, name in enumerate(('older', 'latest'), 1):
+        saved = home / 'sessions' / str(i)
+        saved.mkdir(parents=True)
+        (saved / 'saved').touch()
+        (saved / 'name').write_text(name)
+        log = saved / 'agent.log'
+        log.touch()
+        os.utime(log, (i, i))
+    if case == 'other-ready':
+        old = home / 'run/9999999'
+        old.mkdir(parents=True)
+        (old / 'ready').touch()
+        (old / 'screen').touch()
+    with (home / 'bin/lock').open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        args = {'named': ['-r', 'older'], 'unknown': ['-r', 'absent']}.get(case, [])
+        env = {**os.environ, 'WAYLAND_DISPLAY': 'wayland-ci'}
+        start = sp.Popen([rig, 'node', 'start', *args], stdin=sp.DEVNULL, env=env)
+        try:
+            def leader():
+                if start.poll() is not None and case != 'other-ready':
+                    return 'ended'
+                with socket.socket(socket.AF_UNIX) as sock:
+                    try:
+                        sock.connect(str(home / 'held/node.ctl'))
+                    except (ConnectionRefusedError, FileNotFoundError):
+                        return None
+                    sock.sendall(b'w')
+                    pid, ending = struct.unpack('<IB', sock.recv(5, socket.MSG_WAITALL))
+                    assert not ending
+                    return pid
+            pid = wait(leader)
+            if case == 'unknown':
+                demand(pid == 'ended' and start.returncode != 0, ('unknown resume must not launch', pid))
+                return
+            assert pid != 'ended'
+            words = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\x00')[1:-1]
+            if case == 'named':
+                demand(words[-2:] == [b'--resume', b'1'], ('named resume selected', words))
+            elif case == 'other-ready':
+                status = node('status').stdout.strip()
+                demand(status == b'starting', ('other ready marker', status))
+            else:
+                demand(b'--terminal' in words, ('desktop child argv', words))
+        finally:
+            if start.poll() is None or case == 'other-ready':
+                node('stop', '--yes')
+                start.wait(timeout=6)
+
+
+def prefix():
+    path = home / 'held/term-node.sock'
+    path.parent.mkdir(mode=0o700)
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind(str(path))
+        sock.listen()
+        sock.settimeout(5)
+        result = node('attach', input=b'keep\x1c\x1c')
+        assert result.returncode == 0
+        with sock.accept()[0] as stream:
+            wire = stream.makefile('rb').read()
+            assert wire[:1] == b'\x01'
+            demand(wire[5:] == struct.pack('<BI', 0, 4) + b'keep', ('detach prefix', wire))
+
+
+def losing_start():
+    with terminal(home) as old:
+        result = node('start', stdin=sp.DEVNULL)
+        assert result.returncode != 0
+        time.sleep(0.15)
+        demand(old.poll() is None, ('winner exit', old.poll()))
+
+
+def late_input():
+    path = home / 'held/term-node.sock'
+    path.parent.mkdir(mode=0o700)
+    with socket.socket(socket.AF_UNIX) as first, socket.socket(socket.AF_UNIX) as replacement:
+        first.bind(str(path))
+        first.listen()
+        first.settimeout(5)
+        view = sp.Popen([rig, 'node', 'attach'], stdin=sp.PIPE)
+        with first.accept()[0] as stream:
+            assert stream.recv(5, socket.MSG_WAITALL)[:1] == b'\x01'
+            path.unlink()
+            replacement.bind(str(path))
+            replacement.listen()
+            view.stdin.write(b'late\n')
+        received = b''
+        if select.select([replacement], [], [], 1.5)[0]:
+            with replacement.accept()[0] as second:
+                view.stdin.flush()
+                second.settimeout(3)
+                received = second.recv(15, socket.MSG_WAITALL)
+        status = view.wait(timeout=5)
+        demand(status != 0 and (not received), ('new owner got old input', received))
+
+
+def stop():
+    if case == 'empty-confirm':
+        with terminal(home) as old:
+            master, slave = pty.openpty()
+            os.write(master, b'\n')
+            result = node('stop', stdin=slave)
+            assert b'[y/N]' in result.stderr
+            demand(result.returncode == 0 and old.poll() is None, ('empty answer', result.stdout, old.poll()))
+    elif case == 'ordinary-stop':
+        with terminal(home, user=True) as user:
+            result = node('stop', '--yes')
+            demand(result.returncode != 0 and user.poll() is None, ('absent node', result.stdout, user.poll()))
+    else:
+        with terminal(home, user=True) as user, terminal(home) as ours:
+            result = node('stop', '--yes')
+            time.sleep(0.15)
+            demand(result.returncode == 0 and user.poll() is None and (ours.poll() is not None), ('workspace/node exit', user.poll(), ours.poll()))
+
+
+def replay():
+    def connect():
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(str(home / 'held/term-node.sock'))
+        s.sendall(struct.pack('<BHH', 1, 80, 24))
+        return s
+
+    def submit(s, data):
+        s.sendall(struct.pack('<BI', 0, len(data)) + data)
+    script = 'while read -r word; do echo "$word" >> ledger; if test "$word" = pay; then while ! test -f release; do sleep .02; done; echo receipt; touch sent; fi; done'
+    with terminal(home, script=script):
+        with connect() as first:
+            submit(first, b'pay\n')
+            wait(Path('ledger').exists)
+        time.sleep(0.15)
+        Path('release').touch()
+        wait(Path('sent').exists)
+        time.sleep(0.15)
+        with connect() as second:
+            time.sleep(0.1)
+            submit(second, b'fence\n')
+            wait(lambda: 'fence' in Path('ledger').read_text())
+            ledger = Path('ledger').read_text().splitlines()
+            demand(ledger == ['pay', 'fence'], ('effect ledger', ledger))
+
+
+for case in ['workspace', 'default-home', 'parent-home', 'named', 'unknown', 'other-ready', 'losing-start', 'absent', 'graphical', 'replay', 'prefix', 'replacement', 'empty-confirm', 'ordinary-stop', 'both-stop', 'alias', 'linked-sockets']:
+    with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+        lab = Path(tmp)
+        home = lab / 'custom' / 'nested'
+        home.mkdir(parents=True)
+        os.environ.update(HOME=tmp, RIG_HOME=str(home))
+        os.chdir(tmp)
+        if case in ('workspace', 'default-home', 'parent-home', 'alias', 'linked-sockets'):
+            attach_elsewhere()
+        elif case in ('named', 'unknown', 'other-ready', 'graphical'):
+            launcher()
+        elif case == 'absent':
+            result = node('attach', input=b'')
+            demand(result.returncode != 0, ('attach absent', result.returncode))
+        elif case == 'replacement':
+            late_input()
+        elif case == 'prefix':
+            prefix()
+        elif case == 'losing-start':
+            losing_start()
+        elif case in ('empty-confirm', 'ordinary-stop', 'both-stop'):
+            stop()
+        elif case == 'replay':
+            replay()
+        else:
+            raise ValueError(case)
+        os.chdir(rig.parent)

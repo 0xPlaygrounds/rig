@@ -79,7 +79,8 @@ def exited(pane):
 def holder():
     for proc in Path('/proc').glob('[0-9]*/cmdline'):
         try:
-            if proc.read_bytes().split(b'\0')[1:2] == [b'--notify-ready-v2']:
+            if (proc.read_bytes().split(b'\0')[1:2] == [b'--notify-ready-v2'] and
+                    os.fsencode(f'RIG_HOME={home}') in proc.with_name('environ').read_bytes().split(b'\0')):
                 return int(proc.parent.name)
         except (FileNotFoundError, PermissionError, ProcessLookupError):
             pass

@@ -163,28 +163,47 @@ impl HoldLayout {
         let dir = self.hold_dir();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+            use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
             fs::DirBuilder::new()
                 .mode(0o700)
                 .recursive(true)
                 .create(&dir)?;
-            let meta = fs::symlink_metadata(&dir)?;
-            if !meta.is_dir() || meta.uid() != rustix::process::geteuid().as_raw() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "{} must be a directory owned by the current user",
-                        dir.display()
-                    ),
-                )
-                .into());
-            }
+            check_directory(&dir)?;
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         }
         #[cfg(not(unix))]
         fs::create_dir_all(dir)?;
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn check_directory(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.uid() != rustix::process::geteuid().as_raw() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} must be a directory owned by the current user",
+                dir.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Check both path components before contacting a holder in another process.
+#[cfg(unix)]
+pub(crate) fn check_socket(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    check_directory(dir)?;
+    let socket = fs::symlink_metadata(path)?;
+    if !socket.file_type().is_socket() || socket.uid() != rustix::process::geteuid().as_raw() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

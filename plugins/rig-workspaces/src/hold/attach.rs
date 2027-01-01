@@ -118,16 +118,18 @@ mod unix {
     pub fn attach(layout: &HoldLayout, name: &str) -> Result<AttachOutcome, HoldError> {
         validate_name(name)?;
         let sock_path = layout.socket_path(name)?;
-        let stream = UnixStream::connect(&sock_path).map_err(|err| {
-            if matches!(
-                err.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) {
-                HoldError::NotFound(name.to_owned())
-            } else {
-                HoldError::Io(err)
-            }
-        })?;
+        let stream = crate::hold::paths::check_socket(&sock_path)
+            .and_then(|()| UnixStream::connect(&sock_path))
+            .map_err(|err| {
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) {
+                    HoldError::NotFound(name.to_owned())
+                } else {
+                    HoldError::Io(err)
+                }
+            })?;
         present(stream, layout.is_launcher())
     }
 

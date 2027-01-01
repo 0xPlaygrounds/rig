@@ -51,6 +51,7 @@ mod unix {
     const DONE: u8 = b'.';
 
     fn connect(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+        crate::hold::paths::check_socket(path)?;
         let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
         socket.connect_timeout(&SockAddr::unix(path)?, timeout)?;
         socket.set_read_timeout(Some(timeout))?;
