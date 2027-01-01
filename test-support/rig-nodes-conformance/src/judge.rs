@@ -265,6 +265,8 @@ struct Judge<'a> {
     /// The notes each window ever showed, and those while it left out nothing.
     ever: BTreeMap<String, BTreeSet<String>>,
     whole: BTreeMap<String, BTreeSet<String>>,
+    /// What each window had above the oldest message of an agent at first.
+    above: BTreeMap<(String, AgentRef), Vec<String>>,
     repeats: usize,
     cut: BTreeSet<String>,
     down: BTreeSet<String>,
@@ -334,6 +336,7 @@ pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgeme
         taken: BTreeMap::new(),
         ever: BTreeMap::new(),
         whole: BTreeMap::new(),
+        above: BTreeMap::new(),
         repeats: 0,
         cut: BTreeSet::new(),
         down: BTreeSet::new(),
@@ -1346,6 +1349,37 @@ impl Judge<'_> {
         }
     }
 
+    /// The words of the oldest message a model had for `agent`, of those that
+    /// no summary stands for.
+    fn oldest(&self, agent: &AgentRef) -> Option<String> {
+        let mut theirs = self.order.iter().filter(|id| {
+            let to = self.said.get(*id);
+            let to = to.is_some_and(|to| to.as_ref() == Some(agent));
+            to && !self.summed.contains(*id) && !self.dead.contains(*id)
+        });
+        theirs.next().map(|id| self.world.said(id))
+    }
+
+    /// Whether `surface` shows all there is, down to what stood above the
+    /// oldest message as the window first had it. A window can start to leave
+    /// things out there, and say so, before a message is gone.
+    fn is_whole(&mut self, surface: &Surface) -> bool {
+        let Some(agent) = &surface.showing else {
+            return false;
+        };
+        let Some(oldest) = self.oldest(agent) else {
+            return false;
+        };
+        let above = surface.entries.iter();
+        let above = above.take_while(|entry| !entry.text.contains(&oldest));
+        let above: Vec<String> = above.map(|entry| entry.text.clone()).collect();
+        if above.len() == surface.entries.len() || !self.leaves_out(surface).is_empty() {
+            return false;
+        }
+        let window = (surface.name.clone(), agent.clone());
+        *self.above.entry(window).or_insert_with(|| above.clone()) == above
+    }
+
     /// What `surface` leaves out with no word in the place itself: messages
     /// older than those it shows, or the end of a long one.
     fn leaves_out(&self, surface: &Surface) -> Vec<String> {
@@ -1353,15 +1387,11 @@ impl Judge<'_> {
         let Some(agent) = &surface.showing else {
             return out;
         };
-        let mut theirs = self.order.iter().filter(|id| {
-            let to = self.said.get(*id);
-            let to = to.is_some_and(|to| to.as_ref() == Some(agent));
-            to && !self.summed.contains(*id) && !self.dead.contains(*id)
-        });
+        let oldest = self.oldest(agent);
         let has = |token: &String| surface.entries.iter().any(|e| e.text.contains(token));
         // One that shows nothing yet leaves nothing out of what it shows.
         let some = surface.entries.iter().any(|entry| has_token(&entry.text));
-        if some && theirs.next().is_some_and(|id| !has(&self.world.said(id))) {
+        if some && oldest.is_some_and(|oldest| !has(&oldest)) {
             out.push("older messages".to_owned());
         }
         for (id, exchange) in &self.scenario.exchanges {
@@ -1583,7 +1613,7 @@ impl Judge<'_> {
         for surface in screens {
             self.surface(surface);
             let notes: Vec<String> = notes(surface).into_keys().collect();
-            if self.leaves_out(surface).is_empty() {
+            if self.is_whole(surface) {
                 let whole = self.whole.entry(surface.name.clone()).or_default();
                 whole.extend(notes.iter().cloned());
             }

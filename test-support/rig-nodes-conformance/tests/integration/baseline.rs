@@ -116,11 +116,12 @@ fn told(is_error: bool, text: &str) -> CallStatus {
 }
 
 /// How the call ended that `receipt` left in the background, by the message
-/// that names the same effect.
+/// that names the same effect. Rig puts a line above it that says whose words
+/// they are.
 fn later(said: &[Said], receipt: &str) -> CallStatus {
     let effect = receipt.split('`').nth(1).unwrap_or_default();
     let mut ends = said.iter().filter(|said| {
-        said.text.starts_with("Background call") && said.text.contains(&format!("`{effect}`"))
+        said.text.contains("Background call") && said.text.contains(&format!("`{effect}`"))
     });
     match ends.next().map(|said| said.text.as_str()) {
         None => CallStatus::Running,
