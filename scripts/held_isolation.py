@@ -139,8 +139,9 @@ def prefix():
         view = sp.Popen([rig, 'node', 'attach'], stdin=sp.PIPE, stdout=sp.PIPE)
         with sock.accept()[0] as stream:
             assert stream.recv(5, socket.MSG_WAITALL)[:1] == b'\x01'
-            ready = b'\x1b[?1006h'
+            ready = b''
             stream.sendall(struct.pack('<BI', 0, len(ready)) + ready)
+            stream.sendall(struct.pack('<BI', 0, 8) + b'\x1b[?1006l')
             assert select.select([view.stdout], [], [], 3)[0]
             time.sleep(.1)
             view.communicate(b'keep\x1c\x1c', timeout=5)
@@ -149,15 +150,47 @@ def prefix():
             demand(wire == struct.pack('<BI', 0, 4) + b'keep', ('detach prefix', wire))
 
 
+def fallback():
+    (home/'bin').mkdir()
+    cargo = lab/'cargo'
+    cargo.write_text('#!/bin/sh\nexit 1\n')
+    cargo.chmod(0o755)
+    good = home/'bin/good'
+    good.write_text("""#!/bin/sh
+if test -n "$RIG_DESCRIBE"; then echo 'rig-describe 1' > "$RIG_DESCRIBE"; exit; fi
+stty raw -echo
+touch "$RIG_HOME/old"
+dd bs=1 count=4 of="$RIG_HOME/got" 2>/dev/null
+""")
+    good.chmod(0o755)
+    master, slave = pty.openpty()
+    view = sp.Popen([rig, 'node', 'start'], stdin=slave, stdout=slave, stderr=slave,
+                    env={**os.environ, 'PATH': str(lab)+':'+os.environ['PATH']})
+    try:
+        wait((home/'old').exists)
+        time.sleep(.5)
+        os.write(master, b'kept')
+        time.sleep(.5)
+        wire = os.read(master, 8192)
+        demand((home/'got').read_bytes() == b'kept' and b'previous build' in wire and b'input enabled' in wire, ('older build accepts input', wire[-500:]))
+    finally:
+        if view.poll() is None:
+            node('stop', '--yes')
+        view.wait(timeout=6)
+        os.close(master)
+        os.close(slave)
+
+
 def shell_tail():
-    path = home/'held/term-node.sock'
+    generic = case == 'generic-tail'
+    path = home/('hold' if generic else 'held')/'term-node.sock'
     path.parent.mkdir(mode=0o700)
     master, slave = pty.openpty()
     with socket.socket(socket.AF_UNIX) as sock:
         sock.bind(str(path))
         sock.listen()
         sock.settimeout(5)
-        view = sp.Popen([rig, 'node', 'attach'], stdin=slave, stdout=slave)
+        view = sp.Popen([hold, 'attach', 'node'] if generic else [rig, 'node', 'attach'], stdin=slave, stdout=slave)
         with sock.accept()[0] as stream:
             assert stream.recv(5, socket.MSG_WAITALL)[:1] == b'\x01'
             os.kill(view.pid, signal.SIGSTOP)
@@ -253,7 +286,8 @@ def replay():
             demand(ledger == ['pay', 'fence'], ('effect ledger', ledger))
 
 
-for case in ['workspace', 'default-home', 'parent-home', 'named', 'unknown', 'other-ready', 'losing-start', 'absent', 'graphical', 'replay', 'prefix', 'replacement', 'empty-confirm', 'ordinary-stop', 'both-stop', 'alias', 'linked-sockets', 'shell-tail']:
+problems = []
+for case in ['workspace', 'default-home', 'parent-home', 'named', 'unknown', 'other-ready', 'losing-start', 'absent', 'graphical', 'replay', 'replacement', 'empty-confirm', 'ordinary-stop', 'both-stop', 'alias', 'linked-sockets', 'shell-tail', 'generic-tail', 'prefix', 'fallback']:
     with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
         lab = Path(tmp)
         home = lab / 'custom' / 'nested'
@@ -269,10 +303,11 @@ for case in ['workspace', 'default-home', 'parent-home', 'named', 'unknown', 'ot
             demand(result.returncode != 0, ('attach absent', result.returncode))
         elif case == 'replacement':
             late_input()
-        elif case == 'shell-tail':
-            shell_tail()
-        elif case == 'prefix':
-            prefix()
+        elif case in ('shell-tail', 'generic-tail', 'prefix', 'fallback'):
+            try:
+                {'prefix': prefix, 'fallback': fallback}.get(case, shell_tail)()
+            except AssertionError:
+                problems.append(case)
         elif case == 'losing-start':
             losing_start()
         elif case in ('empty-confirm', 'ordinary-stop', 'both-stop'):
@@ -282,3 +317,5 @@ for case in ['workspace', 'default-home', 'parent-home', 'named', 'unknown', 'ot
         else:
             raise ValueError(case)
         os.chdir(rig.parent)
+
+assert not problems, problems

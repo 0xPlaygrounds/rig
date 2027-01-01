@@ -128,3 +128,31 @@ fn only_complete_held_keys_and_markers_cross_a_view_boundary() {
         }
     }
 }
+
+#[test]
+fn slow_paste_markers_and_partial_keys_survive_a_pause_but_escape_is_a_key() {
+    let now = Instant::now();
+    let later = now + Duration::from_secs(3);
+    for key in [
+        b"\x1b[200~".as_slice(),
+        b"\x1b[201~",
+        b"\x1b[C",
+        "葉".as_bytes(),
+    ] {
+        for split in 1..key.len() {
+            let (prefix, suffix) = key.split_at(split);
+            let mut filter = DetachFilter::reserved();
+            assert_eq!(filter.feed(prefix, now), FilterOutcome::Forward(vec![]));
+            if prefix == [27] {
+                assert_eq!(filter.flush_expired(later), [27]);
+            } else {
+                assert_eq!(filter.next_timeout(now), None);
+                assert!(filter.flush_expired(later).is_empty());
+                assert_eq!(
+                    filter.feed(suffix, later),
+                    FilterOutcome::Forward(key.to_vec())
+                );
+            }
+        }
+    }
+}

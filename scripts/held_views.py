@@ -34,20 +34,23 @@ def views():
     try:
         second, b = view('two')
         time.sleep(.2)
-        send(second, b'BeforeReady')
+        send(second, b'AlreadyReady')
         time.sleep(1.2)
         check('takeover', first.poll() == 0 and b'moved to another window; your agents go on' in a.read_bytes())
         with open(f'/proc/{launcher}/fd/0', 'rb', buffering=0) as slave:
             queued = array.array('i', [0])
             fcntl.ioctl(slave, termios.FIONREAD, queued, True)
-            check('input held before modes', queued[0] == 0, queued[0])
+            check('already ready before repaint', queued[0] == len(b'AlreadyReady'), queued[0])
     finally:
         os.kill(agent, signal.SIGCONT)
     time.sleep(2)
     check('busy same-size redraw', b'qwen3' in b.read_bytes())
+    with open(f'/proc/{launcher}/fd/1', 'wb', buffering=0) as out:
+        out.write(b'\x1b[?1006l')
+    time.sleep(.2)
     send(second, b'AfterReady\r')
     time.sleep(2)
-    check('early input discarded', bool(requests) and requests[-1][-1] == 'AfterReady', requests[-1][-1])
+    check('plugin keeps input', bool(requests) and requests[-1][-1] == 'AlreadyReadyAfterReady', requests[-1][-1])
     with open(f'/proc/{launcher}/fd/1', 'wb', buffering=0) as out:
         for question in [b'\x1b]11;?\x07', b'\x1b[c']:
             counts = [p.read_bytes().count(question) for p in (a, b)]
@@ -142,6 +145,16 @@ def blocked():
         pane = window('rig node attach')
         until('attached during build', lambda: tmux('display-message', '-pt', pane, '#{alternate_on}') == '1')
         time.sleep(.5)
+        launcher = child(holder())
+        with open(f'/proc/{launcher}/fd/1', 'wb', buffering=0) as out:
+            out.write(b'\x1b[?1006h')
+        time.sleep(.2)
+        tmux('send-keys', '-t', pane, 'BeforeReady')
+        time.sleep(.3)
+        with open(f'/proc/{launcher}/fd/0', 'rb', buffering=0) as slave:
+            queued = array.array('i', [0])
+            fcntl.ioctl(slave, termios.FIONREAD, queued, True)
+            check('mouse mode cannot enable input', queued[0] == 0, queued[0])
         check('starting shown', 'starting' in text(pane), text(pane))
         tmux('send-keys', '-H', '-t', pane, '1c')
         time.sleep(2.5)

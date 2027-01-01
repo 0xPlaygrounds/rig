@@ -1283,8 +1283,8 @@ fn a_signal_ends_the_wait_to_promote_a_ready_trial() {
         &home.staged(),
         &format!(
             "[ -n \"$RIG_DESCRIBE\" ] && exit 0
-{}(sleep 1; kill -TERM {}) &",
-            fake_agent::commands(&[Step::Ready]),
+{}(sleep 0.7; if test -e \"$RIG_RUN/ready\" || test -e \"$RIG_RUN/screen\"; then touch \"$RIG_HOME/stale\"; fi; kill -TERM {}) &",
+            fake_agent::commands(&[Step::Ready, Step::Screen]),
             std::process::id()
         ),
     ));
@@ -1311,6 +1311,10 @@ fn a_signal_ends_the_wait_to_promote_a_ready_trial() {
     let waited = started.elapsed();
     assert_eq!(stop::heard(), Some(libc::SIGTERM), "the launcher heard it");
     assert!(waited < Duration::from_secs(5), "{waited:?}");
+    assert!(
+        !home.root().join("stale").exists(),
+        "exited trial still advertised as running"
+    );
 }
 
 /// Two launchers that start after `rig build` staged a build for any
