@@ -1,0 +1,60 @@
+name: Measure idle window
+on:
+  push:
+    branches: [nodes/window-cost]
+permissions:
+  contents: read
+jobs:
+  idle:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [main, frozen, probe]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      RUSTFLAGS: -Copt-level=0 -Cdebuginfo=0 -Cforce-frame-pointers=yes
+      MODE: ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          path: product
+          ref: ${{ matrix.mode == 'main' && '0a38f7c13b67628a754c70455ba0434c6d7b4ae2' || 'ef7f61408b3506c41577b38cc027df584cd1a809' }}
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y sway mesa-vulkan-drivers libwayland-dev libxkbcommon-dev xvfb openbox xdotool x11-utils strace linux-tools-generic
+          cd product
+          git rev-parse HEAD
+          export RIG_HOME="$RUNNER_TEMP/cost" RIG_SOURCE="$PWD"
+          mkdir "$RIG_HOME"
+          printf '[model]\ndefault = "ollama/qwen3"\n[plugins]\nenable = ["rig_tui::WindowPlugin"]\n' >"$RIG_HOME/settings.toml"
+          printf keep >"$RIG_HOME/window-close"
+          if [[ $MODE == probe ]]; then
+            cargo build --locked -p rig-computer-use --example life
+          else
+            cargo build --locked -p rig --no-default-features --features cli --bin rig
+            target/debug/rig build
+          fi
+          export PERF=$(find /usr/lib/linux-tools/ -name perf -type f | sort -V | tail -1)
+          export XDG_RUNTIME_DIR=$(mktemp -d) WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman
+          unset DISPLAY WAYLAND_DISPLAY
+          printf 'xwayland disable\noutput * resolution 1280x800\n' >"$RUNNER_TEMP/sway.config"
+          sway -c "$RUNNER_TEMP/sway.config" &
+          sway=$!
+          trap 'kill "$sway"' EXIT
+          until compgen -G "$XDG_RUNTIME_DIR/sway-ipc.*.sock" >/dev/null && find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' | grep -q .; do
+            kill -0 "$sway"
+            sleep 0.1
+          done
+          export SWAYSOCK=$(echo "$XDG_RUNTIME_DIR"/sway-ipc.*.sock)
+          export WAYLAND_DISPLAY=$(basename "$(find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' -print -quit)")
+          python3 -u ../scripts/window-cost.py sway
+          if [[ $MODE != probe ]]; then
+            unset WAYLAND_DISPLAY SWAYSOCK
+            xvfb-run -a -s '-screen 0 1280x800x24' sh -ec 'openbox & sleep 1; python3 -u ../scripts/window-cost.py x11'
+          fi
