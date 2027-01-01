@@ -287,6 +287,8 @@ struct Read<'a> {
     halt: Option<Halt>,
     #[serde(default)]
     took: Option<AsideId>,
+    #[serde(default)]
+    notes: Vec<(AsideId, Aside)>,
     id: Option<AsideId>,
     #[serde(default)]
     aside: Option<Aside>,
@@ -311,6 +313,7 @@ impl Read<'_> {
                 removed: given(self.removed, "removed")?,
                 with: given(self.with, "with")?,
                 halt: self.halt,
+                notes: self.notes,
             },
             "halt" => Change::Halt { halt: self.halt },
             "aside" => Change::Aside {

@@ -43,7 +43,7 @@ pub use host::RigNodePlugin;
 use list::listed;
 pub use queue::Client;
 use queue::{Asked, PLACES, Removed, queue};
-use rows::{Ended, Live, UNCERTAIN, first_change, kept, newest, rows};
+use rows::{Ended, Live, UNCERTAIN, first_change, kept, newest, rows, unanswered};
 
 /// The kind of the aside that keeps a command that was taken.
 const TAKEN: &str = "rig.taken";
@@ -844,6 +844,7 @@ impl Agents<'_, '_> {
             let mut replaced = replaced.iter().flat_map(|it| it.0.values().flatten());
             let here = matches!(op, Op::Cancel { .. })
                 || conversation.entries().any(|entry| sent(entry.author))
+                || unanswered(&conversation).any(|(_, author, _)| sent(Some(author)))
                 || replaced.any(|entry| sent(entry.author.as_ref()))
                 || (self.messages.iter())
                     .any(|(_, message, of, ..)| of.0 == agent && sent(Some(&message.author)));

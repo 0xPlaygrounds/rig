@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use rig_harness::prelude::*;
 use rig_harness::rig_core::conversation::pairing::answered_by;
 use rig_harness::rig_core::conversation::{
-    Author, AuthorKind, CallRef, Conversation, Entry, Halt, MessageId, ResultFacts, TurnEnd,
-    attached_file, unattached,
+    AsideId, Author, AuthorKind, CallRef, Conversation, Entry, Halt, MessageId, Note, ResultFacts,
+    TurnEnd, attached_file, unattached,
 };
 use rig_harness::rig_core::message::{AssistantContent, Message, ToolResult, UserContent};
 use rig_harness::rig_core::tool::{ContextValue, ToolResultContext};
@@ -88,8 +88,18 @@ pub(crate) fn published<'a>(
     facts.of(calls)
 }
 
+/// What was sent from elsewhere and never answered, as its turn failed: who sent it,
+/// and the note that is in its place.
+pub(crate) fn unanswered(
+    conversation: &Conversation,
+) -> impl Iterator<Item = (AsideId, &Author, Note)> {
+    let asides = conversation.asides();
+    let sent = asides.filter(|(_, aside)| sent(Some(&aside.author)).is_some());
+    sent.filter_map(|(id, aside)| Some((id, &aside.author, Note::of(aside)?)))
+}
+
 /// Where the messages begin in `conversation` that no turn took, as those that a
-/// restart brought back, or whose turn failed.
+/// restart brought back.
 pub(crate) fn kept(conversation: &Conversation) -> Option<usize> {
     let halted = conversation.halted() == Some(Halt::Kept);
     halted.then(|| conversation.start_of(conversation.turn_start()))
@@ -318,17 +328,36 @@ pub(crate) fn rows(
     };
     // A turn that ended without an answer says so below its last entry, which
     // is where the next one begins.
-    let turns: Vec<_> = conversation.turns().map(|(_, turn)| turn).collect();
+    // So does what it was asked from elsewhere, which is out of the conversation.
+    let mut notes = unanswered(conversation).peekable();
+    let turns: Vec<_> = conversation.turns().collect();
     let mut ends = Vec::new();
-    for (at, turn) in turns.iter().enumerate() {
+    for (at, (_, turn)) in turns.iter().enumerate() {
+        let (below, until) = turns
+            .get(at + 1)
+            .map(|(id, next)| (next.start, *id))
+            .unzip();
+        let count = ends.len();
+        while let Some((id, author, note)) =
+            notes.next_if(|(id, ..)| until.is_none_or(|until| *id < until))
+        {
+            let who = match author.kind {
+                AuthorKind::User => "You".to_owned(),
+                _ => author.label(),
+            };
+            let text = format!("{}\n{who} wrote: {}", note.title, note.text);
+            ends.push((below, format!("note {id}"), text, Some(author)));
+        }
+        if ends.len() > count {
+            continue;
+        }
         let text = match &turn.end {
             Some(TurnEnd::Failed { why, .. }) => format!("The turn failed: {why}"),
             Some(TurnEnd::Stopped { by: Some(by), .. }) => format!("Stopped: {by}."),
             Some(TurnEnd::Stopped { by: None, .. }) => "Stopped.".to_owned(),
             _ => continue,
         };
-        let below = turns.get(at + 1).map(|next| next.start);
-        ends.push((below, format!("turn {}", turn.index), text));
+        ends.push((below, format!("turn {}", turn.index), text, None));
     }
     let mut ends = ends.into_iter().peekable();
     let kept = kept(conversation);
@@ -340,10 +369,11 @@ pub(crate) fn rows(
     for (at, entry) in entries.iter().enumerate() {
         // A summary is newer than what follows it, so no turn begins there.
         let began = entry.id.filter(|_| entry.summary.is_none());
-        while let Some((_, id, text)) =
+        while let Some((_, id, text, author)) =
             ends.next_if(|(below, ..)| began.zip(*below).is_some_and(|(id, below)| below <= id))
         {
             all.push(id, RowKind::Notice, &text, None);
+            all.sent(author);
         }
         // The stop's notice says it.
         if entry.first && !entry.stop {
@@ -353,8 +383,9 @@ pub(crate) fn rows(
             all.entry(entry.id, entry.message, entry.author, next);
         }
     }
-    for (_, id, text) in ends {
+    for (_, id, text, author) in ends {
         all.push(id, RowKind::Notice, &text, None);
+        all.sent(author);
     }
     all.push("live".to_owned(), RowKind::Agent, &live.partial, None);
     for (id, author, text) in &live.waiting {

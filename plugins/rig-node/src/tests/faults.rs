@@ -33,14 +33,9 @@ fn count(rows: &[Row], text: &str) -> usize {
 const LAPTOP: &str = "from the laptop";
 const TABLET: &str = "from the tablet";
 
-/// A restart puts what waited in the conversation. Wherever the power goes while
-/// that is written, each message is there once, and that of a machine which was
-/// taken out meanwhile goes to no model.
-#[test]
-fn a_message_that_moves_is_there_once_wherever_the_log_is_cut() {
-    let store = ended();
-    let before = copy(&store, None);
-    drop(again(&store, &calling("work"), &["laptop", "tablet"]));
+/// Every place where a log of `store` can be cut after what `before` has of it: the
+/// end of each record.
+fn cuts(store: &MemoryStore, before: &MemoryStore) -> Vec<(String, usize)> {
     let mut cuts = Vec::new();
     for name in store.logs().unwrap_or_default() {
         let old = before.read_log(&name).map_or(0, |log| log.len());
@@ -51,6 +46,18 @@ fn a_message_that_moves_is_there_once_wherever_the_log_is_cut() {
             .map(|(at, _)| at + 1);
         cuts.extend([old].into_iter().chain(ends).map(|end| (name.clone(), end)));
     }
+    cuts
+}
+
+/// A restart puts what waited in the conversation. Wherever the power goes while
+/// that is written, each message is there once, and that of a machine which was
+/// taken out meanwhile goes to no model.
+#[test]
+fn a_message_that_moves_is_there_once_wherever_the_log_is_cut() {
+    let store = ended();
+    let before = copy(&store, None);
+    drop(again(&store, &calling("work"), &["laptop", "tablet"]));
+    let cuts = cuts(&store, &before);
     assert!(cuts.len() > 3, "{cuts:?}");
     for (name, end) in &cuts {
         for known in [&["laptop", "tablet"][..], &["laptop"]] {
@@ -268,18 +275,27 @@ fn a_call_without_an_answer_of_the_tool_is_uncertain() {
 #[derive(Resource, Default)]
 struct Back(Vec<String>);
 
-/// The model fails for good. What was sent from a page stays where its sender sees
-/// it, with what happened, and is not put in the editor of this machine. What was
-/// typed here comes back here, as before.
-#[test]
-fn a_message_from_a_page_stays_with_its_sender_when_the_model_fails() {
+/// How often a row has `text`, whatever else it says.
+fn holds(rows: &[Row], text: &str) -> usize {
+    rows.iter().filter(|row| row.text.contains(text)).count()
+}
+
+fn gone_model(then: usize) -> Model<MockScript, MockRuntime> {
     let fails = || {
         vec![MockStreamEvent::Error(MockError::request(
             "this model is gone",
         ))]
     };
-    let model: Model<MockScript, MockRuntime> =
-        Model::from_stream_turns([fails(), fails(), reply("here")]);
+    let turns = (0..then).map(|_| fails()).chain([reply("here")]);
+    Model::from_stream_turns(turns.collect::<Vec<_>>())
+}
+
+/// The model fails for good. What was sent from a page is given back where its sender
+/// sees it, and not in the editor of this machine. It never goes out again by itself,
+/// nor as it is sent again with its id. What was typed here comes back here, as before.
+#[test]
+fn a_message_from_a_page_is_given_back_to_it_when_the_model_fails() {
+    let model = gone_model(2);
     let store = MemoryStore::default();
     let mut running = Running::start(&store, &model, &Runs::default());
     running.app.init_resource::<Back>().add_systems(
@@ -289,39 +305,73 @@ fn a_message_from_a_page_stays_with_its_sender_when_the_model_fails() {
         },
     );
     running.take(submit("1", LAPTOP));
-    let failed = |rows: &[Row]| {
-        let failed = rows
-            .iter()
-            .filter(|row| row.text.starts_with("The turn failed"));
-        failed.count()
-    };
-    let rows = running.until("failure", |rows| failed(rows) == 1);
-    assert_eq!(count(&rows, LAPTOP), 1, "{rows:#?}");
-    assert_eq!(
-        running.app.world().resource::<Back>().0,
-        Vec::<String>::new()
-    );
+    let rows = running.until("the note", |rows| holds(rows, "Not answered") == 1);
+    let note = rows.iter().find(|row| row.text.contains("Not answered"));
+    let note = note.map(|row| (row.kind, row.sent.as_deref(), row.text.contains(LAPTOP)));
+    assert_eq!(note, Some((RowKind::Notice, Some("1"), true)), "{rows:#?}");
+    assert_eq!(holds(&rows, LAPTOP), 1, "{rows:#?}");
+    let back = |running: &Running| running.app.world().resource::<Back>().0.clone();
+    assert_eq!(back(&running), Vec::<String>::new());
 
     let agent = running.entity();
     let typed = Deliver::new(agent, "typed here", DeliveryMode::Steer);
     running.app.world_mut().trigger(typed);
-    let rows = running.until("second failure", |rows| failed(rows) == 2);
+    let rows = running.until("second failure", |rows| holds(rows, "The turn failed") == 1);
     running.app.update();
-    assert_eq!(running.app.world().resource::<Back>().0, ["typed here"]);
-    assert_eq!(
-        (count(&rows, LAPTOP), count(&rows, "typed here")),
-        (1, 0),
-        "{rows:#?}"
-    );
+    assert_eq!(back(&running), ["typed here"]);
+    let there = (holds(&rows, LAPTOP), holds(&rows, "typed here"));
+    assert_eq!(there, (1, 0), "{rows:#?}");
 
-    // It goes with the next one, unless its machine is taken out.
+    running.take(submit("1", LAPTOP));
+    for _ in 0..10 {
+        running.app.update();
+    }
+    assert_eq!(requests(&model), 2, "it ran again");
     drop(running);
     for known in [&["laptop", "tablet"][..], &["tablet"]] {
         let model: Model<MockScript, MockRuntime> = Model::from_stream_turns([reply("here")]);
         let mut running = again(&copy(&store, None), &model, known);
         let taken = running.ask_as("tablet", submit("2", "go on"));
         assert!(matches!(taken, Reply::Accepted { .. }));
-        running.says("here");
-        assert_eq!(told(&model).contains(LAPTOP), known.contains(&"laptop"));
+        let rows = running.says("here");
+        assert_eq!(holds(&rows, LAPTOP), 1, "{rows:#?}");
+        assert!(!told(&model).contains(LAPTOP));
     }
+}
+
+/// Wherever the power goes as the model fails, what was sent is there once: as it
+/// was, or given back.
+#[test]
+fn a_message_is_given_back_once_wherever_the_log_is_cut() {
+    let store = MemoryStore::default();
+    let mut running = Running::start(&store, &gone_model(1), &Runs::default());
+    running.take(submit("1", LAPTOP));
+    let accepted = copy(&store, None);
+    running.until("the note", |rows| holds(rows, "Not answered") == 1);
+    drop(running);
+    let mut tried = 0;
+    for (name, end) in cuts(&store, &MemoryStore::default()) {
+        let log = store.read_log(&name).unwrap_or_default();
+        let log = String::from_utf8_lossy(log.get(..end).unwrap_or_default());
+        if !log.contains(TAKEN) {
+            continue;
+        }
+        tried += 1;
+        let confirmed = accepted.read_log(&name).is_ok_and(|log| end >= log.len());
+        let model: Model<MockScript, MockRuntime> =
+            Model::from_stream_turns([reply("here"), reply("here")]);
+        let mut running = again(&copy(&store, Some((&name, end))), &model, &["laptop"]);
+        let there = holds(&running.rows(), LAPTOP);
+        assert!(there == 1 || there == 0 && !confirmed, "{end}: {there}");
+        match running.ask(submit("1", LAPTOP)) {
+            Reply::Accepted { .. } => assert_eq!(there, 1, "{end}"),
+            Reply::Rejected(Reject::Uncertain) => assert_eq!(there, 0, "{end}"),
+            other => panic!("{end}: {other:?}"),
+        }
+        for _ in 0..10 {
+            running.app.update();
+        }
+        assert_eq!(holds(&running.rows(), LAPTOP), there, "{end}");
+    }
+    assert!(tried > 2, "{tried}");
 }

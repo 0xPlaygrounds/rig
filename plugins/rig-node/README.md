@@ -102,6 +102,9 @@ machines speak and how much, but not what.
   one of them slept this often takes about 20 seconds, and can take longer. It cannot
   get there while that machine sleeps, is offline or runs no Rig. What the page shows
   of it can be out of date until then.
+- **"Not answered":** the model failed for good, as with a login that has expired. The
+  message is out of the conversation and never goes out by itself. Its full text stands
+  there, so that you can send it again.
 - **An agent "begins once … is ready or failed":** Rig waits for the MCP servers, for
   each at most 30 seconds unless you set it otherwise. An agent then begins also if
   one failed, without its tools. A Rig started with plain `rig` does not wait.

@@ -127,6 +127,7 @@ fn a_fold_of_the_outbox_equals_the_live_value() {
             removed: vec![MessageId(99)],
             with: Vec::new(),
             halt: None,
+            notes: Vec::new(),
         },
         by: None,
         at: None,
@@ -722,4 +723,22 @@ fn a_message_goes_in_and_out_unanswered_in_one_change() {
         assert!(!copy.awaits_model(), "{change:?}");
     }
     assert_eq!(copy, conversation);
+}
+
+/// What an edit says of the entries it took out is in the same change.
+#[test]
+fn a_note_takes_the_place_of_an_entry_in_one_change() {
+    let mut conversation = Conversation::from_messages([Message::user("a")]);
+    conversation.take_unsaved();
+    let mut copy = conversation.clone();
+    let note = Note::new("Not answered", "a").aside(Author::user(), None);
+    conversation.restore_with_notes(.., Vec::new(), vec![note.clone()], Author::rig());
+    let changes = conversation.take_unsaved();
+    assert_eq!(changes.len(), 1);
+    for change in &changes {
+        copy.apply(change).expect("it fits");
+    }
+    assert_eq!(copy, conversation);
+    assert!(conversation.messages().is_empty());
+    assert!(conversation.asides().map(|(_, aside)| aside).eq([&note]));
 }

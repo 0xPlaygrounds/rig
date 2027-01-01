@@ -42,7 +42,7 @@ use rig_core::completion::{
 };
 use rig_core::conversation::pairing::close_pending_with;
 use rig_core::conversation::{
-    Aside, Author, AuthorKind, CallRef, Entry, Halt, MessageId, StopCause, TurnEnd,
+    Aside, Author, AuthorKind, CallRef, Entry, Halt, MessageId, Note, StopCause, TurnEnd,
     is_attachment_text,
 };
 use rig_core::effect::{self, EffectId, EffectKind, Family};
@@ -465,12 +465,13 @@ fn way_on(taken: bool) -> &'static str {
 /// user stopped a request; failed replies among them go too, and the
 /// results that reply asked for stay, wherever they are, with any notes an
 /// earlier version wrote on cleared outputs beside them. A titled user's message, such as a chat bridge's or a skill's,
-/// goes without coming back; an agent's, a plugin's, or one the user sent from
-/// elsewhere ([`Author::request`]) keeps its place. A
+/// goes without coming back; an agent's or a plugin's keeps its place. One that
+/// was sent from elsewhere ([`Author::request`]) goes too, whoever's it is, and a
+/// [`Note`] with its text and `why` takes its place in the same change. A
 /// text is what the conversation holds, after Prepare, its text blocks
 /// joined; what is not text, such as an image or a file attached, does
 /// not come back.
-fn take_unanswered(conversation: &mut Conversation) -> Option<Vec<String>> {
+fn take_unanswered(conversation: &mut Conversation, why: &str) -> Option<Vec<String>> {
     // A reply that failed, or that the token limit cut off before it
     // answered, which a restored session may hold.
     let failed = |message: &Message| {
@@ -484,24 +485,29 @@ fn take_unanswered(conversation: &mut Conversation) -> Option<Vec<String>> {
             || matches!(entry.message, Message::Assistant(_)) && !failed(entry.message)
     });
     let from = settled.as_ref().map_or(0, |settled| settled.index + 1);
+    let settled_id = settled.as_ref().map(|settled| settled.id);
     // The results that reply asked for stay with it, wherever they are.
     let owed: Vec<&CallId> = match settled.map(|settled| settled.message) {
         Some(Message::Assistant(reply)) => reply.tool_calls().map(|call| &call.id).collect(),
         _ => Vec::new(),
     };
     let (mut taken, mut texts, mut kept) = (false, Vec::new(), Vec::new());
+    let mut notes = Vec::new();
+    // A note stands under an entry that stays.
+    let mut above = settled_id;
     // Whether anything is left out, such as a stored failed reply.
     let mut changed = false;
     for entry in conversation.entries().skip(from) {
-        // What was sent from elsewhere stays where its sender sees it.
+        let elsewhere = entry.author.filter(|author| author.request.is_some());
         let users = entry
             .author
-            .is_none_or(|author| author.kind == AuthorKind::User && author.request.is_none());
+            .is_none_or(|author| author.kind == AuthorKind::User || author.request.is_some());
         let (Message::User { content }, true) = (entry.message, users) else {
             if failed(entry.message) {
                 changed = true;
             } else {
                 kept.extend(conversation.entry(entry.index));
+                above = Some(entry.id);
             }
             continue;
         };
@@ -532,14 +538,25 @@ fn take_unanswered(conversation: &mut Conversation) -> Option<Vec<String>> {
             && let Some(mut entry) = conversation.entry(entry.index)
         {
             entry.message = Arc::new(Message::User { content: results });
+            above = entry.id;
             kept.push(entry);
         }
-        if !text.is_empty() && entry.is_users_own() {
-            texts.push(text.join("\n\n"));
+        if text.is_empty() {
+            continue;
+        }
+        let text = text.join("\n\n");
+        if let Some(author) = elsewhere {
+            let header = author.header().unwrap_or_default();
+            let text = text.strip_prefix(&header).unwrap_or(&text).trim_start();
+            let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+            let title = format!("Not answered: {}.", why.trim_end_matches(['.', '?', '!']));
+            notes.push(Note::new(title, text).aside(author.clone(), above));
+        } else if entry.is_users_own() {
+            texts.push(text);
         }
     }
     if changed {
-        conversation.restore(from.., kept, Author::rig());
+        conversation.restore_with_notes(from.., kept, notes, Author::rig());
     }
     taken.then_some(texts)
 }
@@ -2646,7 +2663,7 @@ pub(crate) fn end_turns(
         }
         if let TurnOutcome::Failed(failure) = outcome {
             if !failure.keeps_prompt() {
-                let taken = take_unanswered(&mut conversation);
+                let taken = take_unanswered(&mut conversation, failure.why());
                 notices.write(Notice::error(agent, failure_notice(failure.why())));
                 match taken {
                     Some(texts) if !texts.is_empty() => {
