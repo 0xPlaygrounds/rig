@@ -1,11 +1,12 @@
-use crate::{Op, Reject, Reply, Request, Target};
+use crate::{Op, Reject, Reply, Request, StatusReply, StatusRequest, StatusRow, Target};
 use anyhow::{Context, Result, ensure};
 use iroh::{
     Endpoint, EndpointAddr, RelayMode,
     endpoint::{Builder, Connection, QuicTransportConfig, RecvStream, SendStream, presets},
 };
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     future::poll_fn,
     net::Ipv4Addr,
     pin::Pin,
@@ -18,10 +19,16 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 
+mod status;
+pub use status::PendingStatus;
+use status::Scans;
+
 #[cfg(test)]
 mod tests;
 
 const ALPN: &[u8] = b"rig/nodes/1";
+const STATUS_ALPN: &[u8] = b"rig/nodes/2";
+const MAX_STATUS: usize = 64 * 1024;
 const DEADLINE: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 20;
 const MAX_STREAMS: usize = 8;
@@ -39,7 +46,7 @@ fn endpoint() -> Builder {
     Endpoint::builder(presets::Minimal)
         .transport_config(transport)
         .clear_ip_transports()
-        .alpns(vec![ALPN.to_vec()])
+        .alpns(vec![ALPN.to_vec(), STATUS_ALPN.to_vec()])
 }
 
 /// An out-of-band pairing for one target. A writer may also read.
@@ -58,7 +65,8 @@ struct Access {
     write: Option<Arc<()>>,
 }
 
-type Peers = HashMap<String, HashMap<Target, Access>>;
+type Sessions = HashMap<(String, String), BTreeMap<String, Access>>;
+type Peers = HashMap<String, Sessions>;
 
 /// Live grants shared by a server and its supervisor. Starts empty.
 #[derive(Clone, Default)]
@@ -76,7 +84,9 @@ impl Grants {
         let access = peers
             .entry(grant.peer)
             .or_default()
-            .entry(grant.target)
+            .entry((grant.target.node, grant.target.session))
+            .or_default()
+            .entry(grant.target.agent)
             .or_default();
         if grant.write {
             access.write.get_or_insert_with(Arc::default);
@@ -88,9 +98,15 @@ impl Grants {
     /// Invalidate pending reads and mutations without closing any links.
     pub fn remove(&self, peer: &str, target: &Target) {
         let mut peers = self.peers();
-        if let Some(targets) = peers.get_mut(peer) {
-            targets.remove(target);
-            if targets.is_empty() {
+        let key = (target.node.clone(), target.session.clone());
+        if let Some(sessions) = peers.get_mut(peer)
+            && let Some(agents) = sessions.get_mut(&key)
+        {
+            agents.remove(&target.agent);
+            if agents.is_empty() {
+                sessions.remove(&key);
+            }
+            if sessions.is_empty() {
                 peers.remove(peer);
             }
         }
@@ -98,7 +114,8 @@ impl Grants {
 
     fn pending(&self, peer: String, request: Request) -> Option<Pending> {
         let peers = self.peers();
-        let access = peers.get(&peer)?.get(&request.target)?;
+        let key = (request.target.node.clone(), request.target.session.clone());
+        let access = peers.get(&peer)?.get(&key)?.get(&request.target.agent)?;
         let right = match request.op {
             Op::Read { .. } => &access.read,
             _ => access.write.as_ref()?,
@@ -176,14 +193,34 @@ impl Node {
         Ok(Link(conn))
     }
 
-    /// Serve with live grants. Run one server per endpoint. Forward `Pending`
+    /// Negotiate version two for session status and ordinary agent requests.
+    pub async fn connect_status(&self, address: EndpointAddr) -> Result<Link> {
+        let conn = timeout(DEADLINE, self.endpoint.connect(address, STATUS_ALPN)).await??;
+        Ok(Link(conn))
+    }
+
+    /// Serve with live grants and no status access. Run one server per endpoint. Forward `Pending`
     /// to an independent owner and return its admission result, not turn completion.
     pub async fn serve<H, F>(&self, grants: Grants, handler: H)
     where
         H: Fn(Pending) -> F + Send + Sync + 'static,
         F: Future<Output = Reply> + Send + 'static,
     {
+        self.serve_with_status(grants, handler, |_| async { Err(Reject::Denied) })
+            .await;
+    }
+
+    /// Serve agent requests and session status. The status handler takes one
+    /// owner queue slot per page and returns only the authorized summary rows.
+    pub async fn serve_with_status<H, F, S, R>(&self, grants: Grants, handler: H, status: S)
+    where
+        H: Fn(Pending) -> F + Send + Sync + 'static,
+        F: Future<Output = Reply> + Send + 'static,
+        S: Fn(PendingStatus) -> R + Send + Sync + 'static,
+        R: Future<Output = Result<Vec<StatusRow>, Reject>> + Send + 'static,
+    {
         let handler = Arc::new(handler);
+        let status = Arc::new(status);
         let mut connections = JoinSet::new();
         while let Some(incoming) = self.endpoint.accept().await {
             while connections.try_join_next().is_some() {}
@@ -193,6 +230,7 @@ impl Node {
             }
             let grants = grants.clone();
             let handler = handler.clone();
+            let status = status.clone();
             let owner = self.id();
             #[cfg(test)]
             let disconnected = self.disconnected.clone();
@@ -205,6 +243,8 @@ impl Node {
                     conn.close(1u32.into(), b"denied");
                     return;
                 }
+                let scans = Arc::new(Mutex::new(Scans::default()));
+                let v2 = conn.alpn() == STATUS_ALPN;
                 let mut streams = JoinSet::new();
                 let mut recheck = Instant::now() + DEADLINE;
                 loop {
@@ -227,11 +267,34 @@ impl Node {
                     };
                     let grants = grants.clone();
                     let handler = handler.clone();
+                    let status = status.clone();
+                    let scans = scans.clone();
                     let peer = peer.clone();
                     let owner = owner.clone();
                     streams.spawn(async move {
-                        let Ok(Ok(request)) = timeout(DEADLINE, receive(recv)).await else {
+                        let Ok(Ok(frame)) = timeout(DEADLINE, receive(recv, v2)).await else {
                             return;
+                        };
+                        let request = match frame {
+                            Frame::Agent(request) => request,
+                            Frame::Status(query) => {
+                                let result = async {
+                                    let pending = grants.status(peer, owner, &query)?;
+                                    let rights = pending.rights.clone();
+                                    let rows = status(pending).await?;
+                                    scans
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .page(query, rows, &rights)
+                                }
+                                .await;
+                                let (page, rights) = result.unwrap_or_else(|reason| {
+                                    (StatusReply::Rejected(reason), Vec::new())
+                                });
+                                let response = respond(send, &page, &rights, &grants, MAX_STATUS);
+                                let _ = timeout(DEADLINE, response).await;
+                                return;
+                            }
                         };
                         let pending = grants.pending(peer, request);
                         let (reply, read) = match pending {
@@ -242,7 +305,8 @@ impl Node {
                             }
                             _ => (Reply::Rejected(Reject::Denied), None),
                         };
-                        let _ = timeout(DEADLINE, respond(send, reply, read, &grants)).await;
+                        let response = respond(send, &reply, read.as_slice(), &grants, MAX_REPLY);
+                        let _ = timeout(DEADLINE, response).await;
                     });
                 }
                 #[cfg(test)]
@@ -254,27 +318,39 @@ impl Node {
     }
 }
 
-async fn receive(mut recv: RecvStream) -> Result<Request> {
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Frame {
+    Agent(Request),
+    Status(StatusRequest),
+}
+
+async fn receive(mut recv: RecvStream, v2: bool) -> Result<Frame> {
     let bytes = recv.read_to_end(MAX_REQUEST).await?;
-    Ok(serde_json::from_slice(&bytes)?)
+    if v2 {
+        Ok(serde_json::from_slice(&bytes)?)
+    } else {
+        Ok(Frame::Agent(serde_json::from_slice(&bytes)?))
+    }
 }
 
 async fn respond(
     mut send: SendStream,
-    reply: Reply,
-    read: Option<Weak<()>>,
+    reply: &impl Serialize,
+    reads: &[Weak<()>],
     grants: &Grants,
+    limit: usize,
 ) -> Result<()> {
-    let bytes = serde_json::to_vec(&reply)?;
-    ensure!(bytes.len() <= MAX_REPLY, "reply exceeds frame budget");
-    if let Some(right) = read {
+    let bytes = serde_json::to_vec(reply)?;
+    ensure!(bytes.len() <= limit, "reply exceeds frame budget");
+    if !reads.is_empty() {
         let mut remaining = bytes.as_slice();
         while !remaining.is_empty() {
             // Serialize each nonblocking handoff with revocation, never the wait
             // for flow control. A partial JSON frame cannot become a denial.
             let written = poll_fn(|cx| {
                 let _guard = grants.peers();
-                if right.strong_count() == 0 {
+                if reads.iter().any(|right| right.strong_count() == 0) {
                     return Poll::Ready(None);
                 }
                 Pin::new(&mut send).poll_write(cx, remaining).map(Some)
@@ -311,13 +387,31 @@ impl Link {
             request.target.node == self.0.remote_id().to_string(),
             "wrong owner"
         );
-        let bytes = serde_json::to_vec(&request)?;
+        self.exchange(&request, MAX_REPLY).await
+    }
+
+    /// Read one authorized status page over a link opened by `Node::connect_status`.
+    pub async fn status(&self, request: StatusRequest) -> Result<StatusReply> {
+        ensure!(self.0.alpn() == STATUS_ALPN, "status requires version two");
+        ensure!(
+            request.node == self.0.remote_id().to_string(),
+            "wrong owner"
+        );
+        self.exchange(&request, MAX_STATUS).await
+    }
+
+    async fn exchange<T: DeserializeOwned>(
+        &self,
+        request: &impl Serialize,
+        limit: usize,
+    ) -> Result<T> {
+        let bytes = serde_json::to_vec(request)?;
         ensure!(bytes.len() <= MAX_REQUEST, "request exceeds frame budget");
         timeout(DEADLINE, async {
             let (mut send, mut recv) = self.0.open_bi().await?;
             send.write_all(&bytes).await?;
             send.finish()?;
-            let response = recv.read_to_end(MAX_REPLY).await?;
+            let response = recv.read_to_end(limit).await?;
             Ok(serde_json::from_slice(&response)?)
         })
         .await?

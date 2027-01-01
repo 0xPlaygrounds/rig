@@ -13,7 +13,7 @@ pub use status::{StatusReply, StatusRequest, StatusRow, StatusScope, StatusState
 #[cfg(feature = "network")]
 mod network;
 #[cfg(feature = "network")]
-pub use network::{Grant, Grants, Link, Node, Pending};
+pub use network::{Grant, Grants, Link, Node, Pending, PendingStatus};
 
 /// Stable, non-recycled identities. The node is the owner's Iroh endpoint ID.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
