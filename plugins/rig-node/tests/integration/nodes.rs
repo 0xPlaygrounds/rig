@@ -42,6 +42,9 @@ impl Home {
 
 struct Host {
     endpoint: Node,
+    /// The machines that were taken out since its session ended. Each pairing is a
+    /// new one, so what such a one had asked for is nobody's as it starts again.
+    gone: BTreeSet<String>,
     plugins: Vec<String>,
     home: Option<Home>,
     owner: Option<Owner>,
@@ -100,6 +103,7 @@ impl Network {
         };
         let host = Host {
             endpoint,
+            gone: BTreeSet::new(),
             plugins: plugins.to_vec(),
             home: None,
             owner: None,
@@ -314,6 +318,9 @@ impl Network {
     pub(super) fn unpair(&mut self, node: &str) -> Result<()> {
         let peer = self.hosts.get(node).context("unknown host")?.endpoint.id();
         self.unpaired.insert(node.to_owned());
+        for host in self.hosts.values_mut().filter(|host| host.owner.is_none()) {
+            host.gone.insert(node.to_owned());
+        }
         self.grant();
         let owners = self.hosts.values().filter_map(|host| host.owner.as_ref());
         let gone: Vec<_> = owners
@@ -416,7 +423,7 @@ impl Network {
         let known = self
             .hosts
             .iter()
-            .filter(|(other, _)| !self.unpaired.contains(*other));
+            .filter(|(other, _)| !self.unpaired.contains(*other) && !host.gone.contains(*other));
         let known: Vec<_> = known.map(|(_, host)| host.endpoint.id()).collect();
         let plugin = NodePlugin::new(host.endpoint.id(), id, known);
         let (orders, todo) = channel::<Box<dyn FnOnce(&mut App) + Send>>();
@@ -488,6 +495,7 @@ impl Network {
             task,
         };
         if let Some(host) = self.hosts.get_mut(node) {
+            host.gone.clear();
             host.owner = Some(owner);
         }
         self.grant();

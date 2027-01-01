@@ -172,6 +172,16 @@ impl Truth {
     }
 }
 
+/// What is known of how a call came to be wrong, for two faults of the version
+/// that random histories were made for.
+fn tag(truth: &Truth, went_on: bool) -> &'static str {
+    match truth.crashed && !truth.told {
+        true if truth.lost || truth.failed => " {it had ended, and then its machine died}",
+        true if went_on => " {it went on in the background, and then its machine died}",
+        _ => "",
+    }
+}
+
 /// The last exchange a model was sent for an agent.
 struct Latest {
     exchange: String,
@@ -261,6 +271,10 @@ struct Judge<'a> {
     unanswered: BTreeMap<AgentRef, Vec<String>>,
     /// What was asked about in a turn whose model failed for good.
     handed: BTreeSet<String>,
+    /// Calls a model was told go on in the background.
+    went_on: BTreeSet<String>,
+    /// Calls of what the person took back.
+    taken_back: BTreeSet<String>,
     /// What the person took back of what they had said to an agent.
     rewound: BTreeSet<(AgentRef, String)>,
     /// What waits for the turn of its agent to end.
@@ -351,6 +365,8 @@ pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgeme
         inherited: BTreeMap::new(),
         unanswered: BTreeMap::new(),
         handed: BTreeSet::new(),
+        went_on: BTreeSet::new(),
+        taken_back: BTreeSet::new(),
         rewound: BTreeSet::new(),
         later: BTreeMap::new(),
         asleep: BTreeMap::new(),
@@ -749,6 +765,9 @@ impl Judge<'_> {
                         self.asleep.insert(id.clone(), to.clone());
                     }
                 }
+                if matches!(action, Action::PowerCut { .. }) {
+                    self.unwritten(node);
+                }
                 self.owed.retain(|agent, _| agent.node != *node);
                 self.later.retain(|_, agent| agent.node != *node);
                 self.waking.retain(|_, agent| agent.node != *node);
@@ -789,6 +808,35 @@ impl Judge<'_> {
         }
     }
 
+    /// The power of `node` went, so what was not on its disk may be gone. That is
+    /// all but what a person said, which was written before it was taken.
+    fn unwritten(&mut self, node: &str) {
+        let here = |agent: &AgentRef| agent.node == *node;
+        let other = self.reports.iter().chain(&self.summaries);
+        let other = other.filter(|id| {
+            let to = self.said.get(*id).and_then(Option::as_ref);
+            to.is_some_and(here)
+        });
+        let other: Vec<String> = other.cloned().collect();
+        self.unsure.extend(other.iter().cloned());
+        // So may that something was taken back, or went into a summary.
+        self.rewound.retain(|(agent, _)| !here(agent));
+        for (agent, known) in &mut self.known {
+            known.retain(|_, known| {
+                let said = self.said.contains_key(&known.what) && !other.contains(&known.what);
+                !here(agent) || said
+            });
+        }
+        let said = |fork: &AgentRef| self.said.values().any(|to| to.as_ref() == Some(fork));
+        let new = self
+            .inherited
+            .keys()
+            .filter(|fork| here(fork) && !said(fork));
+        for fork in new.cloned().collect::<Vec<_>>() {
+            self.inherited.remove(&fork);
+        }
+    }
+
     /// The person says `id` to an agent. What waited for it since before a crash
     /// goes with that, from now on and not only once it was said to be taken, as
     /// the model can be asked before that.
@@ -818,7 +866,9 @@ impl Judge<'_> {
         let Some(Some(agent)) = self.said.get(id).cloned() else {
             return;
         };
-        if self.latest.get(&agent).is_none_or(|latest| latest.answered) {
+        let latest = self.latest.get(&agent);
+        let stopped = self.stopped_turns.get(&agent);
+        if latest.is_none_or(|it| it.answered || stopped == Some(&it.exchange)) {
             return;
         }
         // The model can have been asked with it already.
@@ -902,6 +952,7 @@ impl Judge<'_> {
             let shown = self.screens.iter();
             let shown = shown.filter(|it| it.connected && it.showing.as_ref() == Some(&agent));
             let (mut here, mut there, mut gone) = (Vec::new(), Vec::new(), Vec::new());
+            let mut said_more = BTreeMap::new();
             let mut learnt = Vec::new();
             for surface in shown {
                 let name = &surface.name;
@@ -909,6 +960,14 @@ impl Judge<'_> {
                     continue;
                 };
                 let marks = self.marks.get(name);
+                // Of an earlier stop it can have said the same, before it was learnt.
+                let more = notes(surface).into_iter();
+                let more = more.filter(|(text, times)| {
+                    let times_before = before.now.get(text);
+                    times_before.is_none_or(|before| times > before)
+                });
+                let more: BTreeSet<String> = more.map(|(text, _)| text).collect();
+                said_more.insert(name.clone(), more);
                 let new = notes(surface).into_iter().filter(|(text, times)| {
                     let more = before.now.get(text).is_none_or(|before| times > before);
                     more && (marks.is_some() || !before.ever.contains(text))
@@ -932,7 +991,9 @@ impl Judge<'_> {
                 here.iter()
                     .any(|here| new.is_subset(here) && new.len() < here.len())
             };
-            let silent = there.into_iter().filter(|(_, new)| less(new));
+            let silent = there
+                .into_iter()
+                .filter(|(name, new)| less(new) && said_more.get(name).is_none_or(&less));
             let silent: Vec<String> = silent.map(|(name, _)| name).collect();
             self.marks.extend(learnt);
             for name in gone {
@@ -989,19 +1050,13 @@ impl Judge<'_> {
             for (at, call) in exchange.iter().flat_map(|it| it.calls.iter().enumerate()) {
                 let place = format!("{id}.{at}");
                 tokens.extend([self.world.payload(&place), self.world.result(&call.op)]);
+                self.taken_back.insert(place.clone());
                 self.summed.insert(place);
             }
             self.rewound.insert((agent.clone(), id.clone()));
         }
         if let Some(known) = self.known.get_mut(agent) {
             known.retain(|token, _| !tokens.contains(token));
-        }
-        if let Some(issued) = self.issued.get_mut(agent) {
-            let of = |call: &String| {
-                call.rsplit_once('.')
-                    .is_some_and(|(id, _)| gone.iter().any(|it| it == id))
-            };
-            issued.retain(|call| !of(call));
         }
         // It need not be anywhere any more, and a window need not show it.
         self.summed.extend(gone);
@@ -1191,7 +1246,11 @@ impl Judge<'_> {
     /// What a request tells the model of each call that ran unasked and
     /// reached the outside is so, or says that it is uncertain.
     fn tells(&mut self, agent: &AgentRef, request: &ModelRequest) {
-        let issued = self.issued.get(agent).cloned().unwrap_or_default();
+        let mut issued = self.issued.get(agent).cloned().unwrap_or_default();
+        // What a summary stands for, or was taken back, is not among them.
+        issued.retain(|place| {
+            !self.summed.contains(place) || request.raw.contains(&self.world.payload(place))
+        });
         let id = |place: &String| {
             let own = self.scenario.call(place).and_then(|call| call.id.clone());
             own.unwrap_or_else(|| place.clone())
@@ -1228,6 +1287,9 @@ impl Judge<'_> {
                 Some(said) => said.status,
                 None => None,
             };
+            if status == Some(CallStatus::Running) {
+                self.went_on.insert(place.clone());
+            }
             if let Some(CallStatus::Failed | CallStatus::Refused) = status {
                 self.told_undone.insert(place.clone());
             }
@@ -1247,6 +1309,7 @@ impl Judge<'_> {
                 let quoted = serde_json::to_string(line).unwrap_or_default();
                 !request.raw.contains(quoted.trim_matches('"'))
             });
+            let tag = tag(truth, self.went_on.contains(place));
             self.saw(Gate::Honest);
             match (result, status) {
                 (None, _) => self.breach(
@@ -1259,7 +1322,9 @@ impl Judge<'_> {
                 ),
                 (Some(_), Some(status)) if !right => self.breach(
                     Gate::Honest,
-                    format!("the model is told that {place} is {status:?}, which is not known"),
+                    format!(
+                        "the model is told that {place} is {status:?}, which is not known{tag}"
+                    ),
                 ),
                 _ => {}
             }
@@ -1518,7 +1583,8 @@ impl Judge<'_> {
         let mut theirs = self.order.iter().filter(|id| {
             let to = self.said.get(*id);
             let to = to.is_some_and(|to| to.as_ref() == Some(agent));
-            to && !self.summed.contains(*id) && !self.dead.contains(*id)
+            let gone = self.handed.contains(*id) || self.unsure.contains(*id);
+            to && !gone && !self.summed.contains(*id) && !self.dead.contains(*id)
         });
         theirs.next().map(|id| self.world.said(id))
     }
@@ -1664,7 +1730,8 @@ impl Judge<'_> {
                     .find(|it| alone && truth.is_some_and(|truth| !truth.allows(Some(it.status))))
                     .map_or(says, |it| Some(it.status));
                 if truth.is_some_and(|truth| !truth.allows(says)) {
-                    let what = format!("{name} is live without {call} as it stands: {says:?}");
+                    let tag = truth.map_or("", |truth| tag(truth, self.went_on.contains(call)));
+                    let what = format!("{name} is live without {call} as it stands: {says:?}{tag}");
                     self.breach(Gate::Alive, what);
                 }
             }
@@ -1945,9 +2012,16 @@ impl Judge<'_> {
             .iter()
             .filter(|(call, status)| done(status) && applied(call));
         if shown.count() != right.count() {
+            let wrong = statuses.iter();
+            let mut wrong = wrong.filter(|(call, status)| done(status) && !applied(call));
+            let first = wrong.next().and_then(|(call, _)| {
+                let truth = self.calls.get(call)?;
+                Some(tag(truth, self.went_on.contains(call)))
+            });
+            let tag = first.unwrap_or_default();
             self.breach(
                 Gate::Honest,
-                format!("{} shows a call as done that never was", surface.name),
+                format!("{} shows a call as done that never was{tag}", surface.name),
             );
         }
     }
@@ -2056,13 +2130,18 @@ impl Judge<'_> {
             let (true, Some((read, agent))) = (truth.arrived, read) else {
                 continue;
             };
+            // What was taken back is shown no more, or again after a power cut.
+            if self.taken_back.contains(&call) {
+                continue;
+            }
             let says = self.statuses(&agent, &read.calls).get(&call).copied();
             let right = truth.allows(says);
+            let tag = tag(&truth, self.went_on.contains(&call));
             if !right {
                 let Truth { applied, told, .. } = truth;
                 self.breach(
                     Gate::Honest,
-                    format!("{call} ends as {says:?} (applied: {applied}, answered: {told})"),
+                    format!("{call} ends as {says:?} (applied: {applied}, answered: {told}){tag}"),
                 );
             }
         }

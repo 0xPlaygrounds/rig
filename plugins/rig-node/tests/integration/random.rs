@@ -5,7 +5,7 @@
 //! pass, as for a planted fault.
 
 use super::trial;
-use rig_nodes_conformance::histories::{History, history, shrink, signature};
+use rig_nodes_conformance::histories::{History, history, is_known, shrink, signature};
 use rig_nodes_conformance::{Evidence, Judgement, Pace, Scenario, Status, World, judge, play};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -56,7 +56,10 @@ fn wrong(played: &Result<(Judgement, Evidence), String>) -> BTreeSet<String> {
 /// The same failure again three times, and the shortest history that has it.
 fn sorted(made: &History, seed: u64, first: &BTreeSet<String>) -> (usize, Option<Scenario>) {
     // The worst of it is what has to stay.
-    let hard = first.iter().find(|line| !line.starts_with("Alive"));
+    let new = || first.iter().filter(|line| !is_known(line));
+    let hard = new()
+        .find(|line| !line.starts_with("Alive"))
+        .or(new().next());
     let Some(worst) = hard.or(first.first()) else {
         return (0, None);
     };
@@ -100,12 +103,15 @@ impl Runs {
                 "made": kinds, "wrong": found});
             if !found.is_empty() {
                 println!("seed {seed} {status:?} {found:#?}");
-                if self.stop {
+                if self.stop && found.iter().any(|line| !is_known(line)) {
                     self.over.store(true, Ordering::SeqCst);
                 }
                 let new = {
                     let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
-                    let new = !self.stop && found.iter().any(|line| !known.contains(line));
+                    let new = !self.stop
+                        && found
+                            .iter()
+                            .any(|line| !known.contains(line) && !is_known(line));
                     known.extend(found.iter().cloned());
                     new
                 };

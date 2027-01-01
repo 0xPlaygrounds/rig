@@ -1,1 +1,1 @@
-{"sample": true, "runs": [{"name": "second", "fault": "", "from": 9000100, "count": 120}]}
+{"sample": true, "runs": [{"name": "third-a", "fault": "", "from": 9000300, "count": 120}, {"name": "third-b", "fault": "", "from": 9000420, "count": 120}]}

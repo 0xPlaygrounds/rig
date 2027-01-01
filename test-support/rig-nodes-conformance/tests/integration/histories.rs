@@ -16,7 +16,7 @@ fn run(story: &Scenario, seed: u64, fault: Option<Fault>) -> Judgement {
 #[test]
 fn what_is_right_passes_in_any_order() {
     let mut wrong = BTreeMap::new();
-    for seed in 0..400 {
+    for seed in 0..600 {
         let story = history(seed, false).story;
         let judged = run(&story, seed, None);
         if !judged.passed() {

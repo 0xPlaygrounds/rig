@@ -366,7 +366,12 @@ impl Maker {
         let all = self.minds.iter().enumerate();
         let all = all.filter(|(_, mind)| self.linked(node, &mind.at.node));
         let all = all.map(|(at, _)| at).collect();
-        let agent = self.pick(all).unwrap_or(0);
+        // The sample opens no window on what it does not reach.
+        let agent = match (self.pick(all), self.real) {
+            (Some(agent), _) => agent,
+            (None, true) => 0,
+            (None, false) => return,
+        };
         self.open_at(node, name, agent);
     }
 
@@ -439,6 +444,14 @@ impl Maker {
         self.minds.iter().any(|mind| mind.at.node == node)
     }
 
+    /// The person's windows that can be closed and opened again.
+    fn openable(&self) -> Vec<usize> {
+        let own = self.views.iter().enumerate();
+        let own = own
+            .filter(|(_, view)| !view.name.starts_with("at ") && (self.real || self.reaches(view)));
+        own.map(|(at, _)| at).collect()
+    }
+
     fn retries(&self) -> Vec<usize> {
         let all = self.windows(|_| true).into_iter();
         all.filter(|at| self.views.get(*at).is_some_and(|view| view.last.is_some()))
@@ -485,7 +498,7 @@ impl Maker {
             }
             Kind::Pair => !self.nodes(|_, it| it.removed).is_empty(),
             Kind::Turn => self.turns().next().is_some(),
-            Kind::Reopen => self.views.iter().any(|view| !view.name.starts_with("at ")),
+            Kind::Reopen => !self.openable().is_empty(),
             Kind::Companion => self.partners().next().is_some(),
             Kind::Say => self.companion.is_some_and(|agent| {
                 let minds = self.minds.get(agent);
@@ -841,9 +854,7 @@ impl Maker {
                 }
             }
             Kind::Reopen => {
-                let own = self.views.iter().enumerate();
-                let own = own.filter(|(_, view)| !view.name.starts_with("at "));
-                let own = own.map(|(at, _)| at).collect();
+                let own = self.openable();
                 let Some(at) = self.pick(own) else { return };
                 let view = self.views.remove(at);
                 let surface = view.name.clone();
@@ -1087,6 +1098,17 @@ pub fn signature(judged: &Judgement) -> BTreeSet<String> {
         format!("{:?}: {}", finding.gate, words.join(" "))
     });
     plain.collect()
+}
+
+/// Whether a line of a [`signature`] is one of the faults of f18e58747 that were
+/// found before the measured histories, each by its own words.
+pub fn is_known(line: &str) -> bool {
+    let known = [
+        "its model failed, and it is gone",
+        "{it had ended, and then its machine died}",
+        "{it went on in the background, and then its machine died}",
+    ];
+    known.iter().any(|words| line.contains(words))
 }
 
 /// The shortest history that `fails` still, found by leaving steps out, in at most
