@@ -76,8 +76,8 @@ use super::restore::{Interrupted, answer_interrupted, mark_calls, stop_restored}
 use super::session_log::{Drain, SessionLog, save_now};
 use super::tasks::{Running, Wake, drain_or_drop, finish};
 use super::tools::{
-    CallHandler, Footprint, InReply, OriginalCall, Serves, ToolRequest, ToolStarts, complete_calls,
-    compute_footprints, refuse_calls,
+    CallHandler, Footprint, InReply, OriginalCall, Serves, ToolBinding, ToolRequest, ToolStarts,
+    complete_calls, compute_footprints, refuse_calls,
 };
 use super::turn::{
     Adapted, Exiting, ModelRequest, NO_MODEL, ReplyCall, SentTo, StreamDelta, WaitingCall,
@@ -1533,6 +1533,32 @@ fn start(
             purpose: effect.purpose.clone(),
         };
         let mut started = commands.entity(entity);
+        if let Some(binding) = item.binding {
+            let valid = item.request.is_none()
+                && item.model.is_none()
+                && item.of.is_some_and(|of| {
+                    turns
+                        .get(of.0)
+                        .is_ok_and(|(turn, ..)| Some(turn.0) == agent)
+                })
+                && item.tool.is_some_and(|request| {
+                    tools.tool(&request.call, agent).is_ok_and(|(tool, _)| {
+                        binding.agrees(
+                            (entity, effect, item.slot, item.of),
+                            (agent, caller),
+                            tool,
+                            request,
+                            item.handler,
+                        )
+                    })
+                });
+            if !valid {
+                started.try_insert_if_new(Outcome::new(Resolution::refused(
+                    "The approved call changed.",
+                )));
+                continue;
+            }
+        }
         if let Some(mut model) = item.model {
             let Some(adapted) = item.adapted else {
                 let report = ErrorReport::new(ErrorKind::HandlerUnavailable, NO_MODEL);
@@ -1581,7 +1607,16 @@ fn start(
                     }
                     (Ok((tool, Serves::Open(open))), None) => {
                         let open = *open;
+                        let binding = item.binding.cloned();
                         commands.queue(move |world: &mut World| {
+                            if binding.is_some_and(|b| !b.still_open(world, entity, tool)) {
+                                if let Ok(mut call) = world.get_entity_mut(entity) {
+                                    call.insert_if_new(Outcome::new(Resolution::refused(
+                                        "The approved call changed.",
+                                    )));
+                                }
+                                return;
+                            }
                             if let Err(report) = open(world, tool, entity, Started { at })
                                 && let Ok(mut call) = world.get_entity_mut(entity)
                             {
@@ -1648,6 +1683,8 @@ struct StartItem {
     effect: &'static Effect,
     decision: &'static Decision,
     request: Option<&'static EffectRequest>,
+    binding: Option<&'static ToolBinding>,
+    slot: Option<&'static InReply>,
     tool: Option<&'static ToolRequest>,
     original: Option<&'static OriginalCall>,
     supersedes: Has<Supersedes>,

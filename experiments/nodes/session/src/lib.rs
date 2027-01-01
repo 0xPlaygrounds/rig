@@ -18,6 +18,7 @@ use std::path::Path;
 
 use journal::Journal;
 use rig_harness::prelude::*;
+use rig_harness::rig_ecs::tools::ToolBinding;
 use rig_nodes_transport::{Op, Reject, Reply, Request};
 use uuid::Uuid;
 
@@ -66,6 +67,7 @@ struct Challenge {
     agent: Entity,
     ask: Ask,
     held: Entity,
+    binding: ToolBinding,
     call: ToolCall,
     arguments_json: String,
     token: String,
@@ -132,6 +134,7 @@ impl Session {
             world.get::<Decision>(*e).is_some_and(|d| !d.is_decided())
                 && world.get::<Outcome>(*e).is_none()
         });
+        let mut registrations = world.query::<(Entity, &ToolDef)>();
         let mut questions = world.query_filtered::<(Entity, &Ask, &ForAgent, &Decision), (Without<Outcome>, Without<Settled>)>();
         for (entity, ask, agent, decision) in questions.iter(world) {
             if decision.is_decided()
@@ -155,6 +158,18 @@ impl Session {
             if request.call.function.invalid_arguments.is_some() {
                 continue;
             }
+            if world.get::<ForAgent>(held).is_none_or(|a| a.0 != agent.0) {
+                continue;
+            }
+            let Some((tool, _)) = registrations
+                .iter(world)
+                .find(|(_, def)| def.0.name == request.call.function.name)
+            else {
+                continue;
+            };
+            let Some(binding) = ToolBinding::capture(world, held, tool) else {
+                continue;
+            };
             let arguments_json = serde_json::to_string(&request.call.function.arguments)?;
             let token = Uuid::new_v4().to_string();
             let text = serde_json::json!({"pending":token,"title":ask.title,"body":ask.body,
@@ -168,6 +183,7 @@ impl Session {
                     agent: agent.0,
                     ask: ask.clone(),
                     held,
+                    binding,
                     call: request.call.clone(),
                     arguments_json,
                     token,
@@ -265,11 +281,14 @@ impl Session {
                 if active.is_none() || decision.is_decided() {
                     return Reply::Rejected(Reject::Stale);
                 }
-                record("approved", pending.clone()).map(|seq| {
+                let receipt = record("approved", pending.clone());
+                if receipt.is_ok()
+                    && let Some(challenge) = self.pending.remove(&entity)
+                {
                     decision.decide(Decider::Person, Answer::choice("allow").outcome());
-                    self.pending.remove(&entity);
-                    seq
-                })
+                    world.entity_mut(challenge.held).insert(challenge.binding);
+                }
+                receipt
             }
             Op::Cancel { turn, .. } => {
                 if !active.is_some_and(|seq| seq.to_string() == *turn) {

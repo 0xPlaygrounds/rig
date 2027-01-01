@@ -1,11 +1,11 @@
-name: Node session trial
+name: Node dispatch binding trial
 on:
   push:
-    branches: [nodes/public-adapter]
+    branches: [nodes/dispatch-binding]
     paths:
       - .github/workflows/nodes-session.yml
       - experiments/nodes/**
-      - crates/rig-node-companion/**
+      - crates/rig-ecs/src/**
       - test-support/rig-nodes-conformance/**
 permissions:
   contents: read
@@ -17,36 +17,24 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          fetch-depth: 3
       - uses: ./.github/actions/rust-setup
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-          path: projected
-          ref: 5a3274ce363750f7801534712b297e9864a07523
-          sparse-checkout: experiments/nodes/session/src
-      - name: Public suite on matched owners
+      - name: Reproduce on unbound dispatch, then exercise guarded dispatch
         working-directory: experiments/nodes/session
         shell: bash
         run: |
-          cp src/owner.rs "$RUNNER_TEMP/front.rs"
-          cp ../../../projected/experiments/nodes/session/src/owner.rs "$RUNNER_TEMP/projected.rs"
+          baseline=1e9a1a3c854eb8ee1a4ffda330f1ddec70a6337f
+          paths=(../../../crates/rig-ecs/src/{stage,tools}.rs src/lib.rs)
+          git diff --name-only "$baseline" HEAD
+          git diff --exit-code "$baseline" HEAD -- src/tests.rs src/tests/dispatch.rs
           cargo generate-lockfile
           sha256sum Cargo.lock
-          seed=$RANDOM
-          order=(front projected)
-          if (( seed % 2 )); then order=(projected front); fi
-          echo "run=$GITHUB_RUN_ID base=$GITHUB_SHA order_seed=$seed order=${order[*]} scenario_seed=1"
           result=0
-          for arm in "${order[@]}"; do
-            echo "::group::$arm"
-            cp "$RUNNER_TEMP/$arm.rs" src/owner.rs
-            git hash-object src/owner.rs
-            git diff --name-only HEAD
-            cargo test --locked --lib -- --nocapture --test-threads=1 || result=1
-            cargo test --locked --test integration -- --nocapture --test-threads=1 || result=1
-            cargo run --locked --example crossing || result=1
-            echo '::endgroup::'
-          done
+          git restore --source="$baseline" --worktree -- "${paths[@]}"
+          UNBOUND_CONTROL=1 cargo test --locked --lib tests::dispatch:: -- --nocapture --test-threads=1 || result=1
+          git restore --source=HEAD --worktree -- "${paths[@]}"
+          git diff --exit-code HEAD -- "${paths[@]}"
+          cargo test --locked --lib -- --nocapture --test-threads=1 || result=1
           exit "$result"
       - uses: actions/upload-artifact@v4
         if: always()
