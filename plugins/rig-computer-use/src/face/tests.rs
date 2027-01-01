@@ -27,7 +27,7 @@ fn what_is_written_goes_with_the_window_it_was_written_from() {
     assert!(face.look().line);
     let wrote = face.close(Some("unsubscribe me".to_owned()));
     let expected = Wrote {
-        to: None,
+        to: Companion::default(),
         text: "unsubscribe me".to_owned(),
         window: Some(window("News")),
     };
