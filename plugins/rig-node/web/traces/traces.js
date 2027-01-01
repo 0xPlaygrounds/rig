@@ -85,6 +85,12 @@ export const traces = {
 
 /** What the shipped page also does. An edit may do without. */
 export const shortcuts = {
+  // While an agent works, what is typed can wait for the end of its turn.
+  later: [
+    tell({ ...world, agents: [{ ...agents[0], busy: true, status: 'working' }, agents[1]] }, chat(LAPTOP, [text('$laptop')])),
+    { shows: '$laptop' }, { write: '$next' }, { key: 'Tab' },
+    { sent: [{ ...prompt(LAPTOP, '$next'), queue: true }] }, { box: '' },
+  ],
   keys: [
     tell({ ...world, agents: [...agents, agent('k3', 'sett')] }, chat(LAPTOP, [text('$laptop')])),
     { shows: '$laptop' },

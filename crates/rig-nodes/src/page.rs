@@ -34,13 +34,34 @@ const PLACE: usize = 100;
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
-    Prompt { target: String, text: String },
-    Draft { target: String, text: String },
-    Show { target: String },
-    Stop { target: String },
-    Place { target: String, at: String },
-    Older { target: String },
-    Whole { target: String, id: String },
+    /// With `queue` a busy agent gets it after its turn.
+    Prompt {
+        target: String,
+        text: String,
+        #[serde(default)]
+        queue: bool,
+    },
+    Draft {
+        target: String,
+        text: String,
+    },
+    Show {
+        target: String,
+    },
+    Stop {
+        target: String,
+    },
+    Place {
+        target: String,
+        at: String,
+    },
+    Older {
+        target: String,
+    },
+    Whole {
+        target: String,
+        id: String,
+    },
 }
 
 /// What a page is told.
@@ -519,7 +540,7 @@ impl Page {
                     self.commands.push(Request { target, op });
                 }
             }
-            Action::Prompt { text, .. } => {
+            Action::Prompt { text, queue, .. } => {
                 let known = |sent: &Sent| match sent.request.as_ref().map(|it| &it.op) {
                     Some(Op::Submit { id: it, .. }) => *it == id,
                     _ => false,
@@ -535,7 +556,7 @@ impl Page {
                     id: id.clone(),
                     text: text.clone(),
                     from: Origin::Person,
-                    queue: false,
+                    queue,
                 };
                 let target = view.target.clone();
                 let request = Request { target, op };

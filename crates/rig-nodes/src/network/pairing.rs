@@ -285,10 +285,14 @@ pub struct PairedNode {
 }
 
 impl PairedNode {
-    /// Create a named identity once or reopen it with the same name or None.
-    /// Uses Iroh discovery and relays. Never replaces broken identity files.
-    pub async fn open(dir: &Path, name: Option<&str>) -> Result<Self> {
-        Self::bind(dir, name, Endpoint::builder(presets::N0)).await
+    /// Opens the identity in `dir`, or makes one called `name` and saves it, so
+    /// that it is the same one after a restart, paired or not. Uses Iroh
+    /// discovery and relays. Never replaces broken identity files.
+    pub async fn open(dir: &Path, name: &str) -> Result<Self> {
+        let name = (!Store::is_saved(dir)).then_some(name);
+        let node = Self::bind(dir, name, Endpoint::builder(presets::N0)).await?;
+        node.pairing.lock().store.keep()?;
+        Ok(node)
     }
 
     async fn bind(dir: &Path, name: Option<&str>, builder: Builder) -> Result<Self> {

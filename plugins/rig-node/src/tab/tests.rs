@@ -19,9 +19,7 @@ fn seat() -> Seat {
     let (model, runs) = (calling("work"), Runs::default());
     let mut running = Running::start(&MemoryStore::default(), &model, &runs);
     let home = dir.path().join("node");
-    let node = running
-        .runtime
-        .block_on(PairedNode::open(&home, Some("test")));
+    let node = running.runtime.block_on(PairedNode::open(&home, "test"));
     let node = need(node.ok(), "no node");
     let client = running.called(&node.id());
     let tab = Tab::open(home, node, client, running.runtime.handle());
@@ -254,10 +252,7 @@ fn the_tab_is_found_again_and_drafts_with_it() {
     let runtime = seat.running.runtime.handle();
     let other = need(tempfile::tempdir().ok(), "no directory");
     let other = other.path().join("node");
-    let node = seat
-        .running
-        .runtime
-        .block_on(PairedNode::open(&other, Some("b")));
+    let node = seat.running.runtime.block_on(PairedNode::open(&other, "b"));
     let node = need(node.ok(), "no node");
     assert!(fs::copy(home.join("tab"), other.join("tab")).is_ok());
     let client = seat.running.client();
@@ -373,4 +368,62 @@ fn an_edit_is_offered_once_it_rests_and_not_again_once_it_failed() {
     assert_eq!((offers(&mut inner), offers(&mut inner)), (0, 0));
     edit("mended");
     assert_eq!((offers(&mut inner), offers(&mut inner)), (0, 1));
+}
+
+/// A machine that is paired with none, started again after nobody said that it
+/// ends. The tab finds the same agents, with what was typed for them.
+#[test]
+fn a_machine_that_was_never_paired_is_the_same_after_a_restart() {
+    let mut seat = seat();
+    let home = seat.dir.path().join("node");
+    let _lines = listen(&seat);
+    let target = shown(&mut seat);
+    let draft = Action::Draft {
+        target: target.clone(),
+        text: "half a thought".to_owned(),
+    };
+    seat.tab.lock().act("1".to_owned(), draft);
+    seat.tab.keep();
+    let node = seat.running.app.world().resource::<crate::Node>();
+    let id = node.node.clone();
+    let Seat { running, tab, dir } = seat;
+    drop((running, tab));
+
+    let (model, runs) = (calling("work"), Runs::default());
+    let mut running = Running::start(&MemoryStore::default(), &model, &runs);
+    let runtime = running.runtime.handle().clone();
+    let again = runtime.block_on(PairedNode::open(&home, "another name"));
+    let again = need(again.ok(), "it does not start again");
+    assert_eq!((again.id(), again.name()), (id, "test".to_owned()));
+    let client = running.called(&again.id());
+    let tab = need(Tab::open(home, again, client, &runtime).ok(), "no tab");
+    let drafts = tab.lock().page.drafts();
+    assert_eq!(
+        drafts.get(&target).map(String::as_str),
+        Some("half a thought")
+    );
+}
+
+/// Has the tab ask for what is new, as if a browser listened.
+fn listen(seat: &Seat) -> mpsc::UnboundedReceiver<String> {
+    let (send, lines) = mpsc::unbounded_channel();
+    seat.tab.lock().news = Some(send);
+    lines
+}
+
+/// The key of the first agent that is listed.
+fn shown(seat: &mut Seat) -> String {
+    let began = Instant::now();
+    loop {
+        seat.running.app.update();
+        for tell in seat.tab.lock().page.all() {
+            if let Tell::World { agents, .. } = tell
+                && let Some(agent) = agents.first()
+            {
+                return agent.target.clone();
+            }
+        }
+        assert!(began.elapsed() < Duration::from_secs(20), "no agent");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

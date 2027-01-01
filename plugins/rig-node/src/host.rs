@@ -19,6 +19,8 @@ use crate::{Client, join, systems};
 
 /// How long an invitation waits for the other machine.
 const INVITED: Duration = Duration::from_secs(600);
+/// How long an exit waits until the other machines heard of it.
+const FAREWELL: Duration = Duration::from_secs(1);
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -30,7 +32,7 @@ pub struct RigNodePlugin;
 
 /// The links, for the targets of agents that come later.
 #[derive(Resource)]
-struct Links(PairedNode);
+struct Links(PairedNode, Option<Tab>);
 
 /// How many agents are at work.
 #[derive(Resource, Default, Clone)]
@@ -50,7 +52,13 @@ impl Plugin for RigNodePlugin {
                 .before(crate::answer)
                 .run_if(resource_exists::<Links>),
         )
-        .add_systems(PostUpdate, count.after(ActivitySystems));
+        .add_systems(PostUpdate, count.after(ActivitySystems))
+        .add_systems(
+            Last,
+            leave
+                .in_set(OnAppExitSystems)
+                .run_if(on_message::<AppExit>.and(resource_exists::<Links>)),
+        );
     }
 
     fn finish(&self, app: &mut App) {
@@ -78,6 +86,15 @@ impl Plugin for RigNodePlugin {
     }
 }
 
+/// Tells the other machines that this one goes, so that they look for it again at
+/// once, and keeps the drafts of the tab.
+fn leave(links: Res<Links>, runtime: Res<TokioRuntime>) {
+    if let Some(tab) = &links.1 {
+        tab.keep();
+    }
+    let _ = (runtime.0).block_on(async { timeout(FAREWELL, links.0.close()).await });
+}
+
 /// Takes the links and begins to answer, or says why not.
 fn open(app: &mut App) -> Result<()> {
     let world = app.world();
@@ -90,9 +107,7 @@ fn open(app: &mut App) -> Result<()> {
     let runtime = runtime.0.clone();
 
     let dir = home.node();
-    // A machine has its name for good once it is paired.
-    let name = (!dir.join("identity").exists()).then(machine);
-    let node = match runtime.block_on(PairedNode::open(&dir, name.as_deref())) {
+    let node = match runtime.block_on(PairedNode::open(&dir, &machine())) {
         Ok(node) => node,
         Err(_) if held_elsewhere(&home) => {
             return Err(
@@ -119,9 +134,9 @@ fn open(app: &mut App) -> Result<()> {
         };
         serving.serve(handler).await;
     });
-    app.insert_resource(Links(node.clone()));
     let working = app.world_mut().get_resource_or_init::<Working>().0.clone();
     let tab = Tab::open(dir, node.clone(), client.clone(), &runtime);
+    app.insert_resource(Links(node.clone(), tab.as_ref().ok().cloned()));
     let desk = Desk {
         node,
         tab: tab.map_err(|why| format!("there is no page for a browser: {why}")),

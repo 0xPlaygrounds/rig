@@ -83,7 +83,14 @@ fn show(page: &mut Page, agent: &str) {
 
 fn prompt(page: &mut Page, id: &str, text: &str) {
     let (target, text) = (key(&target("a")), text.to_owned());
-    assert!(page.act(Action::Prompt { target, text }, id.to_owned()));
+    assert!(page.act(
+        Action::Prompt {
+            target,
+            text,
+            queue: false
+        },
+        id.to_owned()
+    ));
 }
 
 /// Shows `a`, with the rows 2 and 3 of its conversation. `b` is there too.
@@ -440,4 +447,17 @@ fn a_new_session_and_a_machine_that_was_taken_out_leave_nothing() {
     page.machines(Vec::new());
     assert_eq!(page.key(&a), None);
     assert_eq!(shown(&mut page).1, Vec::<String>::new());
+}
+
+#[test]
+fn a_message_can_wait_for_the_end_of_the_turn() {
+    let mut page = page();
+    let target = key(&target("a"));
+    let said = format!(r#"{{"t":"prompt","target":"{target}","text":"later","queue":true}}"#);
+    let action: Option<Action> = serde_json::from_str(&said).ok();
+    assert!(action.is_some_and(|action| page.act(action, "1".to_owned())));
+    assert!(matches!(
+        asked(&mut page).op,
+        Op::Submit { queue: true, .. }
+    ));
 }

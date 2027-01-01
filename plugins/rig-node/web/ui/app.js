@@ -186,7 +186,9 @@ const show = next => { if (next) { look(); keep(); wanted = next.target; rig.sen
 /** Says which agent is shown, and offers to stop it while it works. */
 function mark() {
   for (const [i, button] of [...$('agents').children].entries()) button.setAttribute('aria-current', agents[i].target === target)
-  $('stop').hidden = !agents.find(agent => agent.target === target)?.busy
+  const busy = agents.find(agent => agent.target === target)?.busy
+  $('stop').hidden = !busy
+  input.placeholder = busy ? 'Enter: say it now. Tab: after this turn.' : ''
 }
 
 const hear = {
@@ -255,11 +257,14 @@ const hear = {
 
 input.oninput = () => rig.send({ t: 'draft', target, text: input.value })
 input.onkeydown = event => {
-  if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return
+  // As in the terminal: Enter says it now, and Tab once the turn is over. Without a turn, Tab goes on to the next control.
+  const later = event.key === 'Tab' && input.value.trim() !== '' && !$('stop').hidden
+  if (event.key !== 'Enter' && !later || event.shiftKey || event.isComposing) return
   event.preventDefault()
   const text = input.value
   if (!text.trim() || target === null) return
-  rig.send({ t: 'prompt', target, text }) // which ends the draft too
+  if (later) rig.send({ t: 'prompt', target, text, queue: true })
+  else rig.send({ t: 'prompt', target, text }) // which ends the draft too
   input.value = '' // only once it is on its way
   place = ''
   keep()

@@ -47,6 +47,7 @@ export async function open() {
     box: async () => input,
     async settle() {},
     async key(chord) {
+      if (chord === 'Tab') { said.push({ t: 'prompt', target, text: input, queue: true }); input = ''; return }
       const at = agents.findIndex(agent => agent.target === target)
       const step = { 'Alt+ArrowUp': -1, 'Alt+ArrowDown': 1 }[chord]
       said.push({ t: 'show', target: agents[(at + step + agents.length) % agents.length].target })

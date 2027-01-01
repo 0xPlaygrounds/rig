@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -96,8 +96,13 @@ impl Store {
         let key_path = dir.join("key");
         let identity_path = dir.join("identity");
         let peers_path = dir.join("peers");
-        // Never turn a missing or copied key into a new trusted identity.
-        if fs::read_dir(dir)?.all(|entry| entry.is_ok_and(|e| e.file_name() == "control.sock")) {
+        // Never turn a missing or copied key into a new trusted identity. The
+        // peers are written last, so without them nobody was ever paired.
+        let absent = |path: &Path| {
+            let found = path.symlink_metadata();
+            matches!(found, Err(error) if error.kind() == ErrorKind::NotFound)
+        };
+        if absent(&peers_path) {
             let name = name.context("initialize with invite or pair")?.to_owned();
             let key = SecretKey::generate();
             let identity = Identity {
@@ -157,6 +162,19 @@ impl Store {
             ensure!(store.peers.insert(name, pin).is_none(), "duplicate peer");
         }
         Ok((store, key))
+    }
+
+    /// Whether `dir` has an identity that was saved whole.
+    pub(super) fn is_saved(dir: &Path) -> bool {
+        dir.join("peers").symlink_metadata().is_ok()
+    }
+
+    /// Saves a new identity before anything relies on it.
+    pub(super) fn keep(&mut self) -> Result<()> {
+        match self.fresh.is_some() {
+            true => self.commit(self.peers.clone()),
+            false => Ok(()),
+        }
     }
 
     pub(super) fn name(&self) -> &str {

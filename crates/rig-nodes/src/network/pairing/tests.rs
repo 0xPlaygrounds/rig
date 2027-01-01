@@ -343,3 +343,44 @@ fn reject_copied_corrupt_missing_or_exposed_keys() -> Result<()> {
     ensure!(Store::open(&a, None).is_err());
     Ok(())
 }
+
+/// A machine that is paired with none is the same one after a restart, whatever
+/// else is in its folder, and can be paired then. What a start left half done is
+/// made anew.
+#[tokio::test]
+async fn an_identity_is_kept_before_anything_is_paired() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("a");
+    let lookup = MemoryLookup::new();
+    let id = {
+        let a = PairedNode::bind(&dir, Some("host"), loopback(&lookup)?).await?;
+        a.pairing.lock().store.keep()?;
+        fs::write(dir.join("tab"), b"{}")?;
+        fs::create_dir(dir.join("page-used"))?;
+        let id = a.id();
+        a.close().await;
+        id
+    };
+    let a = PairedNode::bind(&dir, None, loopback(&lookup)?).await?;
+    ensure!(a.id() == id && a.name() == "host");
+    let b = PairedNode::bind(&temp.path().join("b"), Some("peer"), loopback(&lookup)?).await?;
+    let server = serve(&a, &lookup);
+    let (code, check) = a.invite()?;
+    confirm(&a, &b, &code, check, true).await?;
+    a.close().await;
+    server.await?;
+
+    // The power went between the key and the rest.
+    let half = temp.path().join("half");
+    let (mut store, _) = Store::open(&half, Some("host"))?;
+    store.keep()?;
+    drop(store);
+    fs::remove_file(half.join("peers"))?;
+    fs::remove_file(half.join("identity"))?;
+    ensure!(!Store::is_saved(&half));
+    let (mut store, key) = Store::open(&half, Some("host"))?;
+    store.keep()?;
+    drop(store);
+    ensure!(Store::open(&half, None)?.1.public() == key.public());
+    Ok(())
+}

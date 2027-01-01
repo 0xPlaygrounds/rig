@@ -420,6 +420,16 @@ impl Tab {
         Ok(tab)
     }
 
+    /// Keeps the drafts for the next start.
+    pub(crate) fn keep(&self) {
+        let mut inner = self.lock();
+        let drafts = inner.page.drafts();
+        if drafts != inner.kept.drafts {
+            inner.kept.drafts = drafts;
+            let _ = inner.save();
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -494,6 +504,7 @@ impl Tab {
     }
 
     fn round(&self, node: &PairedNode) {
+        self.keep();
         let mut inner = self.lock();
         if inner
             .code
@@ -501,11 +512,6 @@ impl Tab {
             .is_some_and(|code| code.until <= Instant::now())
         {
             inner.code = None;
-        }
-        let drafts = inner.page.drafts();
-        if drafts != inner.kept.drafts {
-            inner.kept.drafts = drafts;
-            let _ = inner.save();
         }
         if inner
             .news
