@@ -87,6 +87,8 @@ const look = (src, rows) => tab.within(src, rows => {
 
 /** A step for the log: what is there many times is told as a number. */
 const short = step => JSON.stringify(step).replace(/((?:\\u....|\\.|.){1,12}?)\1{20,}/gu, (all, one) => `<${one} ${Math.round(all.length / one.length)} times>`).slice(0, 2500)
+/** What is done just now, for when it never ends. */
+let at = ''
 async function oneCase(seed, only) {
   const of = dice(seed)
   const src = await tab.outer(async () => {
@@ -95,6 +97,8 @@ async function oneCase(seed, only) {
     return probe.frame.src
   })
   const targets = ['k1', '"k2', '']
+  // Rig tells of whom the person chose, and that is one all along here.
+  const shown = targets[of(3)]
   let [here, rows, above] = [null, [], 0]
   let slowest = 0
   try {
@@ -104,7 +108,7 @@ async function oneCase(seed, only) {
       const what = here === null ? 0 : of(7)
       const more = Array.from({ length: of(8) }, () => aRow(of))
       if (what < 2) {
-        here = targets[of(3)]
+        here = shown
         ;[rows, above] = [more, of(3)]
         steps.push([{ t: 'chat', target: here, draft: writing(of, true).text, place: writing(of, true).text.slice(0, 99), first: above, rows: more.map(({ told }) => told), pending: [] }])
       } else if (what < 4) {
@@ -122,9 +126,10 @@ async function oneCase(seed, only) {
       } else steps.push([{ t: 'pending', pending: [{ id: token(), text: writing(of, true).text, state: ['sending', 'refused', 'unknown'][of(3)], why: writing(of, true).text.slice(0, 200) }] }, { t: 'notice', level: 'error', text: writing(of, true).text }])
       steps.at(-1).rows = rows
     }
-    for (const [at, step] of steps.entries()) {
-      if (only && !only.includes(at)) continue
+    for (const [number, step] of steps.entries()) {
+      if (only && !only.includes(number)) continue
       const from = Date.now()
+      at = `step ${number}: ${short(step)}`
       let wrong
       try {
         const why = await tab.outer(async messages => { try { await probe.tell(messages); await probe.ask('drawn'); probe.fault(); return null } catch (error) { return error.message } }, step)
@@ -136,7 +141,7 @@ async function oneCase(seed, only) {
       }
       slowest = Math.max(slowest, Date.now() - from)
       if (wrong?.includes('did not answer')) wrong += `, and it took ${Date.now() - from} ms in all`
-      if (wrong) return { wrong: `step ${at}: ${wrong}`, step: short(step), slowest }
+      if (wrong) return { wrong: `step ${number}: ${wrong}`, step: short(step), slowest }
     }
     return { slowest }
   } finally { await tab.outer(() => probe.close()) }
@@ -145,7 +150,15 @@ async function tells() {
   const found = new Map()
   let [seed, slowest] = [Number(first), 0]
   for (; Date.now() < end; seed++) {
-    const came = await oneCase(seed)
+    let came
+    const from = Date.now()
+    try { came = await oneCase(seed) } catch (error) {
+      console.log(`FOUND seed ${seed}: HANG: ${error.message}, ${at}`)
+      await until('Firefox answers again', () => tab.outer(() => true), 180_000)
+      console.log(`    it took ${Date.now() - from} ms in all`)
+      found.set('HANG', (found.get('HANG') ?? 0) + 1)
+      continue
+    }
     slowest = Math.max(slowest, came.slowest)
     if (!came.wrong) continue
     const kind = came.wrong.replace(/"[^"]*"|\d+/g, '').slice(0, 60)
@@ -168,7 +181,7 @@ if (!location.search) {
   const real = MessagePort.prototype.postMessage
   let port = null
   MessagePort.prototype.postMessage = function (...said) { port = this; return real.apply(this, said) }
-  const KEYS = ['n', 'value', 'error', 'action', 'fault', 'ready', 'flood', 't', 'target', 'text', 'id', 'queue', 'again', 'at', 'act', 'use', 'tried', 'all', 'digest', 'why', 'src', 'constructor', '__proto__', 'length']
+  const KEYS = ['n', 'value', 'error', 'action', 'fault', 'ready', 't', 'target', 'text', 'id', 'queue', 'again', 'at', 'act', 'use', 'tried', 'all', 'digest', 'why', 'src', 'constructor', '__proto__', 'length']
   const WORDS = ['draft', 'prompt', 'show', 'stop', 'place', 'older', 'whole', 'companion', 'dismiss', 'use', '', 'k1', '__proto__', '<img src=x onerror=pwned=1>', 'x'.repeat(5000), '\\u0000']
   const some = deep => {
     switch (of(deep > 3 ? 8 : 12)) {

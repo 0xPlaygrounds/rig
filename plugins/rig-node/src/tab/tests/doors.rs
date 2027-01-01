@@ -492,6 +492,8 @@ impl Known {
                     "/./say",
                 ];
                 ask.path = dice.pick(&paths).to_owned();
+                // What was made for another address can be right there, or not.
+                ask.whole = false;
             }
             9 => ask.framing = dice.pick(&[Framing::Short, Framing::Long, Framing::Chunked]),
             10 if !ask.body.is_empty() => {
