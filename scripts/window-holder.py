@@ -21,7 +21,7 @@ shutil.copy('target/debug/examples/life', artifact)
 set -eu
 case "$1" in
   tree) exit 0 ;;
-  build) test -x "$RIG_LIFE/home/target/debug/rig-harness-agent" ;;
+  build) test ! -f "$RIG_LIFE/fail-build" && test -x "$RIG_LIFE/home/target/debug/rig-harness-agent" ;;
   install)
     cp "$RIG_LIFE/bin/rig" "$RIG_LIFE/bin/update"
     mv "$RIG_LIFE/bin/update" "$RIG_LIFE/bin/rig" ;;
@@ -67,7 +67,7 @@ def until(label, probe):
     raise TimeoutError(label, state)
 
 
-node = ['node', '--window']
+node = ['node']
 errors = []
 
 def check(label, ok):
@@ -88,9 +88,11 @@ try:
         other = dict(os.environ, DISPLAY=':77', WAYLAND_DISPLAY='', XDG_SESSION_ID='other')
         status = sp.check_output([rig, *node, 'status'], env=other, text=True)
         check('another login sees the same holder', status.strip() == 'running')
+        refused = sp.run([rig, '--window'], env=other, capture_output=True, text=True, timeout=10)
+        check('other login told where', refused.returncode != 0 and 'Wayland' in refused.stderr)
     send('picker')
     until('other picker sent', lambda s: not (root/'request').exists())
-    send('close')
+    send('double-close')
     until('first choice', lambda s: s['asking'])
     time.sleep(.5)
     check('close picker on top', json.loads((root/'report').read_text())['front'])
@@ -145,9 +147,25 @@ try:
     run('--window')
     run('node', 'stop', '--yes')
     assert run(*node, 'status') == 'none'
+    legacy = root/'legacy'
+    (legacy/'bin').mkdir(parents=True)
+    good = legacy/'bin/good'
+    good.write_text(r"""#!/bin/sh
+if test -n "$RIG_DESCRIBE"; then
+    printf 'rig-describe 1\nflag\twindow\t-\tWindow\n' > "$RIG_DESCRIBE"
+    exit
+fi
+touch "$RIG_HOME/attempted"
+""")
+    good.chmod(0o755)
+    (root/'fail-build').touch()
+    result = sp.run([rig, '--window'], env=dict(os.environ, RIG_HOME=str(legacy)),
+                    capture_output=True, text=True, timeout=20)
+    check('no unsupported fallback', result.returncode != 0 and not (legacy/'attempted').exists())
     assert not errors, errors
 finally:
     for log in [*home.glob('sessions/*/agent.log'), *home.glob('build.log')]:
-        print(log, log.read_text(errors='replace')[-1300:])
+        lines = log.read_text(errors='replace').splitlines()
+        print(log, '\n'.join(line for line in lines if 'CommandQueue has un-applied' not in line)[-3800:])
     if list((home/'held').glob('*.ctl')):
         run(*node, 'stop', '--yes')

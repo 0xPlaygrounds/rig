@@ -367,7 +367,7 @@ impl TuiTestScreen {
 pub(crate) fn has_screen(
     tui: Option<Res<Tui>>,
     test: Option<Res<TuiTestScreen>>,
-    #[cfg(feature = "window")] window: Query<(), With<super::window::WindowScreen>>,
+    #[cfg(feature = "window")] window: Query<(), With<super::window::RigWindow>>,
 ) -> bool {
     #[cfg(feature = "window")]
     if !window.is_empty() {

@@ -173,9 +173,7 @@ pub fn main() -> ExitCode {
         },
         ["plugin", command @ ..] => plugin::run(&launch, command),
         #[cfg(unix)]
-        ["--window"] if !safe && launch.carry.reason.is_none() => {
-            node::run(&launch, &["--window", "start"])
-        }
+        ["--window"] if !safe && launch.carry.reason.is_none() => node::run(&launch, &["--window"]),
         #[cfg(unix)]
         ["node", command @ ..] => node::run(&launch, command),
         #[cfg(unix)]

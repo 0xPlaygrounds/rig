@@ -33,10 +33,10 @@ it stays on the terminal. Use `rig --terminal` to
 stay in that terminal, for example over SSH with display forwarding.
 Piped input alone does not open a window.
 
-`rig --window` alone uses one instance per Rig home and desktop. The launcher
+`rig --window` alone and `rig node start` share one holder per Rig home. The launcher
 returns once the agent is ready. Start it again to show the same window.
-`rig node --window status`, `rig node --window attach` and
-`rig node --window stop` address this instance instead of the held terminal.
+`rig node status`, `rig node attach` and `rig node stop` address either kind.
+A different desktop is told where the window runs instead of opening another.
 Give `--yes` after `stop` to skip confirmation. A command, a prompt or a
 named session always goes through the ordinary launcher, not to that window.
 

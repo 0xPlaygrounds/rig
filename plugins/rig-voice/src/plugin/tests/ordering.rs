@@ -7,7 +7,7 @@ use rig_tui::{Editor, MainEditor};
 fn a_voice_burst_targets_the_screen_at_each_call() -> Result<(), String> {
     let (mut app, wakes) = app_on(&MemoryStore::default());
     let model = Model::from_stream_turns([reply("received")]);
-    let (handle, events, answers) = Handle::channels();
+    let (handle, events, answers, _) = Handle::channels();
     app.insert_resource(scripted_models([("test/model", &model)]))
         .insert_resource(Invoked::default())
         .add_plugins((

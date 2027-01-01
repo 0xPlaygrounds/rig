@@ -73,6 +73,9 @@ mod mac {
         };
         let mode = UpdateMode::reactive_low_power(Duration::from_secs(1));
         let mut app = App::new();
+        if own {
+            app.insert_resource(rig_tui::WindowFront);
+        }
         let window = WindowPlugin {
             primary_window: own.then(|| Window {
                 title: "own".to_owned(),

@@ -304,45 +304,31 @@ fn the_live_model_is_told_what_33_is_then_how_to_speak() -> Result<(), String> {
 
 #[test]
 fn putting_away_the_window_interrupts_a_stalled_call() {
-    use futures::FutureExt;
-    use futures::future::{AbortHandle, Abortable};
-
-    let (mut app, _) = session(&MemoryStore::default(), true);
-    let (stop, token) = AbortHandle::new_pair();
-    let stalled = Abortable::new(std::future::pending::<()>(), token);
-    let world = app.world_mut();
-    world.resource_mut::<VoiceWanted>().open = true;
-    if let Some((_, handle)) = &world.resource::<Live>().session {
-        handle.lock().expect("call").interrupt = Some(stop);
-    }
-    world.trigger(rig_tui::WindowPresence::Closed);
-    world.flush();
-    assert!(!world.resource::<VoiceWanted>().open);
-    assert!(world.resource::<Live>().session.is_none());
-    assert!(matches!(stalled.now_or_never(), Some(Err(_))));
+    check_interrupted(false);
 }
 
 #[test]
 fn voice_off_then_closing_interrupts_a_stalled_call() {
-    use futures::FutureExt;
-    use futures::future::{AbortHandle, Abortable};
+    check_interrupted(true);
+}
 
+fn check_interrupted(off_first: bool) {
     let (mut app, _) = session(&MemoryStore::default(), true);
-    let (stop, token) = AbortHandle::new_pair();
-    let stalled = Abortable::new(std::future::pending::<()>(), token);
     let world = app.world_mut();
     world.resource_mut::<VoiceWanted>().open = true;
-    if let Some((_, handle)) = &world.resource::<Live>().session {
-        handle.lock().expect("call").interrupt = Some(stop);
+    let (_, handle) = world.resource::<Live>().session.as_ref().expect("call");
+    let stop = handle.lock().expect("call").interrupt.clone();
+    if off_first {
+        world.resource_mut::<VoiceWanted>().open = false;
+        world.init_resource::<VoiceSettings>();
+        world.init_resource::<VoiceTuning>();
+        reconcile(world);
+        assert!(world.resource::<Live>().session.is_none());
+        assert!(stop.lock().expect("interrupt").is_aborted());
     }
-    world.resource_mut::<VoiceWanted>().open = false;
-    world.init_resource::<VoiceSettings>();
-    world.init_resource::<VoiceTuning>();
-    reconcile(world);
-    assert!(world.resource::<Live>().session.is_none());
     world.trigger(rig_tui::WindowPresence::Closed);
     world.flush();
     assert!(!world.resource::<VoiceWanted>().open);
     assert!(world.resource::<Live>().session.is_none());
-    assert!(matches!(stalled.now_or_never(), Some(Err(_))));
+    assert!(stop.lock().expect("interrupt").is_aborted());
 }

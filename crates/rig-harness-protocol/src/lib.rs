@@ -1854,6 +1854,8 @@ const DESCRIBED_HEADER: &str = "rig-describe 1";
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentDescription {
+    /// The window view understands the launcher visibility channel.
+    pub resident_window: bool,
     /// The plugins' commands.
     pub commands: Vec<DescribedCommand>,
     /// The plugins' options, the fronts' included.
@@ -1953,6 +1955,7 @@ impl AgentDescription {
                     name: (*name).to_owned(),
                     help: (*help).to_owned(),
                 }),
+                ["resident-window"] => described.resident_window = true,
                 ["conflict", conflict, ..] => described.conflicts.push((*conflict).to_owned()),
                 // A record of a later version.
                 _ => {}
@@ -1982,6 +1985,9 @@ impl AgentDescription {
             field if is_dash(field) => format!("\\{field}"),
             field => field.to_owned(),
         };
+        if self.resident_window {
+            record("resident-window", &[]);
+        }
         for command in &self.commands {
             let run = if command.terminal {
                 "terminal"

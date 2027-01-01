@@ -283,13 +283,6 @@ fn connect(app: &mut App) {
                     return;
                 }
                 pipeline::close(world);
-                // A graceful hang-up can wait on the network with the microphone open.
-                if let Some((_, handle)) = &world.resource::<Live>().session
-                    && let Ok(handle) = handle.lock()
-                    && let Some(stop) = &handle.interrupt
-                {
-                    stop.abort();
-                }
                 hang_up(world);
             });
         })

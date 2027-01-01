@@ -1,7 +1,7 @@
 name: Held terminal
 on:
   push:
-    branches: [nodes/held]
+    branches: [nodes/held, nodes/window-life]
 permissions:
   contents: read
 jobs:

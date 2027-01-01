@@ -10,19 +10,20 @@ use rig_harness_protocol::launch::Launch;
 use rig_harness_protocol::{Home, RunDir, TERMINAL_OPTION, is_free};
 use rig_workspaces::hold::state::Held;
 use rig_workspaces::hold::{
-    AttachOutcome, HoldError, HoldLayout, HolderConfig, attach, holder::start_linked,
+    AttachOutcome, HoldError, HoldLayout, HolderConfig, attach,
+    holder::{DESKTOP, start_linked},
 };
 
 use crate::run::refused;
 
 pub(crate) const USAGE: &str = "\
 Usage: rig node start [-r <id|name>]
-       rig node [--window] attach | stop [--yes] | status
+       rig node attach | stop [--yes] | status
 
   start     Build here. Keep this window open until Rig says it is held.
-  attach    Move the view here. Ctrl+\\ twice leaves the agents running.
+  attach    Show the window or move the terminal view here. Ctrl+\\ twice detaches.
   stop      End it, even if agents are working. --yes skips confirmation.
-  status    Show the state of the held Rig.
+  status    Show the state of the held Rig and where its window runs.
 ";
 
 pub(crate) const UNATTENDED: &str = "--held-unattended";
@@ -45,32 +46,36 @@ impl Drop for Caller {
 fn desktop(_: &Launch) -> Result<String, Box<dyn Error>> {
     let session =
         rig_harness_protocol::launch::desktop_session().ok_or("not at the Mac's screen")?;
-    Ok(format!("window-{session}"))
+    Ok(format!("Mac login {session}"))
 }
 
 #[cfg(not(target_os = "macos"))]
 fn desktop(launch: &Launch) -> Result<String, Box<dyn Error>> {
     use rig_harness_protocol::launch::Display;
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    use std::os::unix::fs::MetadataExt;
-    let mut key = DefaultHasher::new();
-    match launch
-        .display
-        .as_ref()
-        .ok_or("--window needs a graphical display")?
-    {
-        Display::Wayland(path) => {
-            let socket = path.metadata()?;
-            (socket.dev(), socket.ino()).hash(&mut key);
-        }
-        Display::X11(display) => (display, std::env::var_os("XDG_SESSION_ID")).hash(&mut key),
+    match &launch.display {
+        Some(Display::Wayland(path)) => Ok(format!("Wayland {}", path.canonicalize()?.display())),
+        Some(Display::X11(display)) => Ok(format!("X11 {display}")),
+        None => Err("--window needs a graphical display".into()),
     }
-    Ok(format!("window-{:x}", key.finish()))
+}
+
+fn reveal(launch: &Launch, held: Held) -> Result<ExitCode, Box<dyn Error>> {
+    let Some(display) = &held.desktop else {
+        return Err("Rig is held in a terminal. Use `rig node attach`".into());
+    };
+    if desktop(launch).as_ref().ok() != Some(display) {
+        return Err(format!(
+            "Rig is running on {display:?}. Use `rig --window` there or `rig node stop` here"
+        )
+        .into());
+    }
+    held.show(GRACE)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 pub(crate) fn channel(launch: &Launch) -> Result<UnixStream, Box<dyn Error>> {
     let layout = HoldLayout::new(launch.home().root()).launcher();
-    Ok(Held::contact(&layout, &desktop(launch)?)?
+    Ok(Held::contact(&layout, HELD)?
         .ok_or("window holder gone")?
         .window()?)
 }
@@ -78,22 +83,9 @@ pub(crate) fn channel(launch: &Launch) -> Result<UnixStream, Box<dyn Error>> {
 pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn Error>> {
     let home = launch.home();
     let layout = HoldLayout::new(home.root()).launcher();
-    let (name, words) = match words {
-        ["--window", rest @ ..] => (desktop(launch)?, rest),
-        _ => (HELD.to_owned(), words),
-    };
-    let window = name != HELD;
-    let reveal = || -> Result<ExitCode, Box<dyn Error>> {
-        Held::contact(&layout, &name)?
-            .ok_or("no running window")?
-            .show(GRACE)?;
-        Ok(ExitCode::SUCCESS)
-    };
+    let window = words == ["--window"];
     match words {
-        ["start"] | ["start", "-r", _] => {
-            if window && words.len() != 1 {
-                return Ok(refused(USAGE));
-            }
+        ["--window"] | ["start"] | ["start", "-r", _] => {
             let option = if window { "--window" } else { TERMINAL_OPTION };
             let _caller = Caller;
             let mut args = vec![UNATTENDED.into(), option.into()];
@@ -102,20 +94,28 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
                 args.push("--resume".into());
                 args.push(home.find(named)?.to_string().into());
             }
-            if Held::contact(&layout, &name)?.is_some() {
+            if let Some(held) = Held::contact(&layout, HELD)? {
                 if window {
-                    return reveal();
+                    return reveal(launch, held);
                 }
                 return Err("already running: rig node attach".into());
             }
             let mut command = launch.reexec();
+            command.env_remove(DESKTOP);
+            if window {
+                command.env(DESKTOP, desktop(launch)?);
+            }
             if !crate::run::before_hold(launch, &mut command)? {
                 return Ok(ExitCode::FAILURE);
             }
-            let mut config = HolderConfig::new(name.as_str(), command.get_program(), args);
+            let mut config = HolderConfig::new(HELD, command.get_program(), args);
             config.stop_grace = GRACE;
             let (mut holder, mut link) = match start_linked(&layout, &config, command) {
-                Err(HoldError::AlreadyHeld(_)) if window => return reveal(),
+                Err(HoldError::AlreadyHeld(_)) if window => {
+                    let held =
+                        Held::contact(&layout, HELD)?.ok_or("Rig is starting. Try again.")?;
+                    return reveal(launch, held);
+                }
                 Err(HoldError::AlreadyHeld(_)) => {
                     return Err("already running: rig node attach".into());
                 }
@@ -149,15 +149,21 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
                 }
             }
         }
-        ["attach"] if window => return reveal(),
-        ["attach"] => return show(&layout, None),
-        ["status"] => println!("{}", status(&home, &layout, &name)),
+        ["attach"] => {
+            if let Some(held) = Held::contact(&layout, HELD)?
+                && held.desktop.is_some()
+            {
+                return reveal(launch, held);
+            }
+            return show(&layout, None);
+        }
+        ["status"] => println!("{}", status(&home, &layout)),
         ["stop"] | ["stop", "--yes"] => {
             let ask = words == ["stop"];
             if ask && !launch.terminal {
                 return Ok(refused("stopping Rig without a terminal requires --yes"));
             }
-            let Some(held) = Held::contact(&layout, &name)? else {
+            let Some(held) = Held::contact(&layout, HELD)? else {
                 if !is_free(&home.build_lock()) {
                     println!(
                         "Nothing is held yet. A foreground build must be stopped where it started."
@@ -166,6 +172,9 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
                 }
                 return Err("no Rig is held here".into());
             };
+            if let Some(display) = &held.desktop {
+                eprintln!("Stopping the window Rig on {display:?}");
+            }
             if ask && !confirmed("Agents may be working. Stop Rig?")? {
                 return Ok(ExitCode::SUCCESS);
             }
@@ -186,14 +195,20 @@ pub(crate) fn enable_input(home: &Home) -> bool {
     held.enable_input().is_ok()
 }
 
-fn status(home: &Home, layout: &HoldLayout, name: &str) -> &'static str {
-    match Held::contact(layout, name) {
+fn status(home: &Home, layout: &HoldLayout) -> &'static str {
+    match Held::contact(layout, HELD) {
         Ok(None) => "none",
         Err(_) => "not answering",
         Ok(Some(held)) if held.stopping => "stopping",
         Ok(Some(held)) => {
+            if let Some(display) = &held.desktop {
+                eprintln!("Window Rig on {display:?}. End with `rig node stop`.");
+            }
             let run = home.run(held.leader);
-            if run.heard_ready() && (name != HELD || run.took_screen()) && !is_free(&run.lock()) {
+            if run.heard_ready()
+                && (held.desktop.is_some() || run.took_screen())
+                && !is_free(&run.lock())
+            {
                 "running"
             } else {
                 "starting"
@@ -226,7 +241,7 @@ fn show(
             Err("no rig is held here; `rig node start` starts one".into())
         }
         Err(HoldError::Disconnected)
-            if status(&Home::at(layout.rig_home()), layout, HELD) == "running" =>
+            if status(&Home::at(layout.rig_home()), layout) == "running" =>
         {
             Err("disconnected, your agents go on. Use `rig node attach` to return".into())
         }

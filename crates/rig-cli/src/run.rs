@@ -571,12 +571,19 @@ fn run_agent(
         #[cfg(unix)]
         if unattended && invocation.has_flag(WINDOW_FLAG) {
             // A resident window has no terminal to fall back to.
-            if !running.current.description.offers_window() {
+            if !running.current.description.resident_window
+                || !running.current.description.offers_window()
+            {
                 let Some(old) = running.previous.take() else {
-                    return Err("this build does not offer --window".into());
+                    return Err(
+                        "this build cannot keep a window running; rebuild before starting --window"
+                            .into(),
+                    );
                 };
-                launch.carry.notice =
-                    Some("The new build has no window. Keeping the previous build.".into());
+                launch.carry.notice = Some(
+                    "The new build cannot keep a window running. Keeping the previous build."
+                        .into(),
+                );
                 running.current = old;
                 continue;
             }

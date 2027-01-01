@@ -14,6 +14,9 @@ use std::time::Duration;
 /// must call the matching entry point in [`cli`](crate::hold::cli).
 pub const READY_FLAG: &str = "--notify-ready-v2";
 
+/// The display of the launcher's resident window, absent for terminal holders.
+pub const DESKTOP: &str = "RIG_HELD_DISPLAY";
+
 /// Default maximum queued outbound bytes per client before eviction (256 KiB).
 pub const DEFAULT_CLIENT_QUEUE_LIMIT: usize = 256 * 1024;
 
@@ -440,6 +443,11 @@ mod unix {
         ])?;
         let mut pty = PtyChild::spawn(&config.program, &config.args, config.cwd.as_deref())?;
 
+        let desktop = if layout.is_launcher() {
+            std::env::var(super::DESKTOP).ok()
+        } else {
+            None
+        };
         let mut clients = Vec::new();
         match ready(pty.leader()) {
             Ok(Some(link)) => {
@@ -574,7 +582,7 @@ mod unix {
                     pty.leader(),
                     !matches!(phase, Running),
                     clients.iter().any(|c| c.state == ClientState::Attached),
-                    layout.is_launcher() && config.name.starts_with("window-"),
+                    desktop.as_deref(),
                 );
             if layout.is_launcher() && !enabled && control.input {
                 for client in &mut clients {
@@ -589,6 +597,7 @@ mod unix {
             // Accept new clients.
             if incoming.revents & libc::POLLIN != 0
                 && let Ok((stream, _)) = listener.handle.accept()
+                && desktop.is_none()
                 && stream.set_nonblocking(true).is_ok()
             {
                 clients.push(Client::new(stream));

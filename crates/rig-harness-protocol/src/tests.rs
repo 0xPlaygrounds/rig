@@ -75,6 +75,7 @@ fn malformed_options_are_refused_and_a_command_takes_the_words_after_it() {
 /// HOST:PATH` and `--yes`, the secret `crypt`, and a stage conflict.
 fn described() -> AgentDescription {
     AgentDescription {
+        resident_window: false,
         commands: vec![
             DescribedCommand {
                 name: "stats".to_owned(),
@@ -114,6 +115,7 @@ fn described() -> AgentDescription {
 #[test]
 fn a_report_reads_back_and_one_without_its_header_is_empty() {
     let mut report = described();
+    report.resident_window = true;
     let read = AgentDescription::parse(&report.write());
     // A tab or line break in a field becomes a space.
     if let Some(import) = report.commands.last_mut() {

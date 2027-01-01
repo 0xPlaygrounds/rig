@@ -3,7 +3,7 @@ use std::{fs, path::PathBuf};
 
 use bevy::prelude::{Assets, Font, Image};
 use bevy::render::{Render, RenderApp, renderer::RenderInstance};
-use bevy::window::{PrimaryWindow, RawHandleWrapper, Window, WindowCloseRequested};
+use bevy::window::{RawHandleWrapper, Window, WindowCloseRequested};
 use bevy::winit::WINIT_WINDOWS;
 use rig_computer_use::FoxPlugin;
 use rig_core::Model;
@@ -97,7 +97,7 @@ fn main() -> AppExit {
         let picker = world.query::<(Entity, &Picker)>().iter(world)
             .find(|(_, p)| p.title.starts_with("When closing" )).map(|(e,_)|e);
         let mut windows =
-            world.query::<(Entity, &Window, Has<PrimaryWindow>, Has<RawHandleWrapper>)>();
+            world.query::<(Entity, &Window, Has<rig_tui::RigWindow>, Has<RawHandleWrapper>)>();
         let mut primary = None;
         let mut fox = false;
         for (entity, window, main, ready) in windows.iter(world) {
@@ -157,11 +157,14 @@ fn main() -> AppExit {
             "picker" => {
                 world.spawn(Picker::new("Other picker").item("Wait", ""));
             }
-            "close" => {
+            "close" | "double-close" => {
                 println!("closing at {frames}");
                 if let Some(window) = primary {
                     old = Some(window);
                     world.write_message(WindowCloseRequested { window });
+                    if action == "double-close" {
+                        world.write_message(WindowCloseRequested { window });
+                    }
                 }
             }
             "keep" | "quit" | "cancel" => {

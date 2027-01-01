@@ -447,3 +447,71 @@ fn stop_before_open_never_attempts_the_device() {
     let ended = call.up.recv_timeout(Duration::from_secs(3));
     assert!(matches!(ended, Ok(Up::Ended(Ok(())))));
 }
+
+/// Accept TCP but never answer the WebSocket handshake. The microphone has
+/// already opened, but the first audio tick is not scheduled yet.
+async fn stop_during_setup<T>(
+    stop: impl FnOnce(Handle) -> T,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let request = Request::get(format!("ws://{}/", listener.local_addr()?)).body(NoBody)?;
+    let (handle, _up, downs, token) = Handle::channels();
+    let shared = Arc::default();
+    let microphone = Device::pretend(48_000, &shared);
+    let held = Arc::downgrade(&shared);
+    drop(shared);
+    let call = async move {
+        let mut io = Io {
+            microphone: Some(microphone),
+            speaker: None,
+            wire: None,
+            echo: None,
+            clip: None,
+            low_pass: None,
+        };
+        let machine = Realtime::new(LiveSetup::default());
+        converse(
+            machine,
+            request,
+            &config(Source::Microphone),
+            &mut io,
+            &downs,
+            &|_| {},
+        )
+        .await
+    };
+    let mut call = Box::pin(Abortable::new(call, token));
+    let _peer = tokio::select! {
+        accepted = listener.accept() => accepted?,
+        _ = &mut call => return Err("call ended before the handshake".into()),
+        () = tokio::time::sleep(Duration::from_secs(3)) => return Err("no handshake".into()),
+    };
+    assert!(held.upgrade().is_some());
+    let began = Instant::now();
+    let _keep = stop(handle);
+    let result = call.await;
+    let elapsed = began.elapsed();
+    assert!(held.upgrade().is_none());
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "microphone retained for {elapsed:?}"
+    );
+    assert!(result.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropping_a_connecting_call_releases_the_microphone()
+-> Result<(), Box<dyn std::error::Error>> {
+    stop_during_setup(drop).await
+}
+
+#[tokio::test]
+async fn stopping_a_connecting_call_releases_the_microphone()
+-> Result<(), Box<dyn std::error::Error>> {
+    stop_during_setup(|handle| {
+        handle.send(Down::Stop);
+        handle
+    })
+    .await
+}

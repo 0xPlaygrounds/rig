@@ -184,7 +184,7 @@ mod unix {
             leader: u32,
             stopping: bool,
             attached: bool,
-            desktop: bool,
+            desktop: Option<&str>,
         ) -> bool {
             // The window agent reports visibility on its own control connection.
             // Keep the last choice across a reload, even when no agent is connected.
@@ -221,13 +221,21 @@ mod unix {
                         let _ = stream.write_all(&[u8::from(attached)]);
                     }
                     Ok(1) if command == [WATCH] => {
-                        if stream.write_all(&leader.to_le_bytes()).is_ok()
-                            && stream.write_all(&[u8::from(stopping)]).is_ok()
-                        {
+                        let flags = u8::from(stopping) | (u8::from(desktop.is_some()) << 1);
+                        let mut reply = leader.to_le_bytes().to_vec();
+                        reply.push(flags);
+                        if let Some(display) = desktop {
+                            let Ok(len) = u16::try_from(display.len()) else {
+                                continue;
+                            };
+                            reply.extend(len.to_le_bytes());
+                            reply.extend(display.as_bytes());
+                        }
+                        if stream.write_all(&reply).is_ok() {
                             self.pending.push(stream);
                         }
                     }
-                    Ok(1) if desktop && command == *b"W" => {
+                    Ok(1) if desktop.is_some() && command == *b"W" => {
                         let hidden = self.closed && self.showing.is_empty();
                         if stream.write_all(&[u8::from(hidden)]).is_ok() {
                             if !self.showing.is_empty() {
@@ -236,7 +244,7 @@ mod unix {
                             self.window = Some(stream);
                         }
                     }
-                    Ok(1) if desktop && !stopping && command == *b"S" => {
+                    Ok(1) if desktop.is_some() && !stopping && command == *b"S" => {
                         if self.showing.is_empty()
                             && let Some(view) = &mut self.window
                         {
@@ -274,6 +282,8 @@ mod unix {
         pub leader: u32,
         /// Whether the holder was winding down when contacted.
         pub stopping: bool,
+        /// Where the resident window runs, or `None` for a terminal.
+        pub desktop: Option<String>,
     }
 
     impl Held {
@@ -299,13 +309,24 @@ mod unix {
             };
             stream.write_all(&[WATCH])?;
             let mut leader = [0; 4];
-            let mut stopping = [0];
+            let mut flags = [0];
             stream.read_exact(&mut leader)?;
-            stream.read_exact(&mut stopping)?;
+            stream.read_exact(&mut flags)?;
+            let [flags] = flags;
+            let desktop = if flags & 2 != 0 {
+                let mut len = [0; 2];
+                stream.read_exact(&mut len)?;
+                let mut display = vec![0; usize::from(u16::from_le_bytes(len))];
+                stream.read_exact(&mut display)?;
+                Some(String::from_utf8_lossy(&display).into_owned())
+            } else {
+                None
+            };
             Ok(Some(Self {
                 stream,
                 leader: u32::from_le_bytes(leader),
-                stopping: stopping == [1],
+                stopping: flags & 1 != 0,
+                desktop,
             }))
         }
 

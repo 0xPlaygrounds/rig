@@ -17,7 +17,7 @@ pub(super) struct Resident {
     channel: UnixStream,
     window: Window,
     show: Arc<AtomicBool>,
-    asking: bool,
+    asking: Option<Entity>,
 }
 
 pub(super) fn install(app: &mut App, window: Window) -> io::Result<Option<Window>> {
@@ -32,7 +32,7 @@ pub(super) fn install(app: &mut App, window: Window) -> io::Result<Option<Window
         channel,
         window: window.clone(),
         show,
-        asking: false,
+        asking: None,
     })
     .add_command("window", "On close: keep, quit or ask", preference)
     .add_systems(Startup, listen)
@@ -63,7 +63,7 @@ fn listen(resident: Res<Resident>, wake: Res<Wake>) -> bevy_ecs::error::Result {
 
 fn reveal(
     mut resident: ResMut<Resident>,
-    own: Query<(Entity, Has<RawHandleWrapper>), With<PrimaryWindow>>,
+    own: Query<(Entity, Has<RawHandleWrapper>), With<RigWindow>>,
     mut commands: Commands,
 ) {
     if !resident.show.load(Ordering::Acquire) {
@@ -71,18 +71,19 @@ fn reveal(
     }
     match own.single() {
         Ok((entity, true)) => {
-            resident.show.store(false, Ordering::Release);
             WINIT_WINDOWS.with_borrow(|all| {
                 if let Some(w) = all.get_window(entity) {
                     w.set_minimized(false);
                     w.focus_window();
+                    resident.show.store(false, Ordering::Release);
+                    let _ = resident.channel.write_all(b"+");
                 }
             });
-            let _ = resident.channel.write_all(b"+");
         }
         Ok((_, false)) => {}
         Err(_) => {
-            commands.spawn((resident.window.clone(), PrimaryWindow));
+            commands.spawn(main_window(resident.window.clone()));
+            commands.write_message(crate::RequestRedraw);
             commands.trigger(WindowPresence::Shown(Instant::now()));
         }
     }
@@ -107,10 +108,19 @@ impl Resident {
         match std::fs::read_to_string(&path).as_deref() {
             Ok("keep") => self.hide(entity, commands),
             Ok("quit") => commands.trigger(Exit(ExitReason::Quit)),
-            _ if self.asking => commands.trigger(Exit(ExitReason::Quit)),
             _ => {
-                self.asking = true;
-                commands
+                if let Some(question) = self.asking {
+                    commands.queue(move |world: &mut World| {
+                        let shown = &world.resource::<crate::view::TuiView>().surfaces.0;
+                        if shown.iter().any(|(id, area)| {
+                            *id == crate::selection::SurfaceId::Choice(question) && !area.is_empty()
+                        }) {
+                            world.trigger(Exit(ExitReason::Quit));
+                        }
+                    });
+                    return;
+                }
+                let question = commands
                     .spawn(
                         Picker::new("When closing this window? Change later with /window")
                             .item("Quit", "")
@@ -120,23 +130,37 @@ impl Resident {
                         move |picked: On<Picked>,
                               mut resident: ResMut<Resident>,
                               mut commands: Commands| {
-                            resident.asking = false;
+                            resident.asking = None;
                             let choice = picked
                                 .chosen
                                 .as_ref()
                                 .and_then(|c| c.items.first())
                                 .copied();
+                            if let Some(index) = choice {
+                                let value = if index == 1 { "keep" } else { "quit" };
+                                if let Err(error) = fs::replace(&path, value.as_bytes()) {
+                                    commands.write_message(Notice::error(
+                                        None,
+                                        format!("Could not save the close choice: {error}"),
+                                    ));
+                                    return;
+                                }
+                            }
                             if choice == Some(1) {
-                                let _ = fs::replace(&path, b"keep");
                                 resident.hide(entity, &mut commands);
                             } else {
-                                if choice == Some(0) {
-                                    let _ = fs::replace(&path, b"quit");
-                                }
                                 commands.trigger(Exit(ExitReason::Quit));
                             }
                         },
-                    );
+                    )
+                    .id();
+                self.asking = Some(question);
+                commands.queue(move |world: &mut World| {
+                    world
+                        .resource_mut::<crate::view::TuiView>()
+                        .queue
+                        .insert(0, question);
+                });
             }
         }
     }

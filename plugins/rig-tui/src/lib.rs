@@ -150,7 +150,7 @@ pub use view::{
     ScrollTo, ShowAgent, TextMark, TranscriptItem, TranscriptView,
 };
 #[cfg(feature = "window")]
-pub use window::{follow_winit, render_config, window_plugins};
+pub use window::{RigWindow, WindowFront, follow_winit, render_config, window_plugins};
 
 /// The terminal view's name as a front.
 pub const FRONT: &str = "tui";
@@ -265,8 +265,8 @@ impl Plugin for TuiViewPlugin {
                 PostUpdate,
                 (
                     TuiSystems::Prepare,
-                    TuiSystems::Layout,
-                    TuiSystems::Fit,
+                    TuiSystems::Layout.run_if(terminal::has_screen),
+                    TuiSystems::Fit.run_if(terminal::has_screen),
                     TuiSystems::Draw.run_if(render::frame_due),
                     TuiSystems::Render.run_if(render::frame_due),
                 )
@@ -297,7 +297,7 @@ impl Plugin for TuiViewPlugin {
         add_view(app);
         app.add_systems(PreStartup, history::load);
         #[cfg(feature = "window")]
-        if app.world().contains_resource::<window::Selected>() {
+        if app.world().contains_resource::<WindowFront>() {
             return;
         }
         app
@@ -448,6 +448,7 @@ pub fn add_view(app: &mut App) {
                     .chain()
                     .in_set(TuiSystems::Layout),
                 render::lay_out_fitted
+                    .run_if(terminal::has_screen)
                     .after(TuiSystems::Fit)
                     .before(TuiSystems::Draw),
                 (
