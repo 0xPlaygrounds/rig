@@ -120,11 +120,11 @@ impl Adapter for Trial<'_> {
             Action::Compact { agent, text } => {
                 let (id, text) = (agent.name.clone(), text.clone());
                 done(network.order(&agent.node, move |app| {
-                    let agent = entity(app, &id);
-                    let mut conversations = app.world_mut().query::<&mut Conversation>();
-                    let conversation =
-                        agent.and_then(|it| conversations.get_mut(app.world_mut(), it).ok());
-                    if let Some(mut conversation) = conversation {
+                    let Some(agent) = entity(app, &id) else {
+                        return;
+                    };
+                    let world = app.world_mut();
+                    if let Some(mut conversation) = world.get_mut::<Conversation>(agent) {
                         let all = conversation.messages().to_vec();
                         let did = apply_summary(&mut conversation, &all, &text);
                         assert!(did.is_some(), "it was not compacted");

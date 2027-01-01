@@ -221,7 +221,7 @@ impl Network {
         let (orders, todo) = channel::<Order>();
         let (ready, started) = channel();
         let task = thread::spawn(move || {
-            let app = ports::app((&world, &name), &plugins, &agents, kept, plugin);
+            let app = ports::app((&world, name.as_str()), &plugins, &agents, kept, plugin);
             let (mut app, wakes) = match app {
                 Ok(app) => app,
                 Err(error) => return drop(ready.send(Err(error))),

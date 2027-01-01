@@ -102,7 +102,7 @@ struct Taken {
 
 /// On a message from another machine, until the agent has it.
 #[derive(Component)]
-struct From {
+struct SentBy {
     peer: String,
     receipt: AsideId,
 }
@@ -234,7 +234,7 @@ fn read_replaced(
 /// The agent has the message, so its receipt needs nothing to prove it.
 fn begun(
     delivered: On<Add<DeliveredAs>>,
-    messages: Query<(&From, &ForAgent)>,
+    messages: Query<(&SentBy, &ForAgent)>,
     mut agents: Query<&mut Conversation>,
 ) {
     if let Ok((from, agent)) = messages.get(delivered.entity)
@@ -322,7 +322,7 @@ impl Agents<'_, '_> {
         {
             if !decision.is_decided() {
                 let text = message.joined_text();
-                let (id, author) = (effect.id().get(), message.author.clone());
+                let (id, author) = (effect.id().as_u64(), message.author.clone());
                 live.waiting.push((id, author, text));
             }
         }
@@ -403,7 +403,7 @@ fn answer(
     mut node: ResMut<Node>,
     mut agents: Agents,
     mut waiting: ResMut<Waiting>,
-    messages: Query<(Entity, &From, Has<DeliveredAs>)>,
+    messages: Query<(Entity, &SentBy, Has<DeliveredAs>)>,
 ) {
     let node = &mut *node;
     for peer in node.removed.drain(..) {
@@ -458,7 +458,7 @@ impl Agents<'_, '_> {
         agent: Entity,
         peer: String,
         op: Op,
-        messages: &Query<(Entity, &From, Has<DeliveredAs>)>,
+        messages: &Query<(Entity, &SentBy, Has<DeliveredAs>)>,
     ) -> Result<(), Reject> {
         let asked = serde_json::to_vec(&op).map_err(|_| Reject::Invalid)?;
         let asked = content_hash(&asked).0;
@@ -513,7 +513,7 @@ impl Agents<'_, '_> {
                 };
                 // Literal, so that a `/` at its start runs nothing.
                 let message = Incoming::new(text, mode).with_author(author).literal();
-                let from = From { peer, receipt };
+                let from = SentBy { peer, receipt };
                 self.commands
                     .spawn((message, ForAgent(agent), from, TypedElsewhere));
             }
