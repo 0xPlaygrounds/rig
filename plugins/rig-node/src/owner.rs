@@ -26,9 +26,27 @@ pub(super) fn install(app: &mut App) {
     let client = join(app, node.clone(), id.to_string(), vec![]);
     let_in(app, Senders::Saved(path.clone()));
     wait_for_tools(app);
+    // A new agent's initial components alone do not start its log. Persist its
+    // identity before publishing it, even if the user never sends a message.
+    let birth = serde_json::json!({"start":start, "incarnation":incarnation});
+    app.add_systems(
+        PostStartup,
+        move |mut roots: Query<&mut Conversation, Without<SpawnedBy>>| {
+            for mut log in &mut roots {
+                if log.messages().is_empty() && !log.asides().any(|(_, aside)| aside.saved) {
+                    log.add_aside(Aside::new(
+                        "rig.node-start",
+                        Author::plugin("rig-node"),
+                        birth.clone(),
+                    ));
+                }
+            }
+        },
+    );
     app.insert_resource(ResumeWithoutMessages);
     let stop = Arc::new(AtomicBool::new(false));
     let quit = stop.clone();
+    let wake = app.world().resource::<Wake>().clone();
     app.add_systems(Update, move |mut commands: Commands| {
         if quit.swap(false, Ordering::SeqCst) {
             commands.trigger(Exit(ExitReason::Quit));
@@ -86,8 +104,14 @@ pub(super) fn install(app: &mut App) {
                     } = &request.op
                     {
                         if *expected == incarnation && valid() {
+                            writeln!(
+                                reader.get_mut(),
+                                "{}",
+                                serde_json::to_string(&Reply::Stopping)?
+                            )?;
                             stop.store(true, Ordering::SeqCst);
-                            Reply::Stopping
+                            wake.wake();
+                            return Ok(());
                         } else {
                             Reply::Rejected(Reject::Denied)
                         }

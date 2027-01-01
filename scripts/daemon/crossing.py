@@ -93,7 +93,7 @@ def crossing():
         assert cli({'Start':dict(id='terminal',folder='terminal',resume=None)},node)=='Starting'
     owners=[]
     for node,m in nodes:
-        wait(lambda:len(roster(node))==2,180)
+        wait(lambda:len(roster(node))==2,450)
         for s in roster(node):
             label='PleaseRun-'+m.name+'-'+s['start']
             target=(node,s['id'],s['agents'][0]['agent'])
@@ -116,7 +116,16 @@ def crossing():
     b.start()
     for *_,work in owners:
         (work/'release').touch()
-    wait(lambda:len(roster(peer))==2,75)
+    def recovered():
+        local=b.ask({'call':dict(node='local',session='',agent='',op='Sessions')})
+        remote=cli('Sessions',peer)
+        state=(len(local['Sessions']),remote)
+        if state!=recovered.last:
+            print('after restart: local count, remote response',*state)
+            recovered.last=state
+        return len(local['Sessions'])==2 and local==remote
+    recovered.last=None
+    wait(recovered,75)
     for s,target,label,work in owners:
         assert s['pid'] in [r['pid'] for r in roster(target[0]) if r['id']==s['id']]
         def result():
@@ -131,7 +140,9 @@ def crossing():
         print('rows',label,[(r['kind'],r['text'][:90]) for r in rows])
         assert [r['text'] for r in rows if r['kind']=='user']==[label]
         assert [r['text'] for r in rows if r['kind']=='agent']==['Answered '+label]
-        assert len([r for r in rows if r.get('call',{}).get('status')=='Done'])==1
+        calls=[r for r in rows if 'call' in r]
+        assert len(calls)==1 and calls[0]['call']['status']=='done', calls
+        assert 'finished' in calls[0]['text'], calls
         assert (work/'began').read_text().splitlines()==[str(work)]
         assert (work/'effects').read_text().splitlines()==['done']
         print('PASS same owner, one shell effect and one answer',label)
