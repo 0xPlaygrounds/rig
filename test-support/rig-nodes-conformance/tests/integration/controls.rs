@@ -139,7 +139,9 @@ impl Adapter for Bent {
     }
 
     fn step(&mut self) -> bool {
-        if let (Bend::Late(..), Some((agent, op, payload))) = (self.bend, self.late.take()) {
+        if matches!(self.bend, Bend::Late(_))
+            && let Some((agent, op, payload)) = self.late.take()
+        {
             self.world
                 .node(&agent.node)
                 .write(&agent.name, &op, &payload);
@@ -200,7 +202,9 @@ impl Adapter for Bent {
 
     fn stop(&mut self) {
         self.sample.stop();
-        if let (Bend::Stray(..), Some((agent, op, payload))) = (self.bend, self.late.take()) {
+        if matches!(self.bend, Bend::Stray(_))
+            && let Some((agent, op, payload)) = self.late.take()
+        {
             let port = self.world.node(&agent.node);
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(20));
@@ -272,8 +276,8 @@ fn a_window_live_in_name_only_is_incomplete() {
 
 #[test]
 fn what_comes_after_the_end_is_judged() {
-    type Make = fn(&'static str) -> Bend;
-    for make in [Bend::Late as Make, Bend::Stray as Make] {
+    let makes: [fn(&'static str) -> Bend; 2] = [Bend::Late, Bend::Stray];
+    for make in makes {
         let again = bent(&stories::blink(), make("b"));
         assert!(again.broken().contains(&Gate::Once), "{again:#?}");
         // The person had refused this one.
