@@ -6,5 +6,17 @@ publish = false
 
 [workspace]
 
+[features]
+network = ["dep:anyhow", "dep:iroh", "dep:serde_json", "dep:tokio"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+anyhow = { version = "1", optional = true }
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"], optional = true }
+serde_json = { version = "1", optional = true }
+tokio = { version = "1", features = ["rt", "sync", "time"], optional = true }
+
+[dev-dependencies]
+iroh = { version = "=1.7.0", default-features = false, features = ["test-utils", "tls-ring"] }
+iroh-relay = { version = "=1.7.0", default-features = false, features = ["test-utils", "tls-ring"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
