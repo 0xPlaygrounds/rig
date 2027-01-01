@@ -332,3 +332,29 @@ fn a_question_of_33_waits_while_another_agent_is_picked() {
     face.ask(asks());
     assert_eq!(face.look().said.as_deref(), Some("Deploy?"));
 }
+
+/// Whatever is picked by then, what is written in the open line goes to another.
+#[test]
+fn a_question_of_33_is_not_beside_a_line_for_another_agent() {
+    let (mut face, _) = hers();
+    let asks = || Entity::from_raw_u32(7).map(|ask| (ask, "Deploy?".to_owned()));
+    face.partner = partner("a");
+    face.ask(asks());
+    face.open(None, None);
+    face.partner = None;
+    face.ask(asks());
+    let said = face.look().said.unwrap_or_default();
+    assert!(
+        said.starts_with("To a") && !said.contains("Deploy?"),
+        "{said}"
+    );
+    // It is there once the line is gone.
+    assert!(face.close(Some("yes".to_owned())).is_some());
+    face.ask(asks());
+    assert_eq!(face.look().said.as_deref(), Some("Deploy?"));
+    // And the other way round: a line for 33 stays with its question.
+    face.open(None, None);
+    face.partner = partner("a");
+    face.ask(asks());
+    assert_eq!(face.look().said.as_deref(), Some("Deploy?"));
+}

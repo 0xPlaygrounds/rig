@@ -2,7 +2,9 @@ use std::sync::atomic::AtomicUsize;
 
 use rig_harness::rig_core::Model;
 use rig_harness::rig_core::completion::Message;
-use rig_harness_test_support::{MemoryStore, app_on, first_agent, reply};
+use rig_harness_test_support::{
+    MemoryStore, app_on, first_agent, hold_turn_calls, reply, scratch_home,
+};
 use rig_nodes::{Grant, Grants, Node as Endpoint, Pending};
 
 use super::*;
@@ -324,6 +326,43 @@ fn words_cross_a_link_once_and_each_agent_hears_only_its_own() {
     }
     assert!(!heard.contains("for laptop") && !other.contains("for server"));
     assert!(!heard.contains("never") && !other.contains("never"));
+}
+
+/// Nothing of them leaves, so nobody has to wonder whether they arrived.
+#[test]
+fn words_too_long_for_a_link_are_not_sent_and_are_kept() {
+    let mut seat = seat(&["an answer"]);
+    let home = scratch_home("companion-too-long");
+    assert!(std::fs::create_dir_all(home.node()).is_ok());
+    seat.running.app.insert_resource(RigHome(home.clone()));
+    let long = format!("begin {} end", "é\n".repeat(30_000));
+    let words = seat.say(&long);
+    let why = seat.came_of(words);
+    let Some(Answer::Failed(why)) = why else {
+        return assert!(why.is_none(), "{why:?}");
+    };
+    assert!(why.contains("not sent, as it is too long"), "{why}");
+    assert_eq!(seat.way.submits.load(Ordering::SeqCst), 0);
+    let kept = std::fs::read_to_string(home.node().join("not-sent.txt"));
+    assert!(kept.is_ok_and(|kept| kept.contains(&long)));
+    // As much as fits goes, as ever.
+    let words = seat.say(&"x".repeat(60_000));
+    assert_eq!(seat.came_of(words), said("an answer"));
+}
+
+/// The agent took the words in, and a turn that hangs keeps it from beginning.
+#[test]
+fn words_that_wait_behind_a_turn_that_hangs_are_told_of() {
+    let mut seat = seat(&["an answer"]);
+    let app = &mut seat.running.app;
+    app.add_systems(AgentPass, hold_turn_calls.in_set(Stage::Gate));
+    seat.say("first");
+    let agent = seat.agent;
+    seat.until("turn", |world| world.get::<ActiveTurn>(agent).is_some());
+    let words = seat.say("second");
+    seat.until("word of them", |world| {
+        world.get::<Answer>(words) != Some(&Answer::Waiting)
+    });
 }
 
 #[test]
