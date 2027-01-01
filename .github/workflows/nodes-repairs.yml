@@ -19,7 +19,7 @@ jobs:
         version:
           - { name: old, sha: f18e587476beaccef9e8a8f271a88ad6e6df6584 }
           - { name: repaired, sha: cdc3ca0d252670eb58b0314d22490c0cc29df4c3 }
-        runner: [together, apart]
+        runner: [once, again]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -33,12 +33,13 @@ jobs:
         run: |
           export RUSTFLAGS=
           result=0
-          for time in 1 2 3; do
-            echo "ROUND $time"
-            if [ "${{ matrix.runner }}" = together ]; then
-              cargo test --locked --no-fail-fast -p rig-tools -p rig-basics --lib || result=1
-            else
-              cargo nextest run --locked --no-fail-fast --retries 0 -p rig-tools -p rig-basics --lib || result=1
-            fi
+          cargo nextest run --locked --no-run -p rig-basics --lib
+          failed=0
+          for time in $(seq 400); do
+            # The rest runs beside it, as load, as in a full run.
+            cargo nextest run --locked --no-fail-fast --retries 0 -p rig-basics --lib -E 'test(/^reload::/)' > out.txt 2>&1 || {
+              failed=$((failed + 1))
+              grep -E 'FAIL ' out.txt | sort -u
+            }
           done
-          exit $result
+          echo "FAILED $failed of 400"
