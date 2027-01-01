@@ -91,6 +91,15 @@ jobs:
           cat >"$RIG_HOME/settings.toml" <<EOF
           [model]
           default = "ollama/qwen3"
+          [voice]
+          provider = "pipeline"
+          [voice.stt]
+          base_url = "http://127.0.0.1:1/v1"
+          model = "offline"
+          [voice.tts]
+          base_url = "http://127.0.0.1:1/v1"
+          model = "offline"
+          voice = "offline"
           [plugins]
           enable = ["rig_tui::WindowPlugin", "rig_computer_use::FoxPlugin"]
           [[plugins.extra]]
@@ -111,7 +120,7 @@ jobs:
           unset RIG_DESCRIBE
           # Serve only the frozen tree and binary at the two Cargo calls made on startup.
           mkdir trial/prebuilt
-          (cd "$RIG_HOME/project" && cargo tree --prefix none --format '{p}') >trial/prebuilt/tree
+          (cd "$RIG_HOME/project" && CARGO_TERM_COLOR=never cargo tree --prefix none --format '{p}') >trial/prebuilt/tree
           cat >trial/prebuilt/cargo <<'EOF'
           #!/bin/sh
           set -eu
