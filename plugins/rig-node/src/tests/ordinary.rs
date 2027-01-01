@@ -76,7 +76,7 @@ fn ends(app: (App, Wakes<()>)) {
     }
 }
 
-fn ended() -> MemoryStore {
+pub(super) fn ended() -> MemoryStore {
     let store = MemoryStore::default();
     ends(app_on(&store));
     store

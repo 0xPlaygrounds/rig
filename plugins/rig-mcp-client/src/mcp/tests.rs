@@ -352,7 +352,7 @@ fn stub_tools_come_and_go_with_its_server() {
                 let result = outcome.tool_result();
                 let text = result.error().map_or_else(
                     || result.output().render(),
-                    |error| error.message().to_owned(),
+                    |error| format!("{}: {}", error.kind().as_str(), error.message()),
                 );
                 log.0.push(text);
             }
@@ -435,7 +435,8 @@ fn stub_tools_come_and_go_with_its_server() {
         model.request_count() == 4 && !world.entity(agent).contains::<ActiveTurn>()
     });
     let outputs = &app.world().resource::<Outputs>().0;
-    assert_eq!(outputs, &["5", "server `stub` disconnected"]);
+    // Nobody knows what it did before: this is no answer of the tool.
+    assert_eq!(outputs, &["5", "network: server `stub` disconnected"]);
     run_until(&mut app, &wakes, |world| !has(world, "stub__add"));
     app.world_mut()
         .trigger(Deliver::new(agent, "And now?", DeliveryMode::Queue));

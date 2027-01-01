@@ -9,6 +9,7 @@ use rig_harness::activity::ActivityPlugin;
 use rig_harness::ask::AskPlugin;
 use rig_harness::rig_core::Model;
 use rig_harness::rig_core::completion::Message;
+use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
 use rig_harness::rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::{MemoryStore, app_on, calls, connect, first_agent, reply};
 use rig_memory::{DirStore, apply_summary};
@@ -18,6 +19,7 @@ use tokio::runtime::Runtime;
 
 use super::*;
 
+mod faults;
 mod killed;
 mod load;
 mod ordinary;
@@ -68,6 +70,15 @@ fn ran(
         }
         "late" => ToolResult::failed(ToolExecutionError::timeout("took too long")),
         "lose" => lost(),
+        // Its server went, and it ended without an answer.
+        "serve" => ToolResult::failed(ToolExecutionError::provider("the server closed")),
+        "crash" => {
+            if let Ok(mut decision) = decisions.get_mut(call.call) {
+                let report = ErrorReport::new(ErrorKind::Internal, "it panicked");
+                decision.decide(Decider::plugin("test"), Err(report));
+            }
+            return;
+        }
         "hang" => {
             commands.entity(call.call).insert(Hangs);
             return;
@@ -192,7 +203,15 @@ impl Running {
         ))
         .insert_resource(runs.clone())
         .add_systems(Update, let_go.before(AgentLoop))
-        .add_open_tool("act", "Acts.", ToolOptions::default(), ran);
+        .add_open_tool("act", "Acts.", ToolOptions::default(), ran)
+        .add_open_tool(
+            "look",
+            "Only looks.",
+            ToolOptions {
+                footprint: Some(Touches::Reads(Scope::Anything)),
+            },
+            ran,
+        );
         app.finish();
         app.cleanup();
         app.update();

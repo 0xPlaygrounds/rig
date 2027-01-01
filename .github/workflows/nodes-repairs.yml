@@ -1,0 +1,28 @@
+# Temporary: the smallest cases of the faults that readers found.
+name: Nodes repairs
+on:
+  push:
+    branches: [nodes/repairs-check]
+permissions:
+  contents: read
+concurrency:
+  group: nodes-repairs
+  cancel-in-progress: false
+jobs:
+  faults:
+    name: The faults by their smallest cases
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - name: Test
+        shell: bash
+        run: |
+          result=0
+          export RUSTFLAGS=
+          cargo test --locked --no-fail-fast -p rig-node --lib tests::faults -- --test-threads=1 || result=1
+          cargo test --locked -p rig-mcp-client --lib stub_tools_come_and_go || result=1
+          exit "$result"
