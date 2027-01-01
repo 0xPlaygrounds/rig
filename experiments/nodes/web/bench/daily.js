@@ -21,7 +21,8 @@ const frames = (view, n = 4) => within(5000, view.evaluate(n => new Promise(done
 /** Scrolls by the wheel, as a person, and waits until it is over. */
 export async function wheel(view, by) {
   await view.mouse.move(500, 300)
-  await view.mouse.wheel(0, by)
+  if (Math.abs(by) < 1e6) await view.mouse.wheel(0, by)
+  else await view.evaluate(by => { document.getElementById('log').scrollTop += by }, by) // farther than a wheel goes
   const at = () => view.evaluate(() => document.getElementById('log').scrollTop)
   // WebKit can take its time: over is when it stood still for a while.
   let last = await at()
@@ -38,11 +39,13 @@ export const SHARED = ['finds a word far away', 'selects all of it', 'copies wha
 
 const checks = {
   async 'only a part is laid out'({ view }) {
+    if (!await view.evaluate(() => CSS.supports('content-visibility', 'auto'))) return 'this engine cannot leave it out'
     const skipped = await view.evaluate(`!document.querySelector('#log .answer > *').checkVisibility({ contentVisibilityAuto: true })`)
     return skipped ? null : 'the first answer is laid out while the last is in sight'
   },
   async 'finds a word far away'({ view, count }) {
     const word = mark(LONG[500], 100)
+    if (!await view.evaluate(() => 'find' in window)) return 'this engine has no search'
     if (!await view.evaluate(word => { document.activeElement.blur(); getSelection().removeAllRanges(); return window.find(word, true, false, true) }, word)) return 'it is not found'
     if (await view.evaluate(() => getSelection().toString()) !== word) return 'something else is found'
     // Chrome's search for scripts selects and does not scroll, in any page. Its own dialog does.
@@ -53,8 +56,8 @@ const checks = {
   async 'selects all of it'({ view }) {
     await view.evaluate(`{ document.activeElement.blur(); const rows = ${ROWS}; getSelection().setBaseAndExtent(rows[0], 0, rows.at(-1), rows.at(-1).childNodes.length) }`)
     await frames(view, 10)
-    const text = await view.evaluate(() => getSelection().toString())
-    const missing = Array.from({ length: LAST + 1 }, (_, i) => mark(LONG[500], i)).filter(word => !text.includes(word))
+    const marks = Array.from({ length: LAST + 1 }, (_, i) => mark(LONG[500], i))
+    const missing = await view.evaluate(marks => { const text = getSelection().toString(); return marks.filter(word => !text.includes(word)) }, marks)
     return missing.length ? `${missing.length} of ${LAST + 1} answers are not in it, ${missing[0]} first` : null
   },
   async 'copies what is out of sight'({ view, box }) {

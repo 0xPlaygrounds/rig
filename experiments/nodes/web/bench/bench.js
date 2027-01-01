@@ -1,41 +1,42 @@
-// node bench/bench.js chrome | webkit
+// node bench/bench.js chrome,servo
 // Measures the page that was there before, the one in ui/ and a variant of it,
-// in random order, each session in a fresh browser. Times are the browser's own:
+// in each engine, in random order, each session in a fresh browser. Times are the browser's own:
 // from the event, as it stamped it, to the first task after the next frame was
 // drawn. That leaves out the screen, and here there is no GPU. The page is told
 // things directly: neither the trusted half nor a network is in these numbers.
 import { appendFile, readFile, writeFile } from 'node:fs/promises'
-import { openIn } from '../drivers/browser.js'
+import { engineOf } from '../drivers/engine.js'
+import { memory } from './processes.js'
 import { sleep, within } from '../seam/play.js'
 import { ROWS, SHARED, daily, samePlace, topRow, wheel } from './daily.js'
 import { AGENTS, KEYS, KEY_MS, LONG, NOTCH, NOTCHES, RETURNS, SESSIONS, STREAM_MS, TARGETS, WORLD_MS, chatOf, mark, random, reply } from './workload.js'
 
-const engine = process.argv[2] ?? 'chrome'
-const open = openIn(engine)
-const openHeard = openIn(engine, ['--force-renderer-accessibility'])
+const ENGINES = (process.argv[2] ?? 'chrome').split(',')
+const opens = Object.fromEntries(await Promise.all(ENGINES.map(async name => [name, { open: await engineOf(name), openHeard: await engineOf(name, ['--force-renderer-accessibility']) }])))
 const NAMES = ['index.html', 'style.css', 'app.js', 'markdown.js']
 const load = async dir => Object.fromEntries(await Promise.all(NAMES.map(async name => [name, await readFile(new URL(`${dir}/${name}`, import.meta.url), 'utf8')])))
 const now = await load('../ui')
-const once = (text, old, next) => { if (text.split(old).length !== 2) throw new Error(`Not once: ${old}`); return text.replace(old, next) }
 const PAGES = {
   before: await load('before'),
   now,
-  /** As now, with the wheel heard on the log: is that why WebKit took four times as long to go back to a long chat? */
-  heard: { ...now, 'app.js': once(now['app.js'], "addEventListener('wheel', ", "log.addEventListener('wheel', ") },
+  /** As now, with only the last 60 rows there at all: what an engine gains that cannot skip, and what PR 3951 tried. */
+  short: { ...now, 'style.css': `${now['style.css']}\n.chat > :nth-last-child(n + 62) { display: none; }\n` },
 }
-const TIMES = { before: 3, now: SESSIONS, heard: 3 }
+const TIMES = { before: 3, now: SESSIONS, short: 3 }
+/** Every engine with every page, by a name for both. */
+const RUNS = Object.fromEntries(ENGINES.flatMap(engine => Object.keys(PAGES).map(page => [`${engine} ${page}`, { engine, page }])))
 const CHATS = new Map(AGENTS.map(agent => [agent.target, chatOf(agent)]))
 
 /** Runs in the page. */
 function meter() {
-  const m = window.__meter = { on: false, moving: false, keys: [], wheels: [], waiting: [], gaps: [], click: 0 }
+  const m = window.__meter = { on: false, moving: false, keys: [], ends: [], wheels: [], waiting: [], gaps: [], click: 0 }
   /** After the next frame was drawn. */
   m.after = done => requestAnimationFrame(() => {
     const { port1, port2 } = new MessageChannel()
     port1.onmessage = () => done(performance.now())
     port2.postMessage(0)
   })
-  addEventListener('keydown', ({ timeStamp }) => { if (m.on) m.after(now => m.keys.push(now - timeStamp)) }, true)
+  addEventListener('keydown', ({ timeStamp }) => { if (m.on) m.after(now => { m.keys.push(now - timeStamp); m.ends.push(Date.now()) }) }, true)
   addEventListener('wheel', ({ timeStamp }) => { if (m.on) m.waiting.push(timeStamp) }, { capture: true, passive: true })
   addEventListener('scroll', ({ target }) => {
     if (target.id !== 'log') return
@@ -48,9 +49,10 @@ function meter() {
   requestAnimationFrame(frame)
 }
 
-async function session(files, seed) {
+async function session(engine, files, seed) {
   const r = random(seed)
-  const page = await open(files)
+  const began = performance.now()
+  const page = await opens[engine].open(files)
   const { view } = page
   const samples = {}
   const wrong = []
@@ -82,6 +84,9 @@ async function session(files, seed) {
     let tick = 0
     const world = () => ({ t: 'world', nodes: [{ name: 'den', why: null }], companion: 'k1', agents: AGENTS.map(({ target, node, name }, i) => ({ target, node, name, busy: working.has(target), status: working.has(target) ? ['working', 'reads a file', 'runs a test'][(tick + i) % 3] : 'idle' })) })
     await page.tell([world()])
+    await turnTo(LONG[1])
+    samples['start to the first chat'] = [performance.now() - began]
+    const small = memory()
 
     // --- what goes on meanwhile: a reply grows, and agents change what they do
     const pieces = reply(seed)
@@ -101,11 +106,11 @@ async function session(files, seed) {
     const during = Promise.all([stream, turning])
     during.catch(() => {}) // looked at below
     const measured = async work => {
-      await view.evaluate(() => Object.assign(window.__meter, { on: true, moving: true, keys: [], wheels: [], waiting: [], gaps: [] }))
+      await view.evaluate(() => Object.assign(window.__meter, { on: true, moving: true, keys: [], ends: [], wheels: [], waiting: [], gaps: [] }))
       await work()
       await view.evaluate(() => { window.__meter.moving = false })
       await sleep(200)
-      return view.evaluate(() => { const { keys, wheels, gaps, waiting } = Object.assign(window.__meter, { on: false }); return { keys, wheels, gaps, unmoved: waiting.length } })
+      return view.evaluate(() => { const { keys, ends, wheels, gaps, waiting } = Object.assign(window.__meter, { on: false }); return { keys, ends, wheels, gaps, unmoved: waiting.length } })
     }
 
     // --- typing and scrolling. All three are told as busy, whatever they are.
@@ -117,12 +122,16 @@ async function session(files, seed) {
       for (let i = 0; i < 3; i++) { await view.evaluate(() => { const log = document.getElementById('log'); log.scrollTop = log.scrollHeight }); await sleep(150) }
       await view.click('textarea')
       const letters = 'the quick brown fox naps by the warm fire now'.slice(0, KEYS)
-      const typed = await measured(async () => { for (const letter of letters) { await view.keyboard.press(letter === ' ' ? 'Space' : letter); await sleep(KEY_MS) } })
+      const sent = []
+      const strike = view.keyboard.strike ?? (key => view.keyboard.press(key))
+      const typed = await measured(async () => { for (const letter of letters) { sent.push(Date.now()); await strike(letter === ' ' ? 'Space' : letter); await sleep(KEY_MS) } })
       samples[`key, ${steps} steps`] = typed.keys
+      // The same by the clock on the wall, from before the key was sent: no engine's own word for when it began.
+      if (typed.ends.length === sent.length) samples[`key from outside, ${steps} steps`] = typed.ends.map((end, i) => end - sent[i])
       if (await page.box() !== letters) wrong.push(`typed ${letters}, found ${await page.box()}`)
       if (steps !== '1') {
         await view.mouse.move(500, 300)
-        const scrolled = await measured(async () => { for (let i = 0; i < NOTCHES; i++) { await view.mouse.wheel(0, i < NOTCHES * .7 ? -NOTCH : NOTCH); await sleep(16) } })
+        const scrolled = await measured(async () => { for (let i = 0; i < NOTCHES; i++) { await (view.mouse.spin ?? ((x, y) => view.mouse.wheel(x, y)))(0, i < NOTCHES * .7 ? -NOTCH : NOTCH); await sleep(16) } })
         samples[`wheel, ${steps} steps`] = scrolled.wheels
         if (scrolled.unmoved > NOTCHES / 10) wrong.push(`${scrolled.unmoved} notches moved nothing at ${steps} steps`)
         samples[`frame gap while scrolling, ${steps} steps`] = scrolled.gaps
@@ -174,16 +183,9 @@ async function session(files, seed) {
     on = false
     await during
     page.fault()
-    let memory = null
-    if (engine === 'chrome') {
-      const client = await page.context.newCDPSession(view)
-      await client.send('HeapProfiler.collectGarbage')
-      await client.send('Performance.enable')
-      const { metrics } = await client.send('Performance.getMetrics')
-      const of = wanted => metrics.find(({ name }) => name === wanted)?.value
-      memory = { heapMiB: of('JSHeapUsedSize') / 1048576, nodes: of('Nodes') }
-    }
-    return { samples, kept, lost, wrong, memory }
+    await sleep(1000)
+    const taken = { small, all: memory() }
+    return { samples, kept, lost, wrong, taken, skips: await view.evaluate(() => CSS.supports('content-visibility', 'auto')) }
   } finally { on = false; await page.close() }
 }
 
@@ -198,12 +200,12 @@ const spread = list => `${round(median(list))} (${round(Math.min(...list))}–${
 
 const seed = Number(process.env.SEED ?? 1)
 const r = random(seed)
-const sessions = Object.fromEntries(Object.keys(PAGES).map(which => [which, []]))
+const sessions = Object.fromEntries(Object.keys(RUNS).map(which => [which, []]))
 const problems = []
 for (let i = 0; i < SESSIONS; i++) {
-  for (const which of r.shuffle(Object.keys(PAGES).filter(which => i < TIMES[which]))) {
+  for (const which of r.shuffle(Object.keys(RUNS).filter(which => i < TIMES[RUNS[which].page]))) {
     try {
-      const done = await session(PAGES[which], seed * 100 + i)
+      const done = await session(RUNS[which].engine, PAGES[RUNS[which].page], seed * 100 + i)
       sessions[which].push({ ...done, sums: Object.fromEntries(Object.entries(done.samples).map(([name, list]) => [name, sum(list)])) })
       if (done.wrong.length) problems.push(...done.wrong.map(text => `${which}: ${text}`))
       console.log(`session ${i + 1}, ${which}: key at 500 ${round(sum(done.samples['key, 500 steps']).p95)} ms, drafts ${done.kept.drafts.join('/')}, places ${done.kept.places.join('/')}`)
@@ -211,33 +213,34 @@ for (let i = 0; i < SESSIONS; i++) {
   }
 }
 const checks = {}
-for (const which of Object.keys(PAGES)) checks[which] = await daily(engine, open, openHeard, PAGES[which])
+for (const [which, { engine, page }] of Object.entries(RUNS)) checks[which] = await daily(engine, opens[engine].open, opens[engine].openHeard, PAGES[page])
 
 const metrics = [...new Set(Object.values(sessions).flat().flatMap(({ sums }) => Object.keys(sums)))]
 const rows = metrics.flatMap(name => ['p50', 'p95', 'worst'].map(part => {
   const of = which => sessions[which].map(({ sums }) => sums[name]?.[part]).filter(value => value !== undefined)
-  const all = Object.fromEntries(Object.keys(PAGES).map(which => [which, of(which)]))
+  const all = Object.fromEntries(Object.keys(RUNS).map(which => [which, of(which)]))
   const target = TARGETS[name]?.[part]
   const counts = Object.values(sessions).flat().map(({ sums }) => sums[name]?.n ?? 0)
   if (part === 'p50' && Math.min(...counts) === 0) problems.push(`now or before: nothing was measured of ${name} in some session`)
   return { name, part, n: `${Math.min(...counts)}–${Math.max(...counts)}`, all, target, met: target === undefined ? {} : Object.fromEntries(Object.entries(all).filter(([, list]) => list.length).map(([which, list]) => [which, median(list) <= target])) }
 }))
 const total = (which, what) => sessions[which].reduce(([a, b], { kept }) => [a + kept[what][0], b + kept[what][1]], [0, 0]).join(' of ')
-const memory = which => engine === 'chrome' && sessions[which].length ? `${spread(sessions[which].map(({ memory }) => memory.heapMiB))} MiB of heap, ${spread(sessions[which].map(({ memory }) => memory.nodes))} nodes` : 'not known'
-await writeFile(`results-bench-${engine}.json`, JSON.stringify({ engine, seed, sessions, rows, checks, problems }, null, 1))
+const took = (which, when) => { const all = sessions[which].map(({ taken }) => taken[when]); return all.length ? `${spread(all.map(({ mib }) => mib))} MiB in ${median(all.map(({ processes }) => processes))} processes${all.some(({ unread }) => unread) ? ', some not read' : ''}` : 'not known' }
+await writeFile(`results-bench-${ENGINES.join('-')}.json`, JSON.stringify({ engines: ENGINES, seed, sessions, rows, checks, problems }, null, 1))
 
-const text = [`## ${engine}: daily use, no GPU`, '',
-  'Milliseconds. The median of the sessions (lowest–highest), and ✗ where that misses the target. Heard is the new page with its wheel listener on the log.', '',
-  `| | | Each | ${Object.keys(PAGES).map(which => `${which}, ${sessions[which].length} sessions`).join(' | ')} | Target |`, `| --- | --- | --- | ${Object.keys(PAGES).map(() => '---').join(' | ')} | --- |`,
+const text = [`## ${ENGINES.join(' and ')}: daily use, no GPU`, '',
+  'Milliseconds. The median of the sessions (lowest–highest), and ✗ where that misses the target. Short is the new page with only the last 60 rows of a chat.', '',
+  `| | | Each | ${Object.keys(RUNS).map(which => `${which}, ${sessions[which].length} sessions`).join(' | ')} | Target |`, `| --- | --- | --- | ${Object.keys(RUNS).map(() => '---').join(' | ')} | --- |`,
   ...rows.map(({ name, part, n, all, target, met }) => `| ${part === 'p50' ? name : ''} | ${part} | ${n ?? ''} | ${Object.entries(all).map(([which, list]) => list.length ? `${spread(list)}${met[which] === false ? ' ✗' : ''}` : '').join(' | ')} | ${target ?? ''} |`), '',
-  ...Object.keys(PAGES).map(which => `- ${which}: unsent text kept ${total(which, 'drafts')}, place kept ${total(which, 'places')}; after all 20 chats ${memory(which)}`), '',
-  `| In a chat of 500 steps | ${Object.keys(PAGES).join(' | ')} |`, `| --- | ${Object.keys(PAGES).map(() => '---').join(' | ')} |`,
-  ...Object.keys(checks.now).map(name => `| ${name} | ${Object.values(checks).map(check => check[name] ?? 'yes').join(' | ')} |`), '',
+  ...Object.keys(RUNS).map(which => `- ${which}: unsent text kept ${total(which, 'drafts')}, place kept ${total(which, 'places')}; after the first chat ${took(which, 'small')}, after all 20 ${took(which, 'all')}; can skip what is far away: ${sessions[which][0]?.skips}`), '',
+  `| In a chat of 500 steps | ${Object.keys(RUNS).join(' | ')} |`, `| --- | ${Object.keys(RUNS).map(() => '---').join(' | ')} |`,
+  ...Object.keys(Object.values(checks)[0]).map(name => `| ${name} | ${Object.values(checks).map(check => check[name] ?? 'yes').join(' | ')} |`), '',
   ...problems.length ? ['Problems:', '', ...problems.map(text => `- ${text}`), ''] : []].join('\n')
 console.log(text)
 if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, text)
 
-// Speed is reported. What works must work, in the page that is ours to ship.
-const broken = Object.entries(checks.now).some(([name, why]) => why !== null && !why.startsWith('not asked') && !(SHARED.includes(name) && checks.before[name] !== null))
-const lost = sessions.now.length < SESSIONS || sessions.now.some(({ kept }) => Object.values(kept).some(([a, b]) => a !== b || b === 0))
-process.exit(broken || lost || problems.some(text => text.startsWith('now')) ? 1 : 0)
+// Speed is reported, and so is an engine on trial. What worked in Chrome must go on working.
+const ours = `${ENGINES[0]} now`
+const broken = Object.entries(checks[ours]).some(([name, why]) => why !== null && !why.startsWith('not asked') && !(SHARED.includes(name) && checks[`${ENGINES[0]} before`][name] !== null))
+const lost = sessions[ours].length < SESSIONS || sessions[ours].some(({ kept }) => Object.values(kept).some(([a, b]) => a !== b || b === 0))
+process.exit(broken || lost || problems.some(text => text.startsWith(ours)) ? 1 : 0)

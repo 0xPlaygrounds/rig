@@ -1,4 +1,4 @@
-// node serve.js plain | chrome | webkit
+// node serve.js plain | chrome | servo | webkit
 // The whole client for a test adapter in another language: one JSON value per
 // line each way. The adapter is its network and its person, never its screen.
 //
@@ -14,11 +14,12 @@ import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { openClient } from './client.js'
+import { engineOf } from './drivers/engine.js'
 import { rehearse } from './seam/rehearse.js'
 import { traces } from './traces/traces.js'
 
 const engine = process.argv[2] ?? 'plain'
-const open = engine === 'plain' ? (await import('./drivers/plain.js')).open : (await import('./drivers/browser.js')).openIn(engine)
+const open = await engineOf(engine)
 const shipped = async () => Object.fromEntries(await Promise.all(['index.html', 'style.css', 'app.js', 'markdown.js']
   .map(async name => [name, await readFile(new URL(`ui/${name}`, import.meta.url), 'utf8')])))
 const say = value => process.stdout.write(`${JSON.stringify(value)}\n`)

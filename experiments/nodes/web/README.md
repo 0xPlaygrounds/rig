@@ -79,6 +79,11 @@ is laid out: to find, select, copy, hear and jump.
 node bench/bench.js chrome         # or webkit
 ```
 
+`node bench/bench.js chrome,servo` compares engines on one machine. Servo runs in
+the program of PR 3951, as it was built there: `SERVO_SHELL` names it, and it
+needs an X server and python3-xlib. Its keys come through that server and those of
+Chrome through its debugging port, so read "key from outside" beside "key".
+
 CI has no GPU, so compare the two pages and not these numbers with a desktop.
 The newer page also shows less of each tool call, which is part of its gain.
 

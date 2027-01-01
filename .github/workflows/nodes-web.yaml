@@ -7,27 +7,20 @@ on:
     paths: [experiments/nodes/web/**, '!experiments/nodes/web/**.md', .github/workflows/nodes-web.yaml]
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: nodes-web-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  rehearse:
-    name: ${{ matrix.engine }}
+  engines:
+    name: Chrome and Servo
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - engine: chrome # the runner has it already
-          # With WebKit and its libraries in it. Ubuntu's mirror gave them at
-          # 77 kB/s to one job and at 55 MB/s to the next.
-          - engine: webkit
-            container: mcr.microsoft.com/playwright:v1.66.1-noble
-    container: ${{ matrix.container }}
+    timeout-minutes: 75
     defaults:
       run:
         working-directory: experiments/nodes/web
+    env:
+      SERVO_SHELL: ${{ github.workspace }}/servo/rig-servo-shell
     steps:
       - uses: actions/checkout@v5
         with:
@@ -35,18 +28,39 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 24
+      # What PR 3951 built at 190dd0714, whose shell is that of its head. Nothing of Servo is built here.
+      - name: Fetch Servo's window
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=servo-shell-e55ecabbadab13a4" --jq '[.artifacts[] | select(.expired | not)][0].id')
+          mkdir -p "$GITHUB_WORKSPACE/servo" && cd "$GITHUB_WORKSPACE/servo"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > shell.zip
+          ls -l shell.zip && unzip -q shell.zip && chmod +x rig-servo-shell && ls -l rig-servo-shell
+      - name: Install a screen and what Servo loads
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth libegl1 libgl1-mesa-dri libxkbcommon-x11-0 \
+            libxcursor1 libxi6 libxrandr2 fonts-dejavu-core python3-xlib
+      - name: Say what is compared
+        run: |
+          google-chrome --version
+          du -sh /opt/google/chrome
+          ldd "$SERVO_SHELL" | grep 'not found' || echo 'Servo finds its libraries'
+          nproc && grep -m1 'model name' /proc/cpuinfo
+      - run: npm install --no-package-lock
       - run: node run.js plain
-      # Also after the one without an engine failed: each says something of its own.
+      # Each says something of its own, also after another failed.
       - if: ${{ !cancelled() }}
-        run: npm install --no-package-lock
+        run: node run.js chrome
       - if: ${{ !cancelled() }}
-        run: node run.js ${{ matrix.engine }}
+        run: xvfb-run -a -s '-screen 0 1000x700x24' node run.js servo
       # Its table is in the summary of the run. There is no GPU here.
       - if: ${{ !cancelled() }}
-        run: node bench/bench.js ${{ matrix.engine }}
+        run: xvfb-run -a -s '-screen 0 1000x700x24' node bench/bench.js chrome,servo
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: nodes-web-${{ matrix.engine }}
+          name: nodes-web-engines
           path: experiments/nodes/web/results-*.json
           retention-days: 14

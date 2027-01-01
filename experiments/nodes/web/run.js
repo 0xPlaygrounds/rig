@@ -1,4 +1,4 @@
-// node run.js plain | chrome | chromium | firefox | webkit
+// node run.js plain | servo | chrome | chromium | firefox | webkit
 // Plays every trace to the shipped client, to good edits and to broken ones,
 // and fails if any verdict is not the one traces/edits.js gives.
 import { spawn } from 'node:child_process'
@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { play, within } from './seam/play.js'
 import { rehearse } from './seam/rehearse.js'
 import { openClient } from './client.js'
+import { engineOf } from './drivers/engine.js'
 import { fakeNodes } from './seam/nodes.js'
 import { before, shortcuts, traces } from './traces/traces.js'
 import { broken, escapes, good } from './traces/edits.js'
@@ -18,7 +19,7 @@ const engine = process.argv[2] ?? 'plain'
 const seed = Number(process.env.SEED ?? 1)
 const files = Object.fromEntries(await Promise.all(['index.html', 'style.css', 'app.js', 'markdown.js']
   .map(async name => [name, await readFile(new URL(`ui/${name}`, import.meta.url), 'utf8')])))
-const open = engine === 'plain' ? (await import('./drivers/plain.js')).open : (await import('./drivers/browser.js')).openIn(engine)
+const open = await engineOf(engine)
 
 const verdict = (files, set) => rehearse(open, files, set, seed)
 
