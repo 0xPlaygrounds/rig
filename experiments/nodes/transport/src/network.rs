@@ -19,6 +19,8 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 
+#[cfg(all(unix, feature = "pairing"))]
+pub(crate) mod pairing;
 mod status;
 pub use status::PendingStatus;
 use status::Scans;
@@ -35,16 +37,19 @@ const MAX_STREAMS: usize = 8;
 const MAX_REQUEST: usize = 64 * 1024;
 const MAX_REPLY: usize = 512 * 1024;
 
-fn endpoint() -> Builder {
-    let transport = QuicTransportConfig::builder()
+fn transport() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
         .max_concurrent_uni_streams(0u32.into())
         .max_concurrent_bidi_streams((MAX_STREAMS as u32).into())
         .stream_receive_window((MAX_REPLY as u32).into())
         .receive_window(((MAX_REPLY * MAX_STREAMS) as u32).into())
         .send_window((MAX_REPLY * MAX_STREAMS) as u64)
-        .build();
+        .build()
+}
+
+fn endpoint() -> Builder {
     Endpoint::builder(presets::Minimal)
-        .transport_config(transport)
+        .transport_config(transport())
         .clear_ip_transports()
         .alpns(vec![ALPN.to_vec(), STATUS_ALPN.to_vec()])
 }
@@ -156,6 +161,8 @@ impl Pending {
 #[derive(Clone)]
 pub struct Node {
     endpoint: Endpoint,
+    #[cfg(all(unix, feature = "pairing"))]
+    pairing: Option<Arc<pairing::Pairing>>,
     #[cfg(test)]
     disconnected: Arc<tokio::sync::Notify>,
 }
@@ -164,6 +171,8 @@ impl Node {
     fn new(endpoint: Endpoint) -> Self {
         Self {
             endpoint,
+            #[cfg(all(unix, feature = "pairing"))]
+            pairing: None,
             #[cfg(test)]
             disconnected: Arc::default(),
         }
@@ -232,26 +241,42 @@ impl Node {
             let handler = handler.clone();
             let status = status.clone();
             let owner = self.id();
+            #[cfg(all(unix, feature = "pairing"))]
+            let pairing = self.pairing.clone();
             #[cfg(test)]
             let disconnected = self.disconnected.clone();
             connections.spawn(async move {
                 let Ok(Ok(conn)) = timeout(DEADLINE, incoming).await else {
                     return;
                 };
+                #[cfg(all(unix, feature = "pairing"))]
+                if let Some(pairing) = &pairing
+                    && !matches!(timeout(DEADLINE, pairing.admit(&conn)).await, Ok(Ok(true)))
+                {
+                    return;
+                }
                 let peer = conn.remote_id().to_string();
-                if !grants.peers().contains_key(&peer) {
+                let authorized = || {
+                    #[cfg(all(unix, feature = "pairing"))]
+                    if let Some(pairing) = &pairing {
+                        return pairing.pinned(conn.remote_id());
+                    }
+                    grants.peers().contains_key(&peer)
+                };
+                if !authorized() {
                     conn.close(1u32.into(), b"denied");
                     return;
                 }
                 let scans = Arc::new(Mutex::new(Scans::default()));
-                let v2 = conn.alpn() == STATUS_ALPN;
+                let v2 = supports_status(&conn);
+                let paired = conn.alpn() != STATUS_ALPN && v2;
                 let mut streams = JoinSet::new();
                 let mut recheck = Instant::now() + DEADLINE;
                 loop {
                     while streams.try_join_next().is_some() {}
                     // Reclaim a fully revoked peer's slot even if it keeps sending.
                     if Instant::now() >= recheck {
-                        if !grants.peers().contains_key(&peer) {
+                        if !authorized() {
                             break;
                         }
                         recheck = Instant::now() + DEADLINE;
@@ -296,7 +321,11 @@ impl Node {
                                 return;
                             }
                         };
-                        let pending = grants.pending(peer, request);
+                        let pending = if paired && matches!(request.op, Op::Approve { .. }) {
+                            None
+                        } else {
+                            grants.pending(peer, request)
+                        };
                         let (reply, read) = match pending {
                             Some(pending) if pending.request.target.node == owner => {
                                 let read = matches!(pending.request.op, Op::Read { .. })
@@ -316,6 +345,14 @@ impl Node {
             });
         }
     }
+}
+
+fn supports_status(conn: &Connection) -> bool {
+    #[cfg(all(unix, feature = "pairing"))]
+    if conn.alpn() == pairing::PAIRED {
+        return true;
+    }
+    conn.alpn() == STATUS_ALPN
 }
 
 #[derive(Deserialize)]
@@ -392,7 +429,7 @@ impl Link {
 
     /// Read one authorized status page over a link opened by `Node::connect_status`.
     pub async fn status(&self, request: StatusRequest) -> Result<StatusReply> {
-        ensure!(self.0.alpn() == STATUS_ALPN, "status requires version two");
+        ensure!(supports_status(&self.0), "status requires version two");
         ensure!(
             request.node == self.0.remote_id().to_string(),
             "wrong owner"

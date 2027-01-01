@@ -5,7 +5,7 @@ on:
       - .github/workflows/nodes-transport.yml
       - experiments/nodes/transport/**
   push:
-    branches: [nodes/transport-grants]
+    branches: [nodes/transport-grants, nodes/transport-pairing]
     paths:
       - .github/workflows/nodes-transport.yml
       - experiments/nodes/transport/**
@@ -24,11 +24,13 @@ jobs:
         working-directory: experiments/nodes/transport
         run: |
           cargo check --lib --no-default-features
-          cargo tree --locked --edges normal --features network --prefix none > dependencies.txt
+          cargo check --locked --lib --features network
+          cargo check --locked --features pairing --bin rig-node
+          cargo tree --locked --edges normal --features pairing --prefix none > dependencies.txt
           if grep -E '^(bevy|winit|cpal|alsa|servo|cef|webkit2gtk)( |_)' dependencies.txt; then
             exit 1
           fi
-          cargo test --locked --features network -- --nocapture --test-threads=1
+          cargo test --locked --features pairing -- --nocapture --test-threads=1
       - uses: actions/upload-artifact@v4
         if: always()
         with:

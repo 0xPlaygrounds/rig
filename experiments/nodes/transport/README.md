@@ -2,6 +2,20 @@
 
 `rig-nodes-transport` is an unpublished, standalone package. Default builds expose only the serde protocol. The native `network` feature adds Iroh. The experiment uses ephemeral identities on IPv4 loopback. Exchange `Node::address()` and the allowed peer's `Node::id()` through a trusted channel. Never take the peer identity from a request. Pairing does not assign any session privileges by itself.
 
+## Pairing two Unix machines
+
+The optional `pairing` feature builds `rig-node`. This is a foreground pairing and reconnection service, not a session host. Use a private terminal on each machine. The commands display the fixed, reciprocal policy before enrollment: read conversations, send messages, stop turns and start agents. They do not grant desktop control, approval rights, arbitrary services or peer administration. The session host must implement agent creation and publish its targets. The standalone binary has no agents of its own.
+
+1. On the first machine run `rig-node invite --name studio`. Keep it running.
+2. On the other run `rig-node pair --name laptop` and paste the code at the hidden prompt. Do not pass it on the command line. Keep this process running too. The names must be distinct.
+3. `rig-node peers` shows connected and disconnected names. `rig-node unpair laptop` on studio removes the local pin, revokes queued requests and closes the links in both directions. It cannot erase data or pins on another machine. That machine cannot reconnect without a fresh pairing.
+
+If already running, the commands use the private local control socket. After reboot have the user supervisor start `rig-node run` on each machine. No boot service is installed. Iroh's N0 preset publishes endpoint reachability and uses discovery, direct paths and relay fallback. A changed address never changes a pin. `PairedNode::serve` reconnects without replaying commands. `PairedNode::publish` makes a target readable and writable by the pinned machines. The owner still checks the operation. Stopping the host drops its published targets, not its pins.
+
+The 64-character invitation encodes the inviter's public endpoint ID and a random 128-bit bearer secret. Anyone receiving it can redeem it. Use a private channel. It expires after ten minutes, on replacement or on process exit. Invitations use `rig/nodes/pair/1`, separate from the `rig/nodes/paired/2` application connection. Both sides check the authenticated ID and name before committing a pin. A lost final response can leave one side pinned. Check both lists before retrying with a fresh code and the same names.
+
+State lives in `$XDG_STATE_HOME/rig-node` or `$HOME/.local/state/rig-node`. Use a trusted parent. The directory is private (0700), its regular files owner-only (0600). Never copy the key between machines. A missing or mismatched key fails closed. A complete clone of the private directory is the same identity, not a new peer. The service supports up to 16 pinned peers.
+
 ## Crossing contract
 
 - Negotiate `rig/nodes/1` via Iroh ALPN. Each bidirectional stream carries one JSON request and one JSON reply, each terminated by FIN. No event stream survives reconnection. There are no raw harness records, file transfers, or command interpreters in this protocol.
@@ -23,6 +37,6 @@ A page holds at most 64 rows and 64 KiB of encoded JSON. Each link caches four i
 
 ## Evidence boundary
 
-The draft workflow runs the same synthetic exchange directly over localhost and through an ephemeral localhost Iroh relay with IP transports disabled. It verifies the observed path type, interrupts a submit before its reply, reconnects using the same peer identity, reads the result and retries the command. The test ledger is in memory. Separate tests change grants with 20 live client links and revoke access while a request or projection is queued. They do not test disk recovery, live pairing, WAN latency or real tool execution.
+The draft workflow runs the same synthetic exchange directly over localhost and through an ephemeral localhost Iroh relay with IP transports disabled. It verifies the observed path type, interrupts a submit before its reply, reconnects using the same peer identity, reads the result and retries the command. The test ledger is in memory. Separate tests change grants with 20 live client links and revoke access while a request or projection is queued. Pairing tests use temporary identities and in-memory address discovery. They restart both endpoints and switch from direct loopback to a private relay. They do not test public discovery, live user devices, WAN latency or real tool execution.
 
 Each path logs one reconnect-plus-read duration and 32 alternating pairs of warm in-process handler calls and Iroh reads. Pairs on one connection are not independent runs. These are debug-build diagnostics, not a performance gate. The workflow archives its resolved lockfile and headless dependency tree.
