@@ -75,6 +75,7 @@ fn malformed_options_are_refused_and_a_command_takes_the_words_after_it() {
 /// HOST:PATH` and `--yes`, the secret `crypt`, and a stage conflict.
 fn described() -> AgentDescription {
     AgentDescription {
+        resident_window: false,
         commands: vec![
             DescribedCommand {
                 name: "stats".to_owned(),
@@ -114,6 +115,7 @@ fn described() -> AgentDescription {
 #[test]
 fn a_report_reads_back_and_one_without_its_header_is_empty() {
     let mut report = described();
+    report.resident_window = true;
     let read = AgentDescription::parse(&report.write());
     // A tab or line break in a field becomes a space.
     if let Some(import) = report.commands.last_mut() {
@@ -183,6 +185,10 @@ fn the_command_line_is_read_against_the_report() {
         (&["--yes", "build"][..], "rig build"),
         (&["-m", "ollama/qwen3", "update"], "rig update"),
         (&["update", "now"], "rig update"),
+        (
+            &["--yes", "node", "start", "-r", "name here"],
+            "rig node start -r 'name here'",
+        ),
         (&["-r", "fix", "--yes", "help-agents"], "rig help-agents"),
         (
             &["--remote=h:/p", "help", "stats", "more"],
@@ -208,7 +214,7 @@ fn the_command_line_is_read_against_the_report() {
     let unknown = refused(&["statz"]);
     assert!(
         unknown.contains(
-            "unknown command `statz`; commands: build, update, plugin, help, help-agents, stats, import"
+            "unknown command `statz`; commands: build, update, plugin, node, help, help-agents, stats, import"
         ),
         "{unknown}"
     );

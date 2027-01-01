@@ -140,6 +140,10 @@ pub mod env {
     /// started, as [`Stamp::text`](super::Stamp::text) writes it: the
     /// agent tells from it whether the launcher was replaced since.
     pub const LAUNCHER_STAMP: &str = "RIG_LAUNCHER_STAMP";
+    /// The local control socket reporting whether this held terminal has a view.
+    pub const VIEW_CONTROL: &str = "RIG_VIEW_CONTROL";
+    /// The agent's stdin is its window control channel, not a terminal.
+    pub const WINDOW_CONTROL: &str = "RIG_WINDOW_CONTROL";
     /// What the launcher tells the agent it runs, and only that agent: a
     /// command the agent runs, such as a nested agent while working on
     /// rig-harness itself, must not act as this agent. Without [`SESSION`]
@@ -153,6 +157,8 @@ pub mod env {
         RUN,
         START,
         LAUNCHER_STAMP,
+        WINDOW_CONTROL,
+        VIEW_CONTROL,
     ];
     /// On every process the agent starts for its tools: the path of the
     /// launcher's [`RunDir::groups`](super::RunDir::groups), which the
@@ -797,6 +803,15 @@ impl RunDir {
         self.0.join(SCREEN_FILE).exists()
     }
 
+    /// Withdraws the agent's ready and screen marks, retaining its exit record.
+    ///
+    /// # Errors
+    /// When a mark exists but cannot be removed.
+    pub fn clear_marks(&self) -> std::io::Result<()> {
+        fs::optional(fs::remove_file(self.0.join(READY_FILE)))?;
+        self.unsay_screen()
+    }
+
     /// Removes what the last agent said, its end record included, before
     /// the launcher starts the next one.
     ///
@@ -804,10 +819,8 @@ impl RunDir {
     ///
     /// When a file exists but cannot be removed.
     pub fn clear_messages(&self) -> std::io::Result<()> {
-        for file in [READY_FILE, SCREEN_FILE, end::FILE] {
-            fs::optional(fs::remove_file(self.0.join(file)))?;
-        }
-        Ok(())
+        self.clear_marks()?;
+        fs::optional(fs::remove_file(self.0.join(end::FILE))).map(drop)
     }
 
     /// The text log of a sessionless run that failed, moved here from its
@@ -1787,15 +1800,16 @@ pub const UPDATE_SAYS: &str = "rig update: ";
 pub const BUILD_SAYS: &str = "rig build: ";
 
 /// The launcher's own first words, which no plugin's command may take.
-pub const RESERVED_COMMANDS: &[&str] = &["build", "update", "plugin", "help", "help-agents"];
+pub const RESERVED_COMMANDS: &[&str] =
+    &["build", "update", "plugin", "node", "help", "help-agents"];
 
 /// The command line that runs the launcher's own `command`, given in
 /// place of an agent's command, with `arguments` after it: `rig`, the command
-/// and the words it takes, as POSIX shell words. `plugin` takes every
+/// and the words it takes, as POSIX shell words. `plugin` or `node` takes every
 /// word, `help` one, the others none; options before it are dropped.
 fn launcher_command_line(command: &str, arguments: &[String]) -> String {
     let takes = match command {
-        "plugin" => arguments.len(),
+        "plugin" | "node" => arguments.len(),
         "help" => 1,
         _ => 0,
     };
@@ -1843,6 +1857,8 @@ const DESCRIBED_HEADER: &str = "rig-describe 1";
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentDescription {
+    /// The window view understands the launcher visibility channel.
+    pub resident_window: bool,
     /// The plugins' commands.
     pub commands: Vec<DescribedCommand>,
     /// The plugins' options, the fronts' included.
@@ -1942,6 +1958,7 @@ impl AgentDescription {
                     name: (*name).to_owned(),
                     help: (*help).to_owned(),
                 }),
+                ["resident-window"] => described.resident_window = true,
                 ["conflict", conflict, ..] => described.conflicts.push((*conflict).to_owned()),
                 // A record of a later version.
                 _ => {}
@@ -1971,6 +1988,9 @@ impl AgentDescription {
             field if is_dash(field) => format!("\\{field}"),
             field => field.to_owned(),
         };
+        if self.resident_window {
+            record("resident-window", &[]);
+        }
         for command in &self.commands {
             let run = if command.terminal {
                 "terminal"
