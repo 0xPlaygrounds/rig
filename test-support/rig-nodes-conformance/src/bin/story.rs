@@ -21,8 +21,6 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
-
 /// How long a window may take to show what came of an action.
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -56,7 +54,7 @@ fn abort(why: impl std::fmt::Display) -> ! {
 }
 
 impl Lines {
-    fn new(command: &[String]) -> Result<Self> {
+    fn new(command: &[String]) -> Result<Self, Box<dyn Error>> {
         let (program, args) = command.split_first().ok_or("no driver is given")?;
         let mut child = Command::new(program)
             .args(args)
@@ -72,7 +70,10 @@ impl Lines {
         })
     }
 
-    fn request<T: DeserializeOwned>(&mut self, request: &Value) -> Result<Response<T>> {
+    fn request<T: DeserializeOwned>(
+        &mut self,
+        request: &Value,
+    ) -> Result<Response<T>, Box<dyn Error>> {
         writeln!(self.input, "{request}")?;
         let mut line = String::new();
         self.output.read_line(&mut line)?;
@@ -152,7 +153,12 @@ fn speaks(story: &Scenario) -> Option<&str> {
 
 /// What each machine gets: its environment, its model, what its agent alone
 /// knows, and where the speech services of the person's machine are.
-fn machines(story: &Scenario, world: &World, service: &Service, lab: &str) -> Result<Value> {
+fn machines(
+    story: &Scenario,
+    world: &World,
+    service: &Service,
+    lab: &str,
+) -> Result<Value, Box<dyn Error>> {
     let mut nodes = BTreeMap::new();
     for (node, _) in story.nodes() {
         let agent = story.agents().find(|agent| agent.node == node);
@@ -184,7 +190,7 @@ fn driver_failed(evidence: &Evidence) -> bool {
     )
 }
 
-fn run() -> Result<Option<Ends>> {
+fn run() -> Result<Option<Ends>, Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (file, number, driver) = match args.as_slice() {
         [public, file] if public == "public" => {
