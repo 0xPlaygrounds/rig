@@ -18,16 +18,19 @@ that is in use can send messages to every agent as the person.
 
 ```sh
 node run.js                       # the client without a browser
+node person.js                    # the boxes and the numbers, for a test that loses, kills and waits
 node hands.js                     # the tab in Firefox, for a test of the plugin that runs it
 ```
 
-Four rules keep the page apart from what is behind it:
+Five rules keep the page apart from what is behind it:
 
 - A target is an opaque string that `Page` made up. It refuses any other.
 - What a person does is for what was in sight as they did it: an action names its agent, and a
   stop its turn. Once another agent is chosen the page is for that one, whatever still comes.
-- `Page` keeps all that must outlive the page: cursors, drafts, what was refused, and the messages
-  on their way with their ids.
+- `Page` keeps all that must outlive the page: whom the person looks at, and for each agent the
+  draft and the messages in order. It is on disk before the tab is told that it was taken.
+- Each thing the person did has a number. The tab says it again until it is taken, and `Page`
+  takes each number once. Until then it is in `tab/stream.js`, in memory alone.
 - The page cannot approve a call, pair a machine or change its own version.
 
 `Action` and `Tell` in `crates/rig-nodes/src/page.rs` are all that is said

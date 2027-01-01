@@ -20,9 +20,12 @@ an empty line. Then run `rig node start -r <its id or name>`.
 
 **In the browser:** `rig node open` shows, in a tab, the agents of the session that
 each of your machines has open to the others. Enter sends what you typed now, and
-Tab once the agent's turn is over. Your browser keeps what you have typed when Rig
-restarts or you load the tab again, as long as it has room and its data is not
-cleared. Opening another tab ends the one before. If an agent changed the page and
+Tab once the agent's turn is over. Rig keeps what you write, for each agent apart, also
+when it restarts or you load the tab again. What you write while Rig is away is lost if
+you close or reload the tab before Rig is back; your browser asks first. Messages to one
+agent go in the order in which you sent them, and by themselves only within a minute.
+Later, or if nobody knows whether one arrived, the page asks you. Opening another tab
+ends the one before. If an agent changed the page and
 it is no good, `rig node open --built-in` brings back the one that Rig came with.
 
 **After `rig update` in another terminal**, the running Rig still uses the old
