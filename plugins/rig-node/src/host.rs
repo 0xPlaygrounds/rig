@@ -323,11 +323,9 @@ impl Desk {
             ("pair", "") => self.pair(line),
             ("unpair", name) if !name.is_empty() => {
                 // What it has waiting first, in memory: the rest can fail or wait.
-                let peers = self.node.peers().into_iter();
-                let gone = peers
-                    .filter(|(_, known)| known == name)
-                    .map(|(id, _)| self.client.remove(id))
-                    .last();
+                let mut peers = self.node.peers().into_iter();
+                let peer = peers.find(|(_, known)| known == name);
+                let gone = peer.map(|(id, _)| self.client.remove(id));
                 self.node.unpair(name).map_err(text)?;
                 let Some(gone) = gone else {
                     return Ok(format!("{name} is out."));

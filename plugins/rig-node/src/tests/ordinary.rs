@@ -4,6 +4,7 @@
 use super::*;
 use rig_harness::harness_protocol::Home;
 use rig_harness_test_support::app_in;
+use rig_nodes::PairedNode;
 
 /// As `RigNodePlugin` is without the links.
 struct Ordinary(std::path::PathBuf);
