@@ -258,7 +258,7 @@ fn a_power_cut_loses_no_accepted_stop() {
 }
 
 /// Leaves on the disk only what the store says is synced.
-pub(super) fn cut_power(store: &DirStore) {
+fn cut_power(store: &DirStore) {
     for (path, kept) in store.unsynced() {
         let cut = match kept {
             0 => std::fs::remove_file(&path),

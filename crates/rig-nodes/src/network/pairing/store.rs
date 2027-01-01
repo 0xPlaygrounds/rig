@@ -137,25 +137,31 @@ impl Store {
     }
 
     fn identity(dir: &Path) -> Result<Identity> {
-        let file = private(&dir.join("identity"), false)?;
+        let path = dir.join("identity");
+        let file = private(&path, false).with_context(|| path.display().to_string())?;
         let identity = serde_json::from_reader(file.take(1024)).ok();
-        identity.context("invalid node identity")
+        identity.with_context(|| format!("{}: invalid node identity", path.display()))
     }
 
     fn entries(dir: &Path) -> Result<Vec<(String, Pin)>> {
-        let file = private(&dir.join("peers"), false)?;
+        let path = dir.join("peers");
+        let file = private(&path, false).with_context(|| path.display().to_string())?;
         let entries = serde_json::from_reader(file.take(8192)).ok();
-        entries.context("invalid peer registry")
+        entries.with_context(|| format!("{}: invalid peer registry", path.display()))
     }
 
-    /// Who is let in by what is in `dir` now: this machine, and each pairing. It
-    /// needs no lock, as each file is replaced whole.
-    pub(super) fn known(dir: &Path) -> Result<Vec<String>> {
+    /// Who is let in by what is in `dir` now: this machine, and each pairing. None
+    /// if there never was an identity. It needs no lock, as each file is replaced
+    /// whole.
+    pub(super) fn known(dir: &Path) -> Result<Option<Vec<String>>> {
         let dir = &dir.join(SELF);
+        if matches!(dir.symlink_metadata(), Err(it) if it.kind() == ErrorKind::NotFound) {
+            return Ok(None);
+        }
         let pins = Self::entries(dir)?.into_iter().map(|(_, pin)| pin);
         let paired = pins.filter(|pin| pin.complete).map(|pin| pin.pairing);
         let own = Self::identity(dir)?.id.to_string();
-        Ok([own].into_iter().chain(paired).collect())
+        Ok(Some([own].into_iter().chain(paired).collect()))
     }
 
     fn read(dir: &Path, lock: File) -> Result<(Self, SecretKey)> {

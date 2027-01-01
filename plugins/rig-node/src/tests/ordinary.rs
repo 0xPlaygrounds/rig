@@ -1,8 +1,9 @@
-//! A session that goes on without the links, as another Rig has them, or nobody
-//! can say who is paired.
+//! A session that goes on without the links, as another Rig has them, or who is
+//! paired cannot be read.
 
 use super::*;
 use rig_harness::harness_protocol::Home;
+use rig_harness::host::launcher::Refused;
 use rig_harness_test_support::app_in;
 
 /// As `RigNodePlugin` is without the links.
@@ -14,75 +15,44 @@ impl Plugin for Ordinary {
     }
 
     fn finish(&self, app: &mut App) {
-        app.insert_resource(Apart(self.0.clone()));
+        go_on_apart(app, self.0.clone());
     }
 }
 
-/// Goes on at the machine with the session of `app`, each agent with `model`. By
-/// itself it asks nothing.
-fn start(app: (App, Wakes<()>), model: &Scripted, node: &Path) -> Running {
+/// Goes on at the machine with the session of `app`, where the person says something
+/// once `meanwhile` was done. How often the model is told what the laptop sent, and
+/// the tablet. None if it does not open.
+fn goes_on(app: (App, Wakes<()>), node: &Path, meanwhile: impl FnOnce()) -> Option<[usize; 2]> {
+    let model: Scripted = Model::from_stream_turns([reply("here again")]);
     let plugin = Ordinary(node.to_owned());
-    let mut running = Running::boot_as(app, model, &Runs::default(), plugin);
-    for (agent, _) in agents(&mut running) {
-        let connection = need(connect(model), "no model");
-        running.app.world_mut().entity_mut(agent).insert(connection);
-    }
+    let mut running = Running::boot_as(app, &model, &Runs::default(), plugin);
     for _ in 0..20 {
         running.app.update();
     }
-    assert_eq!(requests(model), 0, "the restart asked the model");
-    running
-}
-
-fn agents(running: &mut Running) -> Vec<(Entity, String)> {
-    let world = running.app.world_mut();
-    let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
-    let agents = agents.iter(world);
-    agents.map(|(agent, id)| (agent, id.0.clone())).collect()
-}
-
-/// The person writes to `agent`. What it has then, if it answers soon.
-fn says(running: &mut Running, agent: Entity) -> Option<String> {
-    let said = |running: &Running| {
-        let conversation = running.app.world().get::<Conversation>(agent);
-        let said = conversation.map(|it| format!("{:?}", it.messages()));
-        said.unwrap_or_default()
-    };
-    let answers = |said: &str| said.matches("here again").count();
-    let before = answers(&said(running));
-    let message = Deliver::new(agent, "go on", DeliveryMode::Steer);
-    running.app.world_mut().trigger(message);
-    for _ in 0..500 {
-        running.app.update();
-        let now = said(running);
-        if answers(&now) > before {
-            return Some(now);
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    None
-}
-
-fn answers() -> Scripted {
-    Model::from_stream_turns([reply("here again"), reply("here again")])
-}
-
-/// How often the first request has what the laptop sent, and the tablet.
-fn asked(model: &Scripted) -> [usize; 2] {
-    let first = model.requests().into_iter().next();
-    let first = serde_json::to_string(&first).unwrap_or_default();
-    ["laptop", "tablet"].map(|it| first.matches(&format!("from the {it}")).count())
-}
-
-/// Goes on with the session in `store`, where the person says something once
-/// `meanwhile` was done.
-fn goes_on(store: &MemoryStore, node: &Path, meanwhile: impl FnOnce()) -> [usize; 2] {
-    let model = answers();
-    let mut running = start(app_on(store), &model, node);
+    assert_eq!(requests(&model), 0, "the restart asked the model");
     meanwhile();
     let agent = running.entity();
-    assert!(says(&mut running, agent).is_some(), "no answer");
-    asked(&model)
+    let message = Deliver::new(agent, "go on", DeliveryMode::Steer);
+    running.app.world_mut().trigger(message);
+    if let Some(Refused(why)) = running.app.world().get_resource() {
+        for part in ["self/peers", "nothing is lost", "Repair", "move"] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        for _ in 0..50 {
+            running.app.update();
+        }
+        assert_eq!(requests(&model), 0, "it went on");
+        return None;
+    }
+    let began = Instant::now();
+    while requests(&model) == 0 {
+        running.app.update();
+        assert!(began.elapsed() < Duration::from_secs(20), "no request");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let told = told(&model);
+    let count = |peer| told.matches(&format!("from the {peer}")).count();
+    Some(["laptop", "tablet"].map(count))
 }
 
 /// Has the session of `app` end with a message of the laptop and one of the tablet
@@ -176,97 +146,70 @@ fn a_session_without_the_links_drops_what_a_removed_machine_sent() {
             assert_eq!(gone.ok().as_deref(), Some("tablet"));
         };
         let told = if open {
-            goes_on(&store, &paired.home(), remove)
+            goes_on(app_on(&store), &paired.home(), remove)
         } else {
             remove();
-            goes_on(&store, &paired.home(), || {})
+            goes_on(app_on(&store), &paired.home(), || {})
         };
-        assert_eq!(told, [1, 0], "while it is open: {open}");
+        assert_eq!(told, Some([1, 0]), "while it is open: {open}");
     }
 }
 
-/// While nobody can read who is paired, nothing of another machine is asked about.
-/// A fork made then has none of it: once it can be read, only the source is asked.
-#[test]
-fn a_fork_does_not_get_what_waits_for_its_source() {
-    let (store, paired) = (ended(), Paired::new());
-    paired.readable(false);
-    assert_eq!(goes_on(&store, &paired.home(), || {}), [0, 0]);
-    let model = answers();
-    let mut running = start(app_on(&store), &model, &paired.home());
-    let source = running.entity();
-    let id = running.agent.clone();
-    let world = running.app.world_mut();
-    world.spawn(ForkAgent::new(source, None));
-    let began = Instant::now();
-    while agents(&mut running).len() < 2 {
-        running.app.update();
-        assert!(began.elapsed() < Duration::from_secs(20), "no fork");
-    }
-    running.app.update();
-    drop(running);
-
-    paired.readable(true);
-    let model = answers();
-    let mut running = start(app_on(&store), &model, &paired.home());
-    let all = agents(&mut running);
-    assert_eq!(all.len(), 2);
-    for (agent, whose) in all {
-        let said = need(says(&mut running, agent), "no answer");
-        let wanted = usize::from(whose == id);
-        for peer in ["laptop", "tablet"] {
-            let count = said.matches(&format!("from the {peer}")).count();
-            assert_eq!(count, wanted, "{peer} at {whose}, of {id}: {said}");
+/// Every file below `dir`, with what is in it.
+fn files(dir: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut all = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            all.extend(files(&path));
+        } else {
+            all.insert(path.clone(), std::fs::read(path).unwrap_or_default());
         }
     }
+    all
 }
 
-/// Who is paired can be read or not, from one start to the next, and the person
-/// writes or not. Whether each start ends by itself or with a power cut, what waits
-/// goes to no model before it can be read, and then once.
+/// The session does not open while who is paired cannot be read, and nothing of it
+/// changes. Once the file is repaired it has both messages, once each. With the
+/// folder moved away nobody is paired, and they are dropped.
 #[test]
-fn what_waits_is_there_once_however_often_it_is_held() {
-    for power in [true, false] {
+fn a_session_opens_only_if_who_is_paired_can_be_read() {
+    for repaired in [true, false] {
         let paired = Paired::new();
         let dir = need(tempfile::tempdir().ok(), "no directory");
-        let store = need(DirStore::open(dir.path().join("session")).ok(), "no store");
+        let store = need(DirStore::open(dir.path()).ok(), "no store");
         let app = || {
             let (mut app, wakes) = app_on(&MemoryStore::default());
             app.insert_resource(SessionStore::new(store.clone()));
             (app, wakes)
         };
-        let ends_so = || {
-            if power {
-                killed::cut_power(&store);
-            }
-        };
         ends(app());
-        ends_so();
-        // The third start puts it in the conversation, for the next turn.
-        for (readable, writes) in [(false, false), (false, true), (true, false), (false, true)] {
-            paired.readable(readable);
-            let model = answers();
-            let mut running = start(app(), &model, &paired.home());
-            if writes {
-                let agent = running.entity();
-                says(&mut running, agent);
-                assert_eq!(asked(&model), [0, 0], "power cut: {power}");
-            }
-            drop(running);
-            ends_so();
+        let before = files(dir.path());
+        assert!(before.len() > 1, "{:?}", before.keys());
+        paired.readable(false);
+        for _ in 0..2 {
+            assert_eq!(goes_on(app(), &paired.home(), || {}), None, "it opened");
+            assert!(files(dir.path()) == before, "it changed the session");
         }
-        paired.readable(true);
-        let model = answers();
-        let mut running = start(app(), &model, &paired.home());
-        let agent = running.entity();
-        assert!(says(&mut running, agent).is_some(), "no answer");
-        let last = model.requests().into_iter().next_back();
-        let last = serde_json::to_string(&last).unwrap_or_default();
-        for peer in ["laptop", "tablet"] {
-            let count = last.matches(&format!("from the {peer}")).count();
-            assert_eq!(count, 1, "{peer}, power cut: {power}: {last}");
+        if repaired {
+            paired.readable(true);
+        } else {
+            let own = paired.home().join("self");
+            assert!(std::fs::rename(own, paired.home().join("away")).is_ok());
         }
+        let wanted = if repaired { [1, 1] } else { [0, 0] };
+        let told = goes_on(app(), &paired.home(), || {});
+        assert_eq!(told, Some(wanted), "repaired: {repaired}");
     }
+}
+
+/// What was read as it started stays valid: a file that breaks is no removal.
+#[test]
+fn a_file_that_breaks_while_the_session_runs_changes_nothing() {
+    let (store, paired) = (ended(), Paired::new());
+    let breaks = || paired.readable(false);
+    let told = goes_on(app_on(&store), &paired.home(), breaks);
+    assert_eq!(told, Some([1, 1]));
 }
 
 /// The first message of a session is taken while its tools are still coming. The

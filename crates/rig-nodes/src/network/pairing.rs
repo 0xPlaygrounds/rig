@@ -466,12 +466,13 @@ impl PairedNode {
     }
 
     /// Who may still ask something by what is saved in `dir`, whoever has the links:
-    /// this machine by its id, and the others by their pairings. Changes nothing.
+    /// this machine by its id, and the others by their pairings. None if this machine
+    /// has no identity, so that it is paired with nobody. Changes nothing.
     ///
     /// # Errors
     ///
-    /// When it cannot be read, so that nobody knows.
-    pub fn known(dir: &Path) -> Result<Vec<String>> {
+    /// When a file there cannot be read, which it names.
+    pub fn known(dir: &Path) -> Result<Option<Vec<String>>> {
         Store::known(dir)
     }
 

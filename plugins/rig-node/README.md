@@ -93,7 +93,7 @@ machines speak and how much, but not what.
   one first.
 - **"The identity of this machine is damaged":** Rig changed nothing. Put
   `$RIG_HOME/node/self` back from a backup, or move it away and pair every machine
-  again.
+  again. Until then a session with messages of other machines that wait does not open.
 - **The page says "reconnecting":** Rig keeps dialing that machine by itself. After
   one of them slept this often takes about 20 seconds, and can take longer. It cannot
   get there while that machine sleeps, is offline or runs no Rig. What the page shows
