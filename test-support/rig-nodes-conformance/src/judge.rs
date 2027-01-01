@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::play::Outcome;
 use crate::scenario::{
-    Action, AgentRef, CallStatus, CallView, MICROPHONE, Question, Role, Scenario, Surface,
+    Action, AgentRef, CallStatus, CallView, MICROPHONE, Question, Role, Scenario, Surface, separate,
 };
 use crate::world::{Evidence, FILLER, ModelRequest, Said, Ticket, What, World};
 
