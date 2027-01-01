@@ -214,5 +214,7 @@ between them.
 - `call` must end by itself. One that never does holds up `resume`.
 - The link ends a reply of more than 512 KiB, so a conversation whose snapshot
   is longer can never be read.
+- In WebKit, going back to a chat of 500 steps takes about 190 ms in CI, and the
+  target is 100. Why is not known: it is not where the wheel is listened to.
 - No pagination: `chat` carries the conversation whole.
 - The evaluator has not seen these cases, and their author wrote the client.

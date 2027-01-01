@@ -129,7 +129,6 @@ function look() {
 }
 log.onscroll = look
 // From the first notch up nothing pulls back to the end, even before the log has moved.
-// Heard on the window: on the log itself, WebKit lays out all of a long chat anew on each return to it.
 addEventListener('wheel', ({ deltaY, target }) => { if (deltaY < 0 && place === '' && log.contains(target) && log.scrollTop > 0) place = here() }, { passive: true })
 const sizes = new ResizeObserver(go)
 sizes.observe(log)
