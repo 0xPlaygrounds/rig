@@ -156,7 +156,7 @@ picker.";
                 "Summarizing a conversation near the context window, and /compact.";
             on rig_basics::telemetry::usage::UsagePlugin, "rig-basics", "Usage", [], None,
                 "What model calls cost, and /usage.";
-            on rig_plugins::traffic::TrafficPlugin, "rig-plugins", "Traffic log", [], None,
+            off rig_plugins::traffic::TrafficPlugin, "rig-plugins", "Traffic log", [], None,
                 "Records nothing until --traffic-log or [traffic] log = true; then provider HTTP \
 in traffic.jsonl.";
             on rig_basics::activity::ActivityPlugin, "rig-basics", "Activity", [], None,
@@ -183,7 +183,7 @@ settings.toml keeps them still. Off, the status has no bars and the mark is stil
                 "API keys, tokens and private keys become placeholders (\u{2039}SECRET_1\u{203a}) \
 where they come in, so the model, logs and views never see them; a tool call \
 naming one runs with the real value. Without it nothing is redacted.";
-            on rig_basics::coding_tools::remote::RemoteHostsPlugin, "rig-basics",
+            off rig_basics::coding_tools::remote::RemoteHostsPlugin, "rig-basics",
                 "Remote hosts", [], None,
                 "Paths written HOST:PATH reach the hosts [remote.hosts] in settings.toml names \
 (ssh, koh exec, ...); nothing without hosts.";
@@ -246,7 +246,7 @@ over its top row, and hides it whenever that message is visible on screen.";
                 "Folded tool output in the terminal view: a finished call shows its first and last \
 lines, and Ctrl+O ([fold] key) shows the selected call, or every call, whole. Off, \
 every call is drawn whole.";
-            off rig_basics::multiplexer::MultiplexerPlugin, "rig-basics", "Agent bar", [], None,
+            on rig_basics::multiplexer::MultiplexerPlugin, "rig-basics", "Agent bar", [], None,
                 "Several agents side by side: the bar that numbers them, Ctrl+B for what can be \
 done with them, and /agent.";
             off rig_basics::orchestrator::OrchestratorPlugin, "rig-basics",
@@ -260,7 +260,7 @@ them.";
             off rig_basics::budget::BudgetPlugin, "rig-basics", "Budget", [], None,
                 "A budget for what the session spends: [budget] usd and tokens in settings.toml, \
 and /budget.";
-            off rig_basics::subagents::SubagentsPlugin, "rig-basics", "Subagents", [], None,
+            on rig_basics::subagents::SubagentsPlugin, "rig-basics", "Subagents", [], None,
                 "Subagents: the task, message and wait tools, with which the agent starts other \
 agents, messages them and waits on their reports. Adds the agent picker.";
             off rig_basics::telemetry::effect_log::EffectLogPlugin, "rig-basics",
@@ -296,7 +296,7 @@ restoring them on resume and syncing SessionPlan.";
 and `copilot-cli/*` models answered by the `claude`, `grok`, `agy`, `codex`, `muse` and `copilot` \
 programs with their own sign-ins, each run for inference alone: none of its tools, instructions \
 or memory, and rig's tools over MCP.";
-            off rig_plugins::watch::WatchPlugin, "rig-plugins", "Waits", [], None,
+            on rig_plugins::watch::WatchPlugin, "rig-plugins", "Waits", [], None,
                 "The watch tool and /watch: the agent waits for anything a command can ask, such as \
 a CI run, a deploy or a file, and is woken with a message when it happens.";
             off rig_db_sessions::DbSessionsPlugin, "rig-db-sessions", "Database sessions",

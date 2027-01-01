@@ -2,13 +2,13 @@
 
 `rig_plugins::watch::WatchPlugin` lets the rig agent wait for anything a
 command can ask, such as a CI run, a deploy, a server, a job on another
-machine or a file, and wakes it when that happens. It is off by default. Turn
-it on with `rig plugin enable rig_plugins::watch::WatchPlugin`, in `/plugins`,
+machine or a file, and wakes it when that happens. It is on by default. Turn
+it off with `rig plugin disable rig_plugins::watch::WatchPlugin`, in `/plugins`,
 or in `$RIG_HOME/settings.toml`:
 
 ```toml
 [plugins]
-enable = ["rig_plugins::watch::WatchPlugin"]
+disable = ["rig_plugins::watch::WatchPlugin"]
 ```
 
 The agent calls the `watch` tool and ends its turn:

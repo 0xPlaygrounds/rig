@@ -45,6 +45,12 @@ macOS has no `setsid` command. Use
 
 ## Remote hosts
 
+Remote hosts are off by default. Turn them on with `/plugins` or:
+
+```bash
+rig plugin enable rig_basics::coding_tools::remote::RemoteHostsPlugin
+```
+
 `[remote.hosts]` in `RIG_HOME/settings.toml` names hosts and the command
 that reaches each:
 
@@ -68,13 +74,13 @@ it with `read`. The
 
 ## Subagents
 
-Subagents are off by default. Turn them on with `/plugins` or:
+Subagents are on by default. Turn them off with `/plugins` or:
 
 ```bash
-rig plugin enable rig_basics::subagents::SubagentsPlugin
+rig plugin disable rig_basics::subagents::SubagentsPlugin
 ```
 
-The model can then hand work to subagents with the `task` tool. Each is a
+The model can hand work to subagents with the `task` tool. Each is a
 new agent in the same process with its own conversation.
 
 - If the call asks, a subagent gets another model, another reasoning

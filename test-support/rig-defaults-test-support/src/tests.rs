@@ -63,25 +63,17 @@ fn commands_with(more: &[fn(&mut App)]) -> (Vec<String>, bool) {
 }
 
 /// `/fork` and rewind come only with the forks plugin, which is off by
-/// default; `/agents` comes once with it, with subagents, or with both;
-/// `/resume` stays without them.
+/// default; `/agents` comes once, with the defaults that add it alone or with
+/// the forks plugin too; `/resume` stays without it.
 #[test]
 fn agent_commands_come_with_the_plugins_that_make_agents() {
     use rig_basics::sessions::forks::ForksPlugin;
-    use rig_basics::subagents::SubagentsPlugin;
     let forks: fn(&mut App) = |app| rig_harness::load::<ForksPlugin>(app, "rig-basics", "");
-    let subagents: fn(&mut App) = |app| rig_harness::load::<SubagentsPlugin>(app, "rig-basics", "");
     let count = |names: &[String], name: &str| names.iter().filter(|it| *it == name).count();
-    for (more, fork, agents) in [
-        (&[][..], 0, 0),
-        (&[subagents][..], 0, 1),
-        (&[forks][..], 1, 1),
-        (&[forks, subagents][..], 1, 1),
-        (&[subagents, forks][..], 1, 1),
-    ] {
+    for (more, fork) in [(&[][..], 0), (&[forks][..], 1)] {
         let (names, rewinds) = commands_with(more);
         let had = (count(&names, "/fork"), count(&names, "/agents"), rewinds);
-        assert_eq!(had, (fork, agents, fork == 1), "{names:?}");
+        assert_eq!(had, (fork, 1, fork == 1), "{names:?}");
         assert_eq!(count(&names, "/resume"), 1, "{names:?}");
     }
 }
