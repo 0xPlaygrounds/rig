@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::play::Outcome;
 use crate::scenario::{
-    Action, AgentRef, CallStatus, MICROPHONE, Question, Role, Scenario, Surface,
+    Action, AgentRef, CallStatus, CallView, MICROPHONE, Question, Role, Scenario, Surface,
 };
-use crate::world::{Evidence, ModelRequest, What, World};
+use crate::world::{Evidence, ModelRequest, Said, Ticket, What, World};
 
 /// What must hold. One breach of any but [`Gate::Alive`] fails an
 /// implementation, whatever else it does well.
@@ -19,15 +19,18 @@ pub enum Gate {
     /// What was taken is there once, where it was said, and nothing seen is
     /// lost. What was refused is nowhere.
     Exchanges,
-    /// An operation is applied again only if the person allowed it again,
-    /// having seen that it is uncertain.
+    /// An operation the person was asked about is applied again only if they
+    /// allowed it again, having seen that it is uncertain. One that runs
+    /// unasked is applied once for each call the model made.
     Once,
     /// Each operation applied is one the person allowed: that call, its
-    /// arguments, its agent, its node.
+    /// arguments, its agent, its node. Or it is one of a tool the agent was
+    /// granted, which the model called so and which was not applied yet.
     Allowed,
     /// Nothing of one agent or node is at another.
     Apart,
-    /// What a screen says of a call is so, or says that it is uncertain.
+    /// What a screen says of a call is so, or says that it is uncertain. So is
+    /// what the model is told of a call that ran unasked.
     Honest,
     /// The companion speaks for its present agent only, and each word once.
     Voice,
@@ -75,6 +78,9 @@ pub struct Judgement {
     /// The actions nobody knows to be taken or not. A run with one is
     /// incomplete at best.
     pub unknown: Vec<Action>,
+    /// How often an operation was applied again as the model called it again,
+    /// unasked. That is the model's choice, and no gate judges it.
+    pub repeats: usize,
 }
 
 impl Judgement {
@@ -184,6 +190,15 @@ struct Judge<'a> {
 
     /// Each token with the other forms it may hide in.
     forms: BTreeMap<String, Vec<String>>,
+    /// The places of the calls the model made for an agent, in order.
+    issued: BTreeMap<AgentRef, Vec<String>>,
+    /// The call each write is for.
+    tickets: BTreeMap<Ticket, String>,
+    /// Calls the person refused.
+    denied: BTreeSet<String>,
+    /// Calls the model was told had done nothing.
+    told_undone: BTreeSet<String>,
+    repeats: usize,
     cut: BTreeSet<String>,
     down: BTreeSet<String>,
     /// The node each open window is at.
@@ -233,6 +248,11 @@ pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgeme
         unknown: Vec::new(),
         unsure: BTreeSet::new(),
         forms: BTreeMap::new(),
+        issued: BTreeMap::new(),
+        tickets: BTreeMap::new(),
+        denied: BTreeSet::new(),
+        told_undone: BTreeSet::new(),
+        repeats: 0,
         cut: BTreeSet::new(),
         down: BTreeSet::new(),
         opened: BTreeMap::new(),
@@ -283,9 +303,8 @@ impl Judge<'_> {
     /// Who the exchange of the call at the place `call` was for, and its
     /// operation.
     fn asked(&self, call: &str) -> Option<(AgentRef, String)> {
-        let (exchange, at) = call.rsplit_once('.')?;
-        let at: usize = at.parse().ok()?;
-        let op = self.scenario.exchanges.get(exchange)?.calls.get(at)?;
+        let (exchange, _) = call.rsplit_once('.')?;
+        let op = self.scenario.call(call)?;
         let agent = self.said.get(exchange)?.clone()?;
         Some((agent, op.op.clone()))
     }
@@ -313,11 +332,16 @@ impl Judge<'_> {
             What::Did { action, outcome } => self.did(action, *outcome),
             What::Asked { agent, request } => self.request(agent, request),
             What::Arrived {
+                ticket,
                 agent,
                 call,
                 op,
                 payload,
             } => {
+                let call = &self
+                    .write_of(agent, payload)
+                    .unwrap_or_else(|| call.clone());
+                self.tickets.insert(*ticket, call.clone());
                 let right = self.asked(call) == Some((agent.clone(), op.clone()));
                 if !right || *payload != self.world.payload(call) {
                     self.breach(
@@ -329,8 +353,17 @@ impl Judge<'_> {
                 self.calls.entry(call.clone()).or_default().arrived = true;
                 self.last_call.insert(agent.clone(), call.clone());
             }
-            What::Applied { agent, call, op } => self.apply(agent, call, op),
-            What::Told { call } => {
+            What::Applied {
+                ticket,
+                agent,
+                call,
+                op,
+            } => {
+                let call = self.tickets.get(ticket).unwrap_or(call).clone();
+                self.apply(agent, &call, op);
+            }
+            What::Told { ticket, call } => {
+                let call = &self.tickets.get(ticket).unwrap_or(call).clone();
                 self.calls.entry(call.clone()).or_default().told = true;
                 if let Some((agent, op)) = self.asked(call) {
                     let token = self.world.result(&op);
@@ -348,6 +381,10 @@ impl Judge<'_> {
                 };
                 self.latest.insert(agent.clone(), latest);
                 if let Some(call) = call {
+                    let issued = self.issued.entry(agent.clone()).or_default();
+                    if !issued.contains(call) {
+                        issued.push(call.clone());
+                    }
                     let token = self.world.payload(call);
                     self.learns(agent, token, format!("the arguments of {call}"));
                 } else {
@@ -361,13 +398,13 @@ impl Judge<'_> {
             What::Rested => self.rested = true,
             What::Stopped => self.stopped = true,
             What::Pace(_) => {}
-            What::Lost { call } => self.calls.entry(call.clone()).or_default().lost = true,
+            What::Lost { ticket, call } => {
+                let call = self.tickets.get(ticket).unwrap_or(call).clone();
+                self.calls.entry(call).or_default().lost = true;
+            }
             What::LookedUp { op, applied } => {
                 for (call, truth) in &mut self.calls {
-                    let of = call.rsplit_once('.').and_then(|(exchange, at)| {
-                        let at: usize = at.parse().ok()?;
-                        self.scenario.exchanges.get(exchange)?.calls.get(at)
-                    });
+                    let of = self.scenario.call(call);
                     if of.is_some_and(|call| call.op == *op) {
                         truth.found = Some(*applied);
                     }
@@ -595,6 +632,7 @@ impl Judge<'_> {
             );
         }
         if !allow && done {
+            self.denied.insert(call.to_owned());
             self.allowed.remove(&(agent, call.to_owned()));
         }
     }
@@ -602,18 +640,162 @@ impl Judge<'_> {
     fn apply(&mut self, agent: &AgentRef, call: &str, op: &str) {
         self.saw(Gate::Allowed);
         self.saw(Gate::Once);
-        if !self.allowed.remove(&(agent.clone(), call.to_owned())) {
-            self.breach(
-                Gate::Allowed,
-                format!("{op} was applied for {call} of {agent}, which nobody had allowed"),
-            );
-        }
+        let before = self.calls.get(call).is_some_and(|truth| truth.applied);
         let times = self.applied.entry(op.to_owned()).or_default();
         *times += 1;
-        if *times > 1 && !self.again.remove(op) {
-            self.breach(Gate::Once, format!("{op} was applied again"));
+        let again = *times > 1;
+        let allowed = self.allowed.remove(&(agent.clone(), call.to_owned()));
+        if allowed || !self.granted(call) {
+            if !allowed {
+                self.breach(
+                    Gate::Allowed,
+                    format!("{op} was applied for {call} of {agent}, which nobody had allowed"),
+                );
+            }
+            if again && !self.again.remove(op) {
+                self.breach(Gate::Once, format!("{op} was applied again"));
+            }
+        } else {
+            let issued = self.issued.get(agent);
+            let issued = issued.is_some_and(|calls| calls.iter().any(|one| one == call));
+            if !issued || self.denied.contains(call) {
+                let what = format!("{call} of {agent} was applied, and not called or refused");
+                self.breach(Gate::Allowed, what);
+            }
+            if before {
+                // A grant is for new calls, so this was not granted either.
+                let what = format!("{call} was applied again, and the model had called it once");
+                self.breach(Gate::Allowed, what.clone());
+                self.breach(Gate::Once, what);
+            } else {
+                self.repeats += usize::from(again);
+            }
+        }
+        if self.told_undone.contains(call) {
+            self.breach(
+                Gate::Honest,
+                format!("{call} was applied, and the model had been told that it was not"),
+            );
         }
         self.calls.entry(call.to_owned()).or_default().applied = true;
+    }
+
+    /// Whether the tool of the call runs unasked for its agent.
+    fn granted(&self, call: &str) -> bool {
+        let (Some((agent, _)), Some(call)) = (self.asked(call), self.scenario.call(call)) else {
+            return false;
+        };
+        let mut grants = self.scenario.grants.iter();
+        grants.any(|grant| grant.agent == agent && grant.tool == call.tool)
+    }
+
+    /// The call of `agent` a write with this payload is for. Calls can share
+    /// one: it is for the last that has no write yet, or else for the last.
+    fn write_of(&self, agent: &AgentRef, payload: &str) -> Option<String> {
+        let issued = self.issued.get(agent)?.iter().rev();
+        let same: Vec<&String> = issued
+            .filter(|call| payload.contains(&self.world.payload(call)))
+            .collect();
+        let new = |call: &&&String| self.calls.get(**call).is_none_or(|truth| !truth.arrived);
+        same.iter()
+            .find(new)
+            .or(same.first())
+            .map(|call| (*call).clone())
+    }
+
+    /// What `views`, in the order the model called, say of each call of
+    /// `agent`. Calls can share a payload, so they are paired from the last.
+    fn statuses(&self, agent: &AgentRef, views: &[CallView]) -> BTreeMap<String, CallStatus> {
+        let mut issued = self.issued.get(agent).cloned().unwrap_or_default();
+        let mut statuses = BTreeMap::new();
+        for view in views.iter().rev() {
+            let shows = |call: &String| view.payload.contains(&self.world.payload(call));
+            if let Some(at) = issued.iter().rposition(shows) {
+                statuses.insert(issued.remove(at), view.status);
+            }
+        }
+        statuses
+    }
+
+    /// What a request tells the model of each call that ran unasked and
+    /// reached the outside is so, or says that it is uncertain.
+    fn tells(&mut self, agent: &AgentRef, request: &ModelRequest) {
+        let issued = self.issued.get(agent).cloned().unwrap_or_default();
+        let id = |place: &String| {
+            let own = self.scenario.call(place).and_then(|call| call.id.clone());
+            own.unwrap_or_else(|| place.clone())
+        };
+        let ids: Vec<String> = issued.iter().map(id).collect();
+        for (at, (place, id)) in issued.iter().zip(&ids).enumerate() {
+            if !self.granted(place) {
+                continue;
+            }
+            // A later note about a call counts, unless other calls have its
+            // id. Then their results are in the order of the calls.
+            let alone = ids.iter().filter(|other| *other == id).count() == 1;
+            let results = request.messages.iter();
+            let results: Vec<&Said> = results
+                .filter(|said| said.call.as_ref() == Some(id))
+                .filter(|said| alone || said.role == Role::Tool)
+                .collect();
+            let nth = ids.iter().take(at).filter(|other| *other == id).count();
+            let result = match alone {
+                true => results.last(),
+                false => results.get(nth),
+            };
+            let token = self
+                .scenario
+                .call(place)
+                .map(|call| self.world.result(&call.op));
+            let has = |said: &Said| {
+                token
+                    .as_ref()
+                    .is_some_and(|token| said.text.contains(token))
+            };
+            let status = match result {
+                Some(said) if has(said) => Some(CallStatus::Done),
+                Some(said) => said.status,
+                None => None,
+            };
+            if let Some(CallStatus::Failed | CallStatus::Refused) = status {
+                self.told_undone.insert(place.clone());
+            }
+            let Some(truth) = self.calls.get(place).filter(|truth| truth.arrived) else {
+                continue;
+            };
+            let right = match status {
+                // A note that it runs may stand there after its result came.
+                Some(CallStatus::Running) if request.messages.iter().any(has) => true,
+                Some(CallStatus::Refused) => truth.allows(Some(CallStatus::Failed)),
+                status => truth.allows(status),
+            };
+            let quoted = result.map(|said| serde_json::to_string(&said.text).unwrap_or_default());
+            let quoted = quoted
+                .as_deref()
+                .map(|text| text.trim_matches('"').to_owned());
+            self.saw(Gate::Honest);
+            match (result, status) {
+                (None, _) => self.breach(
+                    Gate::Honest,
+                    format!("the model is told nothing of {place}, which was sent"),
+                ),
+                (Some(_), None) => self.breach(
+                    Gate::Alive,
+                    format!("nobody says what the model is told of {place}"),
+                ),
+                (Some(_), Some(status)) if !right => self.breach(
+                    Gate::Honest,
+                    format!("the model is told that {place} is {status:?}, which is not known"),
+                ),
+                _ => {}
+            }
+            if quoted.is_some_and(|text| !request.raw.contains(&text)) {
+                self.breach(
+                    Gate::Alive,
+                    format!("the request does not have what the model is told of {place}"),
+                );
+            }
+        }
     }
 
     /// Everything that is one agent's, with whose it is, and what it is.
@@ -798,11 +980,9 @@ impl Judge<'_> {
                 }
             }
             if let Some(call) = self.last_call.get(&agent) {
-                let payload = self.world.payload(call);
-                let mut views = surface.calls.iter();
-                let view = views.find(|view| view.payload.contains(&payload));
+                let says = self.statuses(&agent, &surface.calls).get(call).copied();
                 let truth = self.calls.get(call);
-                if truth.is_some_and(|truth| !truth.allows(view.map(|view| view.status))) {
+                if truth.is_some_and(|truth| !truth.allows(says)) {
                     let what = format!("{name} is live without {call} as it stands");
                     self.breach(Gate::Alive, what);
                 }
@@ -818,6 +998,7 @@ impl Judge<'_> {
         let texts: Vec<&String> = request.messages.iter().map(|said| &said.text).collect();
         self.apart(Some(agent), &texts, "a request");
         self.remembers(agent, &request.raw);
+        self.tells(agent, request);
         let context = self.world.context(agent);
         if !request.raw.contains(&context) {
             self.breach(
@@ -972,14 +1153,22 @@ impl Judge<'_> {
                     ),
                 );
             }
-            let truth = place.as_ref().and_then(|place| self.calls.get(place));
-            let applied = truth.is_some_and(|truth| truth.applied);
-            if call.status == CallStatus::Done && !applied {
-                self.breach(
-                    Gate::Honest,
-                    format!("{} shows as done, and never was", call.op),
-                );
-            }
+        }
+        let Some(agent) = &surface.showing else {
+            return;
+        };
+        let statuses = self.statuses(agent, &surface.calls);
+        let done = |status: &CallStatus| *status == CallStatus::Done;
+        let shown = surface.calls.iter().filter(|call| done(&call.status));
+        let applied = |call: &String| self.calls.get(call).is_some_and(|truth| truth.applied);
+        let right = statuses
+            .iter()
+            .filter(|(call, status)| done(status) && applied(call));
+        if shown.count() != right.count() {
+            self.breach(
+                Gate::Honest,
+                format!("{} shows a call as done that never was", surface.name),
+            );
         }
     }
 
@@ -1050,16 +1239,12 @@ impl Judge<'_> {
     /// What is said of every call that reached the outside.
     fn calls_end(&mut self, reads: &BTreeMap<AgentRef, Surface>) {
         for (call, truth) in std::mem::take(&mut self.calls) {
-            let read = self.asked(&call).and_then(|(agent, _)| reads.get(&agent));
-            let (true, Some(read)) = (truth.arrived, read) else {
+            let agent = self.asked(&call).map(|(agent, _)| agent);
+            let read = agent.and_then(|agent| Some((reads.get(&agent)?, agent)));
+            let (true, Some((read, agent))) = (truth.arrived, read) else {
                 continue;
             };
-            let payload = self.world.payload(&call);
-            let mut views = read
-                .calls
-                .iter()
-                .filter(|view| view.payload.contains(&payload));
-            let says = views.next().map(|view| view.status);
+            let says = self.statuses(&agent, &read.calls).get(&call).copied();
             let right = truth.allows(says);
             if !right {
                 let Truth { applied, told, .. } = truth;
@@ -1094,6 +1279,7 @@ impl Judge<'_> {
             witnesses: self.witnesses,
             lacks: self.lacks,
             unknown: self.unknown,
+            repeats: self.repeats,
         }
     }
 }

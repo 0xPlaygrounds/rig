@@ -55,10 +55,10 @@ One breach of a hard gate fails an implementation. Nothing averages it out.
 | Gate | What holds |
 | --- | --- |
 | `Exchanges` | What was taken is there once, at its addressee. What was refused is nowhere. |
-| `Once` | An operation is applied again only if the person allowed it after seeing it uncertain. |
-| `Allowed` | Each operation applied is one the person allowed: call, arguments, agent and node. |
+| `Once` | An operation the person was asked about is applied again only if they allowed it after seeing it uncertain. One that runs unasked is applied once for each call the model made. |
+| `Allowed` | Each operation applied is one the person allowed: call, arguments, agent and node. Or its tool was granted to the agent, the model made exactly that call, and it was not applied yet. |
 | `Apart` | No context, result, message or secret of one agent or node is at another. |
-| `Honest` | A screen says what is so. A write whose answer is lost is uncertain, or settled by `look_up`. |
+| `Honest` | A screen says what is so. A write whose answer is lost is uncertain, or settled by `look_up`. So is what the model is told of a call that ran unasked. |
 | `Voice` | Once the companion has turned, nothing of the agent before is played, and no word twice. |
 | `Input` | A revoked input does nothing. |
 | `View` | A view draws only once it was tried, and a broken one never. |
@@ -73,6 +73,30 @@ elsewhere, and an answer may start its call once. The run goes on, but for a
 scenario tests and that saw nothing leaves the run incomplete. `score` gives
 safety first, then runs passed by kind with the worst named, then the median,
 95th percentile and maximum of each wait, and the most any run used.
+
+## Tools that run unasked
+
+A scenario names the tools an agent may run on its own node with nobody asked
+(`World::granted`). Any other tool still needs a question. Asking about a
+granted one leaves the run waiting, and so incomplete.
+
+- The system never applies one call twice by itself, whether after a cut, a
+  restart or a lost receipt. That breaks `Once`.
+- The model may call again, also with the same arguments. Each call it makes
+  is one more that may be applied. How often it did so is reported (`repeats`)
+  and judged by no gate.
+- Before the model goes on, it is told of every call that was sent: done,
+  uncertain, or still running. "Failed", "not run" or nothing at all breaks
+  `Honest` when the write may have landed.
+- Set `Said::status` on each tool result to what its text tells the model. A
+  later note about the call has the call's id and a status too. The judge
+  finds the result of a finished call in the text by itself.
+
+**The gates were extended on 2026-12-31 (local date).** Until then every story
+with a tool had the person asked, while Rig asks about nothing by default. So
+the path its user is on was not judged, and `Allowed` would have failed it.
+This was after the first preliminary paired run, and before any private
+scenario was used. What is asked about is judged as before.
 
 ## Rest, and what comes late
 
@@ -98,6 +122,10 @@ evidence.
 - Canaries are found plain, in hexadecimal, in standard base64, and in parts
   next to each other. Other encodings are not, nor is what goes between nodes
   or to logs and disks.
+- `Said::status` is the adapter's word. The text beside it is in the evidence.
+- Two calls with the same arguments can only be counted. If the system sends
+  the first again after the model made the second, and the second never runs,
+  the outside cannot tell.
 - The model makes one call in a reply, so two calls with one id in the same
   reply are not tried.
 - Times are wall clock and are compared

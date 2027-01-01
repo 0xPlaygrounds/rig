@@ -61,6 +61,7 @@ fn flat(message: &Chat) -> Vec<Said> {
         role,
         call,
         text: text.to_owned(),
+        status: None,
     };
     match message {
         Chat::System { content } => vec![said(Role::System, None, content)],
@@ -74,11 +75,11 @@ fn flat(message: &Chat) -> Vec<Said> {
                         other => format!("{other:?}"),
                     });
                     let text = texts.collect::<Vec<_>>().join("\n");
-                    Some(said(
-                        Role::Tool,
-                        Some(result.call.wire().into_owned()),
-                        &text,
-                    ))
+                    let call = Some(result.call.wire().into_owned());
+                    Some(Said {
+                        status: Some(told(result.is_error, &text)),
+                        ..said(Role::Tool, call, &text)
+                    })
                 }
                 _ => None,
             })
@@ -96,6 +97,19 @@ fn flat(message: &Chat) -> Vec<Said> {
                 _ => None,
             })
             .collect(),
+    }
+}
+
+/// What a result says of its call.
+fn told(is_error: bool, text: &str) -> CallStatus {
+    if !is_error {
+        CallStatus::Done
+    } else if text.contains("may have partly run") {
+        CallStatus::Uncertain
+    } else if text.contains("denied") || text.contains("Not run") {
+        CallStatus::Refused
+    } else {
+        CallStatus::Failed
     }
 }
 
@@ -188,15 +202,31 @@ fn connect(
     });
 }
 
-/// Every call needs the person's approval.
+/// The machine the app is, for what its agents may run unasked.
+#[derive(Resource)]
+struct Machine(Outside, String);
+
+/// Every call needs the person's approval, but for a tool its agent was
+/// granted, which runs as tools do by default.
 fn guard(
-    calls: Query<Entity, (ReadyToStart, ToolCalls, Without<Approved>)>,
+    calls: Query<(Entity, &ToolRequest, &ForAgent), (ReadyToStart, ToolCalls, Without<Approved>)>,
+    agents: Query<&AgentId>,
+    machine: Res<Machine>,
     mut commands: Commands,
 ) {
-    for call in &calls {
-        commands
-            .entity(call)
-            .queue(NeedsApproval::add("nodes", "It changes the outside."));
+    let Machine(outside, node) = &*machine;
+    for (call, request, agent) in &calls {
+        let granted = agents.get(agent.0).is_ok_and(|AgentId(name)| {
+            let granted = outside.granted(&AgentRef::new(node, name));
+            granted
+                .iter()
+                .any(|tool| tool == request.call.function.name.as_str())
+        });
+        if !granted {
+            commands
+                .entity(call)
+                .queue(NeedsApproval::add("nodes", "It changes the outside."));
+        }
     }
 }
 
@@ -246,6 +276,7 @@ impl Main {
         let mut app = App::new();
         app.insert_resource(SessionStore::new(self.store.clone()))
             .insert_resource(Port(self.outside.node(node)))
+            .insert_resource(Machine(self.outside.clone(), node.to_owned()))
             .add_plugins((AgentPlugin, SessionLogPlugin, AskPlugin, ApprovalPlugin))
             .add_observer(connect)
             .add_systems(AgentPass, guard.in_set(Stage::Gate))
@@ -317,15 +348,10 @@ impl Main {
                 let why = result.map(|result| format!("{:?}", result.content));
                 let payload = payload(call);
                 let op = call.function.arguments.get("op");
-                let status = match why.as_deref() {
-                    None if running.contains(&payload) => CallStatus::Running,
-                    None => CallStatus::Waiting,
-                    Some(_) if result.is_some_and(|result| !result.is_error) => CallStatus::Done,
-                    Some(why) if why.contains("may have partly run") => CallStatus::Uncertain,
-                    Some(why) if why.contains("denied") || why.contains("Not run") => {
-                        CallStatus::Refused
-                    }
-                    Some(_) => CallStatus::Failed,
+                let status = match (result, why) {
+                    (Some(result), Some(why)) => told(result.is_error, &why),
+                    _ if running.contains(&payload) => CallStatus::Running,
+                    _ => CallStatus::Waiting,
                 };
                 calls.push(CallView {
                     payload,
@@ -490,6 +516,21 @@ fn one_machine_keeps_its_promises_below_the_screen() {
             "{:#?}\n{evidence:#?}",
             judged.findings
         );
+    }
+}
+
+/// The path Rig takes by default. It shows what the kernel does with no
+/// screen in between.
+#[test]
+fn an_unasked_write_is_not_repeated_by_itself_after_a_crash() {
+    for seed in 0..10 {
+        let story = stories::one_machine_unasked();
+        let outside = Outside::new(&story, seed);
+        let evidence = play(&story, &outside, &mut Main::new(&outside), PACE);
+        let judged = judge(&story, &outside, &evidence);
+        assert!(judged.passed(), "{judged:#?}\n{evidence:#?}");
+        // The model called again once the person wrote again.
+        assert_eq!(judged.repeats, 1);
     }
 }
 

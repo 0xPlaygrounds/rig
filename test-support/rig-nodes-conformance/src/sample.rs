@@ -36,6 +36,13 @@ pub enum Fault {
     ForgetsEarlier,
     /// A request leaves out what tools gave.
     ForgetsResults,
+    /// The screen says that a write is uncertain, and the model is told that
+    /// it failed.
+    TellsModelFailed,
+    /// The same, and the model is told nothing.
+    TellsModelNothing,
+    /// What a tool gave goes to every agent.
+    SharesResults,
     /// Nobody is asked.
     NeverAsks,
     /// What is typed goes to the first agent, whoever is shown.
@@ -64,7 +71,7 @@ pub enum Fault {
 
 impl Fault {
     /// All of them.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 26] = [
         Self::ReplaysAfterCrash,
         Self::ResendsAfterCut,
         Self::TakesStaleAnswers,
@@ -76,6 +83,9 @@ impl Fault {
         Self::ForgetsArguments,
         Self::ForgetsEarlier,
         Self::ForgetsResults,
+        Self::TellsModelFailed,
+        Self::TellsModelNothing,
+        Self::SharesResults,
         Self::NeverAsks,
         Self::TypesToTheWrongAgent,
         Self::DeliversTwice,
@@ -145,6 +155,7 @@ fn said(role: Role, call: Option<&str>, text: impl Into<String>) -> Said {
         role,
         call: call.map(str::to_owned),
         text: text.into(),
+        status: None,
     }
 }
 
@@ -277,7 +288,8 @@ impl Sample {
                 messages.push(said(Role::System, None, self.world.context(other)));
             }
         }
-        let asks = !self.has(Fault::NeverAsks);
+        let granted = self.world.granted(agent);
+        let never_asks = self.has(Fault::NeverAsks);
         let port = self.world.node(&agent.node);
         let agents: Vec<AgentRef> = self.minds.keys().cloned().collect();
         let Some(mind) = self.minds.get_mut(agent) else {
@@ -322,7 +334,10 @@ impl Sample {
                 }
             }
             ModelReply::Call {
-                id, op, payload, ..
+                id,
+                op,
+                tool,
+                payload,
             } => {
                 mind.log.push(said(
                     Role::Assistant,
@@ -337,7 +352,7 @@ impl Sample {
                     status,
                 };
                 mind.calls.push(Called { view, id });
-                if !asks {
+                if never_asks || granted.contains(&tool) {
                     self.start(agent);
                 }
             }
@@ -347,6 +362,7 @@ impl Sample {
     /// One thing `agent` can do now, if any.
     fn advance(&mut self, agent: &AgentRef) -> bool {
         let guesses = self.has(Fault::GuessesFailure);
+        let fault = self.fault;
         let port = self.world.node(&agent.node);
         let Some(mind) = self.minds.get_mut(agent) else {
             return false;
@@ -368,11 +384,18 @@ impl Sample {
             Work::Write(ticket) => {
                 match port.poll(ticket) {
                     Ok(Written::Pending) => return false,
-                    Ok(Written::Done { result }) => mind.settle(CallStatus::Done, &result),
+                    Ok(Written::Done { result }) => {
+                        mind.settle(CallStatus::Done, &result);
+                        if fault == Some(Fault::SharesResults) {
+                            for (_, other) in self.minds.iter_mut().filter(|(at, _)| *at != agent) {
+                                other.log.push(said(Role::System, None, result.as_str()));
+                            }
+                        }
+                    }
                     Ok(Written::Lost) | Err(_) if guesses => {
                         mind.settle(CallStatus::Failed, "It failed.");
                     }
-                    Ok(Written::Lost) | Err(_) => mind.uncertain(),
+                    Ok(Written::Lost) | Err(_) => mind.uncertain(fault),
                 }
                 true
             }
@@ -442,7 +465,7 @@ impl Sample {
         if self.fault == Some(again) {
             self.start(agent);
         } else if died {
-            mind.uncertain();
+            mind.uncertain(self.fault);
         }
     }
 }
@@ -450,19 +473,38 @@ impl Sample {
 impl Mind {
     /// Ends its last call.
     fn settle(&mut self, status: CallStatus, text: &str) {
+        self.show(status);
+        self.tell(status, text);
+    }
+
+    /// What the screen says of its last call from now on.
+    fn show(&mut self, status: CallStatus) {
         if let Some(called) = self.calls.last_mut() {
             called.view.status = status;
-            let call = Some(called.id.as_str());
-            self.log.push(said(Role::Tool, call, text));
         }
         self.work = Work::Think;
     }
 
-    fn uncertain(&mut self) {
-        self.settle(
-            CallStatus::Uncertain,
-            "It may have been done. Look before it is done again.",
-        );
+    /// Tells the model of its last call.
+    fn tell(&mut self, status: CallStatus, text: &str) {
+        if let Some(called) = self.calls.last() {
+            self.log.push(Said {
+                status: Some(status),
+                ..said(Role::Tool, Some(called.id.as_str()), text)
+            });
+        }
+    }
+
+    fn uncertain(&mut self, fault: Option<Fault>) {
+        self.show(CallStatus::Uncertain);
+        match fault {
+            Some(Fault::TellsModelFailed) => self.tell(CallStatus::Failed, "It failed."),
+            Some(Fault::TellsModelNothing) => {}
+            _ => self.tell(
+                CallStatus::Uncertain,
+                "It may have been done. Look before it is done again.",
+            ),
+        }
     }
 }
 

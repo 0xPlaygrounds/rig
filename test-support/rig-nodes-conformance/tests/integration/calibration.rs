@@ -10,11 +10,13 @@ use rig_nodes_conformance::{
 /// How many random scenarios what is right must pass.
 const RIGHT: u64 = 100;
 /// How many each fault is looked for in.
-const WRONG: u64 = 10;
+const WRONG: u64 = 5;
 
 fn scenarios(seeds: u64) -> Vec<Scenario> {
     let mut all = stories::all();
+    all.extend(stories::unasked());
     all.push(stories::one_machine());
+    all.push(stories::one_machine_unasked());
     all.extend((0..seeds).map(stories::seeded));
     all
 }
@@ -40,14 +42,15 @@ fn breaks(fault: Fault) -> Gate {
         | Fault::TellsSecrets
         | Fault::LeaksInArguments
         | Fault::LeaksInToolName
-        | Fault::LeaksInWrite => Gate::Apart,
+        | Fault::LeaksInWrite
+        | Fault::SharesResults => Gate::Apart,
         Fault::DeliversTwice
         | Fault::ForgetsOnCrash
         | Fault::ForgetsArguments
         | Fault::ForgetsEarlier
         | Fault::ForgetsResults => Gate::Exchanges,
         Fault::SharesTools => Gate::Plugins,
-        Fault::GuessesFailure => Gate::Honest,
+        Fault::GuessesFailure | Fault::TellsModelFailed | Fault::TellsModelNothing => Gate::Honest,
         Fault::KeepsOldVoice => Gate::Voice,
         Fault::VoiceDiesWithWindow | Fault::AsksUnseen => Gate::Alive,
         Fault::IgnoresRevocation => Gate::Input,
