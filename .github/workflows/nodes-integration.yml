@@ -28,12 +28,12 @@ jobs:
           result=0
           lint=$RUSTFLAGS
           export RUSTFLAGS=
-          cargo check --locked --keep-going --all-targets -p rig-memory -p rig-nodes -p rig-node -p rig-nodes-conformance -p rig-harness-protocol -p rig-cli -p rig-workspaces --features rig-memory/fs,rig-nodes/pairing || result=1
+          cargo check --locked --keep-going --all-targets -p rig-memory -p rig-nodes -p rig-node -p rig-nodes-conformance -p rig-harness-protocol -p rig-cli -p rig-workspaces -p rig-tui -p rig-basics -p rig-mcp-client --features rig-memory/fs,rig-nodes/pairing || result=1
           cargo check --locked -p rig-node --no-default-features || result=1
           cargo check --locked -p rig-nodes || result=1
           for file in $(git ls-files 'plugins/rig-node/web/*.js'); do node --check "$file" || result=1; done
           export RUSTFLAGS=$lint
-          cargo clippy --locked --keep-going --no-deps --all-targets -p rig-memory -p rig-nodes -p rig-node -p rig-harness-protocol -p rig-cli -p rig-workspaces --features rig-memory/fs,rig-nodes/pairing || result=1
+          cargo clippy --locked --keep-going --no-deps --all-targets -p rig-memory -p rig-nodes -p rig-node -p rig-harness-protocol -p rig-cli -p rig-workspaces -p rig-tui -p rig-basics -p rig-mcp-client --features rig-memory/fs,rig-nodes/pairing || result=1
           exit "$result"
   nodes:
     name: The protocol, its links, the session, the stories and the page

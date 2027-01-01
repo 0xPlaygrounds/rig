@@ -11,7 +11,7 @@ use rig_harness::rig_core::conversation::{
 };
 use rig_harness::rig_core::message::{AssistantContent, Message, ToolResult, UserContent};
 use rig_harness::rig_core::tool::{ContextValue, ToolResultContext};
-use rig_memory::{summary_author, summary_body};
+use rig_memory::{ordered_history, summary_author, summary_body};
 use rig_nodes::{Call, CallStatus, Row, RowKind};
 use serde::{Deserialize, Serialize};
 
@@ -99,7 +99,6 @@ fn result_text(result: &ToolResult) -> String {
 
 struct Rows<'a> {
     rows: Vec<Row>,
-    replaced: &'a BTreeMap<MessageId, Vec<Entry>>,
     live: &'a Live,
     /// The row that is not to be cut.
     whole: Option<&'a str>,
@@ -120,8 +119,7 @@ impl Rows<'_> {
         }
     }
 
-    /// The entry `id`, after what it stands for. `next` has the results of its
-    /// calls.
+    /// The entry `id`. `next` has the results of its calls.
     fn entry(
         &mut self,
         id: Option<MessageId>,
@@ -129,16 +127,6 @@ impl Rows<'_> {
         author: Option<&Author>,
         next: Option<(&Message, &ResultFacts)>,
     ) {
-        let replaced = self.replaced;
-        let taken = id.and_then(|id| replaced.get(&id));
-        for (at, entry) in taken.into_iter().flatten().enumerate() {
-            // A summary among them is in the log with what it stood for too.
-            let next = taken
-                .and_then(|all| all.get(at + 1))
-                .map(|it| (&*it.message, &it.facts));
-            let (id, author) = (entry.id.filter(|inner| Some(*inner) != id), &entry.author);
-            self.entry(id, &entry.message, author.as_ref(), next);
-        }
         let name = id.map_or_else(|| format!("old {}", self.rows.len()), |id| id.to_string());
         match message {
             Message::System { .. } => {}
@@ -265,7 +253,6 @@ pub(crate) fn rows(
 ) -> Vec<Row> {
     let mut all = Rows {
         rows: Vec::new(),
-        replaced,
         live,
         whole,
     };
@@ -284,18 +271,20 @@ pub(crate) fn rows(
         ends.push((below, format!("turn {}", turn.index), text));
     }
     let mut ends = ends.into_iter().peekable();
-    let entries: Vec<_> = conversation.entries().collect();
+    let entries = ordered_history(conversation, Some(replaced));
     for (at, entry) in entries.iter().enumerate() {
+        // A summary is newer than what follows it, so no turn begins there.
+        let began = entry.id.filter(|_| entry.summary.is_none());
         while let Some((_, id, text)) =
-            ends.next_if(|(below, ..)| below.is_some_and(|below| below <= entry.id))
+            ends.next_if(|(below, ..)| began.zip(*below).is_some_and(|(id, below)| below <= id))
         {
             all.push(id, RowKind::Notice, &text, None);
         }
         // The stop's notice says it.
-        if !entry.is_stop_marker() {
+        if entry.first && !entry.stop {
             let next = entries.get(at + 1);
-            let next = next.map(|next| (next.message, next.facts));
-            all.entry(Some(entry.id), entry.message, entry.author, next);
+            let next = next.map(|next| (&**next.message, next.facts));
+            all.entry(entry.id, entry.message, entry.author, next);
         }
     }
     for (_, id, text) in ends {

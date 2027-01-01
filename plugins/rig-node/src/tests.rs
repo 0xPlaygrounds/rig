@@ -960,3 +960,77 @@ fn how_a_call_ended_is_not_read_off_its_words() {
     let mut running = Running::start(&store, &calling("work"), &Runs::default());
     assert_eq!(statuses(&running.rows()), ended);
 }
+
+/// The message goes from the conversation into what a summary stands for. It is
+/// still known there, through a rewind and a restart, and never done again.
+#[test]
+fn an_accepted_message_is_known_after_a_compaction_a_rewind_and_a_restart() {
+    let store = MemoryStore::default();
+    let (model, runs) = (calling("work"), Runs::default());
+    let mut running = Running::start(&store, &model, &runs);
+    running.take(submit("1", "go"));
+    running.says("finished");
+    let agent = running.entity();
+    let edit = |running: &mut Running, edit: &dyn Fn(&mut Conversation)| {
+        let conversation = running.app.world_mut().get_mut::<Conversation>(agent);
+        edit(&mut need(conversation, "no conversation"));
+        running.app.update();
+    };
+    edit(&mut running, &|conversation| {
+        let all = conversation.messages().to_vec();
+        assert!(apply_summary(conversation, &all, "in short").is_some());
+    });
+    let once = |running: &mut Running| {
+        let asked = model.requests().len();
+        running.take(submit("1", "go"));
+        running.app.update();
+        let rows = running.rows();
+        let said = rows.iter().filter(|row| row.text == "go").count();
+        assert_eq!((said, statuses(&rows)), (1, vec![CallStatus::Done]));
+        assert_eq!(model.requests().len(), asked);
+        assert_eq!(runs.0.load(Ordering::SeqCst), 1);
+    };
+    once(&mut running);
+    running.take(submit("2", "go on"));
+    running.says("and more");
+    once(&mut running);
+    edit(&mut running, &|conversation| {
+        conversation.splice(1.., std::iter::empty::<Entry>(), Author::user());
+    });
+    once(&mut running);
+    drop(running);
+    let mut running = Running::start(&store, &model, &runs);
+    once(&mut running);
+    // Other words under the same id are still a conflict.
+    let other = running.ask(submit("1", "go elsewhere"));
+    assert_eq!(other, Reply::Rejected(Reject::Conflict));
+}
+
+/// A turn that was stopped says so where it was, also once a summary stands
+/// for it.
+#[test]
+fn a_stop_keeps_its_place_in_what_was_compacted() {
+    let (mut running, _) = Running::of("hang");
+    running.take(submit("1", "go"));
+    running.until("running call", |rows| {
+        statuses(rows) == [CallStatus::Running]
+    });
+    let mut reader = running.reader();
+    running.follow(&mut reader);
+    running.take(Op::Cancel {
+        id: "2".into(),
+        turn: need(reader.turn(), "no turn runs"),
+    });
+    running.take(submit("3", "again"));
+    let before = running.says("finished");
+    let agent = running.entity();
+    let conversation = running.app.world_mut().get_mut::<Conversation>(agent);
+    let mut conversation = need(conversation, "no conversation");
+    let all = conversation.messages().to_vec();
+    assert!(apply_summary(&mut conversation, &all, "in short").is_some());
+    running.app.update();
+    let mut after = running.rows();
+    assert!(after.pop().is_some_and(|row| row.kind == RowKind::Summary));
+    let texts = |rows: &[Row]| rows.iter().map(|row| row.text.clone()).collect::<Vec<_>>();
+    assert_eq!(texts(&after), texts(&before));
+}
