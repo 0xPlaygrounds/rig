@@ -773,6 +773,10 @@ fn a_secret_is_read_byte_by_byte_and_ctrl_c_gives_none() {
     assert_eq!(read(b"ab\x7fc\rleft over"), Some(b"ac".to_vec()));
     assert_eq!(read("pé\x7f".as_bytes()), Some(b"p".to_vec()));
     assert_eq!(read(b"ab\x03\r"), None);
+    assert_eq!(
+        read(b"\x1b[200~secret\x1b[201~\r"),
+        Some(b"secret".to_vec())
+    );
 }
 
 /// A trial build stopped by a Ctrl-C the launcher heard before the trial's

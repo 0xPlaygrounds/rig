@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import signal
 import socket
 import struct
 import subprocess as sp
@@ -135,12 +136,40 @@ def prefix():
         sock.bind(str(path))
         sock.listen()
         sock.settimeout(5)
-        result = node('attach', input=b'keep\x1c\x1c')
-        assert result.returncode == 0
+        view = sp.Popen([rig, 'node', 'attach'], stdin=sp.PIPE, stdout=sp.PIPE)
         with sock.accept()[0] as stream:
+            assert stream.recv(5, socket.MSG_WAITALL)[:1] == b'\x01'
+            ready = b'\x1b[?1006h'
+            stream.sendall(struct.pack('<BI', 0, len(ready)) + ready)
+            assert select.select([view.stdout], [], [], 3)[0]
+            time.sleep(.1)
+            view.communicate(b'keep\x1c\x1c', timeout=5)
+            assert view.returncode == 0
             wire = stream.makefile('rb').read()
-            assert wire[:1] == b'\x01'
-            demand(wire[5:] == struct.pack('<BI', 0, 4) + b'keep', ('detach prefix', wire))
+            demand(wire == struct.pack('<BI', 0, 4) + b'keep', ('detach prefix', wire))
+
+
+def shell_tail():
+    path = home/'held/term-node.sock'
+    path.parent.mkdir(mode=0o700)
+    master, slave = pty.openpty()
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind(str(path))
+        sock.listen()
+        sock.settimeout(5)
+        view = sp.Popen([rig, 'node', 'attach'], stdin=slave, stdout=slave)
+        with sock.accept()[0] as stream:
+            assert stream.recv(5, socket.MSG_WAITALL)[:1] == b'\x01'
+            os.kill(view.pid, signal.SIGSTOP)
+            os.waitpid(view.pid, os.WUNTRACED)
+            os.write(master, b'never-execute\n')
+            stream.sendall(struct.pack('<Bi', 2, 1))
+            os.kill(view.pid, signal.SIGCONT)
+            assert view.wait(timeout=5) == 1
+        os.write(master, b'shell\n')
+        demand(os.read(slave, 128) == b'shell\n', 'no shell typeahead after failure')
+    os.close(master)
+    os.close(slave)
 
 
 def losing_start():
@@ -172,6 +201,10 @@ def late_input():
                 second.settimeout(3)
                 received = second.recv(15, socket.MSG_WAITALL)
         status = view.wait(timeout=5)
+        try:
+            view.stdin.close()
+        except BrokenPipeError:
+            pass
         demand(status != 0 and (not received), ('new owner got old input', received))
 
 
@@ -220,7 +253,7 @@ def replay():
             demand(ledger == ['pay', 'fence'], ('effect ledger', ledger))
 
 
-for case in ['workspace', 'default-home', 'parent-home', 'named', 'unknown', 'other-ready', 'losing-start', 'absent', 'graphical', 'replay', 'prefix', 'replacement', 'empty-confirm', 'ordinary-stop', 'both-stop', 'alias', 'linked-sockets']:
+for case in ['workspace', 'default-home', 'parent-home', 'named', 'unknown', 'other-ready', 'losing-start', 'absent', 'graphical', 'replay', 'prefix', 'replacement', 'empty-confirm', 'ordinary-stop', 'both-stop', 'alias', 'linked-sockets', 'shell-tail']:
     with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
         lab = Path(tmp)
         home = lab / 'custom' / 'nested'
@@ -236,6 +269,8 @@ for case in ['workspace', 'default-home', 'parent-home', 'named', 'unknown', 'ot
             demand(result.returncode != 0, ('attach absent', result.returncode))
         elif case == 'replacement':
             late_input()
+        elif case == 'shell-tail':
+            shell_tail()
         elif case == 'prefix':
             prefix()
         elif case == 'losing-start':

@@ -262,8 +262,9 @@ except TimeoutError:
     print(text(second))
     raise
 assert Path('began').read_text().strip() == os.getcwd()
-expect(first, 'PleaseRun')
-detach(first)
+check('older view moved', exited(first) and 'moved to another window; your agents go on' in text(first), text(first)[-140:])
+if not exited(first):
+    detach(first)
 detach(second)
 Path('release').touch()
 until('effect with both windows closed', Path('effects').exists)
