@@ -13,7 +13,8 @@ export const gone = [nodes[0], { name: 'den', why: '$gone' }]
 let rows = 0
 const row = kind => text => ({ kind, text, id: `row ${++rows}` })
 export const [user, text] = [row('user'), row('agent')]
-export const chat = (target, rows, more) => ({ t: 'chat', target, draft: '', place: '', first: 0, rows, pending: [], ...more })
+export const chat = (target, rows, more) => ({ t: 'chat', target, place: '', first: 0, rows, pending: [], ...more })
+export const drafts = drafts => ({ t: 'drafts', drafts })
 export const tell = (...tell) => ({ tell })
 export const prompt = (target, text) => ({ t: 'prompt', target, text })
 
@@ -42,7 +43,7 @@ export const trial = {
   ],
   // A page that follows another is told all there is, and the draft with it.
   after: [
-    tell(world, chat(SERVER, [text('$before')], { draft: '$half', pending: [{ text: '$asked', state: 'sending', why: null }] })),
+    tell(world, drafts({ [SERVER]: '$half' }), chat(SERVER, [text('$before')], { pending: [{ text: '$asked', state: 'sending', why: null }] })),
     { shows: '$before' }, { shows: '$asked' }, { box: '$half' }, { sent: [] },
     { enter: true },
     { sent: [prompt(SERVER, '$half')] },

@@ -17,7 +17,7 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
@@ -26,7 +26,7 @@ use axum::response::{IntoResponse, Response};
 use futures::stream;
 use hmac::{Hmac, KeyInit, Mac};
 use rig_harness::harness_protocol::fs::replace;
-use rig_nodes::{Action, Lost, Page, PairedNode, Reply, Tell, Words};
+use rig_nodes::{Action, Desk, Lost, Op, Page, PairedNode, Reply, Tell};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -62,9 +62,10 @@ macro_rules! web {
 }
 
 /// What only the tab itself gets. No agent edits it.
-const OURS: [(&str, &str, &str); 6] = [
+const OURS: [(&str, &str, &str); 7] = [
     ("/", "text/html", web!("tab/index.html")),
     ("/tab.js", "text/javascript", web!("tab/tab.js")),
+    ("/stream.js", "text/javascript", web!("tab/stream.js")),
     ("/tab.css", "text/css", web!("tab/tab.css")),
     ("/play.js", "text/javascript", web!("seam/play.js")),
     ("/page.js", "text/javascript", web!("tab/page.js")),
@@ -72,10 +73,11 @@ const OURS: [(&str, &str, &str); 6] = [
 ];
 /// What goes into each version of the page.
 const FRAME: &str = web!("tab/frame.js");
-const PAGE: [(&str, &str); 4] = [
+const PAGE: [(&str, &str); 5] = [
     ("index.html", web!("ui/index.html")),
     ("style.css", web!("ui/style.css")),
     ("app.js", web!("ui/app.js")),
+    ("boxes.js", web!("ui/boxes.js")),
     ("markdown.js", web!("ui/markdown.js")),
 ];
 
@@ -100,7 +102,7 @@ fn same(one: &str, other: &str) -> bool {
 struct Kept {
     port: u16,
     key: Option<String>,
-    words: BTreeMap<String, Words>,
+    desk: Desk,
 }
 
 /// A code that was given out, in its file.
@@ -140,8 +142,6 @@ struct Inner {
     choice: Choice,
     /// What the person is told of this start, each time a page is loaded.
     notice: Option<String>,
-    /// What came of messages, which the tab is not told of yet.
-    settled: Vec<Tell>,
 }
 
 /// The server of the tab. Clones are one.
@@ -152,13 +152,20 @@ pub(crate) struct Tab {
     stirred: Arc<Notify>,
 }
 
-/// One thing a tab says.
+/// What the person did in the page `stream`. Each thing has a number, and they have
+/// those from `first` on. Until it is answered a tab says it again.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Did {
+    stream: String,
+    first: u64,
+    did: Vec<Value>,
+}
+
+/// One thing a tab says besides.
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Said {
-    /// What the page asks. The id is new for each, and the same when it is
-    /// said again.
-    Act { id: String, action: Value },
     /// It wants everything, for a page that is new.
     All,
     /// The person changed to this version, or no later one works.
@@ -199,32 +206,19 @@ impl Inner {
         replace(&self.home.join("tab"), &bytes)
     }
 
-    /// Keeps the person's words for the next start. Whether the disk has them. If
+    /// Keeps what the person wrote for the next start. Whether the disk has it. If
     /// not, the next call tries it again.
     fn keep(&mut self) -> bool {
-        let words = self.page.words();
-        if words == self.kept.words {
+        if *self.page.desk() == self.kept.desk {
             return true;
         }
-        let before = std::mem::replace(&mut self.kept.words, words);
+        let desk = self.page.desk().clone();
+        let before = std::mem::replace(&mut self.kept.desk, desk);
         let kept = self.save().is_ok();
         if !kept {
-            self.kept.words = before;
+            self.kept.desk = before;
         }
         kept
-    }
-
-    /// What the tab is to be told. It forgets a message that is settled, so it
-    /// hears of that only once the words are kept here.
-    fn tells(&mut self) -> Vec<Tell> {
-        let is_settled = |it: &Tell| matches!(it, Tell::Settled { .. });
-        let (settled, mut tells): (Vec<_>, Vec<_>) =
-            self.page.tells().into_iter().partition(is_settled);
-        self.settled.extend(settled);
-        if !self.settled.is_empty() && self.keep() {
-            tells.append(&mut self.settled);
-        }
-        tells
     }
 
     /// The proof that `who` has the key, for this address and both words.
@@ -350,13 +344,12 @@ impl Inner {
         new.map_or(Ok(()), |new| fs::rename(new, &used))
     }
 
-    /// Whether the page could ask for that.
-    fn act(&mut self, id: String, action: Action) -> bool {
-        self.page.act(action, id)
-    }
-
-    /// Says which machines there are now. What was read of any other goes.
-    fn machines(&mut self) {
+    /// Says what time it is and which machines there are now. What was read of any
+    /// other goes.
+    fn now(&mut self) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_or(0, |now| now.as_millis());
+        self.page.at(u64::try_from(now).unwrap_or(u64::MAX));
         let mut machines = vec![(self.node.id(), self.node.name())];
         machines.extend(self.node.peers());
         self.page.machines(machines);
@@ -457,8 +450,7 @@ impl Tab {
         let listener = bind(kept.port).or_else(|_| bind(0))?;
         listener.set_nonblocking(true)?;
         kept.port = listener.local_addr()?.port();
-        let mut page = Page::default();
-        page.remember(kept.words.clone());
+        let page = Page::with(kept.desk.clone());
         let inner = Inner {
             node,
             host: format!("127.0.0.1:{}", kept.port),
@@ -475,7 +467,6 @@ impl Tab {
             page,
             choice,
             notice,
-            settled: Vec::new(),
         };
         inner.save()?;
         let tab = Self {
@@ -492,7 +483,7 @@ impl Tab {
         Ok(tab)
     }
 
-    /// Keeps the person's words for the next start.
+    /// Keeps what the person wrote for the next start.
     pub(crate) fn keep(&self) {
         let _ = self.lock().keep();
     }
@@ -546,16 +537,27 @@ impl Tab {
             }
             let asks = {
                 let mut inner = self.lock();
-                let asks = match &inner.news {
-                    Some(_) => inner.page.asks(),
-                    None => Vec::new(),
+                inner.now();
+                let mut asks = match inner.news.is_some() || inner.page.is_busy() {
+                    true => inner.page.asks(),
+                    false => Vec::new(),
                 };
+                // What the tab is told next is on the disk, and so is a message that may
+                // have arrived by the time Rig falls.
+                let is_kept = inner.keep();
+                asks.retain(|asked| {
+                    let goes = is_kept || !matches!(asked.op, Op::Submit { .. });
+                    if !goes {
+                        inner.page.take(asked, Err(Lost::Unsent));
+                    }
+                    goes
+                });
                 if let Some((target, name)) = inner.page.picked() {
                     inner.choice.pick(target, name);
                 }
                 let now = inner.choice.now(|it| inner.page.key(it).is_some());
                 inner.page.companion(now);
-                let tells = inner.tells();
+                let tells = inner.page.tells();
                 if !tells.is_empty() {
                     inner.say(prefix("tell", &tells));
                 }
@@ -592,9 +594,12 @@ impl Tab {
             .is_none_or(mpsc::UnboundedSender::is_closed)
         {
             inner.news = None;
-            return;
+            // What was sent just before the tab was closed still goes.
+            if !inner.page.is_busy() {
+                return;
+            }
         }
-        inner.machines();
+        inner.now();
         inner.page.round();
         let _ = inner.offer();
     }
@@ -664,9 +669,10 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
         "/enter" => enter(&tab, &body),
         "/hello" => hello(&tab, &body),
         "/prove" => prove(&tab, &body),
-        "/say" => match say(&tab, &head.headers, &body) {
+        "/say" => say(&tab, &head.headers, &body),
+        "/did" => match did(&tab, &head.headers, &body) {
             Ok(answer) => Some(answer),
-            Err(status) => return no(status, "Not allowed, or not understood"),
+            Err(status) => return no(status, "Not taken"),
         },
         _ => return no(StatusCode::NOT_FOUND, "There is no such file"),
     };
@@ -824,7 +830,9 @@ fn news(tab: &Tab, headers: &HeaderMap) -> Response {
     inner.news = Some(send);
     let _ = inner.pages();
     // A machine can have been taken out while no tab was open.
-    inner.machines();
+    inner.now();
+    // Who is in sight can be Rig's own choice, and has to be the same after a fall.
+    inner.keep();
     let mut all = inner.page.all();
     all.extend(inner.notice.clone().map(|text| Tell::Notice {
         level: "error",
@@ -842,24 +850,40 @@ fn news(tab: &Tab, headers: &HeaderMap) -> Response {
     alone(reply("application/x-ndjson", "default-src 'none'", body))
 }
 
-/// Takes what the tab says, and names the actions among it that are none. A tab
-/// without the token is told so, and not that its words cannot be read.
-fn say(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, StatusCode> {
+/// Takes what the person did, and says up to which number once the disk has it. A
+/// tab without the token is told so, and not that its words cannot be read.
+fn did(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, StatusCode> {
     let mut inner = tab.lock();
     if !allowed(&inner, headers) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let said: Vec<Said> = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let (mut failed, mut refused) = (None, Vec::new());
+    let did: Did = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    inner.now();
+    let mut number = did.first;
+    for action in did.did {
+        // A page that was edited can ask for what there is not.
+        let action = serde_json::from_value::<Action>(action).ok();
+        inner.page.did(&did.stream, number, action);
+        number = number.saturating_add(1);
+    }
+    let kept = inner.keep();
+    drop(inner);
+    tab.stirred.notify_one();
+    match kept {
+        true => Ok(json!({"taken": number.saturating_sub(1)})),
+        false => Err(StatusCode::INSUFFICIENT_STORAGE),
+    }
+}
+
+fn say(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Option<Value> {
+    let said: Vec<Said> = serde_json::from_slice(body).ok()?;
+    let mut inner = tab.lock();
+    if !allowed(&inner, headers) {
+        return None;
+    }
+    let mut failed = None;
     for said in said {
         match said {
-            // A page that was edited can ask for what there is not.
-            Said::Act { id, action } => {
-                let action = serde_json::from_value(action).ok();
-                if !action.is_some_and(|action| inner.act(id.clone(), action)) {
-                    refused.push(id);
-                }
-            }
             Said::All => {
                 let all = inner.page.all();
                 inner.say(prefix("all", &all));
@@ -884,7 +908,7 @@ fn say(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, StatusCode>
     }
     drop(inner);
     tab.stirred.notify_one();
-    Ok(json!({"failed": failed, "refused": refused}))
+    Some(json!({"failed": failed}))
 }
 
 #[cfg(test)]

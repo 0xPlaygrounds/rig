@@ -1,7 +1,8 @@
 //! What stands between the links and a page that shows agents. It tells the
 //! page what to show, takes what the page asks for, and keeps all that must
 //! outlive the page: cursors, drafts, and the messages on their way. It has no
-//! clock and no network, so a shell in any engine runs it.
+//! clock and no network, so a shell in any engine runs it. What the person wrote is
+//! in its [`Desk`], and nowhere else.
 //!
 //! ```
 //! use rig_nodes::{Action, Page};
@@ -12,8 +13,11 @@
 //! assert_eq!(page.asks().len(), 1, "for the agents of the session");
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem::take;
+
+pub use desk::Desk;
+use desk::{End, Out};
 
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +26,7 @@ use crate::{
     Row, Target,
 };
 
+mod desk;
 #[cfg(test)]
 mod tests;
 
@@ -40,17 +45,25 @@ const ID: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
-    /// With `queue` a busy agent gets it after its turn. With `again` it was sent
-    /// before, and nobody knows what came of it.
+    /// With `queue` a busy agent gets it after its turn. `age` is how long ago Enter
+    /// was pressed, in milliseconds.
     Prompt {
         target: String,
         text: String,
         #[serde(default)]
         queue: bool,
         #[serde(default)]
-        again: bool,
+        age: u64,
     },
-    /// The person needs the message `id` no more, of which nothing else comes.
+    /// The person wants the message `id` to go now, which is late or may have
+    /// arrived. It is done once all the same.
+    Again {
+        target: String,
+        id: String,
+        #[serde(default)]
+        age: u64,
+    },
+    /// The person needs the message `id` no more.
     Dismiss {
         target: String,
         id: String,
@@ -94,10 +107,13 @@ pub enum Tell {
         /// Whom the person talks to.
         companion: Option<String>,
     },
+    /// All that was typed and not sent, by agent, for a page that is new.
+    Drafts {
+        drafts: BTreeMap<String, String>,
+    },
     /// The conversation to show. `first` rows are above `rows`.
     Chat {
         target: Option<String>,
-        draft: String,
         place: String,
         first: usize,
         rows: Vec<Row>,
@@ -129,10 +145,6 @@ pub enum Tell {
         target: String,
         pending: Vec<Message>,
     },
-    /// What came of the message `id` is known, so it need not be sent again.
-    Settled {
-        id: String,
-    },
     Notice {
         level: &'static str,
         text: String,
@@ -161,33 +173,30 @@ pub struct Agent {
 }
 
 /// A message that is not among the rows yet.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Message {
     pub id: String,
     pub text: String,
     pub state: Sending,
     pub why: Option<String>,
+    /// Whether the person can have it sent now.
+    pub sends: bool,
 }
 
-/// What the person wrote to an agent that is not with it: what is typed, and the
-/// messages that were refused or are uncertain. They stay until they are
-/// dismissed, and do not go out by themselves.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Words {
-    /// The name of the agent, for when it is gone.
-    pub name: String,
-    pub draft: String,
-    pub kept: Vec<Message>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Sending {
+    /// For the one before it, or for its machine.
+    Waits,
     Sending,
+    /// It may have arrived. The next one waits.
+    Unknown,
+    /// It did not leave in time, and goes only if the person wants it.
+    Asks,
     /// It did not happen.
     Refused,
-    /// It may have happened.
-    Unknown,
+    /// The agent has it, and the rows do not yet.
+    Arrived,
 }
 
 /// Why there is no reply.
@@ -273,50 +282,6 @@ struct Session {
     rests: bool,
 }
 
-/// The same with what is needed to send it again.
-struct Sent {
-    id: String,
-    /// `None` for one that was never sent. Of an agent that is coming it is without
-    /// the target.
-    request: Option<Request>,
-    text: String,
-    state: Sending,
-    why: Option<String>,
-    /// Whether a try may have arrived. It is tried again, with the same id.
-    lost: bool,
-    /// The rows have it from here on.
-    through: Option<Cursor>,
-}
-
-impl Sent {
-    /// Nothing more comes of it, and it is not sent again.
-    fn is_over(&self) -> bool {
-        self.state != Sending::Sending && !self.lost
-    }
-
-    fn told(&self) -> Message {
-        Message {
-            id: self.id.clone(),
-            text: self.text.clone(),
-            state: self.state,
-            why: self.why.clone(),
-        }
-    }
-
-    /// One that is over.
-    fn kept(message: Message) -> Self {
-        Self {
-            id: message.id,
-            request: None,
-            text: message.text,
-            state: message.state,
-            why: message.why,
-            lost: false,
-            through: None,
-        }
-    }
-}
-
 /// A row that is fetched whole.
 struct Whole {
     id: String,
@@ -324,63 +289,33 @@ struct Whole {
     text: String,
 }
 
-/// An agent.
+/// An agent that is in the list of its machine.
 struct View {
     key: String,
     target: Target,
-    name: String,
-    row: Option<AgentRow>,
-    /// It is not in the list any more, and stays for the person's own words.
-    gone: bool,
-    /// Its machine has not said yet whether it has it. It is gone as well until then.
-    coming: bool,
+    row: AgentRow,
+    /// A message did not get through, so none is tried before the next round.
+    rests: bool,
     reader: Reader,
     /// What to ask for: what is new, older rows, and all of some, one by one.
     read: bool,
     older: bool,
     whole: Vec<Whole>,
-    draft: String,
-    place: String,
-    sent: Vec<Sent>,
     why: Option<String>,
 }
 
 impl View {
-    fn new(key: String, target: Target, name: String) -> Self {
+    fn new(key: String, target: Target, row: AgentRow) -> Self {
         Self {
             key,
             reader: Reader::new(target.clone()),
             target,
-            name,
-            row: None,
-            gone: false,
-            coming: false,
+            row,
+            rests: false,
             read: false,
             older: false,
             whole: Vec::new(),
-            draft: String::new(),
-            place: String::new(),
-            sent: Vec::new(),
             why: None,
-        }
-    }
-
-    /// One that is not there, of which only the `words` of the person are.
-    fn lost(key: String, words: Words) -> Self {
-        let target = Target {
-            node: String::new(),
-            session: String::new(),
-            agent: String::new(),
-        };
-        let name = match words.name.is_empty() {
-            true => "an agent".to_owned(),
-            false => words.name,
-        };
-        Self {
-            gone: true,
-            draft: words.draft,
-            sent: words.kept.into_iter().map(Sent::kept).collect(),
-            ..Self::new(key, target, name)
         }
     }
 
@@ -392,83 +327,39 @@ impl View {
         self.is_on(&session.node)
     }
 
-    /// Drops what was read of it.
-    fn forget(&mut self, tells: &mut Vec<Tell>) {
-        self.reader = Reader::new(self.target.clone());
-        (self.gone, self.row, self.why) = (true, None, None);
-        (self.read, self.older) = (false, false);
-        let wanted = take(&mut self.whole).into_iter();
-        tells.extend(wanted.map(|it| no_whole(self.key.clone(), it.id)));
-    }
-
     /// The turn that runs, by a name that no other has, also after a restart.
     fn turn(&self) -> Option<String> {
         let (at, turn) = (self.reader.at()?, self.reader.turn()?);
         Some(format!("{} {turn}", at.run))
     }
 
-    fn tell_pending(&self) -> Tell {
-        Tell::Pending {
-            target: self.key.clone(),
-            pending: self.pending(),
-        }
-    }
-
-    fn pending(&self) -> Vec<Message> {
-        self.sent.iter().map(Sent::told).collect()
-    }
-
-    /// Drops the messages that the rows have by now.
-    fn settle(&mut self) {
-        let Some(at) = self.reader.at() else { return };
-        self.sent.retain(|sent| {
-            let through = sent.through.as_ref();
-            through.is_none_or(|through| through.run == at.run && through.at > at.at)
-        });
-    }
-
-    fn chat(&self) -> Tell {
-        Tell::Chat {
-            target: Some(self.key.clone()),
-            draft: self.draft.clone(),
-            place: self.place.clone(),
-            first: self.reader.first(),
-            rows: self.reader.rows().to_vec(),
-            pending: self.pending(),
-        }
-    }
-
     fn agent(&self, session: Option<&Session>) -> Agent {
         let old = self.why.is_some() || session.is_some_and(|session| session.why.is_some());
-        let row = self.row.as_ref().filter(|_| !self.gone);
-        let (state, status) = match row.map(|row| (row.state, row.tool.as_ref())) {
-            None if self.coming && old => ("Unknown", "its machine is not reachable".to_owned()),
-            None if self.coming => ("Unknown", "not read yet".to_owned()),
-            None if self.target.node.is_empty() => ("Unknown", "not there".to_owned()),
-            None if self.gone => ("Unknown", "no longer there".to_owned()),
-            None => ("Unknown", "not read yet".to_owned()),
-            Some((AgentState::Idle, _)) => ("Idle", "idle".to_owned()),
-            Some((AgentState::Starting, what)) => {
+        let (state, status) = match (self.row.state, self.row.tool.as_ref()) {
+            (AgentState::Idle, _) => ("Idle", "idle".to_owned()),
+            (AgentState::Starting, what) => {
                 let what = what.map_or("its tools", String::as_str);
                 ("Starting", format!("begins once {what} is ready or failed"))
             }
-            Some((AgentState::Working, Some(tool))) => ("Working", format!("runs {tool}")),
-            Some((AgentState::Working, None)) => ("Working", "working".to_owned()),
-            Some((AgentState::Asking, _)) => ("Waiting", "waits for you at the machine".to_owned()),
-            Some((AgentState::Done, _)) => ("Done", "done".to_owned()),
-            Some((AgentState::Stopped, _)) => ("Stopped", "stopped".to_owned()),
-            Some((AgentState::Failed, _)) => ("Failed", "failed".to_owned()),
-            Some((AgentState::Uncertain, _)) => ("Uncertain", "uncertain how it ended".to_owned()),
+            (AgentState::Working, Some(tool)) => ("Working", format!("runs {tool}")),
+            (AgentState::Working, None) => ("Working", "working".to_owned()),
+            (AgentState::Asking, _) => ("Waiting", "waits for you at the machine".to_owned()),
+            (AgentState::Done, _) => ("Done", "done".to_owned()),
+            (AgentState::Stopped, _) => ("Stopped", "stopped".to_owned()),
+            (AgentState::Failed, _) => ("Failed", "failed".to_owned()),
+            (AgentState::Uncertain, _) => ("Uncertain", "uncertain how it ended".to_owned()),
         };
         Agent {
             target: self.key.clone(),
             node: session.map_or_else(|| "not there".to_owned(), |it| it.name.clone()),
-            name: self.name.clone(),
+            name: self.row.title.clone(),
             status: [
                 status.as_str(),
-                row.filter(|row| row.kept)
-                    .map_or("", |_| ", a message goes with your next one"),
-                row.filter(|_| old).map_or("", |_| ", not up to date"),
+                match self.row.kept {
+                    true => ", a message goes with your next one",
+                    false => "",
+                },
+                if old { ", not up to date" } else { "" },
             ]
             .concat(),
             state,
@@ -486,13 +377,18 @@ impl View {
 pub struct Page {
     sessions: Vec<Session>,
     views: Vec<View>,
-    shown: Option<String>,
-    /// The words for agents that are not in the list yet.
-    words: BTreeMap<String, Words>,
+    /// The names of all agents that were listed, for when one is gone.
+    names: BTreeMap<String, String>,
+    desk: Desk,
+    /// The time, in milliseconds since 1970.
+    now: u64,
+    /// The stops that were not sent yet.
     commands: Vec<Request>,
-    /// The messages that were given out and have no answer yet.
-    under: Vec<Request>,
+    /// The messages that have no answer yet, and whether each was tried before.
+    under: Vec<(Request, bool)>,
     tells: Vec<Tell>,
+    /// What the page was told last of the messages in sight.
+    waits: Vec<Message>,
     world: Option<Tell>,
     companion: Option<Target>,
     picked: Option<(Target, String)>,
@@ -531,29 +427,23 @@ impl Page {
 
     /// Takes the machine `node` out.
     fn take_out(&mut self, node: &str) {
-        let unsent = take(&mut self.commands).into_iter();
-        let (unsent, rest): (Vec<_>, _) = unsent.partition(|it| it.target.node == node);
-        self.commands = rest;
+        self.commands.retain(|it| it.target.node != node);
         self.picked = self.picked.take().filter(|(it, _)| it.node != node);
-        for view in self.views.iter_mut().filter(|view| view.is_on(node)) {
-            view.forget(&mut self.tells);
-            for sent in view.sent.iter_mut().filter(|sent| !sent.is_over()) {
-                let waits = |request: &Request| unsent.contains(request);
-                let (state, why) = match sent.request.take().is_some_and(|it| waits(&it)) {
-                    true if !sent.lost => (Sending::Refused, "not sent, as it is not paired now"),
-                    _ => (
-                        Sending::Unknown,
-                        "it may have arrived, and is not paired any more",
-                    ),
-                };
-                (sent.state, sent.why) = (state, Some(why.to_owned()));
-                (sent.lost, sent.through) = (false, None);
-                let id = sent.id.clone();
-                self.tells.push(Tell::Settled { id });
+        self.keep(|view| !view.is_on(node));
+    }
+
+    /// Drops all that was read of the agents that are not `here`.
+    fn keep(&mut self, here: impl Fn(&View) -> bool) {
+        let (stay, out): (Vec<_>, Vec<_>) = take(&mut self.views).into_iter().partition(here);
+        self.views = stay;
+        for View { key, whole, .. } in out {
+            if self.desk.shown.as_ref() == Some(&key) {
+                let chat = self.chat();
+                self.tells.push(chat);
             }
-            if self.shown.as_ref() == Some(&view.key) {
-                self.tells.push(view.chat());
-            }
+            let whole = whole.into_iter();
+            self.tells
+                .extend(whole.map(|it| no_whole(key.clone(), it.id)));
         }
     }
 
@@ -563,99 +453,111 @@ impl Page {
         sessions.find(|it| key.starts_with(&prefix(&it.node)))
     }
 
-    /// Whether the machine of the agent `key` can still say that it has it.
-    fn can_come(&self, key: &str) -> bool {
-        self.sessions.is_empty() || self.unlisted(key).is_some()
-    }
-
-    /// Whether the agent `key` is none that is here, nor one that is about to be.
+    /// Whether the agent `key` is not there, and its machine cannot say that it is.
     fn is_lost(&self, key: &str) -> bool {
-        let soon = self.unlisted(key).is_some_and(|it| it.why.is_none());
         let here = self.views.iter().any(|view| view.key == key);
-        is_key(key) && !self.sessions.is_empty() && !soon && !here
+        !self.sessions.is_empty() && self.unlisted(key).is_none() && !here
     }
 
-    /// Takes an agent in of which only the key is known, with the person's words.
-    fn take_in(&mut self, key: String) {
-        let words = self.words.remove(&key).unwrap_or_default();
-        let coming = self.can_come(&key);
-        self.views.push(View {
-            coming,
-            ..View::lost(key, words)
-        });
+    /// Why the agent `key` cannot be reached now.
+    fn far(&self, key: &str) -> Option<&'static str> {
+        let mut views = self.views.iter();
+        let node = views.find(|view| view.key == key);
+        let mut sessions = self.sessions.iter();
+        let session = match node {
+            Some(view) => sessions.find(|session| view.is_in(session)),
+            None => return Some("for its machine, which has not answered yet"),
+        };
+        let is_off = session.is_none_or(|session| session.why.is_some());
+        is_off.then_some("for its machine, which is not reachable")
     }
 
-    /// Ends the wait for the agents that do not come.
-    fn give_up(&mut self) {
-        let coming = self.views.iter().filter(|view| view.coming);
-        let keys: Vec<_> = coming.map(|view| view.key.clone()).collect();
-        for key in keys {
-            if self.can_come(&key) {
-                continue;
-            }
-            let is_shown = self.shown.as_ref() == Some(&key);
-            let Some(view) = self.views.iter_mut().find(|view| view.key == key) else {
-                continue;
-            };
-            view.coming = false;
-            let mut tells = Vec::new();
-            for sent in view.sent.iter_mut().filter(|sent| !sent.is_over()) {
-                let (state, why) = match sent.lost {
-                    true => (
-                        Sending::Unknown,
-                        "it may have arrived, and the agent is not there now",
-                    ),
-                    false => (Sending::Refused, "not sent, as the agent is not there"),
-                };
-                (sent.state, sent.why) = (state, Some(why.to_owned()));
-                (sent.lost, sent.request) = (false, None);
-                let id = sent.id.clone();
-                tells.push(Tell::Settled { id });
-            }
-            if is_shown {
-                tells.push(view.chat());
-            }
-            self.tells.extend(tells);
+    /// The messages to the agent in sight that are not among its rows.
+    fn pending(&self) -> Vec<Message> {
+        let key = self.desk.shown.as_deref().unwrap_or_default();
+        let Some(letters) = self.desk.all.get(key) else {
+            return Vec::new();
+        };
+        let under = self
+            .under
+            .iter()
+            .find_map(|(asked, before)| match &asked.op {
+                Op::Submit { id, .. } if self::key(&asked.target) == key => {
+                    Some((id.as_str(), *before))
+                }
+                _ => None,
+            });
+        letters.told(self.now, under, self.far(key), self.is_lost(key))
+    }
+
+    /// The conversation in sight.
+    fn chat(&self) -> Tell {
+        let shown = self.desk.shown.clone();
+        let mut views = self.views.iter();
+        let view = views.find(|view| Some(&view.key) == shown.as_ref());
+        let letters = shown.as_ref().and_then(|key| self.desk.all.get(key));
+        Tell::Chat {
+            place: letters.map(|it| it.place.clone()).unwrap_or_default(),
+            first: view.map_or(0, |view| view.reader.first()),
+            rows: view.map_or_else(Vec::new, |view| view.reader.rows().to_vec()),
+            pending: self.pending(),
+            target: shown,
         }
     }
 
-    /// Shows who is not there and has words of the person, and drops the others that
-    /// are gone, but for the one in sight and the one the person talks to.
+    /// Ends the wait of what is for agents that are not there, and has one in sight.
     fn tidy(&mut self) {
-        let gone = self.words.keys().filter(|key| self.is_lost(key));
-        for key in gone.cloned().collect::<Vec<_>>() {
-            self.take_in(key);
-        }
-        self.give_up();
-        let (shown, companion) = (&self.shown, &self.companion);
-        self.views.retain(|view| {
-            let own = !view.draft.is_empty() || !view.sent.is_empty();
-            let picked = companion.as_ref() == Some(&view.target);
-            !view.gone || own || picked || shown.as_ref() == Some(&view.key)
-        });
-    }
-
-    /// What the person wrote that is with no agent, by the key of the agent. It
-    /// is to be kept for the next [`remember`](Self::remember).
-    pub fn words(&self) -> BTreeMap<String, Words> {
-        let mut all = self.words.clone();
-        for view in &self.views {
-            let over = view.sent.iter().filter(|sent| sent.is_over());
-            let words = Words {
-                name: view.name.clone(),
-                draft: view.draft.clone(),
-                kept: over.map(Sent::told).collect(),
-            };
-            if !words.draft.is_empty() || !words.kept.is_empty() {
-                all.insert(view.key.clone(), words);
+        let keys = self.desk.all.keys();
+        let lost: Vec<_> = keys.filter(|key| self.is_lost(key)).cloned().collect();
+        for key in lost {
+            if let Some(letters) = self.desk.all.get_mut(&key) {
+                letters.lose();
+                if !letters.has_words() {
+                    self.desk.all.remove(&key);
+                }
             }
         }
-        all
+        if self.desk.shown.is_none() {
+            let is_companion = |view: &&View| self.companion.as_ref() == Some(&view.target);
+            let next = self.views.iter().find(is_companion);
+            let next = next.or_else(|| self.views.first());
+            if let Some(key) = next.map(|view| view.key.clone()) {
+                self.show(key);
+            }
+        }
     }
 
-    /// Takes the words that an earlier page had.
-    pub fn remember(&mut self, words: BTreeMap<String, Words>) {
-        self.words = words;
+    fn show(&mut self, key: String) {
+        for view in self.views.iter_mut().filter(|view| view.key == key) {
+            view.read = true;
+        }
+        self.desk.shown = Some(key);
+        let chat = self.chat();
+        self.tells.push(chat);
+    }
+
+    /// A page for what is on `desk`.
+    pub fn with(desk: Desk) -> Self {
+        Self {
+            desk,
+            ..Self::default()
+        }
+    }
+
+    /// What is to be on disk before the page is told that something was taken, and
+    /// before a message of [`asks`](Self::asks) leaves.
+    pub fn desk(&self) -> &Desk {
+        &self.desk
+    }
+
+    /// It is `now`, in milliseconds since 1970.
+    pub fn at(&mut self, now: u64) {
+        self.now = now;
+    }
+
+    /// Whether there is a message to send or to hear of, also while nobody looks.
+    pub fn is_busy(&self) -> bool {
+        !self.under.is_empty() || self.desk.waits(self.now)
     }
 
     /// Whom the person talks to now.
@@ -680,36 +582,24 @@ impl Page {
         for session in &mut self.sessions {
             (session.list, session.rests) = (true, false);
         }
-        if let Some(view) = self.shown() {
-            view.read = true;
+        for view in &mut self.views {
+            view.read |= self.desk.shown.as_ref() == Some(&view.key);
+            view.rests = false;
         }
     }
 
     /// The requests to send now. Each needs its [`take`](Self::take).
     pub fn asks(&mut self) -> Vec<Request> {
-        let mut asks = Vec::new();
-        for request in take(&mut self.commands) {
-            let mut under = self.under.iter();
-            // One that is sent at the same time could overtake the one before it.
-            match request.op {
-                Op::Submit { .. } if under.any(|it| it.target == request.target) => {
-                    self.commands.push(request);
-                }
-                Op::Submit { .. } => {
-                    self.under.push(request.clone());
-                    asks.push(request);
-                }
-                _ => asks.push(request),
-            }
-        }
-        let shown = self.shown.clone();
+        let mut asks = take(&mut self.commands);
+        asks.extend(self.letters());
+        let shown = self.desk.shown.clone();
         for session in &mut self.sessions {
             if session.under.is_some() || session.rests {
                 continue;
             }
             let view = self.views.iter();
             let view = view
-                .filter(|view| view.is_in(session) && !view.gone)
+                .filter(|view| view.is_in(session))
                 .find(|view| Some(&view.key) == shown.as_ref());
             let asks_for = |view: &View| {
                 let op = |op| Request {
@@ -737,6 +627,36 @@ impl Page {
         asks
     }
 
+    /// The messages to send now: of each agent the oldest that did not end.
+    fn letters(&mut self) -> Vec<Request> {
+        let mut asks = Vec::new();
+        for view in self.views.iter().filter(|view| !view.rests) {
+            let mut sessions = self.sessions.iter();
+            let is_off = sessions.any(|it| view.is_in(it) && it.why.is_some());
+            let mut under = self.under.iter();
+            let is_under = under.any(|(asked, _)| asked.target == view.target);
+            let Some(out) = self.desk.head(&view.key) else {
+                continue;
+            };
+            if is_off || is_under || out.is_late(self.now) {
+                continue;
+            }
+            let request = Request {
+                target: view.target.clone(),
+                op: Op::Submit {
+                    id: out.id.clone(),
+                    text: out.text.clone(),
+                    from: Origin::Person,
+                    queue: out.queue,
+                },
+            };
+            self.under.push((request.clone(), out.tried));
+            (out.tried, out.why) = (true, None);
+            asks.push(request);
+        }
+        asks
+    }
+
     /// What the page is to be told, in this order.
     pub fn tells(&mut self) -> Vec<Tell> {
         let world = self.world();
@@ -744,6 +664,19 @@ impl Page {
             self.tells.push(world.clone());
             self.world = Some(world);
         }
+        let told = self.tells.iter().rev().find_map(|tell| match tell {
+            Tell::Chat { pending, .. } => Some(pending),
+            _ => None,
+        });
+        // It can change with the time alone.
+        let pending = self.pending();
+        if *told.unwrap_or(&self.waits) != pending
+            && let Some(target) = self.desk.shown.clone()
+        {
+            let pending = pending.clone();
+            self.tells.push(Tell::Pending { target, pending });
+        }
+        self.waits = pending;
         take(&mut self.tells)
     }
 
@@ -752,16 +685,14 @@ impl Page {
         self.tells.clear();
         let world = self.world();
         self.world = Some(world.clone());
-        let none = Tell::Chat {
-            target: None,
-            draft: String::new(),
-            place: String::new(),
-            first: 0,
-            rows: Vec::new(),
-            pending: Vec::new(),
+        self.waits = self.pending();
+        let all = self.desk.all.iter();
+        let drafts = all.filter(|(_, letters)| !letters.draft.is_empty());
+        let drafts = drafts.map(|(key, letters)| (key.clone(), letters.draft.clone()));
+        let drafts = Tell::Drafts {
+            drafts: drafts.collect(),
         };
-        let chat = self.shown().map_or(none, |view| view.chat());
-        vec![world, chat]
+        vec![world, drafts, self.chat()]
     }
 
     fn world(&self) -> Tell {
@@ -772,38 +703,84 @@ impl Page {
                 why: (session.why.clone()).or_else(|| views.find_map(|view| view.why.clone())),
             }
         });
-        let agents = self.views.iter().filter_map(|view| {
-            let mut sessions = self.sessions.iter();
-            let session = match view.coming {
-                true => self.unlisted(&view.key),
-                false => sessions.find(|session| view.is_in(session)),
-            };
-            // One that is about to be listed comes with its name.
-            let soon = view.coming && session.is_none_or(|session| session.why.is_none());
-            (!soon || !view.sent.is_empty()).then(|| view.agent(session))
+        let agents = self.views.iter().map(|view| {
+            let session = self.sessions.iter().find(|session| view.is_in(session));
+            view.agent(session)
         });
+        let agents = agents.chain(self.absent()).collect();
         Tell::World {
             nodes: nodes.collect(),
-            agents: agents.collect(),
+            agents,
             companion: self.companion.as_ref().map(key),
         }
     }
 
-    fn view(&mut self, key: &str) -> Option<&mut View> {
-        self.views.iter_mut().find(|view| view.key == key)
+    /// The agents that are not in any list and have words of the person, are in sight,
+    /// or are the one the person talks to.
+    fn absent(&self) -> Vec<Agent> {
+        let with_words = self.desk.all.iter().filter(|(_, it)| it.has_words());
+        let mut keys: BTreeSet<_> = with_words.map(|(key, _)| key.clone()).collect();
+        keys.extend(self.desk.shown.clone());
+        let companion = self.companion.as_ref().map(key);
+        keys.extend(companion.filter(|key| self.names.contains_key(key)));
+        keys.retain(|key| self.views.iter().all(|view| view.key != *key));
+        let agents = keys.into_iter().filter_map(|key| {
+            let letters = self.desk.all.get(&key);
+            let mut sessions = self.sessions.iter();
+            let session = sessions.find(|it| key.starts_with(&prefix(&it.node)));
+            let status = match session.filter(|it| it.session.is_empty()) {
+                // One that is about to be listed comes with its name.
+                Some(session) if session.why.is_none() => {
+                    letters.filter(|it| !it.out.is_empty())?;
+                    "not read yet"
+                }
+                Some(_) => "its machine is not reachable",
+                None if self.sessions.is_empty() => return None,
+                None => "no longer there",
+            };
+            let name = letters.map(|it| &it.name).filter(|name| !name.is_empty());
+            let name = self
+                .names
+                .get(&key)
+                .or(name)
+                .map_or("an agent", String::as_str);
+            Some(Agent {
+                node: session.map_or("not there", |it| &it.name).to_owned(),
+                name: name.to_owned(),
+                status: status.to_owned(),
+                state: "Unknown",
+                busy: false,
+                turn: None,
+                old: false,
+                target: key,
+            })
+        });
+        agents.collect()
     }
 
-    fn shown(&mut self) -> Option<&mut View> {
-        let key = self.shown.clone()?;
-        self.view(&key)
+    /// Does what the person did in the page `stream`, where it was the `number`th
+    /// thing. Once: if it was taken before, nothing is done. None is what nobody
+    /// understands. `false` if it is that, or names no agent.
+    pub fn did(&mut self, stream: &str, number: u64, action: Option<Action>) -> bool {
+        if !self.desk.takes(stream, number) {
+            return true;
+        }
+        let id = format!("{stream}-{number}");
+        action.is_some_and(|action| self.act(action, id))
     }
 
-    /// Does what the page asks. `id` is for a command: a new one, or that of a
-    /// message which may have been sent before. `false` if the page names what can
-    /// be no agent, and then nothing is done. What is for an agent that is not
-    /// listed yet waits for it in sight.
+    fn say(&mut self, text: &str) {
+        self.tells.push(Tell::Notice {
+            level: "error",
+            text: text.to_owned(),
+        });
+    }
+
+    /// Does what the page asks. `id` is for a command that is new. `false` if the page
+    /// names what can be no agent, and then nothing is done.
     pub fn act(&mut self, action: Action, id: String) -> bool {
         let (Action::Prompt { target, .. }
+        | Action::Again { target, .. }
         | Action::Dismiss { target, .. }
         | Action::Draft { target, .. }
         | Action::Show { target }
@@ -813,145 +790,157 @@ impl Page {
         | Action::Whole { target, .. }
         | Action::Companion { target }) = &action;
         let key = target.clone();
-        if is_key(&key) && self.view(&key).is_none() {
-            self.take_in(key.clone());
-        }
-        let is_off = self.unlisted(&key).is_some_and(|it| it.why.is_some());
-        let Some(view) = self.view(&key) else {
+        if !is_key(&key) {
             return false;
-        };
+        }
+        let lost = self.is_lost(&key);
+        let mut views = self.views.iter_mut();
+        let mut view = views.find(|view| view.key == key);
+        let mut under = self
+            .under
+            .iter()
+            .filter_map(|(asked, before)| match &asked.op {
+                Op::Submit { id, .. } => Some((id.as_str(), *before)),
+                _ => None,
+            });
         match action {
             Action::Show { .. } => {
-                view.read = true;
-                let chat = view.chat();
-                self.shown = Some(key);
-                self.tells.push(chat);
+                self.show(key);
+                self.tidy();
             }
-            Action::Draft { text, .. } => view.draft = text,
-            Action::Dismiss { id, .. } => {
-                view.sent.retain(|sent| sent.id != id);
-                self.tells.push(Tell::Settled { id });
-                self.tell_pending(&key);
+            Action::Draft { text, .. } => {
+                let letters = self.desk.all.entry(key).or_default();
+                letters.draft = text;
+                letters.name = view.map_or(take(&mut letters.name), |view| view.row.title.clone());
             }
             Action::Place { at, .. } => {
-                if at.len() <= PLACE {
-                    view.place = at;
+                if at.len() <= PLACE && !lost {
+                    self.desk.all.entry(key).or_default().place = at;
                 }
             }
-            Action::Older { .. } => view.older = true,
-            Action::Companion { .. } if view.gone => {
-                let text = "You still talk to the one before, as this agent is not there.";
-                self.tells.push(Tell::Notice {
-                    level: "error",
-                    text: text.to_owned(),
+            Action::Dismiss { id, .. } => {
+                // Of one that is on its way for the first time it is soon known.
+                if (lost || under.all(|(it, before)| it != id || before))
+                    && let Some(letters) = self.desk.all.get_mut(&key)
+                {
+                    letters.out.retain(|out| out.id != id);
+                }
+            }
+            Action::Again { id, age, .. } => {
+                let is_under = under.any(|(it, _)| it == id);
+                let out = self.desk.head(&key).filter(|out| out.id == id);
+                if let Some(out) = out.filter(|_| !is_under && !lost) {
+                    out.entered = self.now.saturating_sub(age);
+                    view.into_iter().for_each(|view| view.rests = false);
+                }
+            }
+            Action::Prompt {
+                text, queue, age, ..
+            } => {
+                let target = view.as_ref().map(|view| view.target.clone());
+                let more = match &target {
+                    None => TARGET,
+                    Some(target) => ID.saturating_sub(target.node.len()),
+                };
+                let request = Request {
+                    target: target.unwrap_or_else(|| list("").target),
+                    op: Op::Submit {
+                        id: id.clone(),
+                        text: text.clone(),
+                        from: Origin::Person,
+                        queue,
+                    },
+                };
+                let size = serde_json::to_vec(&request).map_or(usize::MAX, |it| it.len());
+                let is_long = size.saturating_add(more) > MAX_REQUEST;
+                let letters = self.desk.all.entry(key).or_default();
+                letters.name = view.map_or(take(&mut letters.name), |view| view.row.title.clone());
+                // The draft ends with the message that it was.
+                if letters.draft == text {
+                    letters.draft.clear();
+                }
+                letters.out.push(Out {
+                    id,
+                    text,
+                    queue,
+                    entered: self.now.saturating_sub(age),
+                    tried: false,
+                    why: is_long.then(|| "not sent, as it is too long".to_owned()),
+                    end: is_long.then_some(End::Refused),
                 });
+                if lost {
+                    letters.lose();
+                }
+            }
+            Action::Older { .. } => {
+                if let Some(view) = view {
+                    view.older = true;
+                }
             }
             Action::Companion { .. } => {
-                let (target, name) = (view.target.clone(), view.name.clone());
+                let Some(view) = view else {
+                    self.say("You still talk to the one before, as this agent is not there.");
+                    return true;
+                };
+                let (target, name) = (view.target.clone(), view.row.title.clone());
                 let mut sessions = self.sessions.iter();
                 let machine = sessions.find(|it| it.node == target.node);
                 let machine = machine.map_or("", |it| it.name.as_str());
                 self.picked = Some((target, format!("{name} on {machine}")));
             }
-            Action::Whole { id, .. } => match view.reader.at().cloned() {
-                Some(at) if !view.gone => {
-                    if !view.whole.iter().any(|it| it.id == id) {
-                        let text = String::new();
-                        view.whole.push(Whole { id, at, text });
+            Action::Whole { id, .. } => {
+                match view.as_mut().and_then(|it| it.reader.at().cloned()) {
+                    Some(at) => {
+                        let whole = view.map(|view| &mut view.whole);
+                        if let Some(whole) = whole.filter(|all| all.iter().all(|it| it.id != id)) {
+                            let text = String::new();
+                            whole.push(Whole { id, at, text });
+                        }
                     }
-                }
-                _ => self.tells.push(no_whole(key, id)),
-            },
-            Action::Stop { turn, .. } => {
-                let run = view.reader.at().filter(|_| !view.gone);
-                let named = turn
-                    .rsplit_once(' ')
-                    .filter(|(named, _)| run.is_some_and(|at| at.run == *named));
-                if let Some(turn) = named.and_then(|(_, turn)| turn.parse().ok()) {
-                    let target = view.target.clone();
-                    let op = Op::Cancel { id, turn };
-                    self.commands.push(Request { target, op });
-                } else {
-                    self.tells.push(Tell::Notice {
-                        level: "error",
-                        text: "Not stopped: that turn is over already.".to_owned(),
-                    });
+                    None => self.tells.push(no_whole(key, id)),
                 }
             }
-            Action::Prompt {
-                text, queue, again, ..
-            } => {
-                if let Some(known) = view.sent.iter().find(|sent| sent.id == id) {
-                    if known.is_over() {
-                        self.tells.push(Tell::Settled { id });
+            Action::Stop { turn, .. } => {
+                let run = view.as_ref().and_then(|view| view.reader.at());
+                let named = turn.rsplit_once(' ');
+                let named = named.filter(|(named, _)| run.is_some_and(|at| at.run == *named));
+                match (named.and_then(|(_, turn)| turn.parse().ok()), view) {
+                    (Some(turn), Some(view)) => {
+                        let target = view.target.clone();
+                        let op = Op::Cancel { id, turn };
+                        self.commands.push(Request { target, op });
                     }
-                    return true;
+                    _ => self.say("Not stopped: that turn is over already."),
                 }
-                // With the message, or a page that replaces this one would offer
-                // it again. Something else that is typed stays.
-                if view.draft == text {
-                    view.draft.clear();
-                }
-                let op = Op::Submit {
-                    id: id.clone(),
-                    text: text.clone(),
-                    from: Origin::Person,
-                    queue,
-                };
-                let target = view.target.clone();
-                let request = Request { target, op };
-                let size = serde_json::to_vec(&request).map_or(usize::MAX, |it| it.len());
-                let coming = view.coming;
-                let more = match coming {
-                    true => TARGET,
-                    false => ID.saturating_sub(request.target.node.len()),
-                };
-                let size = size.saturating_add(more);
-                let refused = match (view.gone && !coming, size > MAX_REQUEST) {
-                    (true, _) => Some("not sent, as the agent is not there"),
-                    (_, true) => Some("not sent, as it is too long"),
-                    _ if is_off && !again => Some("not sent, as its machine is not reachable"),
-                    _ => None,
-                };
-                let (state, why) = match (refused, again) {
-                    (None, true) if coming => {
-                        let why = "it may have arrived before, and its machine has not answered";
-                        (Sending::Unknown, Some(why.to_owned()))
-                    }
-                    (None, _) => (Sending::Sending, None),
-                    (Some(why), false) => (Sending::Refused, Some(why.to_owned())),
-                    (Some(why), true) => {
-                        let why = format!("it may have arrived before, and is now {why}");
-                        (Sending::Unknown, Some(why))
-                    }
-                };
-                view.sent.push(Sent {
-                    id: id.clone(),
-                    request: refused.is_none().then(|| request.clone()),
-                    text,
-                    state,
-                    why,
-                    lost: refused.is_none() && again,
-                    through: None,
-                });
-                match refused {
-                    Some(_) => self.tells.push(Tell::Settled { id }),
-                    None if coming => {}
-                    None => self.commands.push(request),
-                }
-                self.tell_pending(&key);
             }
         }
         true
     }
 
-    fn tell_pending(&mut self, key: &str) {
-        if self.shown.as_deref() == Some(key)
-            && let Some(view) = self.view(key)
-        {
-            let told = view.tell_pending();
-            self.tells.push(told);
-        }
+    /// Ends the messages that the rows of the agent `key` have by now.
+    fn settle(&mut self, key: &str) {
+        let view = self.views.iter().find(|view| view.key == key);
+        let Some((at, view)) = view.and_then(|view| Some((view.reader.at()?, view))) else {
+            return;
+        };
+        let Some(letters) = self.desk.all.get_mut(key) else {
+            return;
+        };
+        letters.out.retain_mut(|out| {
+            let Some(End::Arrived(through)) = &out.end else {
+                return true;
+            };
+            let mut rows = view.reader.rows().iter();
+            let is_read = through.run == at.run && through.at <= at.at;
+            if is_read || rows.any(|row| row.sent.as_ref() == Some(&out.id)) {
+                return false;
+            }
+            if through.run != at.run {
+                let why = "its session began anew since, and it is not seen there";
+                out.why = Some(why.to_owned());
+            }
+            true
+        });
     }
 
     /// Takes what came of `asked`, which [`asks`](Self::asks) gave.
@@ -984,16 +973,22 @@ impl Page {
         let Some(view) = views.find(|view| view.target == asked.target) else {
             return;
         };
-        let shown = self.shown.as_ref() == Some(&view.key);
-        let told = match &asked.op {
+        let key = view.key.clone();
+        let (told, all) = match &asked.op {
             Op::Read { .. } => read(view, asked, reply),
             Op::Older { .. } => older(view, asked, reply),
-            _ => whole(view, asked, reply),
+            _ => (whole(view, asked, reply), false),
         };
+        let shown = self.desk.shown.as_ref() == Some(&key);
         // Those name their agent, and somebody waits for them there.
         let named = |tell: &Tell| matches!(tell, Tell::Older { .. } | Tell::Whole { .. });
-        self.tells
-            .extend(told.into_iter().filter(|tell| shown || named(tell)));
+        let told = told.into_iter().filter(|tell| shown || named(tell));
+        self.tells.extend(told);
+        self.settle(&key);
+        if all && shown {
+            let chat = self.chat();
+            self.tells.push(chat);
+        }
     }
 
     /// Takes the list of the agents of the machine `node`.
@@ -1014,23 +1009,13 @@ impl Page {
         };
         here.why = problem.map(str::to_owned);
         let session = here.session.clone();
-        let Some(mut rows) = rows else { return };
-        for view in self.views.iter_mut().filter(|view| view.is_on(node)) {
-            // Those of a session that was there before are gone too.
+        let Some(rows) = rows else { return };
+        // Those of a session that was there before are gone too.
+        let is_listed = |view: &View| {
             let same = view.target.session == session;
-            let mut agents = rows.iter();
-            let at = agents.position(|row| same && row.agent == view.target.agent);
-            if let Some(row) = at.map(|at| rows.remove(at)) {
-                view.read |= view.gone;
-                (view.name, view.gone) = (row.title.clone(), false);
-                view.row = Some(row);
-            } else if !view.gone {
-                view.forget(&mut self.tells);
-                if self.shown.as_ref() == Some(&view.key) {
-                    self.tells.push(view.chat());
-                }
-            }
-        }
+            same && rows.iter().any(|row| row.agent == view.target.agent)
+        };
+        self.keep(|view| !view.is_on(node) || is_listed(view));
         for row in rows {
             let target = Target {
                 node: node.to_owned(),
@@ -1038,64 +1023,24 @@ impl Page {
                 agent: row.agent.clone(),
             };
             let key = key(&target);
-            // Words for it can have been here first.
-            let at = self.views.iter().position(|view| view.key == key);
-            let (mut place, mut came) = (String::new(), false);
-            let mut words = match at.map(|at| self.views.remove(at)) {
-                Some(view) => {
-                    (place, came) = (view.place, view.coming);
-                    (view.draft, view.sent)
-                }
-                None => {
-                    let words = self.words.remove(&key).unwrap_or_default();
-                    let kept = words.kept.into_iter().map(Sent::kept);
-                    (words.draft, kept.collect())
-                }
-            };
-            // What waited for it goes now, and what may have arrived once all are here.
-            for sent in &mut words.1 {
-                let waits = !sent.lost && !sent.is_over();
-                if let Some(request) = &mut sent.request {
-                    request.target = target.clone();
-                    self.commands.extend(waits.then(|| request.clone()));
-                }
+            self.names.insert(key.clone(), row.title.clone());
+            if let Some(letters) = self.desk.all.get_mut(&key) {
+                letters.name.clone_from(&row.title);
             }
-            let is_shown = self.shown.as_ref() == Some(&key);
-            self.views.push(View {
-                row: Some(row.clone()),
-                // One in sight is read at once.
-                read: is_shown,
-                place,
-                draft: words.0,
-                sent: words.1,
-                ..View::new(key, target, row.title)
-            });
-            if let Some(view) = self.views.last().filter(|_| is_shown && came) {
-                self.tells.push(view.chat());
+            match self.views.iter_mut().find(|view| view.key == key) {
+                Some(view) => view.row = row,
+                None => self.views.push(View {
+                    // One in sight is read at once.
+                    read: self.desk.shown.as_ref() == Some(&key),
+                    ..View::new(key, target, row)
+                }),
             }
         }
         self.tidy();
-        // The session can be reached, so what may be lost is told again.
-        let mut again = Vec::new();
-        for view in self.views.iter_mut().filter(|view| view.is_on(node)) {
-            for sent in view.sent.iter_mut().filter(|_| !view.gone) {
-                if sent.lost && sent.state == Sending::Unknown {
-                    (sent.state, sent.why) = (Sending::Sending, None);
-                    self.commands.extend(sent.request.clone());
-                    again.push(view.key.clone());
-                }
-            }
-        }
-        for key in again {
-            self.tell_pending(&key);
-        }
     }
 
     /// Takes what came of a command.
     fn commanded(&mut self, asked: &Request, reply: Result<Reply, Lost>) {
-        if let Some(at) = self.under.iter().position(|it| it == asked) {
-            self.under.remove(at);
-        }
         if let Op::Cancel { .. } = asked.op {
             let text = match reply {
                 Ok(Reply::Accepted { .. }) => None,
@@ -1112,130 +1057,125 @@ impl Page {
             let level = "error";
             self.tells
                 .extend(text.map(|text| Tell::Notice { level, text }));
-            if let Some(view) = self.shown() {
+            let shown = self.desk.shown.as_ref();
+            for view in self.views.iter_mut().filter(|it| Some(&it.key) == shown) {
                 view.read = true;
             }
             return;
         }
-        let mut views = self.views.iter_mut();
-        let Some(view) = views.find(|view| view.target == asked.target) else {
+        let Some(at) = self.under.iter().position(|(it, _)| it == asked) else {
             return;
         };
-        let mut all = view.sent.iter_mut();
-        let Some(sent) = all.find(|sent| sent.request.as_ref() == Some(asked)) else {
+        let (_, before) = self.under.remove(at);
+        let (Op::Submit { id, .. }, key) = (&asked.op, key(&asked.target)) else {
             return;
         };
-        let (state, problem) = match reply {
+        let Some(out) = self.desk.find(&key, id) else {
+            return;
+        };
+        let mut rests = false;
+        let known = match reply {
             Ok(Reply::Accepted { through }) => {
-                (sent.through, sent.lost) = (Some(through), false);
-                view.read = true;
-                (Sending::Sending, None)
+                out.end = Some(End::Arrived(through));
+                None
             }
+            // It is there, or not, and nobody can say.
             Ok(Reply::Rejected(Reject::Uncertain)) => {
-                sent.lost = false;
-                (Sending::Unknown, Some(why(&Reject::Uncertain)))
+                out.entered = 0;
+                Some(why(&Reject::Uncertain))
+            }
+            Ok(Reply::Rejected(Reject::Busy)) | Err(Lost::Unsent) if !before => {
+                (out.tried, rests) = (false, true);
+                None
+            }
+            Ok(Reply::Rejected(Reject::Busy)) | Err(_) => {
+                rests = true;
+                Some("the link was lost")
+            }
+            Ok(Reply::Rejected(reject)) if !before => {
+                out.end = Some(End::Refused);
+                Some(why(&reject))
             }
             // An earlier try may have arrived. A refusal is of this one only.
-            Ok(Reply::Rejected(Reject::Busy)) | Err(_) if sent.lost => {
-                (Sending::Unknown, Some("the link was lost"))
-            }
-            Ok(_) if sent.lost => {
-                sent.lost = false;
-                (
-                    Sending::Unknown,
-                    Some("the link was lost, and now it is refused"),
-                )
-            }
-            Ok(Reply::Rejected(reject)) => (Sending::Refused, Some(why(&reject))),
-            Err(Lost::Unsent) => (Sending::Refused, Some("not sent")),
-            Err(Lost::Unknown) | Ok(_) => {
-                sent.lost = true;
-                (Sending::Unknown, Some("the link was lost"))
+            Ok(_) => {
+                out.entered = 0;
+                Some("it may have arrived, and now it is refused")
             }
         };
-        let settled = !sent.lost;
-        (sent.state, sent.why) = (state, problem.map(str::to_owned));
-        view.settle();
-        let key = view.key.clone();
-        self.tell_pending(&key);
-        if let Op::Submit { id, .. } = &asked.op
-            && settled
-        {
-            self.tells.push(Tell::Settled { id: id.clone() });
+        out.why = known.map(str::to_owned);
+        for view in self.views.iter_mut().filter(|view| view.key == key) {
+            (view.rests, view.read) = (rests, view.read || !rests);
         }
+        self.tidy();
     }
 }
 
-/// Takes what is new in a conversation.
-fn read(view: &mut View, asked: &Request, reply: Result<Reply, Lost>) -> Vec<Tell> {
+/// Takes what is new in a conversation. What the page is told of it, or that it is
+/// to be told all.
+fn read(view: &mut View, asked: &Request, reply: Result<Reply, Lost>) -> (Option<Tell>, bool) {
     view.read = false;
     view.why = match &reply {
         Ok(Reply::Rejected(reject)) => Some(why(reject).to_owned()),
-        Err(_) => return Vec::new(),
+        Err(_) => return (None, false),
         Ok(_) => None,
     };
     let (Ok(reply), None) = (reply, &view.why) else {
-        return Vec::new();
+        return (None, false);
     };
-    let told = match view.reader.take(asked, reply) {
+    match view.reader.take(asked, reply) {
         // It does not fit what is here, so all is read again.
         None => {
             view.reader = Reader::new(view.target.clone());
-            return Vec::new();
+            (None, false)
         }
-        Some(Change::Nothing) => None,
-        Some(Change::From(at)) => Some(Tell::Rows {
-            target: view.key.clone(),
-            at,
-            rows: view.reader.rows().get(at..).unwrap_or_default().to_vec(),
-        }),
-        Some(Change::All | Change::Above(_)) => Some(view.chat()),
-    };
-    let waited = view.sent.len();
-    view.settle();
-    let pending = (view.sent.len() != waited).then(|| view.tell_pending());
-    told.into_iter().chain(pending).collect()
+        Some(Change::Nothing) => (None, false),
+        Some(Change::From(at)) => {
+            let rows = view.reader.rows().get(at..).unwrap_or_default().to_vec();
+            let target = view.key.clone();
+            (Some(Tell::Rows { target, at, rows }), false)
+        }
+        Some(Change::All | Change::Above(_)) => (None, true),
+    }
 }
 
-/// Takes rows that go above the others.
-fn older(view: &mut View, asked: &Request, reply: Result<Reply, Lost>) -> Vec<Tell> {
+/// Takes rows that go above the others, as [`read`] does.
+fn older(view: &mut View, asked: &Request, reply: Result<Reply, Lost>) -> (Option<Tell>, bool) {
     let reply = match reply {
         // Once it is up to date it asks again.
         Ok(Reply::Rejected(Reject::Stale)) => {
             view.read = true;
-            return Vec::new();
+            return (None, false);
         }
-        Err(_) => return Vec::new(),
+        Err(_) => return (None, false),
         Ok(reply) => reply,
     };
     view.older = false;
-    vec![match view.reader.take(asked, reply) {
-        Some(Change::Above(above)) => Tell::Older {
-            target: view.key.clone(),
-            first: view.reader.first(),
-            rows: view.reader.rows().get(..above).unwrap_or_default().to_vec(),
-        },
-        _ => view.chat(),
-    }]
+    let Some(Change::Above(above)) = view.reader.take(asked, reply) else {
+        return (None, true);
+    };
+    let told = Tell::Older {
+        target: view.key.clone(),
+        first: view.reader.first(),
+        rows: view.reader.rows().get(..above).unwrap_or_default().to_vec(),
+    };
+    (Some(told), false)
 }
 
 /// Takes a part of a row.
-fn whole(view: &mut View, asked: &Request, reply: Result<Reply, Lost>) -> Vec<Tell> {
+fn whole(view: &mut View, asked: &Request, reply: Result<Reply, Lost>) -> Option<Tell> {
     let Op::Whole { at, row, from } = &asked.op else {
-        return Vec::new();
+        return None;
     };
     // It may be there no more, or wanted anew.
     let fits = |it: &Whole| it.id == *row && it.at == *at && it.text.len() == *from;
-    let Some(found) = view.whole.iter().position(fits) else {
-        return Vec::new();
-    };
+    let found = view.whole.iter().position(fits)?;
     let mut part = view.whole.remove(found);
     let row = match reply {
         Ok(Reply::Part { text, more }) => {
             part.text.push_str(&text);
             if more && !text.is_empty() && part.text.len() <= LONGEST {
                 view.whole.insert(0, part);
-                return Vec::new();
+                return None;
             }
             let row: Option<Row> = serde_json::from_str(&part.text).ok();
             row.filter(|_| !more).ok_or("It is too long to show here.")
@@ -1248,10 +1188,10 @@ fn whole(view: &mut View, asked: &Request, reply: Result<Reply, Lost>) -> Vec<Te
         Ok(row) => (Some(row), None),
         Err(why) => (None, Some(why.to_owned())),
     };
-    vec![Tell::Whole {
+    Some(Tell::Whole {
         target: view.key.clone(),
         id: part.id,
         row,
         why,
-    }]
+    })
 }

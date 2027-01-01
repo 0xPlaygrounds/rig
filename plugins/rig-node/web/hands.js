@@ -17,7 +17,7 @@ const [file, folder] = process.argv.slice(2)
 const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]()
 /** `more`: another file that opens a tab. `built-in`: the same, with the page that is built in. `down`, `up`: Rig ends and comes back. `long`, `longer`: a conversation of 500 answers, or of 1500. */
 const rig = async word => { console.log(word); return JSON.parse((await lines.next()).value) }
-const shipped = Object.fromEntries(await Promise.all(['index.html', 'style.css', 'app.js', 'markdown.js'].map(async name => [name, await readFile(new URL(`ui/${name}`, import.meta.url), 'utf8')])))
+const shipped = Object.fromEntries(await Promise.all(['index.html', 'style.css', 'app.js', 'boxes.js', 'markdown.js'].map(async name => [name, await readFile(new URL(`ui/${name}`, import.meta.url), 'utf8')])))
 
 const until = async (what, holds, ms = 20_000) => {
   let last
@@ -56,7 +56,7 @@ const { tab } = browser
 const press = browser.press
 const offered = () => until('a new version is offered', async () => (await tab.bar()).includes('new version'))
 const shown = () => tab.inner(() => getComputedStyle(document.body).backgroundColor)
-const into = async () => { await tab.click('textarea'); await until('the cursor is in the box', () => tab.inner(() => document.activeElement?.localName === 'textarea')) }
+const into = async () => { await tab.click('textarea:not([hidden])'); await until('the cursor is in the box', () => tab.inner(() => document.activeElement?.localName === 'textarea')) }
 /** Presses again if it has to: Firefox drops what is pressed in the first moment of a page. */
 const empty = () => until('the box is empty', async () => {
   if (await tab.box() === '') return true
@@ -129,10 +129,10 @@ await check('the tab connects again when Rig does not take what it says', async 
     const real = fetch
     window.told = { news: 0, said: 0, cut: 1 }
     window.fetch = async (path, ...rest) => {
-      if (path === 'say' && told.cut-- > 0) throw new TypeError('cut')
+      if (path === 'did' && told.cut-- > 0) throw new TypeError('cut')
       const answer = await real(path, ...rest)
       if (path === 'news') told.news++
-      if (path === 'say' && answer.ok) told.said++
+      if (path === 'did' && answer.ok) told.said++
       return answer
     }
   })
@@ -296,7 +296,7 @@ await check('a button stays with its agent when the list changes', async () => {
 /** Puts `text` into the box as if it were pasted, and presses Enter. */
 async function pastes(text) {
   await empty()
-  await tab.inner(text => { const box = document.querySelector('textarea'); box.value = text; box.dispatchEvent(new InputEvent('input', { bubbles: true })) }, text)
+  await tab.inner(text => { const box = document.querySelector('textarea:not([hidden])'); box.value = text; box.dispatchEvent(new InputEvent('input', { bubbles: true })) }, text)
   await press('Enter')
   await until('the box is empty', async () => await tab.box() === '')
 }
@@ -487,7 +487,7 @@ await check('5: an older tab neither sends nor keeps anything any more', async (
   const second = await browser.open(pathToFileURL(await rig('more')).href)
   await until('the newer tab has the agent', () => second.inner(() => document.querySelectorAll('#agents button').length > 0))
   await until('the older one says so', async () => (await tab.bar()).includes('newer tab'))
-  await second.click('textarea')
+  await second.click('textarea:not([hidden])')
   await browser.type('newer')
   await until('it is typed', async () => await second.box() === 'newer')
   await tab.front()
