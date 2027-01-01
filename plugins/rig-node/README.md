@@ -52,6 +52,9 @@ goes on. What still waited is dropped at once, or when Rig starts again. What yo
 had written to it stays on the page until you delete or dismiss it, and is not sent,
 also if you pair it again.
 
+Before you turn the plugin off, take the machines out and start once with it still
+on. Without it nothing drops what a removed machine had waiting.
+
 Machines speak directly where they can, and otherwise through the public relays of
 Iroh. All of it is encrypted from one machine to the other. A relay can see which
 machines speak and how much, but not what.

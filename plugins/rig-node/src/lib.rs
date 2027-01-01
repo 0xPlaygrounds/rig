@@ -19,7 +19,7 @@ mod rows;
 mod tab;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::mpsc::Receiver;
 
@@ -221,6 +221,12 @@ fn systems(app: &mut App) {
         .add_systems(
             PreUpdate,
             (forget, answer).chain().run_if(resource_exists::<Node>),
+        )
+        .add_systems(
+            Update,
+            look_again
+                .before(AgentLoop)
+                .run_if(resource_exists::<Apart>),
         )
         .add_systems(
             Persist,
@@ -550,11 +556,15 @@ impl Log<'_> {
 #[derive(Resource)]
 struct Known(Option<Vec<String>>);
 
-impl Known {
-    /// What the folder `dir` of the node says, for a session without the links.
-    fn read(dir: &Path) -> Self {
-        Self(PairedNode::known(dir).ok())
-    }
+/// The folder of the node, in a session without the links: another Rig can take a
+/// machine out at any time, and only what is saved there says so.
+#[derive(Resource)]
+struct Apart(PathBuf);
+
+/// Has the session go on without the links.
+fn without_links(app: &mut App, dir: PathBuf) {
+    app.insert_resource(Known(PairedNode::known(&dir).ok()))
+        .insert_resource(Apart(dir));
 }
 
 /// A command was taken before the first answer, so there is something to come
@@ -643,6 +653,34 @@ impl Unasked<'_, '_> {
         count
     }
 
+    /// Whether anything of another machine waits.
+    fn waits(&self) -> bool {
+        let mut messages = self.messages.iter();
+        messages.any(|(_, sent, _)| sender(Some(&sent.author)).is_some())
+            || self.agents.iter().any(|(_, conversation, busy)| {
+                let from = conversation.start_of(conversation.turn_start());
+                let mut all = from..conversation.messages().len();
+                !busy && all.any(|at| sender(conversation.author(at)).is_some())
+            })
+    }
+
+    /// Leaves only what the machines sent that are `known`. If nobody can say who
+    /// is, it holds back all of it, and says so.
+    fn only(&mut self, known: &Known, notices: &mut MessageWriter<Notice>) {
+        let Some(known) = &known.0 else {
+            let held = self.forget(|_| true, true);
+            if held > 0 {
+                let text = format!(
+                    "Messages from your other machines are held back: {held}. Who is paired \
+                     cannot be read now. They come back when this session starts and it can."
+                );
+                notices.write(Notice::warn(None, text));
+            }
+            return;
+        };
+        self.forget(|peer| !known.iter().any(|known| known == peer), false);
+    }
+
     /// Brings back what was held for the machines that are `known`, as a restart
     /// does, and drops the rest of it.
     fn release(&mut self, known: impl Fn(&str) -> bool) {
@@ -680,24 +718,21 @@ fn forget_unknown(
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
-    match &known.0 {
-        Some(known) => {
-            let known = |peer: &str| known.iter().any(|known| known == peer);
-            unasked.release(known);
-            unasked.forget(|peer| !known(peer), false);
-        }
-        None => {
-            let held = unasked.forget(|_| true, true);
-            if held > 0 {
-                let text = format!(
-                    "Messages from your other machines are held back: {held}. Who is paired \
-                     cannot be read now. They come back once it can."
-                );
-                notices.write(Notice::warn(None, text));
-            }
-        }
+    if let Some(known) = &known.0 {
+        unasked.release(|peer| known.iter().any(|known| known == peer));
     }
+    unasked.only(&known, &mut notices);
     commands.remove_resource::<Known>();
+}
+
+/// The same while the session runs without the links, as long as something of
+/// another machine waits: right before the agents begin, so that nothing of one
+/// that was taken out meanwhile goes to a model.
+fn look_again(place: Res<Apart>, mut unasked: Unasked, mut notices: MessageWriter<Notice>) {
+    if unasked.waits() {
+        let known = Known(PairedNode::known(&place.0).ok());
+        unasked.only(&known, &mut notices);
+    }
 }
 
 /// Drops what removed machines have waiting.
