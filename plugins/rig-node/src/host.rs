@@ -44,6 +44,9 @@ struct Working(Arc<AtomicUsize>);
 impl Plugin for RigNodePlugin {
     fn build(&self, app: &mut App) {
         systems(app);
+        app.add_front(
+            Front::new("node-owner").on_flag("node-owner", "Serve this session to the local node"),
+        );
         companion::add(app);
         let held = Flag::new(HELD_FLAG, "It runs in a terminal that `rig node` holds");
         app.add_flag(held.value("ID"))
@@ -70,6 +73,10 @@ impl Plugin for RigNodePlugin {
     }
 
     fn finish(&self, app: &mut App) {
+        if app.runs_front("node-owner") {
+            crate::owner::install(app);
+            return;
+        }
         if app.runs_front(MACHINES) {
             app.add_systems(Startup, machines);
             return;

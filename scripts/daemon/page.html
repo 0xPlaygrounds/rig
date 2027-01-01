@@ -1,0 +1,21 @@
+<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Rig sessions</title>
+<label>Machine <input id="machine" value="local"></label>
+<label>Folder <input id="folder"></label><button id="start">Start</button><button id="list">Sessions</button>
+<select id="agents"></select><label>Message <input id="text"></label><button id="send">Send</button><button id="read">Read</button>
+<pre id="output"></pre>
+<script>
+const field = id => document.getElementById(id);
+async function call(op, target={session:'',agent:''}) {
+ const response = await fetch(location.pathname+'/call', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({node:field('machine').value, ...target, op})});
+ const result = await response.json();
+ if(result.Sessions) {
+  field('agents').replaceChildren();
+  for(const s of result.Sessions) for(const a of s.agents) field('agents').add(new Option(s.start+' '+a.title,JSON.stringify({session:s.id,agent:a.agent})));
+ }
+ field('output').textContent=JSON.stringify(result);
+}
+field('list').onclick=()=>call('Sessions');
+field('start').onclick=()=>call({Start:{id:field('folder').value,folder:field('folder').value,resume:null}});
+field('send').onclick=()=>call({Submit:{id:crypto.randomUUID(),text:field('text').value,from:'person',queue:false}},JSON.parse(field('agents').value));
+field('read').onclick=()=>call({Read:{after:null}},JSON.parse(field('agents').value));
+</script>

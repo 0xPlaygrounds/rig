@@ -291,6 +291,23 @@ impl PairedNode {
         Self::bind(dir, Some(name), Endpoint::builder(presets::N0)).await
     }
 
+    /// The crossing runs two separate processes with only loopback discovery.
+    #[cfg(feature = "test-utils")]
+    pub async fn isolated(
+        dir: &Path,
+        name: &str,
+        lookup: iroh::address_lookup::memory::MemoryLookup,
+    ) -> Result<(Self, iroh::EndpointAddr)> {
+        let builder = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))?
+            .relay_mode(iroh::RelayMode::Disabled)
+            .address_lookup(lookup);
+        let node = Self::bind(dir, Some(name), builder).await?;
+        let address = node.node.address();
+        Ok((node, address))
+    }
+
     async fn bind(dir: &Path, name: Option<&str>, builder: Builder) -> Result<Self> {
         let (store, key) = Store::open(dir, name)?;
         let endpoint = builder

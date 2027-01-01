@@ -1,0 +1,159 @@
+"""Start four real Rigs and keep four shell commands alive across router death."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import subprocess as sp
+import sys
+import threading
+from playwright.sync_api import sync_playwright
+from lab import Machine, pair, wait
+
+requests=[]
+class Model(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.respond({'models': [{'name': 'qwen3', 'model': 'qwen3'}]})
+
+    def respond(self, body, stream=False):
+        data = json.dumps(body)
+        if stream:
+            data = f'data: {data}\n\ndata: [DONE]\n\n'
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream' if stream else 'application/json')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data.encode())
+
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if self.path.startswith('/api/show'):
+            return self.respond({'capabilities': ['completion', 'tools'],
+                                 'model_info': {'general.context_length': 131072}})
+        messages = req['messages']
+        def text_of(content):
+            if isinstance(content, str):
+                return content
+            return ' '.join(item.get('text', '') for item in content)
+        turns = [text_of(m['content']) for m in messages if m['role'] == 'user']
+        print('model turns:', turns)
+        requests.append(turns)
+        finish = 'stop'
+        message = {'role': 'assistant', 'content': 'Answered ' + turns[-1]}
+        if 'PleaseRun' in turns[-1] and messages[-1]['role'] == 'user':
+            command = 'pwd >> began; while ! test -f release; do sleep .1; done; echo done >> effects; echo finished'
+            function = {'name': 'shell', 'arguments': json.dumps({'command': command})}
+            call = {'index': 0, 'id': 'one', 'type': 'function', 'function': function}
+            message = {'role': 'assistant', 'content': None, 'tool_calls': [call]}
+            finish = 'tool_calls'
+        stream = req.get('stream', False)
+        key = 'delta' if stream else 'message'
+        choice = {'index': 0, key: message, 'finish_reason': finish}
+        usage = {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}
+        self.respond({'id': 'c', 'object': 'chat.completion.chunk' if stream else 'chat.completion',
+                      'created': 0, 'model': 'qwen3', 'choices': [choice], 'usage': usage}, stream)
+
+
+
+def cli(op, node, session='', agent=''):
+    call = dict(node=node, session=session, agent=agent, op=op)
+    return json.loads(sp.check_output([sys.executable, Path(__file__).with_name('terminal.py')],
+        env=a.env, input=json.dumps({'call':call}), text=True, timeout=18))
+
+
+def click(button):
+    page.eval_on_selector('#output', 'e=>e.textContent=""')
+    page.click('#'+button)
+    page.wait_for_function('document.querySelector("#output").textContent.length > 0')
+    return json.loads(page.inner_text('#output'))
+
+
+def roster(node):
+    answer=cli('Sessions',node)
+    return answer.get('Sessions',[]) if isinstance(answer,dict) else []
+
+
+def select(node, session):
+    page.fill('#machine',node)
+    assert len(click('list')['Sessions'])==2
+    option=next(i for i,v in enumerate(page.locator('#agents option').all_text_contents()) if v.startswith(session['start']+' '))
+    page.select_option('#agents',index=option)
+
+
+def crossing():
+    pair(a,b)
+    peer=a.ask({'status':True})['peers'][0][0]
+    nodes=[('local',a), (peer,b)]
+    for node,m in nodes:
+        wait(lambda: cli('Sessions',node)=={'Sessions':[]})
+        print('PASS paired with no sessions', m.name)
+    for node,m in nodes:
+        page.fill('#machine',node)
+        page.fill('#folder','page')
+        print('page start',m.name)
+        assert click('start')=='Starting'
+        assert cli({'Start':dict(id='terminal',folder='terminal',resume=None)},node)=='Starting'
+    owners=[]
+    for node,m in nodes:
+        wait(lambda:len(roster(node))==2,180)
+        for s in roster(node):
+            label='PleaseRun-'+m.name+'-'+s['start']
+            target=(node,s['id'],s['agents'][0]['agent'])
+            owners.append((s,target,label,m.work/s['start']))
+            print('owner',label,s['pid'],s['id'])
+    assert len({s['pid'] for s,*_ in owners})==4
+    for s,target,label,work in owners:
+        if s['start']=='page':
+            select(target[0],s)
+            page.fill('#text',label)
+            answer=click('send')
+        else:
+            answer=cli({'Submit':dict(id='turn',text=label,queue=False,**{'from':'person'})},*target)
+        print(label,answer)
+        assert 'Accepted' in answer
+    wait(lambda:all((w/'began').exists() for *_,w in owners))
+    print('PASS four shell calls in progress')
+    b.proc.kill()
+    assert b.proc.wait(5)==-9
+    b.start()
+    for *_,work in owners:
+        (work/'release').touch()
+    wait(lambda:len(roster(peer))==2,75)
+    for s,target,label,work in owners:
+        assert s['pid'] in [r['pid'] for r in roster(target[0]) if r['id']==s['id']]
+        def result():
+            if s['start']=='terminal':
+                select(target[0],s)
+                answer=click('read')
+            else:
+                answer=cli({'Read':{'after':None}},*target)
+            rows=answer.get('Snapshot',{}).get('rows',[])
+            return rows if any('Answered '+label in r['text'] for r in rows) else None
+        rows=wait(result)
+        print('rows',label,[(r['kind'],r['text'][:90]) for r in rows])
+        assert [r['text'] for r in rows if r['kind']=='user']==[label]
+        assert [r['text'] for r in rows if r['kind']=='agent']==['Answered '+label]
+        assert len([r for r in rows if r.get('call',{}).get('status')=='Done'])==1
+        assert (work/'began').read_text().splitlines()==[str(work)]
+        assert (work/'effects').read_text().splitlines()==['done']
+        print('PASS same owner, one shell effect and one answer',label)
+    for s,target,*_ in owners:
+        assert cli({'Stop':dict(id='stop',incarnation=s['incarnation'])},*target[:2])=='Stopping'
+    for node,_ in nodes:
+        wait(lambda:cli('Sessions',node)=={'Sessions':[]})
+    print('PASS stopped all four')
+
+
+model=ThreadingHTTPServer(('127.0.0.1',11434),Model)
+threading.Thread(target=model.serve_forever,daemon=True).start()
+a,b=Machine('alpha'),Machine('bravo')
+a.start(); b.start()
+try:
+    with sync_playwright() as pw:
+        browser=pw.chromium.launch(channel='chrome', headless=True)
+        page=browser.new_page()
+        page.goto((a.home/'node/page').read_text())
+        crossing()
+        browser.close()
+finally:
+    for m in (a,b):
+        m.proc.terminate()
+        m.proc.wait(5)
