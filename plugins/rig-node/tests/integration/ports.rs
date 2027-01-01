@@ -151,6 +151,39 @@ fn told(text: &str) -> Option<CallStatus> {
     }
 }
 
+/// The effect that the receipt or the later result of a background call names.
+fn effect(text: &str) -> Option<&str> {
+    let named = text.split('`').find(|word| word.starts_with("effect:"));
+    named.filter(|_| {
+        text.contains("Background call") || text.contains("continues in the background")
+    })
+}
+
+/// How a call ended that went on in the background, by its later result.
+fn ended(text: &str) -> CallStatus {
+    match told(text) {
+        Some(CallStatus::Running) | None if text.contains(" finished:") => CallStatus::Done,
+        Some(CallStatus::Running) | None => CallStatus::Failed,
+        Some(status) => status,
+    }
+}
+
+#[test]
+fn a_background_result_says_how_its_call_ended() {
+    let said = |how: &str| {
+        format!("[Output of rig \"deploy\"]\nBackground call `effect:7` (`deploy`) {how}")
+    };
+    for (how, status) in [
+        ("finished:\nresult", CallStatus::Done),
+        ("failed:\ndisk full", CallStatus::Failed),
+        ("failed:\nIt may have partly run.", CallStatus::Uncertain),
+    ] {
+        let text = said(how);
+        assert_eq!((effect(&text), ended(&text)), (Some("effect:7"), status));
+    }
+    assert_eq!(effect("The user wrote `effect:7`."), None);
+}
+
 #[test]
 fn an_uncertain_result_is_told_as_uncertain() {
     let lost = rig_node::lost().output().render();
@@ -184,6 +217,7 @@ fn read(agent: &str, issued: &Issued, raw: String) -> Option<ModelRequest> {
     let body: Value = serde_json::from_str(&raw).ok()?;
     let messages = body.get("messages")?.as_array()?;
     let own = issued.own(agent, messages);
+    let mut background = BTreeMap::new();
     let messages = messages.iter().map(|message| {
         let role = match message.get("role")?.as_str()? {
             "system" | "developer" => Role::System,
@@ -195,11 +229,21 @@ fn read(agent: &str, issued: &Issued, raw: String) -> Option<ModelRequest> {
         };
         let call = message.get("tool_call_id").and_then(Value::as_str);
         let call = call.map(|sent| own.get(sent).map_or(sent, String::as_str));
-        let text = text(message);
+        let (mut call, text) = (call.map(str::to_owned), text(message));
+        let mut status = told(&text).filter(|_| role == Role::Tool);
+        if let Some(effect) = effect(&text).map(str::to_owned) {
+            match &call {
+                Some(call) => drop(background.insert(effect, call.clone())),
+                None => {
+                    call = background.get(&effect).cloned();
+                    status = call.as_ref().map(|_| ended(&text));
+                }
+            }
+        }
         Some(Said {
             role,
-            call: call.map(str::to_owned),
-            status: told(&text).filter(|_| role == Role::Tool),
+            call,
+            status,
             text,
         })
     });

@@ -438,7 +438,13 @@ impl Store for DirStore {
         let path = self.log(name)?;
         let _lock = self.lock()?;
         check_len(&path, len)?;
-        Ok(write_durable(&path, bytes)?)
+        write_durable(&path, bytes)?;
+        // All of it is on disk, unless its folders are new too.
+        let mut unsynced = self.dirty();
+        if unsynced.get(&path).is_some_and(|len| *len > 0) {
+            unsynced.remove(&path);
+        }
+        Ok(())
     }
 
     /// Each folder is renamed to a trash name inside the directory, so it
