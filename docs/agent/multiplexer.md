@@ -1,6 +1,6 @@
 # The agent multiplexer
 
-`rig plugin enable rig_basics::multiplexer::MultiplexerPlugin` provides the terminal controls, and `rig_basics::orchestrator::OrchestratorPlugin` adds agent 33, the orchestrator, to them. The fox and voice add both. On a call you speak to agent 33, whichever agent is on screen; the keyboard goes to the one on screen. Both control the same agents in one ECS world.
+`rig_basics::multiplexer::MultiplexerPlugin`, on by default, provides the terminal controls. `rig plugin enable rig_basics::orchestrator::OrchestratorPlugin` adds agent 33, the orchestrator, to them. The fox and voice add both. On a call you speak to agent 33, whichever agent is on screen; the keyboard goes to the one on screen. Both control the same agents in one ECS world.
 
 The levels are a terminal multiplexer's. A **tab** is a top-level agent: one you talk to, with its own number, name and directory. A **pane** is a sub-agent of the agent on screen. A **workspace** is a whole rig, held on this machine by `rig-hold` and shown in this one by `rig-workspaces`; `{` and `}` move between them, `w` lists them and `W` returns to this rig.
 
@@ -12,6 +12,7 @@ The levels are a terminal multiplexer's. A **tab** is a top-level agent: one you
 - **Tab** and **Shift+Tab** move between the agent on screen and its sub-agents.
 - `t` makes an agent: type its name, and a directory after it if it is not the first agent's. `s` sends work to an agent without moving the view.
 - With [workspaces](../../plugins/rig-workspaces/README.md) loaded, **Ctrl+B w** opens a searchable list of terminals from the local Rig or a held terminal. Type to filter, Enter to switch, or Esc to keep your draft. Use `/workspace` locally for a transcript listing. Without a keyboard menu, `/agent ws-list` also prints the listing. **Ctrl+B W** returns to the local Rig. Press the prefix twice to send it to the held terminal.
+- Ctrl+B no longer moves the caret back a character; the left arrow does. tmux takes Ctrl+B as its own prefix, so press it twice there, or set another `prefix` for rig, as below.
 - A command that cannot be done now is dim in the list and says why in the bar. The F-keys of earlier builds still work.
 
 | After Ctrl+B | `/agent` | What it does |

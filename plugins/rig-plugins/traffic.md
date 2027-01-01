@@ -4,8 +4,9 @@
 store's `traffic.jsonl`, beside `effects.jsonl`. The default disk store puts
 it at `$RIG_HOME/sessions/<id>/files/traffic.jsonl`. It appends across restarts.
 
-The launcher lists this plugin enabled, but recording is off. Turn it on for
-one run with `rig --traffic-log`, or for every run in
+The plugin is off by default. Turn it on with
+`rig plugin enable rig_plugins::traffic::TrafficPlugin` or in `/plugins`. It
+then records one run with `rig --traffic-log`, or every run with this in
 `$RIG_HOME/settings.toml`:
 
 ```toml
@@ -13,7 +14,7 @@ one run with `rig --traffic-log`, or for every run in
 log = true
 ```
 
-Off, it installs nothing: no transport wrapper, thread or system. On, it
+While it does not record, it installs nothing: no transport wrapper, thread or system. On, it
 wraps the models' HTTP transport and opens the log once the session store is
 open; a run without a store writes nothing. The writer runs on a thread of
 its own, so a request never waits on the file, and a failed write is warned
