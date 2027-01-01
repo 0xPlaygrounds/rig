@@ -6,6 +6,7 @@ use std::sync::Arc;
 use super::*;
 use crate::audio::{Device, Shared};
 use crate::pipeline::Devices;
+use rig_basics::orchestrator::Spoken;
 use rig_harness::companion::{Companion, Partner, Reply, Words};
 use rig_harness::rig_core::http_client::{
     Bytes, DynHttpClient, Error, HttpClientExt, Request, RequestBody, Response, ResponseBody,
@@ -966,4 +967,39 @@ fn an_answer_is_not_spoken_though_the_person_turned_back_before_the_words_were_t
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(talk.spoken(), Vec::<String>::new());
+}
+
+/// The same with 33: its answer is there, and is not spoken.
+#[test]
+fn an_answer_of_33_to_what_was_said_before_they_turned_away_is_not_spoken() {
+    let mut talk = talk("pipeline-33-again", "", json!({}), json!({}));
+    if let Ok(mut script) = talk.services.script.lock() {
+        script.push_back((150, Some("slow words".to_owned())));
+    }
+    talk.speak();
+    talk.pick(Some("a"));
+    talk.pick(None);
+    let me = talk.me;
+    talk.until(|world| tools::conversation(world, me).len() == 2);
+    for _ in 0..30 {
+        talk.app.update();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(talk.said().starts_with("User: slow words\nAgent: "));
+    assert_eq!(talk.spoken(), Vec::<String>::new());
+}
+
+/// 33 is at work, so what they said waits while they turn away and back.
+#[test]
+fn what_waits_for_33_as_they_turn_away_is_not_answered_aloud() {
+    let mut talk = answering("pipeline-33-waits");
+    let waits = Incoming::new("more words", DeliveryMode::Steer);
+    let waits = (waits, ForAgent(talk.me), Spoken);
+    let waits = talk.app.world_mut().spawn(waits).id();
+    talk.app.update();
+    assert!(talk.app.world().get::<Spoken>(waits).is_some());
+    talk.pick(Some("a"));
+    talk.pick(None);
+    assert!(talk.app.world().get::<Incoming>(waits).is_some());
+    assert!(talk.app.world().get::<Spoken>(waits).is_none());
 }
