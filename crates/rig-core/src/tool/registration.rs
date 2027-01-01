@@ -21,6 +21,7 @@ pub struct RegisteredTool {
     definition: Arc<ToolDefinition>,
     embedding: Option<Arc<ToolEmbeddingDescriptor>>,
     key: Key<ToolCallRequest>,
+    generated_key: bool,
     handler: ErasedHandler,
     liveness: ToolLiveness,
 }
@@ -90,6 +91,7 @@ impl RegisteredTool {
             definition: Arc::new(ToolDefinition::new(name, description, parameters)),
             embedding: embedding.map(Arc::new),
             key: Key::new_unchecked(key),
+            generated_key: false,
             handler: ErasedHandler::new(handler),
             liveness: ToolLiveness::default(),
         })
@@ -105,16 +107,31 @@ impl RegisteredTool {
             definition: Arc::new(definition),
             embedding,
             key: Key::new_unchecked(handler.key().clone()),
+            generated_key: false,
             handler,
             liveness,
         }
     }
 
     /// Serve this registration under `key` instead of the default
-    /// `tool:<name>` (a registry that pins generations does this).
+    /// `tool:<name>`.
     pub fn with_key(mut self, key: Key<ToolCallRequest>) -> Self {
         self.key = key;
+        self.generated_key = false;
         self
+    }
+
+    /// Serve this registration under a `key` that a registry generated.
+    /// A registry that receives a copy generates a new key.
+    pub fn with_generated_key(mut self, key: Key<ToolCallRequest>) -> Self {
+        self.key = key;
+        self.generated_key = true;
+        self
+    }
+
+    /// Whether a registry generated the key.
+    pub fn has_generated_key(&self) -> bool {
+        self.generated_key
     }
 
     /// The tool's name.
