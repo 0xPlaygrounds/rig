@@ -11,11 +11,9 @@ fn voice(epoch: Option<Epoch>, event: Voice) -> Input {
     Input::Voice { epoch, event }
 }
 
-fn sound(reply: u64) -> Voice {
-    Voice::Audio {
-        reply,
-        samples: vec![1],
-    }
+/// Offers a sample of `reply`.
+fn sound(companion: &mut Companion, epoch: Option<Epoch>, reply: u64) -> Sound {
+    companion.sound(epoch.unwrap_or(Epoch(0)), reply, &[1])
 }
 
 fn call() -> Voice {
@@ -212,13 +210,7 @@ fn nothing_of_the_first_context_enters_the_third() {
     let third = switch(&mut companion, 1);
     assert!(first < second && second < third);
 
-    for event in [
-        heard,
-        Voice::Replying(1),
-        sound(1),
-        call(),
-        Voice::PersonStarted,
-    ] {
+    for event in [heard, Voice::Replying(1), call(), Voice::PersonStarted] {
         assert!(discards(&companion.step(voice(first, event))));
     }
     assert!(discards(
@@ -231,10 +223,8 @@ fn nothing_of_the_first_context_enters_the_third() {
     let again = companion.step(voice(third, call()));
     assert!(command(&again).is_some_and(|it| Some(it) > called));
     assert_eq!(companion.step(voice(third, Voice::Replying(1))), []);
-    assert!(matches!(
-        companion.step(voice(third, sound(1))).as_slice(),
-        [Effect::Play { .. }]
-    ));
+    assert_eq!(sound(&mut companion, first, 1), Sound::Stale);
+    assert_eq!(sound(&mut companion, third, 1), Sound::Taken);
 }
 
 #[test]
@@ -309,15 +299,12 @@ fn an_interrupted_reply_stays_silent_and_its_calls_are_answered() {
     let epoch = companion.epoch();
     let begins = |reply| voice(epoch, Voice::Replying(reply));
     assert_eq!(companion.step(begins(3)), []);
-    assert!(matches!(
-        companion.step(voice(epoch, sound(3))).as_slice(),
-        [Effect::Play { .. }]
-    ));
+    assert_eq!(sound(&mut companion, epoch, 3), Sound::Taken);
     let called = command(&companion.step(voice(epoch, call())));
     for interruption in [voice(epoch, Voice::PersonStarted), Input::Hush] {
         let quiet = companion.step(interruption);
         assert!(matches!(quiet.as_slice(), [Effect::Silence(_)]));
-        assert!(discards(&companion.step(voice(epoch, sound(3)))));
+        assert_eq!(sound(&mut companion, epoch, 3), Sound::Stale);
     }
     // The tool ran, and a model not told so would run it again.
     assert!(matches!(
@@ -328,12 +315,9 @@ fn an_interrupted_reply_stays_silent_and_its_calls_are_answered() {
     // Nor does one sound that was cut off before it was heard.
     assert_eq!(companion.step(begins(4)), []);
     let _ = companion.step(Input::Hush);
-    assert!(discards(&companion.step(voice(epoch, sound(4)))));
+    assert_eq!(sound(&mut companion, epoch, 4), Sound::Stale);
     assert_eq!(companion.step(begins(5)), []);
-    assert!(matches!(
-        companion.step(voice(epoch, sound(5))).as_slice(),
-        [Effect::Play { .. }]
-    ));
+    assert_eq!(sound(&mut companion, epoch, 5), Sound::Taken);
 }
 
 #[test]
@@ -401,73 +385,62 @@ fn a_touch_ends_control_whatever_the_network_does() {
     assert_eq!(companion.step(Input::Touched), []);
 }
 
-/// A loudspeaker with room for `room` pieces.
-#[derive(Default)]
-struct Speaker {
-    room: usize,
-    played: Vec<(Epoch, i16)>,
-}
-
-impl Speaker {
-    fn pump(&mut self, playback: &mut Playback) {
-        playback.pump(|epoch, samples| {
-            let takes = self.room > 0;
-            if takes {
-                self.room -= 1;
-                self.played.extend(samples.iter().map(|it| (epoch, *it)));
-            }
-            takes
-        });
-    }
-}
-
 #[test]
-fn a_full_speaker_plays_each_piece_once_and_none_after_a_switch() {
-    let (mut companion, mut playback) = (talking(), Playback::default());
-    let mut speaker = Speaker::default();
-    let follow = |companion: &mut Companion, playback: &mut Playback, input| {
-        for effect in companion.step(input) {
-            playback.follow(&effect);
-        }
+fn a_stalled_speaker_bounds_the_sound_and_a_switch_drops_it() {
+    let mut companion = talking();
+    let (Some(first), mut played) = (companion.epoch(), Vec::new()) else {
+        return assert!(companion.epoch().is_some());
     };
-    let pieces = |epoch, all: std::ops::Range<i16>| {
-        let begins = std::iter::once(Voice::Replying(1));
-        let sounds = all.map(|sample| Voice::Audio {
-            reply: 1,
-            samples: vec![sample],
-        });
-        let all: Vec<_> = begins.chain(sounds).map(|it| voice(epoch, it)).collect();
-        all
-    };
-    let first = companion.epoch();
-    for input in pieces(first, 0..4) {
-        follow(&mut companion, &mut playback, input);
-    }
-    speaker.pump(&mut playback);
-    assert_eq!((speaker.played.len(), playback.waiting()), (0, 4));
-    speaker.room = 2;
-    speaker.pump(&mut playback);
-    speaker.pump(&mut playback);
-    assert_eq!(playback.waiting(), 2);
+    let begins = |epoch| voice(Some(epoch), Voice::Replying(1));
+    assert_eq!(companion.step(begins(first)), []);
+    // One piece larger than all that may wait, and a speaker that takes none.
+    let piece: Vec<i16> = (0..30_000).chain(0..30_000).collect();
+    let taken = SOUND_LIMIT;
+    assert_eq!(companion.sound(first, 1, &piece), Sound::Full { taken });
+    let rest = piece.get(taken..).unwrap_or_default();
+    companion.play(|_| 0);
+    assert_eq!(companion.sound(first, 1, rest), Sound::Full { taken: 0 });
+    // It takes some, and the rest goes in behind what waits.
+    companion.play(|samples| {
+        let some = samples.len().min(20_000);
+        played.extend_from_slice(samples.get(..some).unwrap_or_default());
+        some
+    });
+    assert_eq!(companion.sound(first, 1, rest), Sound::Taken);
+    companion.play(|samples| {
+        played.extend_from_slice(samples);
+        samples.len()
+    });
+    assert!(played == piece, "each sample once, in order");
 
-    follow(&mut companion, &mut playback, Input::Pin(agent(2)));
-    assert_eq!(playback.waiting(), 0);
-    if let Some(first) = first {
-        follow(&mut companion, &mut playback, Input::Released(first));
-    }
-    let second = companion.epoch();
-    // The rest of the first is late, and the second sounds.
-    for input in pieces(first, 2..4).into_iter().chain(pieces(second, 7..8)) {
-        follow(&mut companion, &mut playback, input);
-    }
-    speaker.room = 9;
-    speaker.pump(&mut playback);
-    let played: Vec<_> = speaker
-        .played
-        .iter()
-        .map(|(it, at)| (Some(*it), *at))
-        .collect();
-    assert_eq!(played, [(first, 0), (first, 1), (second, 7)]);
+    // Stalled and full, a switch is not held up, and the producer that was
+    // told to wait comes too late.
+    assert_eq!(companion.sound(first, 1, &piece), Sound::Full { taken });
+    let closes = [Effect::Silence(first), Effect::Close(first)];
+    assert_eq!(companion.step(Input::Pin(agent(2))), closes);
+    assert_eq!(companion.sound(first, 1, rest), Sound::Stale);
+    let _ = companion.step(Input::Released(first));
+    let Some(second) = companion.epoch() else {
+        return assert!(companion.epoch().is_some());
+    };
+    assert_eq!(companion.step(begins(second)), []);
+    assert_eq!(companion.sound(first, 1, rest), Sound::Stale);
+    assert_eq!(companion.sound(second, 1, &[7]), Sound::Taken);
+    played.clear();
+    companion.play(|samples| {
+        played.extend_from_slice(samples);
+        samples.len()
+    });
+    assert_eq!(played, [7]);
+
+    // An interruption drops what waits as well.
+    assert_eq!(companion.sound(second, 1, &piece), Sound::Full { taken });
+    assert_eq!(companion.step(Input::Hush), [Effect::Silence(second)]);
+    companion.play(|samples| {
+        played.extend_from_slice(samples);
+        samples.len()
+    });
+    assert_eq!(played, [7]);
 }
 
 /// What holds of any order of events, stale ones among them.
@@ -502,7 +475,7 @@ impl Ledger {
                 ok
             }
             Effect::Close(epoch) => self.live.take() == Some(*epoch),
-            Effect::Silence(epoch) | Effect::Play { epoch, .. } => self.live == Some(*epoch),
+            Effect::Silence(epoch) => self.live == Some(*epoch),
             Effect::Tell { epoch, .. } | Effect::Output { epoch, .. } => {
                 let asked = self.answering.and_then(|it| self.asked.remove(&it));
                 self.live == Some(*epoch) && asked == Some(*epoch)
@@ -541,7 +514,7 @@ fn draw(seed: &mut u64, end: u64) -> u64 {
 
 #[test]
 fn the_rules_hold_in_any_order_of_events() {
-    let (mut opened, mut late) = (0, 0);
+    let (mut opened, mut late, mut played_samples) = (0, 0, 0);
     for run in 0..2_000_u64 {
         let mut seed = run;
         let (mut companion, mut ledger) = (Companion::default(), Ledger::default());
@@ -554,7 +527,21 @@ fn the_rules_hold_in_any_order_of_events() {
                 2 | 3 => Input::Talk(draw(&mut seed, 4) > 0),
                 4 | 5 => Input::Released(epoch),
                 6 => voice(Some(epoch), Voice::Heard(format!("{epoch:?}"))),
-                7 => voice(Some(epoch), sound(draw(&mut seed, 4))),
+                // A sample names its context. All that plays is of the open one.
+                7 => {
+                    let sample = i16::try_from(epoch.0).unwrap_or(0);
+                    let offered = companion.sound(epoch, draw(&mut seed, 2), &[sample]);
+                    assert!(offered == Sound::Stale || ledger.live == Some(epoch));
+                    if draw(&mut seed, 2) == 0 {
+                        companion.play(|samples| {
+                            let of = |it: &i16| u64::try_from(*it).ok().map(Epoch);
+                            assert!(samples.iter().all(|it| of(it) == ledger.live));
+                            played_samples += samples.len();
+                            samples.len()
+                        });
+                    }
+                    continue;
+                }
                 8 => voice(Some(epoch), call()),
                 9 => answer(
                     Some(CommandId(draw(&mut seed, companion.commands + 1))),
@@ -568,7 +555,7 @@ fn the_rules_hold_in_any_order_of_events() {
                 },
                 12 if draw(&mut seed, 2) == 0 => Input::Touched,
                 12 => Input::Allow(agent(number)),
-                13 => voice(Some(epoch), Voice::Replying(draw(&mut seed, 4))),
+                13 => voice(Some(epoch), Voice::Replying(draw(&mut seed, 2))),
                 14 => voice(Some(epoch), Voice::Ended(String::new())),
                 _ => Input::Act {
                     lease: Lease(draw(&mut seed, companion.leases + 1)),
@@ -625,7 +612,10 @@ fn the_rules_hold_in_any_order_of_events() {
         }
     }
     // The runs got where the rules matter.
-    assert!(opened > 1_000 && late > 50, "opened {opened}, late {late}");
+    assert!(
+        opened > 1_000 && late > 50 && played_samples > 0,
+        "opened {opened}, late {late}, played {played_samples}"
+    );
 }
 
 #[test]
@@ -647,10 +637,7 @@ fn the_ledger_finds_planted_faults() {
         target: agent(2),
         text: format!("{:?}", Epoch(1)),
     };
-    let stale = Effect::Play {
-        epoch: Epoch(2),
-        samples: Vec::new(),
-    };
+    let stale = Effect::Silence(Epoch(2));
     let unleased = Effect::Perform {
         lease: Lease(1),
         act: String::new(),

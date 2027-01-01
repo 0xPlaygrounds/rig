@@ -15,8 +15,18 @@ An experiment for the Rig nodes brief. Nothing in the product uses it yet.
 7. A lost target stays the target, and nothing is sent. Its return does not open the microphone.
 8. An interruption silences every reply begun so far, also one not heard yet. Sound plays only for a reply whose `Replying` came after it. Answers to tool calls still go to the same context, because the tool ran and the model would otherwise run it again.
 9. A lease to use this computer belongs to an agent, whoever the person speaks to. A touch ends it with `Disarm` in the same step, before the network is told with `Revoked`, and no answer is waited for. An ended lease is never valid again.
-10. `Playback` holds sound for a loudspeaker that is full. A piece is played once or dropped, and a silence drops all of them, so nothing of one context waits behind the next.
+10. `Companion::sound` is the only way sound gets to the loudspeaker. At most `SOUND_LIMIT` samples wait, counted over pieces of any size. It never blocks. When full it says how much it took, and the caller offers the rest later. What waits belongs to the context and the reply, so a switch or an interruption drops it, and the rest offered afterwards is `Stale`. What the loudspeaker took is never offered again.
 11. `Discarded` says what kind of thing was dropped, never what was in it.
+
+The limit covers what waits here. What the device holds is the caller's: it keeps that small, and empties it on `Silence`. Samples the device took may have sounded. A caller that pauses a whole connection on `Full` also delays what the provider says on it, such as `PersonStarted`, by as long as the sound takes to drain. The person's own `Hush`, `Pin`, `Talk` and `Touched` are not delayed.
+
+## What the caller keeps
+
+- Epochs, commands and leases mean nothing to another `Companion`. Inputs for one that was replaced must not reach the next.
+- `Act` names no sender. Check that the authenticated agent holds the lease before the step, and the lease again before a queued `Perform`.
+- `Gone` is for agents the person chose or allowed, since each is remembered until `Back`. Unanswered commands are remembered until their context closes.
+
+- Bound the wait for `Released`, and do not log the content of inputs or effects across contexts.
 
 ## Seam
 
@@ -32,14 +42,6 @@ Needed from transport:
 Needed from the session owner:
 
 - Which agent is the first ordinary one of a fresh session. It is an input here, never a guess.
-
-The caller also keeps what this cannot see:
-
-- Epochs, commands and leases mean nothing to another `Companion`. Inputs for one that was replaced must not reach the next.
-- `Act` names no sender. Check that the authenticated agent holds the lease before the step, and the lease again before a queued `Perform`.
-- `Gone` is for agents the person chose or allowed, since each is remembered until `Back`. Unanswered commands are remembered until their context closes.
-
-The caller must bound the wait for `Released`, and must not log the content of inputs or effects across contexts.
 
 ## Traces
 

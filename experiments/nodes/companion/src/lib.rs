@@ -15,12 +15,17 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use rig_node_companion::{CommandId, Companion, Effect, Epoch, Input, Target};
+use rig_node_companion::{CommandId, Companion, Effect, Epoch, Input, Sound, Target};
 use rig_nodes_transport::{self as wire, Event, Op, Reject, Reply, Request};
 
 const NO_TOOLS: &str = "This companion cannot run tools. Nothing was done.";
 const UNKNOWN: &str = "It is not known what the agent took in. Look there before you repeat it.";
 const LOST_TRACK: &str = "The answer cannot be told apart here. It is in the agent's conversation.";
+
+/// The most words that wait for a reply or for the person, and the longest.
+/// More are not sent, and the person is told.
+pub const UNSETTLED_LIMIT: usize = 16;
+pub const TEXT_LIMIT: usize = 16 * 1024;
 
 /// What the caller does next.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +105,16 @@ impl Crossing {
             .retain(|it, words| *it != command || !words.uncertain);
     }
 
+    /// Offers sound of a reply: see [`Companion::sound`].
+    pub fn sound(&mut self, epoch: Epoch, reply: u64, samples: &[i16]) -> Sound {
+        self.companion.sound(epoch, reply, samples)
+    }
+
+    /// Offers the loudspeaker what waits: see [`Companion::play`].
+    pub fn play(&mut self, speaker: impl FnMut(&[i16]) -> usize) {
+        self.companion.play(speaker);
+    }
+
     /// Takes what the person, the voice or the connection did.
     pub fn step(&mut self, input: Input) -> Vec<Act> {
         let mut out = Vec::new();
@@ -130,6 +145,16 @@ impl Crossing {
     }
 
     fn submit(&mut self, command: CommandId, target: Target, text: String) -> Act {
+        let why = if text.len() > TEXT_LIMIT {
+            Some("That was too long and was not sent.")
+        } else if self.unsettled.len().max(self.asked.len()) >= UNSETTLED_LIMIT {
+            Some("Too much is unanswered. That was not sent.")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return Act::Local(Effect::Show(why.to_owned()));
+        }
         let epoch = self.companion.epoch();
         if let Some(epoch) = epoch {
             let asked = Asked {

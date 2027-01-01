@@ -227,6 +227,30 @@ fn words_without_a_reply_stay_in_sight() {
 }
 
 #[test]
+fn what_waits_for_a_reply_is_bounded_and_keeps_its_agent() {
+    let mut crossing = Crossing::new("run");
+    let epoch = turn_to(&mut crossing, 1);
+    let long = "x".repeat(TEXT_LIMIT + 1);
+    assert!(shows(&say(&mut crossing, epoch, &long)));
+    let mut first = None;
+    for _ in 0..UNSETTLED_LIMIT {
+        let asks = sent(say(&mut crossing, epoch, "words"));
+        assert_eq!(asks.len(), 1);
+        first = first.or(asks.into_iter().next());
+    }
+    assert!(shows(&say(&mut crossing, epoch, "one more")));
+    // Turning to another agent makes no room, and moves nothing to it.
+    let second = turn_to(&mut crossing, 2);
+    assert!(shows(&say(&mut crossing, second, "for two")));
+    assert_eq!(crossing.unsettled().count(), UNSETTLED_LIMIT);
+    assert!(crossing.unsettled().all(|(_, it)| it.target == agent(1)));
+    if let Some((ticket, _)) = first {
+        crossing.reply(ticket, Some(Reply::Accepted { through: 1 }));
+    }
+    assert_eq!(sent(say(&mut crossing, second, "for two")).len(), 1);
+}
+
+#[test]
 fn what_the_protocol_cannot_say_is_never_sent_as_something_else() {
     let mut crossing = Crossing::new("run");
     let first = turn_to(&mut crossing, 1);
