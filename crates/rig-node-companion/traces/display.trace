@@ -1,0 +1,8 @@
+# Looking at another agent neither redirects speech nor tells the voice.
+target 1
+heard 1 before
+display 2
+heard 1 after
+only 1 before
+only 1 after
+untold 1

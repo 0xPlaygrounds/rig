@@ -14284,6 +14284,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rig-node-companion"
+version = "0.48.0-rc.5"
+
+[[package]]
 name = "rig-plugins"
 version = "0.48.0-rc.5"
 dependencies = [
