@@ -6,7 +6,7 @@ export function fakeNodes(targets) {
   const logs = new Map(targets.map(target => [place(target), { events: [], done: new Map() }]))
   const ledger = []
   const add = (target, kind, text) => { const { events } = logs.get(place(target)); events.push({ seq: events.length + 1, kind, text }) }
-  const faults = { down: false, loseNextReply: false, holdNextRead: null, nextReply: null }
+  const faults = { down: false, loseNextReply: false, holdNextRead: null, nextReply: null, refuseNext: null }
   return {
     ledger, faults, add,
     async call(target, op) {
@@ -21,6 +21,7 @@ export function fakeNodes(targets) {
         if (faults.nextReply) [reply, faults.nextReply] = [faults.nextReply, null]
         if (faults.holdNextRead) { const held = faults.holdNextRead; faults.holdNextRead = null; await held }
       } else {
+        if (faults.refuseNext) { const why = faults.refuseNext; faults.refuseNext = null; return { Rejected: why } }
         const same = JSON.stringify(op)
         const before = log.done.get(id)
         if (before && before.same !== same) return { Rejected: 'Conflict' }

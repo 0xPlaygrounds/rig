@@ -1,11 +1,11 @@
 // A client without an engine, written apart from ui/. If it passes, a trace
 // asks for nothing that only a browser has, and a native one can take its place.
 export async function open() {
-  let agents = [], nodes = [], target = null, items = [], pending = [], live = '', input = ''
+  let agents = [], nodes = [], target = null, items = [], pending = [], live = '', input = '', notices = []
   const said = []
   const rows = () => [
     ...agents.map(({ node, name, status }) => `${node} ${name} ${status}`), ...nodes.map(({ why }) => why ?? ''),
-    ...items.map(item => item.text ?? `${item.name} ${item.output}`), live, ...pending.map(({ text, why }) => `${text} ${why ?? ''}`),
+    ...items.map(item => item.text ?? `${item.name} ${item.output}`), live, ...pending.map(({ text, why }) => `${text} ${why ?? ''}`), ...notices,
   ]
   const hear = {
     world(message) { ({ agents, nodes } = message) },
@@ -17,6 +17,7 @@ export async function open() {
     items({ at, items: rest }) { items = [...items.slice(0, at), ...rest] },
     live({ fresh, text }) { live = (fresh ? '' : live) + text },
     pending(message) { ({ pending } = message) },
+    notice({ text }) { notices.push(text) },
   }
   return {
     said,

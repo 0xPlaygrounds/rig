@@ -117,6 +117,21 @@ const cases = {
     await it.shell.read(); await it.settle()
     await it.play([{ once: 'first' }, { once: 'second' }])
   }, 'if (!next) {', 'if (false) {', /first should be there once/],
+  'says so when a stop is refused': [async it => {
+    it.nodes.add(BURROW, 'prompt', 'hello')
+    await it.shell.read(); await it.settle()
+    it.nodes.faults.refuseNext = 'Denied'
+    await it.play([{ press: ['Stop'] }])
+    await it.turn({ t: 'stop', target: 'k1' })
+    await it.play([{ shows: 'Not stopped: not allowed' }])
+    deepStrictEqual(it.nodes.ledger, [])
+  }, "if (why) tell([{ t: 'notice'", "if (false) tell([{ t: 'notice'", /Not stopped: not allowed cannot be read/],
+  'says so when a prompt is too long for the link': [async it => {
+    deepStrictEqual(await it.shell.asked({ t: 'prompt', target: 'k1', text: 'long '.repeat(14_000) }), false)
+    await it.settle()
+    await it.play([{ shows: 'too long to send' }])
+    deepStrictEqual(it.nodes.ledger, [])
+  }, 'size(text) > LONGEST', 'false', /true/],
   'sends nothing without the right to': [async it => {
     await it.ask('k1', 'hello')
     await it.play([{ shows: 'you may only read here' }])

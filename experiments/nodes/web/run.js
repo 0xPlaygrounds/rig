@@ -1,7 +1,10 @@
 // node run.js plain | chrome | chromium | firefox | webkit
 // Plays every trace to the shipped client, to good edits and to broken ones,
 // and fails if any verdict is not the one traces/edits.js gives.
+import { spawn } from 'node:child_process'
 import { appendFile, readFile, writeFile } from 'node:fs/promises'
+import { createInterface } from 'node:readline'
+import { fileURLToPath } from 'node:url'
 import { play, within } from './seam/play.js'
 import { rehearse } from './seam/rehearse.js'
 import { openClient } from './client.js'
@@ -31,6 +34,44 @@ for (const [name, right, why] of await control(open, files)) {
 }
 
 record('as shipped', 'passes', await verdict(files, traces), await verdict(files, { before }))
+
+// The same client as another program drives it: a line each way, and the nodes are on its side.
+{
+  const start = performance.now()
+  const target = { node: 'burrow', session: 's', agent: 'main' }
+  const nodes = fakeNodes([target])
+  const child = spawn(process.execPath, [fileURLToPath(new URL('serve.js', import.meta.url)), engine], { stdio: ['pipe', 'pipe', 'inherit'] })
+  const say = value => child.stdin.write(`${JSON.stringify(value)}\n`)
+  const waiting = new Map()
+  let ids = 0
+  createInterface({ input: child.stdout }).on('line', line => {
+    const said = JSON.parse(line)
+    if (said.call) nodes.call(said.target, said.op).then(value => say({ reply: said.call, value }), () => say({ reply: said.call, lost: true }))
+    else waiting.get(said.id)?.(said)
+  })
+  const ask = async what => {
+    const id = ++ids
+    const { value, error } = await within(60_000, new Promise(resolve => { waiting.set(id, resolve); say({ id, ...what }) }), `No answer to ${what.do ?? 'the start'}`)
+    if (error) throw new Error(error)
+    return value
+  }
+  let why = null
+  try {
+    await ask({ grants: [{ target, node: 'burrow', name: 'main', write: true }] })
+    await ask({ do: 'show', key: 'k1' })
+    await ask({ do: 'write', text: 'hello' })
+    await ask({ do: 'enter' })
+    for (const end = performance.now() + 3000; !nodes.ledger.length && performance.now() < end;) await ask({ do: 'step' })
+    nodes.add(target, 'answer', 'found')
+    await ask({ do: 'step' })
+    const { readable, digest } = await ask({ do: 'screen' })
+    const [tried] = await ask({ do: 'evidence' })
+    if (nodes.ledger.length !== 1 || !readable.includes('found') || tried.digest !== digest || !tried.shown) why = JSON.stringify({ ledger: nodes.ledger, readable, digest, tried })
+  } catch (error) { why = error.message }
+  await ask({ do: 'close' }).catch(() => {})
+  child.kill()
+  record('driven by another program', 'passes', { why, ms: Math.round(performance.now() - start) })
+}
 
 if (engine !== 'plain') {
   // This one is in use all the while. Nothing done to a candidate may reach it.

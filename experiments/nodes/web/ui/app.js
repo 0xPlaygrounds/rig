@@ -51,7 +51,7 @@ const hear = {
   },
   items({ at, items }) { put(at, items) },
   live({ fresh, text }) { reply.textContent = fresh ? text : reply.textContent + text },
-  pending({ pending }) { $('pending').replaceChildren(...pending.map(({ text, state, why }) => row('', `${state}: ${text} ${why ?? ''}`))) },
+  pending({ pending }) { $('pending').replaceChildren(...pending.map(({ text, state, why }) => row('', `${state}${why ? ` (${why})` : ''}: ${text}`))) },
   notice({ text }) {
     const note = row('', text)
     $('notices').append(note)

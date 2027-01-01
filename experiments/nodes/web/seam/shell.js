@@ -6,7 +6,9 @@
 //   grants   [{ target: { node, session, agent }, node, name, write }]
 //   greet()  tells a new page everything      asked(action)  does what it asks
 //   show(key)  read()  resume() after a lost link
-const LONGEST = 1024 * 1024
+/** In bytes of JSON. The link ends a request of more than 64 KiB, and the rest of one needs room too. */
+const LONGEST = 60 * 1024
+const size = text => new TextEncoder().encode(JSON.stringify(text)).length
 const ENDS = ['answer', 'cancelled', 'failed']
 const SHAPES = { prompt: ['target', 'text'], draft: ['target', 'text'], show: ['target'], stop: ['target'] }
 const WHY = { Denied: 'not allowed', Conflict: 'already used for something else', Stale: 'out of date', Busy: 'the agent is busy', Missing: 'no longer there', Invalid: 'not understood', Uncertain: 'it may have happened' }
@@ -144,19 +146,28 @@ export function openShell({ grants, call, tell, newId }) {
       const view = views.get(action?.target)
       if (!shape || !view || Object.keys(action).length !== shape.length + 1 || !shape.every(key => typeof action[key] === 'string')) return false
       const { t, target, text } = action
-      if (text?.length > LONGEST) return false
+      const refuse = why => {
+        view.pending.push({ id: null, text: text ?? t, state: 'refused', why, through: null })
+        tellPending(view)
+        return false
+      }
+      // With the prompt, or a page that replaces this one would offer it again.
+      if (t === 'prompt') view.draft = ''
+      if (t === 'prompt' && size(text) > LONGEST) return refuse('too long to send')
       if (t === 'show') await show(target)
       else if (t === 'draft') view.draft = text
-      else if (!view.write) { view.pending = [{ id: null, text: text ?? t, state: 'refused', why: 'you may only read here', through: null }]; tellPending(view); return false }
+      else if (!view.write) return refuse('you may only read here')
       else if (t === 'prompt') {
-        // With the prompt, or a page that replaces this one would offer it again.
-        view.draft = ''
+        view.pending = view.pending.filter(({ state }) => state !== 'refused') // read by now
         const entry = { id: newId(), text, state: 'sending', why: null, through: null, lost: false }
         view.pending.push(entry)
         await submit(view, entry)
       } else if (t === 'stop') {
         const now = turn(view)
-        if (now) await call(view.target, { Cancel: { id: newId(), turn: String(now.seq) } }).catch(() => { view.why = 'not reachable'; tell([world()]) })
+        if (!now) return true
+        const reply = await call(view.target, { Cancel: { id: newId(), turn: String(now.seq) } }).catch(() => ({ Rejected: 'Uncertain' }))
+        const why = reply.Rejected
+        if (why) tell([{ t: 'notice', level: 'error', text: why === 'Uncertain' ? 'Not known whether it stopped' : `Not stopped: ${WHY[why] ?? 'refused'}` }])
       }
       return true
     },

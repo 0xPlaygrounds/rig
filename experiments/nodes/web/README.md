@@ -58,7 +58,8 @@ plants one fault for each case to show that the case can fail.
 takes its place. `screen()` reads from the page what a person can see, with the
 digest of the version in use. `evidence` has every version tried, why it
 failed, and whether it was ever shown. A test adapter uses these and not what
-the page was told.
+the page was told. `serve.js` offers the same over stdin and stdout to an
+adapter in another language, which answers the requests for nodes itself.
 
 `seam/play.js` states what an engine has to offer as a driver.
 `drivers/plain.js` is a client with no engine, written apart from `ui/`. It
@@ -86,6 +87,35 @@ step when a turn ends, across a reconnect; stop a turn after a deadline; report
 waiting approvals without answering them; react once to an event that is
 replayed. The evaluator should keep unseen ones. Record tasks completed, new
 privileged calls, start time, memory, and what a script reached without a grant.
+
+## Approvals, proposed
+
+Nothing here is built. Until it is, the web client cannot approve, and a test
+adapter says `Unsupported`. The terminal approves.
+
+- **Another surface.** The shell opens a window of its own for a decision. It
+  is not in, over or a child of the page's view, loads nothing that can be
+  edited, and shares no process with the page.
+- **Another path.** The node's event goes to that window from the shell. The
+  page is told only that an agent asked. The window shows node, session, agent,
+  tool and arguments whole, as text, or says that it cannot and offers no
+  approval.
+- **A held decision.** The shell keeps the event as it came and builds
+  `Approve` from that copy: target, `pending` and a fresh ID. No action of a
+  page names a `pending`, and a page's action never reaches this code. The owner
+  binds `pending` to one call and its arguments, and refuses it once stale.
+- **A deliberate act.** It takes no focus from typing, has no default on Enter,
+  ignores input for its first half second, and closes when the approval is
+  settled, replaced, or its node is lost.
+
+To be refuted by: a page that asks to approve; one that draws its own dialog
+with other arguments; an approval replaced while the window is open; the same
+title from two agents; Enter typed as it opens; a page that hangs meanwhile. In
+each the node must see no decision, or only the one for what the window showed.
+
+What it cannot stop is a page that lies about what the window means. The
+protocol has `Approve` but no way to refuse: that takes `Cancel`, which ends the
+turn. Whether windows are told apart on a real desktop cannot be shown in CI.
 
 ## Engines, on paper
 
