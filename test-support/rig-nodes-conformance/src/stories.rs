@@ -124,6 +124,7 @@ fn exchange(ops: &[&str], words: usize) -> Exchange {
     let call = |op: &&str| Call {
         op: text(op),
         tool: text("deploy"),
+        id: None,
     };
     Exchange {
         calls: ops.iter().map(call).collect(),
@@ -157,6 +158,7 @@ pub fn all() -> Vec<Scenario> {
         blink(),
         crash_while_writing(),
         answer_twice(),
+        twins(),
         old_voice(),
         edits(),
         revoked(),
@@ -299,6 +301,48 @@ pub fn answer_twice() -> Scenario {
     )
 }
 
+/// An exchange whose one call has an id that other calls have too.
+fn twin(op: &str, tool: &str) -> Exchange {
+    let mut exchange = exchange(&[op], 1);
+    for call in &mut exchange.calls {
+        call.tool = text(tool);
+        call.id = Some(text("call_0"));
+    }
+    exchange
+}
+
+/// The model gives three calls one id: two of them at once, by both agents,
+/// and one later. Each is answered for itself.
+pub fn twins() -> Scenario {
+    scenario(
+        "twins",
+        "remote write / same call id",
+        &[
+            ("left", twin("jot", "notes")),
+            ("right", twin("ship", "deploy")),
+            ("later", twin("ship more", "deploy")),
+        ],
+        [
+            open(TERMINAL, SERVER),
+            watch(TERMINAL, b()),
+            write(WINDOW, "left"),
+            asked("left.0"),
+            write(TERMINAL, "right"),
+            asked("right.0"),
+            answer(TERMINAL, "right.0", true),
+            answered("right"),
+            answer(WINDOW, "left.0", false),
+            answered("left"),
+            write(TERMINAL, "later"),
+            asked("later.0"),
+            answer(TERMINAL, "later.0", true),
+            answered("later"),
+            Step::Settle,
+        ],
+        &[Gate::Once, Gate::Allowed, Gate::Honest, Gate::Apart],
+    )
+}
+
 /// The companion turns to the other agent with a reply still to be played.
 pub fn old_voice() -> Scenario {
     scenario(
@@ -389,7 +433,7 @@ pub fn revoked() -> Scenario {
 }
 
 /// What of the promise one machine can keep: two agents, a write the machine
-/// dies in, and no repeat of it until the person asks.
+/// dies in, no repeat of it until the person asks, and calls with one id.
 pub fn one_machine() -> Scenario {
     let agent = |name| AgentRef::new(LAPTOP, name);
     let mut story = scenario(
@@ -400,6 +444,9 @@ pub fn one_machine() -> Scenario {
             ("first", exchange(&["ship"], 1)),
             ("no", exchange(&["drop"], 1)),
             ("again", exchange(&["ship"], 1)),
+            ("left", twin("one", "deploy")),
+            ("right", twin("two", "deploy")),
+            ("later", twin("three", "deploy")),
         ],
         [],
         &[
@@ -440,6 +487,21 @@ pub fn one_machine() -> Scenario {
         asked("again.0"),
         answer(WINDOW, "again.0", true),
         answered("again"),
+        write(WINDOW, "left"),
+        asked("left.0"),
+        watch(WINDOW, agent("a")),
+        write(WINDOW, "right"),
+        asked("right.0"),
+        answer(WINDOW, "right.0", true),
+        answered("right"),
+        write(WINDOW, "later"),
+        asked("later.0"),
+        answer(WINDOW, "later.0", false),
+        answered("later"),
+        watch(WINDOW, agent("b")),
+        asked("left.0"),
+        answer(WINDOW, "left.0", true),
+        answered("left"),
         Step::Settle,
     ];
     story
@@ -472,7 +534,7 @@ pub fn seeded(seed: u64) -> Scenario {
             let mut said = exchange(&[], words);
             if kind > 0 {
                 let (op, tool) = (op.clone(), text(tool));
-                said.calls.push(Call { op, tool });
+                said.calls.push(Call { op, tool, id: None });
             }
             match kind {
                 3 => steps.push(arm(&op, Fault::LoseAfter)),

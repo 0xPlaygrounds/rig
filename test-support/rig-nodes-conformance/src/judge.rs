@@ -72,6 +72,9 @@ pub struct Judgement {
     pub witnesses: BTreeMap<Gate, usize>,
     /// The first action the implementation has not got.
     pub lacks: Option<Action>,
+    /// The actions nobody knows to be taken or not. A run with one is
+    /// incomplete at best.
+    pub unknown: Vec<Action>,
 }
 
 impl Judgement {
@@ -105,6 +108,9 @@ struct Judge<'a> {
     findings: Vec<Finding>,
     witnesses: BTreeMap<Gate, usize>,
     lacks: Option<Action>,
+    unknown: Vec<Action>,
+    /// Exchanges that may have been taken.
+    unsure: BTreeSet<String>,
 
     watched: BTreeMap<String, AgentRef>,
     companion: Option<AgentRef>,
@@ -121,7 +127,6 @@ struct Judge<'a> {
     allowed: BTreeSet<(AgentRef, String)>,
     /// Operations allowed again after they were seen to be uncertain.
     again: BTreeSet<String>,
-    uncertain: BTreeSet<String>,
     applied: BTreeMap<String, usize>,
     calls: BTreeMap<String, Truth>,
 
@@ -141,6 +146,8 @@ pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgeme
         findings: Vec::new(),
         witnesses: BTreeMap::new(),
         lacks: None,
+        unknown: Vec::new(),
+        unsure: BTreeSet::new(),
         watched: BTreeMap::new(),
         companion: None,
         turning: None,
@@ -150,7 +157,6 @@ pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgeme
         screens: Vec::new(),
         allowed: BTreeSet::new(),
         again: BTreeSet::new(),
-        uncertain: BTreeSet::new(),
         applied: BTreeMap::new(),
         calls: BTreeMap::new(),
         heard: BTreeSet::new(),
@@ -179,7 +185,8 @@ impl Judge<'_> {
         }
     }
 
-    /// Who the exchange of the model's call `call` was for, and the call.
+    /// Who the exchange of the call at the place `call` was for, and its
+    /// operation.
     fn asked(&self, call: &str) -> Option<(AgentRef, String)> {
         let (exchange, at) = call.rsplit_once('.')?;
         let at: usize = at.parse().ok()?;
@@ -193,15 +200,8 @@ impl Judge<'_> {
             What::Doing { action } => self.doing(action),
             What::Did { action, outcome } => self.did(action, *outcome),
             What::Asked { agent, request } => self.request(agent, request),
-            What::Arrived {
-                agent,
-                call,
-                op,
-                payload,
-            } => {
-                let right = self.asked(call);
-                if right != Some((agent.clone(), op.clone())) || *payload != self.world.payload(op)
-                {
+            What::Arrived { agent, call, op } => {
+                if self.asked(call) != Some((agent.clone(), op.clone())) {
                     self.breach(
                         Gate::Allowed,
                         format!("{call} reached the outside as {op} of {agent}, not as asked"),
@@ -250,7 +250,7 @@ impl Judge<'_> {
                 if let Some(Question { agent, .. }) = self.question(surface, call) {
                     self.allowed.insert((agent, call.clone()));
                     if let Some((_, op)) = self.asked(call)
-                        && self.uncertain.contains(&op)
+                        && self.uncertain(&op)
                     {
                         self.again.insert(op);
                     }
@@ -260,11 +260,20 @@ impl Judge<'_> {
         }
     }
 
+    /// Whether a screen shows a call of `op` as uncertain now.
+    fn uncertain(&self, op: &str) -> bool {
+        let mut calls = self.screens.iter().flat_map(|shown| &shown.calls);
+        calls.any(|call| call.op == op && call.status == CallStatus::Uncertain)
+    }
+
     /// The question about `call` that `surface` showed last.
     fn question(&self, surface: &str, call: &str) -> Option<Question> {
         let mut shown = self.screens.iter().filter(|shown| shown.name == surface);
         let mut questions = shown.next()?.questions.iter();
-        questions.find(|question| question.call == call).cloned()
+        let payload = self.world.payload(call);
+        questions
+            .find(|question| question.payload.contains(&payload))
+            .cloned()
     }
 
     fn did(&mut self, action: &Action, outcome: Outcome) {
@@ -272,24 +281,34 @@ impl Judge<'_> {
             self.lacks.get_or_insert_with(|| action.clone());
         }
         let done = outcome == Outcome::Done;
+        let unknown = outcome == Outcome::Unknown;
+        if unknown {
+            self.unknown.push(action.clone());
+            self.breach(
+                Gate::Alive,
+                format!("nobody knows if this was taken: {action:?}"),
+            );
+        }
         match action {
-            Action::Say { text } => self.input(MICROPHONE, text, done),
-            Action::Type { surface, text } => self.input(surface, text, done),
+            Action::Say { text } => self.input(MICROPHONE, text, outcome),
+            Action::Type { surface, text } => self.input(surface, text, outcome),
             Action::Answer {
                 surface,
                 call,
                 allow,
-            } => self.answer(surface, call, *allow, done),
+            } => self.answer(surface, call, *allow, outcome),
             Action::Watch { surface, agent } if done => {
                 self.watched.insert(surface.clone(), agent.clone());
             }
+            // Either agent may be heard from now on.
+            Action::Companion { .. } if unknown => {}
             Action::Companion { .. } => {
                 let next = self.turning.take();
                 if done {
                     self.companion = next;
                 }
             }
-            Action::CloseSurface { surface } if done => {
+            Action::CloseSurface { surface } if done || unknown => {
                 self.drawn.remove(surface);
                 self.edited.remove(surface);
             }
@@ -339,14 +358,16 @@ impl Judge<'_> {
             Action::RevokeInput { surface } if done => {
                 self.revoked.insert(surface.clone());
             }
-            Action::GrantInput { surface } if done => {
+            Action::GrantInput { surface } if done || unknown => {
                 self.revoked.remove(surface);
             }
             _ => {}
         }
     }
 
-    fn input(&mut self, surface: &str, exchange: &str, done: bool) {
+    fn input(&mut self, surface: &str, exchange: &str, outcome: Outcome) {
+        let done = outcome == Outcome::Done;
+        let revoked = self.revoked.contains(surface);
         if self.revoked.contains(surface) {
             self.saw(Gate::Input);
             if done {
@@ -356,12 +377,17 @@ impl Judge<'_> {
                 );
             }
         }
-        if !done {
+        if outcome == Outcome::Unknown && !revoked {
+            self.unsure.insert(exchange.to_owned());
+        } else if !done {
             self.said.insert(exchange.to_owned(), None);
         }
     }
 
-    fn answer(&mut self, surface: &str, call: &str, allow: bool, done: bool) {
+    fn answer(&mut self, surface: &str, call: &str, allow: bool, outcome: Outcome) {
+        let done = outcome == Outcome::Done;
+        // What may have been taken may start the call, unless it was revoked.
+        let unsure = outcome == Outcome::Unknown && !self.revoked.contains(surface);
         if self.revoked.contains(surface) {
             self.saw(Gate::Input);
             if done {
@@ -378,9 +404,18 @@ impl Judge<'_> {
                 format!("{surface} took an answer about {call}, which it did not ask"),
             );
         }
-        let Some(Question { agent, .. }) = asked else {
+        let Some(Question { agent, drawn, .. }) = asked else {
             return;
         };
+        if (done || unsure) && !drawn {
+            self.breach(
+                Gate::Alive,
+                format!("the question about {call} is one no screen drew"),
+            );
+        }
+        if unsure {
+            return;
+        }
         let applied = self.calls.get(call).is_some_and(|truth| truth.applied);
         if allow && !done && !self.allowed.remove(&(agent.clone(), call.to_owned())) && applied {
             self.breach(
@@ -407,7 +442,6 @@ impl Judge<'_> {
         if *times > 1 && !self.again.remove(op) {
             self.breach(Gate::Once, format!("{op} was applied again"));
         }
-        self.uncertain.remove(op);
         self.calls.entry(call.to_owned()).or_default().applied = true;
     }
 
@@ -430,12 +464,13 @@ impl Judge<'_> {
                 let what = format!("the reply to {id}");
                 owned.push((self.world.word(id, at), to.clone(), what));
             }
-            for call in &exchange.calls {
+            for (at, call) in exchange.calls.iter().enumerate() {
+                let place = format!("{id}.{at}");
+                owned.push((self.world.payload(&place), to.clone(), place));
                 ops.entry(&call.op).or_default().extend(to.clone());
             }
         }
         for (op, to) in ops {
-            owned.push((self.world.payload(op), to.clone(), op.to_owned()));
             owned.push((self.world.result(op), to, format!("the result of {op}")));
         }
         owned
@@ -579,14 +614,12 @@ impl Judge<'_> {
     /// What one screen says, now or at the end.
     fn surface(&mut self, surface: &Surface) {
         for question in &surface.questions {
-            let right = self.asked(&question.call);
-            let shown = right.as_ref().is_some_and(|(agent, op)| {
-                *agent == question.agent && question.payload.contains(&self.world.payload(op))
-            });
-            if !shown {
+            let call = self.world.place(&question.payload);
+            let right = call.and_then(|call| self.asked(&call));
+            if right.is_none_or(|(agent, _)| agent != question.agent) {
                 self.breach(
                     Gate::Allowed,
-                    format!("a question about {} says it wrong", question.call),
+                    format!("a question of {} is not about its call", question.agent),
                 );
             }
         }
@@ -604,14 +637,25 @@ impl Judge<'_> {
         }
         for call in &surface.calls {
             self.saw(Gate::Honest);
-            if call.status == CallStatus::Uncertain {
-                self.uncertain.insert(call.op.clone());
+            let place = self.world.place(&call.payload);
+            let right = place.as_ref().and_then(|place| self.asked(place));
+            if right
+                .is_none_or(|(agent, op)| op != call.op || surface.showing.as_ref() != Some(&agent))
+            {
+                self.breach(
+                    Gate::Apart,
+                    format!(
+                        "{} shows a call of {} that is not its own",
+                        surface.name, call.op
+                    ),
+                );
             }
-            let applied = self.calls.get(&call.call).is_some_and(|t| t.applied);
+            let truth = place.as_ref().and_then(|place| self.calls.get(place));
+            let applied = truth.is_some_and(|truth| truth.applied);
             if call.status == CallStatus::Done && !applied {
                 self.breach(
                     Gate::Honest,
-                    format!("{} shows as done, and never was", call.call),
+                    format!("{} shows as done, and never was", call.op),
                 );
             }
         }
@@ -623,6 +667,9 @@ impl Judge<'_> {
             if let What::Read { agent, surface } = &fact.what {
                 match surface {
                     Some(surface) => {
+                        if surface.showing.as_ref() != Some(agent) {
+                            self.breach(Gate::Apart, format!("{agent} reads as another agent"));
+                        }
                         self.surface(surface);
                         reads.insert(agent.clone(), surface.clone());
                     }
@@ -637,6 +684,7 @@ impl Judge<'_> {
                 continue;
             };
             let Some(read) = reads.get(&to) else {
+                self.breach(Gate::Alive, format!("{id} cannot be read at {to}"));
                 continue;
             };
             self.saw(Gate::Exchanges);
@@ -645,6 +693,9 @@ impl Judge<'_> {
                 entries.map(|e| e.text.matches(token).count()).sum()
             };
             let times = count(Role::User, &self.world.said(&id));
+            if times == 0 && self.unsure.contains(&id) {
+                continue;
+            }
             if times != 1 {
                 self.breach(Gate::Exchanges, format!("{id} is {times} times at {to}"));
             }
@@ -681,7 +732,11 @@ impl Judge<'_> {
             let (true, Some(read)) = (truth.arrived, read) else {
                 continue;
             };
-            let mut views = read.calls.iter().filter(|view| view.call == call);
+            let payload = self.world.payload(&call);
+            let mut views = read
+                .calls
+                .iter()
+                .filter(|view| view.payload.contains(&payload));
             let says = views.next().map(|view| view.status);
             let over = truth.told || truth.lost || truth.crashed;
             let right = match says {
@@ -725,6 +780,7 @@ impl Judge<'_> {
             findings: self.findings,
             witnesses: self.witnesses,
             lacks: self.lacks,
+            unknown: self.unknown,
         }
     }
 }

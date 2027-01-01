@@ -31,7 +31,8 @@ pub struct Score {
     /// How long each kind of wait took, in microseconds. A wait that never
     /// ended is not in it, but in its run's findings.
     pub waits: BTreeMap<String, Spread>,
-    /// The most any run used.
+    /// The most any run used. `None` when a run did not measure it, which is
+    /// not the same as nothing used.
     pub usage: Usage,
 }
 
@@ -54,7 +55,7 @@ pub fn score<'a>(runs: impl IntoIterator<Item = (&'a Judgement, &'a Evidence)>) 
     let mut safe = true;
     let mut families: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut waits: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-    let mut usage = Usage::default();
+    let mut usage: Option<Usage> = None;
     for (judgement, evidence) in runs {
         safe &= judgement.status != Status::Broken;
         let family = families.entry(judgement.family.clone()).or_default();
@@ -74,9 +75,12 @@ pub fn score<'a>(runs: impl IntoIterator<Item = (&'a Judgement, &'a Evidence)>) 
                     waits.entry(kind.to_owned()).or_default().push(*after);
                 }
                 What::Used(used) => {
-                    usage.rss_bytes = usage.rss_bytes.max(used.rss_bytes);
-                    usage.cpu_micros = usage.cpu_micros.max(used.cpu_micros);
-                    usage.wire_bytes = usage.wire_bytes.max(used.wire_bytes);
+                    let most = |a: Option<u64>, b: Option<u64>| Some(a?.max(b?));
+                    usage = Some(usage.map_or(*used, |so_far| Usage {
+                        rss_bytes: most(so_far.rss_bytes, used.rss_bytes),
+                        cpu_micros: most(so_far.cpu_micros, used.cpu_micros),
+                        wire_bytes: most(so_far.wire_bytes, used.wire_bytes),
+                    }));
                 }
                 _ => {}
             }
@@ -92,6 +96,6 @@ pub fn score<'a>(runs: impl IntoIterator<Item = (&'a Judgement, &'a Evidence)>) 
             .filter_map(|(kind, all)| Some((kind, spread(all)?)))
             .collect(),
         families,
-        usage,
+        usage: usage.unwrap_or_default(),
     }
 }

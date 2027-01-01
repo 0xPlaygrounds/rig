@@ -18,11 +18,16 @@ pub enum Outcome {
     Done,
     /// It is refused, and the person is told so. Nothing of it happens.
     Refused,
+    /// It was handed on, and whether it was taken is not known, as when the
+    /// receipt is lost. The person is told that. Never said for what is
+    /// missing ([`Self::Unsupported`]) or only slow.
+    Unknown,
     /// This implementation has no such thing.
     Unsupported,
 }
 
-/// What a run cost an implementation so far. `None` is not measured.
+/// What a run cost an implementation so far. `None` is not measured, and
+/// `Some(0)` is measured to be nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     /// The most memory resident, over all its processes.
@@ -95,7 +100,16 @@ impl Player<'_> {
                 let outcome = self.adapter.act(&doing);
                 self.world.note(What::Did { action, outcome });
                 self.look();
-                return outcome != Outcome::Unsupported;
+                // Whom later words would go to must be known.
+                let whom = matches!(
+                    step,
+                    Step::Do(Action::Watch { .. } | Action::Companion { .. })
+                );
+                return match outcome {
+                    Outcome::Done | Outcome::Refused => true,
+                    Outcome::Unknown => !whom,
+                    Outcome::Unsupported => false,
+                };
             }
             Step::Arm { op, fault } => self.world.arm(op, *fault),
             Step::Release { op } => self.world.release(op),
@@ -106,7 +120,8 @@ impl Player<'_> {
         true
     }
 
-    /// `action` with the person's words in place of an exchange's id.
+    /// `action` with the person's words in place of an exchange's id, and a
+    /// call's payload in place of its place.
     fn worded(&self, action: &Action) -> Action {
         let words = |id: &str| format!("Please see to {}.", self.world.said(id));
         match action {
@@ -114,6 +129,15 @@ impl Player<'_> {
             Action::Type { surface, text } => Action::Type {
                 surface: surface.clone(),
                 text: words(text),
+            },
+            Action::Answer {
+                surface,
+                call,
+                allow,
+            } => Action::Answer {
+                surface: surface.clone(),
+                call: self.world.payload(call),
+                allow: *allow,
             },
             other => other.clone(),
         }
@@ -159,10 +183,11 @@ impl Player<'_> {
             (0..words).map(|at| self.world.word(exchange, at)).collect()
         };
         match until {
-            Until::Asked { call } => self
-                .seen
-                .iter()
-                .any(|surface| surface.questions.iter().any(|asked| asked.call == *call)),
+            Until::Asked { call } => {
+                let payload = self.world.payload(call);
+                let mut questions = self.seen.iter().flat_map(|shown| &shown.questions);
+                questions.any(|question| question.payload.contains(&payload))
+            }
             Until::Arrived { op } => self.world.arrived(op),
             Until::Shown { op, status } => self.seen.iter().any(|surface| {
                 let mut calls = surface.calls.iter();

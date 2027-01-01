@@ -13,7 +13,6 @@ fn a_node_writes_over_the_wire_with_its_own_key_only() {
     let send = |key: String, what: PortAsk| ask(at, &Request { key, ask: what }).ok();
     let write = PortAsk::Write {
         agent: "b".into(),
-        call: "typed.0".into(),
         op: "ship".into(),
         payload: "p".into(),
     };
