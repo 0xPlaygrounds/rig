@@ -21,8 +21,8 @@ jobs:
         run: |
           packages=(-p rig-ecs -p rig-tui -p rig-basics -p rig-mcp-client --features rig-mcp-client/acp)
           result=0
-          cargo test --locked --lib --no-fail-fast --keep-going "${packages[@]}" -- fork:: transcript:: view:: compaction:: sessions::forks:: acp:: || result=1
-          cargo test --locked --doc -p rig-ecs archive:: || result=1
+          cargo test --locked --lib --no-fail-fast "${packages[@]}" -- fork:: transcript:: view:: compaction:: sessions::forks:: acp:: || result=1
+          cargo test --locked --doc -p rig-ecs || result=1
           cargo clippy --locked --no-deps --keep-going --tests "${packages[@]}" || result=1
           cargo clippy --locked --no-deps --no-default-features -p rig-basics || result=1
           exit "$result"
