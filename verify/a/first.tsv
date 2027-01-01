@@ -1,0 +1,42 @@
+a1	caught	pairing generation equal after re-pair
+a2	caught	removed message included in open session
+a3	caught	removed tail survived replay
+a4	caught	power cut recovered three rows instead of one
+a5	survived	batch two removals in one frame; reject both queued prompts
+a6	survived	remove after retry queued but before dispatch; outcome must be unknown
+a7	caught	removed machine still has two chat rows
+b1	caught	second sender not accepted
+b2	caught	changed payload accepted, not conflict
+b3	caught	orphan accepted, not uncertain
+b4	caught	power cut counted two executions instead of one
+b5	caught	store failure ignored and power cuts lost acknowledged work
+b6	caught	early power cut lost the first prompt
+b7	survived	withhold saved marker and require uncertain, not unsaved
+c1	survived	identical cursor number after restart with different run must yield snapshot
+c2	caught	old row retained in shortened delta
+c3	caught	stopped call labelled failed
+c4	survived	historical tool without result or live state must be uncertain
+c5	survived	record open turn with no live work; list as uncertain
+c6	caught	late rows sent after switching
+c7	caught	old target disappeared on session switch
+d1	caught	settled before retry
+d2	caught	settled despite failed save
+d3	survived	reconnect with unconfirmed prompt and require stable id
+d4	survived	reconnect with previously sent prompt and require again flag
+d5	survived	deny replay after restarting; state unknown
+d6	survived	handover failed browser 3/3 but no direct stream evidence; require old stream closes
+d7	caught	refused not unknown
+e1	caught	remote 33 selection cleared
+e2	caught	lost receipt says not reachable
+e3	caught	lost receipt says not sent
+e4	caught	recording sent to b not a
+e5	caught	missing words for 33 in mixed recordings
+e6	caught	later agent answer included
+e7	caught	prior page not found
+f1	caught	concurrent store opened
+f2	survived	cleanup and cwd failures 3/3, not concurrent ownership; hold second claim while first lives
+f3	survived	promised inbox only with unreadable registry must refuse
+f4	survived	conversation tail only with unreadable registry must refuse
+f5	survived	first message without saved marker must not be accepted
+f6	caught	other launch id reported ready
+f7	survived	unknown activity without --yes must refuse noninteractive stop

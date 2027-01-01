@@ -8,32 +8,14 @@ concurrency:
   group: verify-mutants
   cancel-in-progress: false
 jobs:
-  unchanged:
-    runs-on: ubuntu-latest
-    timeout-minutes: 65
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/rust-setup
-        with:
-          alsa: 'true'
-          nextest: 'true'
-      - run: bash verify/a/run.sh baseline
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: baseline
-          path: evidence/
   mutants:
-    needs: unchanged
     runs-on: ubuntu-latest
     timeout-minutes: 150
     strategy:
       fail-fast: false
       max-parallel: 6
       matrix:
-        area: [a, b, c, d, e, f]
+        area: [owner, client, launcher]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -42,9 +24,9 @@ jobs:
         with:
           alsa: 'true'
           nextest: 'true'
-      - run: bash verify/a/run.sh ${{ matrix.area }}
+      - run: bash verify/a/witness.sh ${{ matrix.area }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: observations-${{ matrix.area }}
+          name: witness-${{ matrix.area }}
           path: evidence/
