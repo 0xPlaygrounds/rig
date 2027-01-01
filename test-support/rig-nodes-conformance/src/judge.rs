@@ -278,6 +278,11 @@ struct Judge<'a> {
     /// Those of them that wait again or were given back, whichever the disk had as
     /// the power went.
     either: BTreeSet<String>,
+    /// Results in the background that a request just missed, as it was on its way.
+    just: BTreeSet<String>,
+    /// Stops of agents that had answered and had a call in the background. Rig may
+    /// count them or not.
+    extra: BTreeMap<AgentRef, usize>,
     /// Agents whose session died, and to whom nobody has said anything since.
     idle: BTreeSet<AgentRef>,
     /// Calls a model was told go on in the background.
@@ -377,6 +382,8 @@ pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgeme
         unanswered: BTreeMap::new(),
         handed: BTreeSet::new(),
         either: BTreeSet::new(),
+        just: BTreeSet::new(),
+        extra: BTreeMap::new(),
         idle: BTreeSet::new(),
         went_on: BTreeSet::new(),
         taken_back: BTreeSet::new(),
@@ -506,6 +513,9 @@ impl Judge<'_> {
             What::Told { ticket, call } => {
                 let call = &self.tickets.get(ticket).unwrap_or(call).clone();
                 self.calls.entry(call.clone()).or_default().told = true;
+                if self.went_on.contains(call) {
+                    self.just.insert(call.clone());
+                }
                 if let Some((agent, op)) = self.asked(call) {
                     let token = self.world.result(&op);
                     self.learns(&agent, token, format!("the result of {call}"));
@@ -996,6 +1006,7 @@ impl Judge<'_> {
     fn stop(&mut self, agent: AgentRef) {
         let latest = self.latest.get(&agent);
         let Some(latest) = latest.filter(|latest| !latest.answered) else {
+            *self.extra.entry(agent).or_default() += 1;
             return;
         };
         let exchange = latest.exchange.clone();
@@ -1028,7 +1039,7 @@ impl Judge<'_> {
                 let what = format!("{saved} stops of {agent} are saved, and {taken} were taken");
                 self.breach(Gate::Exchanges, what);
             }
-            Some(saved) if saved == taken => {}
+            Some(saved) if saved <= taken + self.extra.get(agent).copied().unwrap_or(0) => {}
             _ => {
                 let what = format!("the saved stops of {agent} are {saved:?}, and not {taken}");
                 self.breach(Gate::Alive, what);
@@ -1113,6 +1124,10 @@ impl Judge<'_> {
         self.inherited.insert(fork.clone(), all);
         let issued = self.issued.get(agent).cloned().unwrap_or_default();
         self.issued.insert(fork.clone(), issued);
+        let stops = self.taken.get(agent).copied().unwrap_or_default();
+        self.taken.insert(fork.clone(), stops);
+        let stops = self.extra.get(agent).copied().unwrap_or_default();
+        self.extra.insert(fork.clone(), stops);
         let known = self.known.entry(agent.clone()).or_default().iter();
         let known = known.map(|(token, known)| {
             let what = known.what.clone();
@@ -1407,12 +1422,14 @@ impl Judge<'_> {
             let Some(truth) = self.calls.get(place).filter(|truth| truth.arrived) else {
                 continue;
             };
-            let right = match status {
-                // A note that it runs may stand there after its result came.
-                Some(CallStatus::Running) if request.messages.iter().any(has) => true,
-                Some(CallStatus::Refused) => truth.allows(Some(CallStatus::Failed)),
-                status => truth.allows(status),
-            };
+            let missed = self.just.remove(place) && status == Some(CallStatus::Running);
+            let right = missed
+                || match status {
+                    // A note that it runs may stand there after its result came.
+                    Some(CallStatus::Running) if request.messages.iter().any(has) => true,
+                    Some(CallStatus::Refused) => truth.allows(Some(CallStatus::Failed)),
+                    status => truth.allows(status),
+                };
             // A request can have a text in parts, each of whole lines.
             let lines = result.into_iter().flat_map(|said| said.text.lines());
             let mut lines = lines.filter(|line| !line.trim().is_empty());
@@ -1586,8 +1603,14 @@ impl Judge<'_> {
         self.order.extend(new);
         let mut lost = Vec::new();
         let handed = &self.handed;
+        let just = &self.just;
         for (token, known) in self.known.entry(agent.clone()).or_default() {
             known.sent |= raw.contains(token);
+            // The next request has it.
+            let soon = known.what.strip_prefix("the result of ");
+            if !known.sent && soon.is_some_and(|call| just.contains(call)) {
+                continue;
+            }
             let gone = handed.contains(&known.what) || self.unsure.contains(&known.what);
             if !raw.contains(token) && !gone {
                 lost.push(known.what.clone());

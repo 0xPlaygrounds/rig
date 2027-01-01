@@ -231,7 +231,7 @@ fn effect(text: &str) -> Option<&str> {
 /// How a call ended that went on in the background, by its later result.
 fn ended(text: &str) -> CallStatus {
     match told(text) {
-        Some(CallStatus::Running) | None if text.contains(" finished:") => CallStatus::Done,
+        Some(CallStatus::Running) | None if text.contains("`) finished:") => CallStatus::Done,
         Some(CallStatus::Running) | None => CallStatus::Failed,
         Some(status) => status,
     }
