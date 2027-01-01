@@ -177,6 +177,20 @@ pub fn run(
         };
         (run, (claimed, notice), failure, running)
     };
+    #[cfg(unix)]
+    let running = if launch
+        .args
+        .first()
+        .is_some_and(|arg| arg == crate::node::UNATTENDED)
+        && args.iter().any(|arg| arg.as_ref() == "--window")
+    {
+        // A replacement launcher must select a compatible build before parsing its flags.
+        let mut running = running;
+        running.require_window(&mut launch.carry)?;
+        running
+    } else {
+        running
+    };
     let report = &running.current.description;
     let resume = report.resume(args);
     if resume != asked {
@@ -518,6 +532,10 @@ fn run_agent(
     #[cfg(unix)]
     let mut needs_input = unattended && !invocation.has_flag(WINDOW_FLAG);
     'start: loop {
+        #[cfg(unix)]
+        if unattended && invocation.has_flag(WINDOW_FLAG) {
+            running.require_window(&mut launch.carry)?;
+        }
         let args = build_args(&invocation, &running.current.description, launch.terminal);
         // The launch keeps answers across restarts, including a re-exec.
         // A headless command can still have someone at the terminal.
@@ -570,27 +588,15 @@ fn run_agent(
         });
         #[cfg(unix)]
         if unattended && invocation.has_flag(WINDOW_FLAG) {
-            // A resident window has no terminal to fall back to.
-            if !running.current.description.resident_window
-                || !running.current.description.offers_window()
-            {
-                let Some(old) = running.previous.take() else {
-                    return Err(
-                        "this build cannot keep a window running; rebuild before starting --window"
-                            .into(),
-                    );
-                };
-                launch.carry.notice = Some(
-                    "The new build cannot keep a window running. Keeping the previous build."
-                        .into(),
-                );
-                running.current = old;
-                continue;
-            }
             let channel = std::os::fd::OwnedFd::from(crate::node::channel(&launch)?);
             command
                 .stdin(std::process::Stdio::from(channel))
                 .env(rig_harness_protocol::env::WINDOW_CONTROL, "1");
+        } else if unattended {
+            command.env(
+                rig_harness_protocol::env::VIEW_CONTROL,
+                crate::node::view_control(home)?,
+            );
         }
         let mut watch = stop::Watch::start();
         let mut child = match command.spawn() {
@@ -1356,7 +1362,11 @@ impl Drop for TypeAhead {
 /// Ask only on the caller's terminal. The launcher checks the selected build
 /// again without prompting, including after every reload.
 #[cfg(unix)]
-pub(crate) fn before_hold(launch: &Launch, command: &mut Command) -> Result<bool, Box<dyn Error>> {
+pub(crate) fn before_hold(
+    launch: &Launch,
+    command: &mut Command,
+    window: bool,
+) -> Result<bool, Box<dyn Error>> {
     let home = launch.home();
     let output = build_output(!launch.terminal);
     let report = {
@@ -1373,7 +1383,11 @@ pub(crate) fn before_hold(launch: &Launch, command: &mut Command) -> Result<bool
         // A busy build must not prevent an unattended start being found and stopped.
         if lock.is_some() {
             let built = rebuild(launch, None, output, false)?.is_none();
-            candidate(launch, built)?
+            let report = candidate(launch, built)?;
+            if window && !supports_window(&report) {
+                return Err(WINDOW_REQUIRED.into());
+            }
+            report
         } else {
             last_report(&home).unwrap_or_default()
         }
@@ -1550,6 +1564,27 @@ fn stage_built(launch: &Launch, session: &SessionId) -> Result<(), Box<dyn Error
 struct Running {
     current: BuildRef,
     previous: Option<BuildRef>,
+}
+
+#[cfg(unix)]
+const WINDOW_REQUIRED: &str = "this build cannot keep a window running; run `rig plugin enable rig_tui::WindowPlugin` and retry `rig --window`";
+
+#[cfg(unix)]
+fn supports_window(report: &AgentDescription) -> bool {
+    report.resident_window && report.offers_window()
+}
+
+#[cfg(unix)]
+impl Running {
+    fn require_window(&mut self, carry: &mut Carry) -> Result<(), Box<dyn Error>> {
+        while !supports_window(&self.current.description) {
+            self.current = self.previous.take().ok_or(WINDOW_REQUIRED)?;
+            carry.notice = Some(
+                "The new build cannot keep a window running. Keeping the previous build.".into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 /// A build a launcher holds from the moment it selects it until it lets it

@@ -89,6 +89,8 @@ jobs:
           cargo build --locked -p rig --no-default-features --features cli --bin rig
           cp target/debug/rig trial/
           cat >"$RIG_HOME/settings.toml" <<EOF
+          [model]
+          default = "ollama/qwen3"
           [plugins]
           enable = ["rig_tui::WindowPlugin", "rig_computer_use::FoxPlugin"]
           [[plugins.extra]]
@@ -106,9 +108,44 @@ jobs:
           grep -Fx resident-window "$RIG_DESCRIBE"
           git archive --prefix=source/ HEAD | tar -x -C trial
           sed 's|^path = .*|path = "@SOURCE@/plugins/rig-voice"|' "$RIG_HOME/settings.toml" >trial/settings.in
+          unset RIG_DESCRIBE
+          # Serve only the frozen tree and binary at the two Cargo calls made on startup.
+          mkdir trial/prebuilt
+          (cd "$RIG_HOME/project" && cargo tree --prefix none --format '{p}') >trial/prebuilt/tree
+          cat >trial/prebuilt/cargo <<'EOF'
+          #!/bin/sh
+          set -eu
+          case "$*" in
+            'tree --prefix none --format {p}') cat "$(dirname "$0")/tree" ;;
+            'build --package rig-harness-agent') test -x "../target/debug/rig-harness-agent" ;;
+            *) echo 'Frozen window trial: no Cargo changes supported' >&2; exit 1 ;;
+          esac
+          EOF
+          cat >trial/run <<'EOF'
+          #!/bin/sh
+          set -eu
+          umask 077
+          here=$(dirname "$(readlink -f "$0")")
+          export HOME="$here" RIG_HOME="$here/home" RIG_SOURCE="$here/source" PATH="$here/prebuilt:/usr/bin:/bin"
+          mkdir -p "$RIG_HOME/target/debug" "$here/work"
+          if ! test -f "$RIG_HOME/settings.toml"; then
+            sed "s|@SOURCE@|$RIG_SOURCE|" "$here/settings.in" >"$RIG_HOME/settings.toml"
+          fi
+          if ! test -e "$RIG_HOME/target/debug/rig-harness-agent"; then
+            ln "$here/rig-harness-agent" "$RIG_HOME/target/debug/rig-harness-agent"
+          fi
+          cd "$here/work"
+          exec "$here/rig" "$@"
+          EOF
+          chmod +x trial/run trial/prebuilt/cargo
           echo "$GITHUB_SHA" >trial/commit
           tar czf window-aarch64.tar.gz -C trial .
           sha256sum window-aarch64.tar.gz > SHA256SUMS
+          trial/run build
+          trial/run node start </dev/null
+          trial/run node status | grep -Fx running
+          trial/run node stop --yes
+          trial/run node status | grep -Fx none
       - uses: actions/upload-artifact@v6
         with:
           name: window-aarch64

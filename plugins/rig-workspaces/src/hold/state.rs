@@ -159,11 +159,24 @@ mod unix {
         pending: Vec<UnixStream>,
         stopping: Vec<UnixStream>,
         window: Option<UnixStream>,
+        view: Option<(UnixStream, bool)>,
         closed: bool,
         showing: Vec<UnixStream>,
     }
 
     impl Control {
+        pub(crate) fn presence(&mut self, attached: bool) {
+            if let Some((stream, was)) = &mut self.view
+                && attached != *was
+            {
+                if stream.write_all(if attached { b"+" } else { b"-" }).is_ok() {
+                    *was = attached;
+                } else {
+                    self.view = None;
+                }
+            }
+        }
+
         pub(crate) fn poll(&self, listener: &Binding<UnixListener>, fds: &mut Vec<libc::pollfd>) {
             let incoming = std::iter::once(listener.handle.as_raw_fd());
             fds.extend(
@@ -184,6 +197,7 @@ mod unix {
             leader: u32,
             stopping: bool,
             attached: bool,
+            launcher: bool,
             desktop: Option<&str>,
         ) -> bool {
             // The window agent reports visibility on its own control connection.
@@ -234,6 +248,10 @@ mod unix {
                         if stream.write_all(&reply).is_ok() {
                             self.pending.push(stream);
                         }
+                    }
+                    Ok(1) if launcher && desktop.is_none() && command == *b"V" => {
+                        self.view = Some((stream, !attached));
+                        self.presence(attached);
                     }
                     Ok(1) if desktop.is_some() && command == *b"W" => {
                         let hidden = self.closed && self.showing.is_empty();

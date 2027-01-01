@@ -73,8 +73,7 @@ pub struct VoiceSettings {
     pub tts: TtsSettings,
 }
 
-/// Whether the microphone is meant to be open, and to whom. Kept with the
-/// session, so `/reload` reopens it.
+/// The provider survives a restart. Opening the microphone requires a fresh request.
 #[derive(Resource, Reflect, Clone, Debug, Default)]
 #[reflect(Resource, Saved)]
 pub struct VoiceWanted {
@@ -271,6 +270,9 @@ impl Plugin for VoicePlugin {
 /// What joins a running session to 33, in any front.
 fn connect(app: &mut App) {
     app.init_resource::<VoiceWanted>()
+        .add_systems(PostStartup, |mut wanted: ResMut<VoiceWanted>| {
+            wanted.open = false
+        })
         .init_resource::<CanTalk>()
         .init_resource::<Live>()
         .init_resource::<Unwritten>()

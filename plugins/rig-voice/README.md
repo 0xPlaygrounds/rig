@@ -24,7 +24,9 @@ rig plugin add rig_voice::VoicePlugin --path ~/.rig/plugins/rig-voice --crate ri
 
 `/reload`, then the talk key opens and closes the microphone; the status line shows
 `● mic <provider>`. `/voice [on|off|openai|gemini|xai|pipeline]` does the same and
-chooses the provider. The key is read from
+chooses the provider. Closing a held window or detaching the last terminal
+turns the microphone off. Reopening, reloading or resuming keeps the provider
+but does not restart the microphone. The key is read from
 `RIG_HOME/auth/keys/<provider>.json` (`/login <provider>`), else
 `OPENAI_API_KEY`, `GEMINI_API_KEY` or `XAI_API_KEY`.
 

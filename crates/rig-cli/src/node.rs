@@ -76,6 +76,10 @@ fn reveal(launch: &Launch, held: Held) -> Result<ExitCode, Box<dyn Error>> {
     Ok(ExitCode::SUCCESS)
 }
 
+pub(crate) fn view_control(home: &Home) -> Result<std::path::PathBuf, HoldError> {
+    HoldLayout::new(home.root()).launcher().control_path(HELD)
+}
+
 pub(crate) fn channel(launch: &Launch) -> Result<UnixStream, Box<dyn Error>> {
     let layout = HoldLayout::new(launch.home().root()).launcher();
     Ok(Held::contact(&layout, HELD)?
@@ -108,7 +112,7 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
             if window {
                 command.env(DESKTOP, desktop(launch)?);
             }
-            if !crate::run::before_hold(launch, &mut command)? {
+            if !crate::run::before_hold(launch, &mut command, window)? {
                 return Ok(ExitCode::FAILURE);
             }
             let mut config = HolderConfig::new(HELD, command.get_program(), args);

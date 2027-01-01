@@ -88,12 +88,12 @@ pub use rig_markdown::wrap;
 #[derive(Default)]
 pub struct WindowPlugin;
 
-/// Whether the running session has its main window, and since when.
+/// Whether the running session has a window or attached terminal, and since when.
 #[derive(Event, Resource, Clone, Copy)]
 pub enum WindowPresence {
-    /// The window closed or the session started closed.
+    /// No view is attached.
     Closed,
-    /// Ignore input from before the window reopened.
+    /// Ignore input from before the view reopened.
     Shown(std::time::Instant),
 }
 
@@ -299,6 +299,10 @@ impl Plugin for TuiViewPlugin {
         #[cfg(feature = "window")]
         if app.world().contains_resource::<WindowFront>() {
             return;
+        }
+        #[cfg(unix)]
+        if let Some(path) = std::env::var_os(rig_harness::harness_protocol::env::VIEW_CONTROL) {
+            terminal::track_view(app, path.into());
         }
         app
             // A refused run exits after its first frame, its refusal on

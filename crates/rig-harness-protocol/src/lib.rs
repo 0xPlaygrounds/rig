@@ -140,6 +140,8 @@ pub mod env {
     /// started, as [`Stamp::text`](super::Stamp::text) writes it: the
     /// agent tells from it whether the launcher was replaced since.
     pub const LAUNCHER_STAMP: &str = "RIG_LAUNCHER_STAMP";
+    /// The local control socket reporting whether this held terminal has a view.
+    pub const VIEW_CONTROL: &str = "RIG_VIEW_CONTROL";
     /// The agent's stdin is its window control channel, not a terminal.
     pub const WINDOW_CONTROL: &str = "RIG_WINDOW_CONTROL";
     /// What the launcher tells the agent it runs, and only that agent: a
@@ -156,6 +158,7 @@ pub mod env {
         START,
         LAUNCHER_STAMP,
         WINDOW_CONTROL,
+        VIEW_CONTROL,
     ];
     /// On every process the agent starts for its tools: the path of the
     /// launcher's [`RunDir::groups`](super::RunDir::groups), which the

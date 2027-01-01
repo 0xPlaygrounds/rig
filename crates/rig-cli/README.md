@@ -45,6 +45,7 @@ default. `/window keep`, `/window quit` and `/window ask` change the choice
 for this home. Keeping Rig running closes the microphone, not the session.
 Reopening does not start recording. `/quit` and Cmd+Q still quit. The
 window can stay closed across a reload, including after a launcher update.
+A replacement build without window support gives way to the previous build.
 This is not a service that survives logout.
 
 `rig node start` runs one Rig per `RIG_HOME` in a held terminal. Use
@@ -57,7 +58,8 @@ At a terminal, start shows Rig. Otherwise it waits for Rig to signal ready.
 `rig node status` says `none`, `starting`, `running`, `stopping` or `not answering`.
 
 Press `Ctrl+\` twice in a second to detach, or close the terminal. The agents
-keep running. Return with `rig node attach`, or `ssh -t <machine> rig node attach`
+keep running. Detaching closes the microphone. Attaching or resuming a session
+does not turn it back on. Return with `rig node attach`, or `ssh -t <machine> rig node attach`
 from another machine with `rig` on the remote shell's `PATH`. Attaching moves
 the view here and ends the old view. The starting view ignores input until
 Rig signals ready. Ctrl+C leaves that view. If a failed build starts an older

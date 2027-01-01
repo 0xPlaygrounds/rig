@@ -511,6 +511,8 @@ mod unix {
                 phase = Flushing(code, now);
             }
             clients.retain(|c| c.state != ClientState::Closed);
+            let attached = clients.iter().any(|c| c.state == ClientState::Attached);
+            control.presence(attached);
             if let Flushing(code, started) = phase
                 && (now.duration_since(started) >= EXIT_FLUSH_TIMEOUT
                     || clients.iter().all(|c| c.out_queue.is_empty()))
@@ -581,7 +583,8 @@ mod unix {
                     &admin,
                     pty.leader(),
                     !matches!(phase, Running),
-                    clients.iter().any(|c| c.state == ClientState::Attached),
+                    attached,
+                    layout.is_launcher(),
                     desktop.as_deref(),
                 );
             if layout.is_launcher() && !enabled && control.input {

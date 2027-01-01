@@ -378,8 +378,13 @@ for case in ['workspace', 'default-home', 'parent-home', 'named', 'unknown', 'ot
                 demand(events.recv(1) == b'+', 'initial view visible')
                 view.close()
                 demand(events.recv(1) == b'-', 'last view closed')
-                with connect():
+                with connect() as first:
                     demand(events.recv(1) == b'+', 'new view visible')
+                    with connect():
+                        first.settimeout(3)
+                        while first.recv(4096):
+                            pass
+                        demand(not select.select([events], [], [], .1)[0], 'no false detach on takeover')
                 demand(events.recv(1) == b'-', 'lost last view')
         elif case == 'history':
             readiness_history()

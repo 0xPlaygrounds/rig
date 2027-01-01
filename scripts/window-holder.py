@@ -174,6 +174,7 @@ touch "$RIG_HOME/attempted"
     result = sp.run([rig, '--window'], env=dict(os.environ, RIG_HOME=str(legacy)),
                     capture_output=True, text=True, timeout=20)
     check('no unsupported fallback', result.returncode != 0 and not (legacy/'attempted').exists())
+    check('window plugin guidance', 'rig plugin enable rig_tui::WindowPlugin' in result.stderr)
     assert not errors, errors
 finally:
     for log in [*home.glob('sessions/*/agent.log'), *home.glob('build.log')]:
