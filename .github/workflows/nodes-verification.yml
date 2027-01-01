@@ -1,14 +1,18 @@
-name: Nodes verifier, compile only
-# Temporary, on a branch of its own. It builds and lints one crate and runs no test.
+name: Nodes verifier, its own tests
+# Temporary, on a branch of its own. It lints one crate and runs all its tests,
+# without stopping at a failure and without a second try.
 on:
   push:
     branches: [nodes/verification-check]
 permissions:
   contents: read
+concurrency:
+  group: nodes-verification-check
+  cancel-in-progress: true
 jobs:
-  compile:
+  crate:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
         with:
@@ -16,4 +20,9 @@ jobs:
       - uses: ./.github/actions/rust-setup
         with:
           components: clippy
+          nextest: "true"
       - run: cargo clippy --locked --keep-going -p rig-nodes-conformance --all-targets -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo nextest run --locked --no-fail-fast --retries 0 -p rig-nodes-conformance
+      - if: ${{ !cancelled() }}
+        run: cargo xtask verify --check source-guards
