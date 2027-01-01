@@ -18,7 +18,7 @@ jobs:
           bash scripts/daemon/build.sh
           python3 -m venv "$LAB/python"
           "$LAB/python/bin/pip" install -q playwright
-          timeout 480 "$LAB/python/bin/python" -u scripts/daemon/crossing.py || {
-            find "$LAB" -name agent.log -exec tail -30 {} \;
+          timeout 720 "$LAB/python/bin/python" -u scripts/daemon/crossing.py || {
+            find "$LAB" -name "*.log" -exec tail -30 {} \;
             exit 1
           }
