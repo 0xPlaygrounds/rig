@@ -245,8 +245,10 @@ back.onclick = () => {
 /** Takes a page out that says so much that nothing else gets through. */
 function floods() {
   const before = another()
-  failed(live.digest, 'It said too much in use.')
   live.close()
+  // What it said goes no further. What the person typed is kept here, and told anew.
+  queue.length = 0
+  failed(live.digest, 'It said too much in use.')
   note('This page was closed, as it said too much.')
   if (before) change(before)
 }

@@ -6,6 +6,7 @@
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { createServer } from 'node:http'
 import { pathToFileURL } from 'node:url'
 import { firefox } from './drivers/firefox.js'
 import { sleep } from './seam/play.js'
@@ -58,10 +59,11 @@ const shown = () => tab.inner(() => getComputedStyle(document.body).backgroundCo
 const into = async () => { await tab.click('textarea'); await until('the cursor is in the box', () => tab.inner(() => document.activeElement?.localName === 'textarea')) }
 const empty = async () => { await into(); await press('Control+A', 'Delete'); await until('the box is empty', async () => await tab.box() === '') }
 const types = async text => { const before = await tab.box(); await browser.type(text); await until(`${text} is typed`, async () => await tab.box() === before + text) }
-/** Presses the button that is offered, and waits for the page that has `background`. */
-async function change(background) {
+/** Presses the button that is offered, and waits for the page that has `background`, and then as long as a hand takes. Firefox drops what is pressed in the first moment of a page. */
+async function change(background, rest = 500) {
   await tab.click('#bar button', tab.outer)
   await until(`the page is ${background}`, async () => await shown() === background)
+  await sleep(rest)
 }
 /** The first row in sight, and how far its top is from the top. */
 const topRow = () => tab.inner(() => {
@@ -171,10 +173,16 @@ for (let i = 1; i <= 10; i++) await check(`change ${i} of 10: text, cursor and k
   await offered()
   await sleep(300)
   is('the page before the click', await shown(), now)
-  await change(next)
+  await change(next, 0)
   is('the text', await until('the text is there', () => tab.box()), 'hello')
-  await browser.type('x')
-  await until('the key goes where the cursor was', async () => await tab.box() === 'helxlo', 5000)
+  // Which of these gets in says for how long Firefox drops keys. None may be lost after that.
+  const [keys, at, from] = ['abcdefghijkmnpqrstuv', [], Date.now()]
+  for (const key of keys) { at.push(Date.now() - from); await browser.type(key) }
+  const typed = await until('the keys go where the cursor was', async () => { const typed = /^hel(.+)lo$/.exec(await tab.box())?.[1]; return typed?.endsWith(keys.at(-1)) && typed }, 5000)
+  if (!keys.endsWith(typed)) throw new Error(`keys were lost in between: ${typed}`)
+  const after = at[keys.length - typed.length]
+  console.log(`      the keys get in ${after} ms after the text is there`)
+  if (after > 500) throw new Error(`that is ${after} ms`)
 })
 
 await check('1: a broken edit and F5 leave the page that is in use', async () => {
@@ -288,6 +296,7 @@ await check('6: a version that floods the tab on trial is refused', async () => 
   verdict.catch(() => {})
   await types('going on')
   const why = await verdict
+  console.log(`      Rig says: ${why}`)
   if (why.startsWith('It works')) throw new Error('it passed')
 })
 await check('6: one that floods in use is taken out by itself', async () => {
@@ -295,7 +304,7 @@ await check('6: one that floods in use is taken out by itself', async () => {
   await tried(more(`if (!location.search) setTimeout(() => { ${FLOOD} }, 1500)`)(color('rgb(90, 0, 90)')(shipped)))
   await offered()
   await change('rgb(90, 0, 90)')
-  await until('the one before is back', async () => await shown() === now)
+  await until('the one before is back', async () => await shown() === now).catch(async error => { throw new Error(`${error.message}, with ${await shown().catch(error => error.message)} and the bar: ${await tab.bar()}`) })
 })
 
 await check('7: nothing is said to have failed after a sleep', async () => {
@@ -305,6 +314,21 @@ await check('7: nothing is said to have failed after a sleep', async () => {
     for (const end = Date.now() + 5000; Date.now() < end; await sleep(100)) { const bar = await tab.bar(); if (bar.includes('failed')) throw new Error(bar) }
   }
   await types('awake')
+})
+
+await check('another page of the same browser reaches nothing', async () => {
+  const evil = createServer((_, response) => { response.writeHead(200, { 'content-type': 'text/html' }); response.end('<p>evil') })
+  await new Promise(resolve => evil.listen(0, '127.0.0.1', resolve))
+  const stranger = await browser.open(`http://evil.localhost:${evil.address().port}/`)
+  await until('it is there', () => stranger.outer(() => document.body.innerText === 'evil'))
+  const reached = await stranger.outer(async origin => {
+    const reads = async (path, options) => { try { return (await fetch(`${origin}${path}`, options)).ok } catch { return false } }
+    return [await reads('/'), await reads('/news'), await reads('/hello', { method: 'POST', body: JSON.stringify({ word: 'x'.repeat(64) }) }), await reads('/say', { method: 'POST', body: '[]' })]
+  }, await tab.outer(() => location.origin))
+  evil.close()
+  evil.closeAllConnections()
+  await tab.front()
+  is('what it reached', reached.join(), 'false,false,false,false')
 })
 
 await rig('long')
