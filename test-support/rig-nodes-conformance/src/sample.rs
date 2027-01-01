@@ -645,8 +645,12 @@ impl Sample {
             Work::Ask => false,
             Work::Rest => {
                 let next = mind.joins.pop_front();
-                let held = mind.held;
-                let Some(words) = next.or_else(|| mind.queue.pop_front().filter(|_| !held)) else {
+                // What waited through a crash stays where it is.
+                let next = match mind.held {
+                    true => next,
+                    false => next.or_else(|| mind.queue.pop_front()),
+                };
+                let Some(words) = next else {
                     return false;
                 };
                 mind.log.push(words.said());
