@@ -217,10 +217,43 @@ fn putting_away_the_window_drops_the_recording_device() {
     talk.until(|world| world.resource::<Pipeline>().doing == Doing::Recording);
     let mic = talk.microphone.lock().expect("microphone").clone();
     assert!(mic.upgrade().is_some());
-    talk.app.world_mut().trigger(rig_tui::WindowPutAway);
+    talk.app
+        .world_mut()
+        .trigger(rig_tui::WindowPresence::Closed);
     talk.until(|_| mic.upgrade().is_none());
     assert!(!talk.app.world().resource::<VoiceWanted>().open);
     assert!(talk.services.asked.lock().expect("services").is_empty());
+}
+
+#[test]
+fn only_a_fresh_press_can_record_after_reopening() {
+    use rig_tui::WindowPresence;
+    let mut talk = talk("reopen", "not sent", json!({}), json!({}));
+    talk.app.add_systems(Update, follow_key.before(reconcile));
+    talk.app.world_mut().trigger(WindowPresence::Closed);
+    talk.app.update();
+    talk.app.world_mut().resource_mut::<VoiceWanted>().open = true;
+    talk.app
+        .world_mut()
+        .write_message(TalkKey::Down(Instant::now()));
+    talk.app.update();
+    assert!(!talk.app.world().resource::<VoiceWanted>().open);
+    talk.app
+        .world_mut()
+        .write_message(TalkKey::Down(Instant::now()));
+    talk.app
+        .world_mut()
+        .trigger(WindowPresence::Shown(Instant::now()));
+    talk.app
+        .world_mut()
+        .write_message(TalkKey::Up(Instant::now()));
+    talk.app.update();
+    assert!(!talk.app.world().resource::<VoiceWanted>().open);
+    assert!(!talk.app.world().resource::<Pipeline>().records_now());
+    talk.app
+        .world_mut()
+        .write_message(TalkKey::Down(Instant::now()));
+    talk.until(|world| world.resource::<Pipeline>().doing == Doing::Recording);
 }
 
 #[test]

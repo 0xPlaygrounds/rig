@@ -88,9 +88,14 @@ pub use rig_markdown::wrap;
 #[derive(Default)]
 pub struct WindowPlugin;
 
-/// The main window is being closed without ending the session.
-#[derive(Event)]
-pub struct WindowPutAway;
+/// Whether the running session has its main window, and since when.
+#[derive(Event, Resource, Clone, Copy)]
+pub enum WindowPresence {
+    /// The window closed or the session started closed.
+    Closed,
+    /// Ignore input from before the window reopened.
+    Shown(std::time::Instant),
+}
 
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;

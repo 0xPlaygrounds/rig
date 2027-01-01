@@ -150,6 +150,7 @@ fn main() -> AppExit {
             "open" => {
                 if let Some(window) = original.clone() {
                     world.spawn((window, PrimaryWindow));
+                    world.trigger(rig_tui::WindowPresence::Shown(std::time::Instant::now()));
                 }
             }
             "exit" => {

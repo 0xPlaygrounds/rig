@@ -234,7 +234,7 @@ fn closed(
 ) {
     if asked.read().any(|asked| own.contains(asked.window)) {
         if std::env::var_os("RIG_LIFE").is_some() {
-            commands.trigger(crate::WindowPutAway);
+            commands.trigger(crate::WindowPresence::Closed);
             for entity in &own {
                 commands.entity(entity).despawn();
             }

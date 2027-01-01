@@ -315,7 +315,7 @@ fn putting_away_the_window_interrupts_a_stalled_call() {
     if let Some((_, handle)) = &world.resource::<Live>().session {
         handle.lock().expect("call").interrupt = Some(stop);
     }
-    world.trigger(rig_tui::WindowPutAway);
+    world.trigger(rig_tui::WindowPresence::Closed);
     world.flush();
     assert!(!world.resource::<VoiceWanted>().open);
     assert!(world.resource::<Live>().session.is_none());

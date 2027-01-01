@@ -14,7 +14,9 @@ use rig_harness::rig_core::conversation::unattached;
 use rig_harness::rig_ecs::prompt::system_prompt;
 use rig_harness::rig_ecs::session_log::ReflectSaved;
 use rig_harness::rig_ecs::stage::passed;
-use rig_tui::{AppStatus, AppStatusPartsExt, FRONT, Side, StatusItem, StatusSystems, Tone};
+use rig_tui::{
+    AppStatus, AppStatusPartsExt, FRONT, Side, StatusItem, StatusSystems, Tone, WindowPresence,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -272,9 +274,14 @@ fn connect(app: &mut App) {
         .init_resource::<CanTalk>()
         .init_resource::<Live>()
         .init_resource::<Unwritten>()
-        .add_observer(|_: On<rig_tui::WindowPutAway>, mut commands: Commands| {
-            commands.queue(|world: &mut World| {
+        .add_observer(|event: On<WindowPresence>, mut commands: Commands| {
+            let presence = *event.event();
+            commands.queue(move |world: &mut World| {
+                world.insert_resource(presence);
                 world.resource_mut::<VoiceWanted>().open = false;
+                if matches!(presence, WindowPresence::Shown(_)) {
+                    return;
+                }
                 pipeline::close(world);
                 // A graceful hang-up can wait on the network with the microphone open.
                 if let Some((_, handle)) = &world.resource::<Live>().session
@@ -313,11 +320,19 @@ fn connect(app: &mut App) {
 /// Does what the talk key says. A call stays open when the key goes up.
 fn follow_key(
     mut keys: MessageReader<TalkKey>,
+    window: Option<Res<WindowPresence>>,
     settings: Res<VoiceSettings>,
     mut wanted: ResMut<VoiceWanted>,
     mut pipeline: ResMut<Pipeline>,
 ) {
     for &key in keys.read() {
+        let (TalkKey::Down(at) | TalkKey::Up(at)) = key;
+        if window.as_deref().is_some_and(|state| match state {
+            WindowPresence::Closed => true,
+            WindowPresence::Shown(since) => at < *since,
+        }) {
+            continue;
+        }
         if pipeline::chosen(&wanted, &settings) {
             wanted.open |= matches!(key, TalkKey::Down(_));
             pipeline.follow(key);
@@ -397,6 +412,13 @@ pub(crate) fn api_key(home: &std::path::Path, provider: Provider) -> Result<Stri
 
 /// Opens or closes the session as [`VoiceWanted`] says.
 fn reconcile(world: &mut World) {
+    if matches!(
+        world.get_resource::<WindowPresence>(),
+        Some(WindowPresence::Closed)
+    ) {
+        world.resource_mut::<VoiceWanted>().open = false;
+        return;
+    }
     let wanted = world.resource::<VoiceWanted>().clone();
     let settings = world.resource::<VoiceSettings>().clone();
     let settings = world.resource::<VoiceTuning>().over(settings);
