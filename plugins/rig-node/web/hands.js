@@ -221,6 +221,8 @@ await check('the command leads back to the page that is built in', async () => {
   await until('it asks which', async () => (await next.bar()).includes('the one before'))
   await next.click('#bar button', next.outer)
   await until('it is back', async () => await next.inner(() => getComputedStyle(document.body).backgroundColor) === before)
+  await sleep(4000)
+  is('the bar, as the bad one is not offered again', await next.bar(), '')
   Object.assign(tab, next)
 })
 

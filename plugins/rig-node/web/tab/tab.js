@@ -240,7 +240,7 @@ const back = document.getElementById('back')
 back.onclick = () => {
   const [before, builtIn] = [another(), pages.at(-1)]
   const use = page => () => { failed(live.digest, 'The person went back from it.'); change(page) }
-  note('Use another page:', ['the one before', use(before)], ...builtIn === before || builtIn.digest === live.digest ? [] : [['the one that is built in', use(builtIn)]], ['keep this one', () => note('')])
+  note('Use another page:', ['the one before', use(before)], ...[before.digest, live.digest].includes(builtIn.digest) ? [] : [['the one that is built in', use(builtIn)]], ['keep this one', () => note('')])
 }
 /** Takes a page out that says so much that nothing else gets through. */
 function floods() {
