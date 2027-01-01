@@ -201,7 +201,10 @@ impl Adapter for Trial<'_> {
                 let Some(screen) = self.screens.get_mut(surface) else {
                     return Outcome::Refused;
                 };
-                refresh(network, screen, false);
+                if !refresh(network, screen, false) {
+                    // Without a link it is not sent, and the page says so.
+                    return Outcome::Refused;
+                }
                 let reader = screen.reader.as_ref();
                 let Some((reader, turn)) = reader.and_then(|it| Some((it, it.turn()?))) else {
                     return Outcome::Refused;

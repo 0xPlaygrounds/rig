@@ -1699,6 +1699,10 @@ impl Judge<'_> {
                 continue;
             }
             let gone = handed.contains(&known.what) || self.unsure.contains(&known.what);
+            // What a model had before the power went can wait again, and while nobody can
+            // tell who is let in it has to.
+            let waits = self.sealed.as_ref() == Some(agent) && self.unpowered.contains(&known.what);
+            let gone = gone || waits;
             if !raw.contains(token) && !gone {
                 lost.push(known.what.clone());
             }
@@ -1761,7 +1765,11 @@ impl Judge<'_> {
         let place = |id: &String| self.order.iter().position(|other| other == id);
         // What was given back stands where the page puts it.
         let said = entries.iter();
-        let said = said.filter(|(id, part)| part == "said" && !self.handed.contains(id));
+        let said = said.filter(|(id, part)| {
+            // So can what waited again, which then comes later than it was first asked.
+            let moved = self.handed.contains(id) || self.unpowered.contains(id);
+            part == "said" && !moved
+        });
         let places: Vec<usize> = said.filter_map(|(id, _)| place(id)).collect();
         let early = entries.iter().enumerate().any(|(at, (id, part))| {
             let asked = entries
