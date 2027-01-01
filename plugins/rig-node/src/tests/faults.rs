@@ -4,6 +4,7 @@ use super::ordinary::ended;
 use super::*;
 use rig_basics::compaction::{Compact, CompactionPlugin};
 use rig_harness::rig_core::test_utils::{MockError, MockStreamEvent};
+use std::collections::BTreeSet;
 
 /// A copy of `store`, its log `cut` only as long as that says.
 fn copy(store: &MemoryStore, cut: Option<(&str, usize)>) -> MemoryStore {
@@ -262,6 +263,10 @@ fn a_call_without_an_answer_of_the_tool_is_uncertain() {
         ("fail", CallStatus::Failed),
         ("serve", CallStatus::Uncertain),
         ("crash", CallStatus::Uncertain),
+        ("exit 0", CallStatus::Done),
+        ("exit 1", CallStatus::Failed),
+        ("signal", CallStatus::Uncertain),
+        ("time", CallStatus::Uncertain),
     ] {
         let (mut running, _) = Running::of(how);
         running.take(submit("1", "go"));
@@ -269,6 +274,155 @@ fn a_call_without_an_answer_of_the_tool_is_uncertain() {
         let rows = running.rows();
         assert_eq!(statuses(&rows), [status], "{how}: {rows:#?}");
     }
+}
+
+/// A session that an older Rig saved says less of its calls. What is not known is said to
+/// be so: a call that a stop cut off did not fail, and one in the background is not done.
+#[test]
+fn calls_of_an_older_session_that_nobody_knows_of_are_uncertain() {
+    let older = |store: &MemoryStore| {
+        let old = MemoryStore::default();
+        for name in store.logs().unwrap_or_default() {
+            let log = store.read_log(&name).unwrap_or_default();
+            let log = String::from_utf8_lossy(&log).replace("\"rig.node.ended\"", "\"other\"");
+            let log = log.replace("\"rig.background\"", "\"another\"");
+            assert!(old.append_log(&name, 0, log.as_bytes()).is_ok());
+        }
+        old
+    };
+    let stopped = MemoryStore::default();
+    let mut running = Running::start(&stopped, &calling("hang"), &Runs::default());
+    running.take(submit("1", "go"));
+    running.until("running call", |rows| {
+        statuses(rows) == [CallStatus::Running]
+    });
+    let agent = running.entity();
+    running.app.world_mut().trigger(StopTurn::new(agent));
+    running.until("stop", |rows| statuses(rows) == [CallStatus::Uncertain]);
+    drop(running);
+    let detached = MemoryStore::default();
+    drop(in_background(&detached));
+    for store in [stopped, detached] {
+        let mut running = again(&older(&store), &calling("work"), &["laptop"]);
+        let rows = running.rows();
+        assert_eq!(statuses(&rows), [CallStatus::Uncertain], "{rows:#?}");
+    }
+}
+
+/// The machine is taken out after all that looks for it, and just before a turn takes
+/// what waits: one that begins, and one that goes on.
+#[test]
+fn a_removal_is_in_time_until_a_turn_takes_the_message() {
+    /// Takes the tablet out once it may, in the stage before the message is taken.
+    fn removes(running: &mut Running, stage: Stage) -> Arc<AtomicBool> {
+        let (client, now) = (running.client(), Arc::new(AtomicBool::new(false)));
+        let may = now.clone();
+        let remove =
+            move |answers: Query<(), (With<TurnCall>, With<Outcome>, Without<Settled>)>| {
+                let due = stage == Stage::Gate || !answers.is_empty();
+                if due && may.swap(false, Ordering::SeqCst) {
+                    drop(client.remove("tablet"));
+                }
+            };
+        running.app.add_systems(AgentPass, remove.in_set(stage));
+        now
+    }
+    let model: Model<MockScript, MockRuntime> = Model::from_stream_turns([reply("here")]);
+    let mut running = again(&ended(), &model, &["laptop", "tablet"]);
+    let now = removes(&mut running, Stage::Gate);
+    let agent = running.entity();
+    let typed = Deliver::new(agent, "go on", DeliveryMode::Steer);
+    running.app.world_mut().trigger(typed);
+    now.store(true, Ordering::SeqCst);
+    running.says("here");
+    assert!(!now.load(Ordering::SeqCst), "nobody was taken out");
+    let told_it = told(&model);
+    assert!(
+        told_it.contains(LAPTOP) && !told_it.contains(TABLET),
+        "{told_it}"
+    );
+
+    let (model, runs) = (calling("hang"), Runs::default());
+    let mut running = Running::start(&MemoryStore::default(), &model, &runs);
+    running.take(submit("1", "go"));
+    running.until("running call", |rows| {
+        statuses(rows) == [CallStatus::Running]
+    });
+    for (peer, text) in [("laptop", LAPTOP), ("tablet", TABLET)] {
+        let waits = Op::Submit {
+            id: "2".into(),
+            text: text.into(),
+            from: Origin::Person,
+            queue: true,
+        };
+        assert!(matches!(
+            running.ask_as(peer, waits),
+            Reply::Accepted { .. }
+        ));
+    }
+    let now = removes(&mut running, Stage::Review);
+    now.store(true, Ordering::SeqCst);
+    runs.1.store(true, Ordering::SeqCst);
+    running.says("and more");
+    assert!(!now.load(Ordering::SeqCst), "nobody was taken out");
+    let told_it = told(&model);
+    assert!(
+        told_it.contains(LAPTOP) && !told_it.contains(TABLET),
+        "{told_it}"
+    );
+}
+
+/// What other agents and plugins sent stays when the model fails, as it is their work
+/// that somebody counts on. Only what a person wrote is given back.
+#[test]
+fn a_report_of_an_agent_stays_when_the_model_fails() {
+    let mut running = Running::start(&MemoryStore::default(), &gone_model(1), &Runs::default());
+    let agent = running.entity();
+    let author = Author::agent("worker", Some(RequestId("r1".to_owned())));
+    let report = Incoming::new("a report", DeliveryMode::Steer).with_author(author);
+    running.app.world_mut().spawn((report, ForAgent(agent)));
+    let rows = running.until("failure", |rows| holds(rows, "The turn failed") == 1);
+    let there = (holds(&rows, "a report"), holds(&rows, "Not answered"));
+    assert_eq!(there, (1, 0), "{rows:#?}");
+}
+
+/// A Rig from before reads what is saved with nothing in it that it does not know of, so
+/// it does the right thing when somebody goes back to it.
+#[test]
+fn the_log_has_nothing_that_an_older_rig_would_pass_over() {
+    let store = MemoryStore::default();
+    let mut running = Running::start(&store, &gone_model(1), &Runs::default());
+    running.take(submit("1", LAPTOP));
+    running.until("the note", |rows| holds(rows, "Not answered") == 1);
+    running.take(submit("2", "go on"));
+    running.says("here");
+    drop(running);
+    let known = |kind: &str| -> &[&str] {
+        match kind {
+            "push" => &["entries"],
+            "splice" => &["from", "to", "removed", "with"],
+            "aside" => &["id", "aside"],
+            _ => &[],
+        }
+    };
+    let mut seen = BTreeSet::new();
+    for name in store.logs().unwrap_or_default() {
+        let log = store.read_log(&name).unwrap_or_default();
+        for line in log.split(|byte| *byte == b'\n').filter(|it| !it.is_empty()) {
+            let line: serde_json::Value = serde_json::from_slice(line).unwrap_or_default();
+            let kind = line.get("type").and_then(|kind| kind.as_str());
+            let kind = kind.unwrap_or_default();
+            let fields = line.as_object().into_iter().flatten().map(|(name, _)| name);
+            let mut fields = fields.map(String::as_str);
+            let all = ["seq", "n", "t", "type", "by"];
+            if !known(kind).is_empty() {
+                seen.insert(kind.to_owned());
+                let new = fields.find(|it| !all.contains(it) && !known(kind).contains(it));
+                assert_eq!(new, None, "{line}");
+            }
+        }
+    }
+    assert_eq!(seen.len(), 3, "{seen:?}");
 }
 
 /// What the local terminal is given back to edit.

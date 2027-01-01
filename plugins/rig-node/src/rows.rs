@@ -10,7 +10,7 @@ use rig_harness::rig_core::conversation::{
     TurnEnd, attached_file, unattached,
 };
 use rig_harness::rig_core::message::{AssistantContent, Message, ToolResult, UserContent};
-use rig_harness::rig_core::tool::{ContextValue, ToolResultContext};
+use rig_harness::rig_core::tool::{ContextValue, ExitStatus, ToolResultContext};
 use rig_memory::{ordered_history, summary_author, summary_body};
 use rig_nodes::{Call, CallStatus, Row, RowKind};
 use serde::{Deserialize, Serialize};
@@ -45,11 +45,11 @@ fn fit(text: &str, whole: bool) -> (String, bool) {
 pub(crate) struct Live {
     /// The calls of the last reply: whether each started, and what came of it
     /// if its results are not in yet.
-    pub(crate) calls: Vec<(CallRef, bool, Option<(bool, Option<Ended>, String)>)>,
+    pub(crate) calls: Vec<(CallRef, bool, Option<(CallStatus, String)>)>,
     /// What the reply on its way has so far.
     pub(crate) partial: String,
     /// The messages the agent has not taken, each with an id of its own.
-    pub(crate) waiting: Vec<(u64, Author, String)>,
+    pub(crate) waiting: Vec<(u64, Author, String, RowKind)>,
 }
 
 /// What the text of a call's result does not say for a program to read. It is
@@ -68,14 +68,14 @@ impl ContextValue for Ended {
 }
 
 impl Ended {
-    pub(crate) fn of(facts: &ToolResultContext) -> Option<Self> {
+    fn of(facts: &ToolResultContext) -> Option<Self> {
         facts.get().ok().flatten()
     }
 }
 
 /// What is known of the calls of `reply`, whose id is `id` and whose results
 /// the entry with `facts` has: what each published, if anything.
-pub(crate) fn published<'a>(
+fn published<'a>(
     id: MessageId,
     reply: &Message,
     facts: &'a ResultFacts,
@@ -114,13 +114,92 @@ pub(crate) fn is_said(message: &Message, author: Option<&Author>) -> bool {
     content.iter().any(text) && author.is_none_or(|author| author.kind != AuthorKind::Rig)
 }
 
-fn status(failed: bool, ended: Option<Ended>) -> CallStatus {
-    match (failed, ended) {
-        (false, _) => CallStatus::Done,
-        (true, Some(Ended::Uncertain)) => CallStatus::Uncertain,
-        (true, Some(Ended::Refused)) => CallStatus::Refused,
-        (true, None) => CallStatus::Failed,
+/// How a call ended, by what is known of it: what Rig itself saved, then how the tool
+/// says that its process ended, and only then whether its result is an error. A process
+/// that something cut off can have done anything before.
+pub(crate) fn status(failed: bool, facts: Option<&ToolResultContext>) -> CallStatus {
+    let exit = facts.and_then(|facts| facts.get::<ExitStatus>().ok().flatten());
+    match (facts.and_then(Ended::of), exit) {
+        (Some(Ended::Refused), _) => CallStatus::Refused,
+        (Some(Ended::Uncertain), _)
+        | (None, Some(ExitStatus::TimedOut | ExitStatus::Signaled | ExitStatus::Killed)) => {
+            CallStatus::Uncertain
+        }
+        (None, Some(exit)) if !exit.success() => CallStatus::Failed,
+        _ if failed => CallStatus::Failed,
+        _ => CallStatus::Done,
     }
+}
+
+/// What a conversation says of its calls beside their results.
+struct Ends {
+    /// Those that a stop cut off.
+    cut: BTreeSet<CallRef>,
+    background: HashMap<CallRef, BackgroundEnd>,
+}
+
+impl Ends {
+    fn of(conversation: &Conversation) -> Self {
+        let cut = conversation.turns().filter_map(|(_, turn)| match turn.end {
+            Some(TurnEnd::Stopped { calls, .. }) => Some(calls),
+            _ => None,
+        });
+        Self {
+            cut: cut.flatten().collect(),
+            background: InBackground::ends(conversation),
+        }
+    }
+
+    /// Whether `result` only says that its call goes on in the background. Before that
+    /// was saved with it, only its text said so.
+    fn is_receipt(result: &ToolResult, facts: Option<&ToolResultContext>) -> bool {
+        facts.is_some_and(|facts| facts.get::<InBackground>().is_ok_and(|it| it.is_some()))
+            || result_text(result).starts_with("Not finished yet. This call ")
+    }
+
+    /// How the call at `at` ended, whose saved result is `result`. Without a word of it
+    /// nobody knows that of one that was cut off, or that went on in the background.
+    fn status(
+        &self,
+        at: Option<CallRef>,
+        result: &ToolResult,
+        facts: Option<&ToolResultContext>,
+    ) -> CallStatus {
+        let detached = facts.and_then(|facts| facts.get::<InBackground>().ok().flatten());
+        let end = detached.and_then(|InBackground(call)| self.background.get(&call));
+        if let Some(end) = end {
+            return status(end.failed, Some(&end.facts));
+        }
+        let said = facts.and_then(Ended::of).is_some();
+        let cut = !said && at.is_some_and(|at| self.cut.contains(&at));
+        if cut || Self::is_receipt(result, facts) {
+            return CallStatus::Uncertain;
+        }
+        status(result.is_error, facts)
+    }
+}
+
+/// Whether nobody knows what came of a call in `conversation` from the place `start` on.
+pub(crate) fn loses_a_call(conversation: &Conversation, start: usize) -> bool {
+    let ends = Ends::of(conversation);
+    let entries = conversation.entries().skip(start);
+    let next = conversation.entries().skip(start + 1);
+    entries.zip(next).any(|(entry, next)| {
+        let Message::Assistant(reply) = entry.message else {
+            return false;
+        };
+        let facts = published(entry.id, entry.message, next.facts);
+        let results = next.message.results().map(|result| (&result.call, result));
+        let results = answered_by(reply.tool_calls().map(|call| &call.id), results);
+        let mut calls = (0..).zip(results.into_iter().zip(facts));
+        calls.any(|(index, (result, facts))| {
+            let at = CallRef {
+                reply: entry.id,
+                index,
+            };
+            result.is_some_and(|it| ends.status(Some(at), it, facts) == CallStatus::Uncertain)
+        })
+    })
 }
 
 fn result_text(result: &ToolResult) -> String {
@@ -131,7 +210,7 @@ fn result_text(result: &ToolResult) -> String {
 struct Rows<'a> {
     rows: Vec<Row>,
     live: &'a Live,
-    background: HashMap<CallRef, BackgroundEnd>,
+    ends: Ends,
     /// Whether no turn took the entry that is read now.
     kept: bool,
     /// The row that is not to be cut.
@@ -260,10 +339,8 @@ impl Rows<'_> {
         (result, facts): (Option<&ToolResult>, Option<&ToolResultContext>),
     ) {
         let live = at.and_then(|at| self.live.calls.iter().find(|(place, ..)| *place == at));
-        // Its result only says that it goes on in the background.
-        let detached = facts.and_then(|facts| facts.get::<InBackground>().ok().flatten());
-        let end = detached.map(|InBackground(call)| self.background.get(&call));
         let (status, text) = match (result, live) {
+            // It goes on in the background, and its result only says so.
             (Some(result), Some((_, started, None))) => {
                 let status = match started {
                     true => CallStatus::Running,
@@ -271,21 +348,11 @@ impl Rows<'_> {
                 };
                 (status, result_text(result))
             }
-            (Some(result), Some((_, _, Some((failed, ended, _))))) if end.is_some() => {
-                (status(*failed, *ended), result_text(result))
+            (Some(result), Some((_, _, Some((status, _))))) if Ends::is_receipt(result, facts) => {
+                (*status, result_text(result))
             }
-            (Some(result), _) => {
-                let status = match end {
-                    Some(Some(end)) => status(end.failed, Ended::of(&end.facts)),
-                    // It was cut off with the session.
-                    Some(None) => CallStatus::Uncertain,
-                    None => status(result.is_error, facts.and_then(Ended::of)),
-                };
-                (status, result_text(result))
-            }
-            (None, Some((_, _, Some((failed, ended, text))))) => {
-                (status(*failed, *ended), text.clone())
-            }
+            (Some(result), _) => (self.ends.status(at, result, facts), result_text(result)),
+            (None, Some((_, _, Some((status, text))))) => (*status, text.clone()),
             (None, Some((_, true, None))) => (CallStatus::Running, String::new()),
             (None, Some((_, false, None))) => (CallStatus::Waiting, String::new()),
             // Nothing runs it, and nothing says what came of it.
@@ -322,7 +389,7 @@ pub(crate) fn rows(
     let mut all = Rows {
         rows: Vec::new(),
         live,
-        background: InBackground::ends(conversation),
+        ends: Ends::of(conversation),
         kept: false,
         whole,
     };
@@ -388,9 +455,9 @@ pub(crate) fn rows(
         all.sent(author);
     }
     all.push("live".to_owned(), RowKind::Agent, &live.partial, None);
-    for (id, author, text) in &live.waiting {
+    for (id, author, text, kind) in &live.waiting {
         let by = (author.kind != AuthorKind::User).then(|| author.label());
-        all.push(format!("waiting {id}"), RowKind::Waiting, text, by);
+        all.push(format!("waiting {id}"), *kind, text, by);
         all.sent(Some(author));
     }
     all.rows

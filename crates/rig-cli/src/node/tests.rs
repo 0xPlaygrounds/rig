@@ -98,9 +98,9 @@ fn a_start_that_failed_stops_no_other() {
     assert!(waits.recv_timeout(Duration::from_secs(20)).is_ok());
     let own = std::process::id();
     assert_eq!(need_ok!(holder(&layout)), Some(own));
-    need_ok!(stop_own(&layout, own.wrapping_add(1)));
+    assert!(!need_ok!(stop_own(&layout, own.wrapping_add(1))));
     assert_eq!(need_ok!(holder(&layout)), Some(own), "it stopped another");
-    need_ok!(stop_own(&layout, own));
+    assert!(need_ok!(stop_own(&layout, own)));
     assert_eq!(need_ok!(holder(&layout)), None);
     assert!(holds.join().is_ok());
 }

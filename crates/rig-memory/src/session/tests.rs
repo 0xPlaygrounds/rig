@@ -484,7 +484,7 @@ fn history_and_as_of_cut_by_the_record_that_made_a_message() {
     let records = history(&store, "main").expect("history");
     let made = records.iter().find_map(|(stamp, record)| match record {
         LogRecord::Change(recorded) => match &recorded.change {
-            Change::Push { entries, .. } if entries.iter().any(|entry| entry.id == Some(three)) => {
+            Change::Push { entries } if entries.iter().any(|entry| entry.id == Some(three)) => {
                 Some(stamp.n)
             }
             _ => None,

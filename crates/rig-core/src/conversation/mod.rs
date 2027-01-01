@@ -457,23 +457,15 @@ pub enum Halt {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Change {
-    /// Entries added at the end, each with its id. It clears the halt, unless
-    /// it sets one.
+    /// Entries added at the end, each with its id. It clears the halt.
     Push {
         /// The entries.
         entries: Vec<Entry>,
-        /// The halt after them.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        halt: Option<Halt>,
-        /// The aside that kept the entry until now, which goes with this, if it
-        /// is there.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        took: Option<AsideId>,
     },
     /// Entries `from..to`, whose ids were `removed`, replaced by `with`
     /// (each with its id). `removed` doubles as a check: applying it where
     /// the range holds other ids fails. One that reaches the end clears the
-    /// halt, unless it sets one.
+    /// halt.
     Splice {
         /// The first entry replaced.
         from: usize,
@@ -483,12 +475,6 @@ pub enum Change {
         removed: Vec<MessageId>,
         /// What replaces them.
         with: Vec<Entry>,
-        /// The halt after it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        halt: Option<Halt>,
-        /// What it says of the entries that it took out, for people to read.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        notes: Vec<(AsideId, Aside)>,
     },
     /// The halt set, or with `None` cleared.
     Halt {
@@ -514,8 +500,7 @@ pub enum Change {
 impl Change {
     /// Edits a stored record in place, recording no change to a live
     /// conversation. Each visitor reports whether it changed its value.
-    /// Pushes and splices visit each message then its facts, even if empty, then
-    /// the notes of a splice.
+    /// Pushes and splices visit each message then its facts, even if empty.
     /// A reset visits all messages, then nonempty facts, then saved asides.
     /// Messages shared with another value are copied before visiting.
     ///
@@ -530,15 +515,10 @@ impl Change {
     ) -> Result<bool, E> {
         let mut changed = false;
         match self {
-            Self::Push { entries, .. } | Self::Splice { with: entries, .. } => {
+            Self::Push { entries } | Self::Splice { with: entries, .. } => {
                 for entry in entries {
                     changed |= message(Arc::make_mut(&mut entry.message))?;
                     changed |= facts(&mut entry.facts)?;
-                }
-                if let Self::Splice { notes, .. } = self {
-                    for (_, note) in notes {
-                        changed |= aside(note)?;
-                    }
                 }
             }
             Self::Reset { state } => {
@@ -816,38 +796,18 @@ impl Conversation {
     pub fn push(&mut self, entry: impl Into<Entry>) -> MessageId {
         let entry = entry.into();
         let by = entry.author.clone();
-        self.push_entries(vec![entry], by, (None, None))
-    }
-
-    /// Pushes `entry`, as [`push`](Self::push) does, and in the same change
-    /// leaves it unanswered for `halt`, and removes the aside `took` that kept
-    /// it until now. So a log cut anywhere has the entry once, and knows
-    /// whether a turn took it.
-    pub fn take_in(
-        &mut self,
-        entry: impl Into<Entry>,
-        halt: Option<Halt>,
-        took: Option<AsideId>,
-    ) -> MessageId {
-        let entry = entry.into();
-        let by = entry.author.clone();
-        self.push_entries(vec![entry], by, (halt, took))
+        self.push_entries(vec![entry], by)
     }
 
     /// Pushes each of `messages` as its own entry without an author, in one
     /// change, as [`push`](Self::push) does.
     pub fn extend(&mut self, messages: impl IntoIterator<Item = impl Into<Arc<Message>>>) {
         let entries = messages.into_iter().map(Entry::new).collect();
-        self.push_entries(entries, None, (None, None));
+        self.push_entries(entries, None);
     }
 
     /// Returns the last id assigned, or the next id for an empty batch.
-    fn push_entries(
-        &mut self,
-        mut entries: Vec<Entry>,
-        by: Option<Author>,
-        (halt, took): (Option<Halt>, Option<AsideId>),
-    ) -> MessageId {
+    fn push_entries(&mut self, mut entries: Vec<Entry>, by: Option<Author>) -> MessageId {
         if entries.is_empty() {
             return self.next_id();
         }
@@ -860,12 +820,7 @@ impl Conversation {
             entry.id = Some(last);
             entry.made = None;
         }
-        let push = Change::Push {
-            entries,
-            halt,
-            took,
-        };
-        self.record(push, by);
+        self.record(Change::Push { entries }, by);
         last
     }
 
@@ -883,24 +838,7 @@ impl Conversation {
         with: impl IntoIterator<Item = Entry>,
         by: Author,
     ) -> Spliced {
-        self.replace(
-            range,
-            with.into_iter().collect(),
-            by,
-            (false, None, Vec::new()),
-        )
-    }
-
-    /// Takes entry `at` out, as made by `by`, and in the same change leaves a
-    /// message of the user that is last then as unanswered as the last one was.
-    pub fn take_out(&mut self, at: usize, by: Author) -> Spliced {
-        let halt = self.halted;
-        self.replace(
-            at..at.saturating_add(1),
-            Vec::new(),
-            by,
-            (false, halt, Vec::new()),
-        )
+        self.replace(range, with.into_iter().collect(), by, false)
     }
 
     /// As [`splice`](Self::splice), and an entry of `with` whose id this
@@ -933,24 +871,7 @@ impl Conversation {
         with: impl IntoIterator<Item = Entry>,
         by: Author,
     ) -> Spliced {
-        self.replace(
-            range,
-            with.into_iter().collect(),
-            by,
-            (true, None, Vec::new()),
-        )
-    }
-
-    /// As [`restore`](Self::restore), and in the same change puts `notes`, which
-    /// say what became of the entries that are gone.
-    pub fn restore_with_notes(
-        &mut self,
-        range: impl RangeBounds<usize>,
-        with: Vec<Entry>,
-        notes: Vec<Aside>,
-        by: Author,
-    ) -> Spliced {
-        self.replace(range, with, by, (true, None, notes))
+        self.replace(range, with.into_iter().collect(), by, true)
     }
 
     /// Makes the conversation hold `entries`, as made by `by`: one
@@ -979,14 +900,13 @@ impl Conversation {
     }
 
     /// Replaces entries in `range` with `with`: [`splice`](Self::splice),
-    /// or with `restores`, [`restore`](Self::restore). `halt` holds after it if
-    /// the model would owe an answer. `notes` are put with it.
+    /// or with `restores`, [`restore`](Self::restore).
     fn replace(
         &mut self,
         range: impl RangeBounds<usize>,
         mut with: Vec<Entry>,
         by: Author,
-        (restores, halt, notes): (bool, Option<Halt>, Vec<Aside>),
+        restores: bool,
     ) -> Spliced {
         let len = self.messages.len();
         let to = match range.end_bound() {
@@ -1029,19 +949,11 @@ impl Conversation {
         };
         let at = self.now();
         self.write_splice(&with, ids, at);
-        let halt = halt.filter(|_| self.awaits_model());
-        self.halted = halt.or(self.halted);
-        let notes: Vec<_> = (self.next_aside..).map(AsideId).zip(notes).collect();
-        for (id, note) in &notes {
-            self.place_aside(*id, note.clone());
-        }
         let change = Change::Splice {
             from,
             to,
             removed,
             with,
-            halt,
-            notes,
         };
         self.log_at(change, Some(by), at);
         spliced
@@ -1338,29 +1250,17 @@ impl Conversation {
     /// any other was made when its record says, else at `at`.
     fn change(&mut self, change: &Change, at: u64) -> Result<(), ApplyError> {
         match change {
-            Change::Push {
-                entries,
-                halt,
-                took,
-            } => {
+            Change::Push { entries } => {
                 let end = self.meta.len();
                 self.apply_splice(end..end, &[], entries, at)?;
-                self.halted = halt.or(self.halted);
-                self.asides.retain(|(id, _)| Some(*id) != *took);
             }
             Change::Splice {
                 from,
                 to,
                 removed,
                 with,
-                halt,
-                notes,
             } => {
                 self.apply_splice(*from..*to, removed, with, at)?;
-                self.halted = halt.or(self.halted);
-                for (id, note) in notes {
-                    self.place_aside(*id, note.clone());
-                }
             }
             Change::Halt { halt } => self.halted = *halt,
             Change::Aside {

@@ -465,9 +465,10 @@ fn way_on(taken: bool) -> &'static str {
 /// user stopped a request; failed replies among them go too, and the
 /// results that reply asked for stay, wherever they are, with any notes an
 /// earlier version wrote on cleared outputs beside them. A titled user's message, such as a chat bridge's or a skill's,
-/// goes without coming back; an agent's or a plugin's keeps its place. One that
-/// was sent from elsewhere ([`Author::request`]) goes too, whoever's it is, and a
-/// [`Note`] with its text and `why` takes its place in the same change. A
+/// goes without coming back; an agent's or a plugin's keeps its place. In place of
+/// one that the user sent from elsewhere ([`Author::request`]) is a [`Note`] with its
+/// text and `why`. It is put first: cut off between, the log has the words twice and
+/// not never, and a restart finishes it. A
 /// text is what the conversation holds, after Prepare, its text blocks
 /// joined; what is not text, such as an image or a file attached, does
 /// not come back.
@@ -501,7 +502,7 @@ fn take_unanswered(conversation: &mut Conversation, why: &str) -> Option<Vec<Str
         let elsewhere = entry.author.filter(|author| author.request.is_some());
         let users = entry
             .author
-            .is_none_or(|author| author.kind == AuthorKind::User || author.request.is_some());
+            .is_none_or(|author| author.kind == AuthorKind::User);
         let (Message::User { content }, true) = (entry.message, users) else {
             if failed(entry.message) {
                 changed = true;
@@ -546,8 +547,6 @@ fn take_unanswered(conversation: &mut Conversation, why: &str) -> Option<Vec<Str
         }
         let text = text.join("\n\n");
         if let Some(author) = elsewhere {
-            let header = author.header().unwrap_or_default();
-            let text = text.strip_prefix(&header).unwrap_or(&text).trim_start();
             let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
             let title = format!("Not answered: {}.", why.trim_end_matches(['.', '?', '!']));
             notes.push(Note::new(title, text).aside(author.clone(), above));
@@ -556,7 +555,10 @@ fn take_unanswered(conversation: &mut Conversation, why: &str) -> Option<Vec<Str
         }
     }
     if changed {
-        conversation.restore_with_notes(from.., kept, notes, Author::rig());
+        for note in notes {
+            conversation.add_aside(note);
+        }
+        conversation.restore(from.., kept, Author::rig());
     }
     taken.then_some(texts)
 }
@@ -610,7 +612,7 @@ pub(crate) fn on_stop_turn(
             && let Some(next) = inboxes.carry_on(root)
         {
             let (turn, connection) = (active.turn(), connections.get(root).ok());
-            let into = (Some(turn), &inboxes.marks, &mut stopper.commands);
+            let into = (Some(turn), &mut stopper.commands);
             let notices = &mut stopper.notices;
             deliver(root, connection, next, &mut conversation, notices, into);
             stopper.commands.spawn(turn_call(turn, root));
@@ -1322,7 +1324,7 @@ pub(crate) fn build_requests(
                         .then_some((entity, message))
                 });
             let conversation = &mut *builder.conversation;
-            let into = (turn, &inboxes.marks, &mut commands);
+            let into = (turn, &mut commands);
             deliver(agent, connection, waiting, conversation, &mut notices, into);
         }
         if call.turn_call && builder.conversation.messages().is_empty() {
@@ -1913,7 +1915,7 @@ pub(crate) fn commit_turn_calls(
                     && !continued.contains(&turn)
                     && let Some(next) = inboxes.carry_on(agent)
                 {
-                    let into = (Some(turn), &inboxes.marks, &mut commands);
+                    let into = (Some(turn), &mut commands);
                     deliver(
                         agent,
                         answered.connection,

@@ -73,8 +73,8 @@ pub mod prelude {
     };
     pub use crate::fork::{AgentForked, ForkAgent, ForkError, ForkResult};
     pub use crate::inbox::{
-        Attachment, Deliver, DeliveredAs, DeliveredIn, DeliveryMode, Incoming, MessagePart,
-        MessageRecord, Promised, Recalled,
+        Attachment, Deliver, DeliveredAs, DeliveredIn, DeliveryMode, InboxGate, Incoming,
+        MessagePart, MessageRecord, Promised, Recalled,
     };
     pub use crate::model::{
         CacheSetting, ChoiceKind, ChoiceTaken, ConnectWording, Connection, ModelChoice,

@@ -59,7 +59,7 @@ use web_time::SystemTime;
 
 use super::agent::{Agent, AgentId, Conversation, Notice, SpawnedBy, Turn, TurnOf, TurnOutcome};
 use super::effects::Effects;
-use super::inbox::{Unanswered, kept};
+use super::inbox::{InboxGate, Unanswered, finish_moves, kept};
 use super::session_log::{
     Opened, ReflectSaved, SessionLog, SessionRestored, SessionStore, open_session,
 };
@@ -692,11 +692,15 @@ fn carry_on_restored(
     mut agents: Query<(&AgentId, &mut Conversation)>,
     effects: Res<Effects>,
     filter: Option<Res<ResultFilter>>,
+    gate: Option<Res<InboxGate>>,
     mut commands: Commands,
 ) {
     let Ok((id, mut conversation)) = agents.get_mut(agent) else {
         return;
     };
+    if let Some(gate) = gate {
+        finish_moves(&mut conversation, &gate);
+    }
     let pending = conversation.pending_calls();
     let owed = reconcile_marks(&mut conversation, &pending);
     if !pending.is_empty() {

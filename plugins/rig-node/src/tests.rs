@@ -11,6 +11,7 @@ use rig_harness::rig_core::Model;
 use rig_harness::rig_core::completion::Message;
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
 use rig_harness::rig_core::test_utils::{MockRuntime, MockScript};
+use rig_harness::rig_core::tool::ExitStatus;
 use rig_harness_test_support::{MemoryStore, app_on, calls, connect, first_agent, reply};
 use rig_memory::{DirStore, apply_summary};
 use rig_nodes::{Action, AgentState, CallStatus, Page, Reader, RowKind, Target, Tell};
@@ -22,7 +23,7 @@ use super::*;
 mod faults;
 mod killed;
 mod load;
-mod ordinary;
+pub(crate) mod ordinary;
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct Args {
@@ -78,6 +79,19 @@ fn ran(
                 decision.decide(Decider::plugin("test"), Err(report));
             }
             return;
+        }
+        // A process that it ran ended so, which its text and a fact say, as with `shell`.
+        "exit 0" | "exit 1" | "signal" | "time" => {
+            let status = match call.args.how.as_str() {
+                "signal" => ExitStatus::Signaled,
+                "time" => ExitStatus::TimedOut,
+                code => ExitStatus::Exited(i32::from(code.ends_with('1'))),
+            };
+            let mut facts = ToolContext::new();
+            assert!(facts.insert_result(status).is_ok());
+            let facts = Published(facts.into_result_context());
+            commands.entity(call.call).insert(facts);
+            ToolResult::success(ToolOutput::text("its output"))
         }
         "hang" => {
             commands.entity(call.call).insert(Hangs);

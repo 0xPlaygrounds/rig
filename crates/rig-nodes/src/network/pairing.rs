@@ -443,13 +443,14 @@ impl PairedNode {
     pub fn unpair(&self, name: &str) -> Result<String> {
         let mut book = self.pairing.lock();
         ensure!(!book.stopped, STOP);
-        ensure!(book.store.peers.contains_key(name), "unknown peer");
+        // Nobody waits for the disk before it asks nothing more.
+        let pin = book.store.peers.get(name).context("unknown peer")?;
+        self.pairing.grants.peers().remove(&pin.pairing);
         let result = book.store.remove(name);
         let Pin { id, pairing, .. } = self.pairing.saved(&mut book, result)?;
         // A confirmation or invitation from before this removal cannot restore the pin.
         book.epoch = Uuid::new_v4();
         book.invite = None;
-        self.pairing.grants.peers().remove(&pairing);
         if let Some(conn) = book.outgoing.remove(&id) {
             conn.close(1u32.into(), b"unpaired");
         }

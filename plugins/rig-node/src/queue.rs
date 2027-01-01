@@ -1,12 +1,14 @@
 //! The bounded queue from the links to the session's loop.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rig_harness::prelude::*;
-use rig_nodes::{Reject, Reply, Request};
+use rig_nodes::{PairedNode, Reject, Reply, Request};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 /// How many reads can wait at once.
@@ -66,8 +68,44 @@ impl Beat {
     }
 }
 
-/// A machine that was taken out, and who waits for what it had to be gone.
-pub(crate) struct Removed(pub(crate) String, pub(crate) oneshot::Sender<()>);
+/// Whose messages that wait may still be taken into a turn.
+#[derive(Resource, Clone)]
+pub(crate) enum Senders {
+    /// Each machine that is or was let in, by what this Rig itself did since.
+    Here(Arc<Mutex<HashMap<String, bool>>>),
+    /// What is saved in this folder of the node, as another Rig has the links and can
+    /// take a machine out at any time.
+    Saved(PathBuf),
+}
+
+impl Senders {
+    fn here(&self) -> Option<MutexGuard<'_, HashMap<String, bool>>> {
+        match self {
+            Self::Here(here) => Some(here.lock().unwrap_or_else(PoisonError::into_inner)),
+            Self::Saved(_) => None,
+        }
+    }
+
+    /// Whether what the machine `peer` sent may be taken. None if that cannot be told
+    /// now, which means not yet.
+    pub(crate) fn may(&self, peer: &str) -> Option<bool> {
+        match self {
+            Self::Here(_) => Some(self.here()?.get(peer) == Some(&true)),
+            Self::Saved(dir) => {
+                let known = PairedNode::known(dir).ok()?.unwrap_or_default();
+                Some(known.iter().any(|known| known == peer))
+            }
+        }
+    }
+
+    /// That `peer` was let in to ask. One that was taken out stays out, as it has
+    /// another name once it is paired again.
+    pub(crate) fn let_in(&self, peer: &str) {
+        if let Some(mut here) = self.here() {
+            here.entry(peer.to_owned()).or_insert(true);
+        }
+    }
+}
 
 /// Asks the session. Clones share one queue.
 #[derive(Clone)]
@@ -75,25 +113,33 @@ pub struct Client {
     queue: SyncSender<Asked>,
     reads: Arc<Semaphore>,
     beat: Arc<Beat>,
-    /// The machines whose waiting messages are to be dropped.
-    removed: Arc<Mutex<Vec<Removed>>>,
+    senders: Senders,
+    /// Who waits for what a machine had waiting to be gone.
+    removed: Arc<Mutex<Vec<oneshot::Sender<()>>>>,
 }
 
 impl Client {
-    /// Has the session drop what the machine `peer` sent. First take its right to
-    /// ask, which is the transport's. All that no agent has begun by the time the
-    /// session gets to this is dropped, and what an agent began goes on. The
-    /// answer comes once that is saved, and none if it cannot be.
+    /// Takes the machine `peer` out. Nothing that it sent is taken into a turn once
+    /// this returns, whatever else fails, and what an agent began goes on. Then take
+    /// its right to ask, which is the transport's. The answer comes once what it had
+    /// waiting is gone for good, and none if that cannot be saved.
     pub fn remove(&self, peer: impl Into<String>) -> oneshot::Receiver<()> {
         let (done, gone) = oneshot::channel();
+        if let Some(mut here) = self.senders.here() {
+            here.insert(peer.into(), false);
+        }
         let mut removed = self.removed.lock().unwrap_or_else(PoisonError::into_inner);
-        removed.push(Removed(peer.into(), done));
+        removed.push(done);
         drop(removed);
         self.beat.wake.wake();
         gone
     }
 
-    pub(crate) fn removed(&self) -> Vec<Removed> {
+    pub(crate) fn senders(&self) -> Senders {
+        self.senders.clone()
+    }
+
+    pub(crate) fn removed(&self) -> Vec<oneshot::Sender<()>> {
         let mut removed = self.removed.lock().unwrap_or_else(PoisonError::into_inner);
         std::mem::take(&mut *removed)
     }
@@ -132,9 +178,11 @@ impl Client {
     }
 }
 
-/// A queue whose requests wake the loop of `wake`.
-pub(crate) fn queue(wake: Wake) -> (Client, Receiver<Asked>) {
+/// A queue whose requests wake the loop of `wake`. Only what the machines `known` sent
+/// before may still be taken.
+pub(crate) fn queue(wake: Wake, known: Vec<String>) -> (Client, Receiver<Asked>) {
     let (queue, asked) = sync_channel(PLACES);
+    let known = known.into_iter().map(|peer| (peer, true));
     let client = Client {
         queue,
         reads: Arc::new(Semaphore::new(READS)),
@@ -143,6 +191,7 @@ pub(crate) fn queue(wake: Wake) -> (Client, Receiver<Asked>) {
             last: AtomicU64::new(0),
             wake,
         }),
+        senders: Senders::Here(Arc::new(Mutex::new(known.collect()))),
         removed: Arc::default(),
     };
     (client, asked)

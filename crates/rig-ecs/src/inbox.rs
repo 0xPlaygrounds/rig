@@ -32,7 +32,7 @@ use bevy_ecs::system::SystemParam;
 use bevy_ecs::world::DeferredWorld;
 use bevy_reflect::prelude::*;
 use rig_core::completion::Message;
-use rig_core::conversation::{Aside, AsideId, Author, AuthorKind, Entry, Halt, MessageId};
+use rig_core::conversation::{Aside, AsideId, Author, AuthorKind, Entry, Halt, MessageId, Note};
 use rig_core::effect::{EffectKind, HandlerKey};
 use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::message::UserContent;
@@ -334,6 +334,47 @@ const INBOX_HELD: &str = "rig.inbox.held";
 #[reflect(Component, Default)]
 pub struct Promised;
 
+/// Whether a message of an author may be taken into a turn now: a plugin's answer
+/// for the senders that it lets in and can take out again. `None` for any other.
+///
+/// It is asked as a turn takes the message, and nowhere before, so what it says has
+/// to be true at that moment. A message it says no to stays in the inbox. So does
+/// every one it answers for until a turn takes it, also after a restart, and each
+/// has a request id of its own ([`Author::request`]).
+#[derive(Resource, Clone)]
+pub struct InboxGate(pub Arc<dyn Fn(&Author) -> Option<bool> + Send + Sync>);
+
+/// Finishes each move of a message that the end of the log cut in two: one that is in
+/// `conversation` or was given back in a note is in no inbox, and one that was given
+/// back is not in the conversation. Its request says which it is.
+pub(crate) fn finish_moves(conversation: &mut Conversation, InboxGate(gate): &InboxGate) {
+    let name = |author: Option<&Author>| {
+        let author = author.filter(|author| gate(author).is_some())?;
+        author.request.clone()
+    };
+    let notes = conversation.asides();
+    let notes = notes.filter(|(_, aside)| aside.kind == Note::KIND);
+    let given: HashSet<_> = notes
+        .filter_map(|(_, note)| name(Some(&note.author)))
+        .collect();
+    for at in (0..conversation.messages().len()).rev() {
+        if name(conversation.author(at)).is_some_and(|it| given.contains(&it)) {
+            conversation.splice(at..at + 1, [], Author::rig());
+        }
+    }
+    let entries = conversation.entries();
+    let there: HashSet<_> = entries.filter_map(|entry| name(entry.author)).collect();
+    let copies = conversation.asides().filter_map(|(id, aside)| {
+        let copy = [INBOX, INBOX_HELD].contains(&aside.kind.as_str());
+        let message: Incoming = aside.read(&aside.kind).filter(|_| copy)?;
+        let it = name(Some(&message.author))?;
+        (there.contains(&it) || given.contains(&it)).then_some(id)
+    });
+    for id in copies.collect::<Vec<_>>() {
+        conversation.remove_aside(id);
+    }
+}
+
 /// On a message kept for a restart: the aside that keeps it, and the agent
 /// whose conversation has it. The message may be [`ForAgent`] another by now,
 /// and an aside's id means nothing in another conversation. However the
@@ -526,7 +567,7 @@ pub(crate) fn keep_recipient(
 /// message at once and starts a turn with it, with every message accepted with
 /// it, unless it is an `Inform` message or one a restart brought back
 /// ([`Restored`]), which is kept for the next turn; and
-/// keeps it, [`Started`], for a busy agent.
+/// keeps it, [`Started`], for a busy agent, or as the [`InboxGate`] says.
 pub(crate) fn accept(
     ready: Query<
         (
@@ -540,7 +581,7 @@ pub(crate) fn accept(
         ReadyToStart,
     >,
     mut agents: Query<(&mut Conversation, Option<&Connection>, Has<ActiveTurn>), With<Agent>>,
-    marks: Query<&InboxMark>,
+    inboxes: Inboxes,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -569,7 +610,8 @@ pub(crate) fn accept(
                 .try_insert_if_new(Outcome::new(Resolution::custom("empty")));
             continue;
         }
-        if busy {
+        let gate = inboxes.gate(message);
+        if busy || gate == Some(false) || gate.is_some() && restored {
             commands.entity(entity).try_insert(Started { at });
             continue;
         }
@@ -578,15 +620,34 @@ pub(crate) fn accept(
         let starts = message.mode != DeliveryMode::Inform && !restored;
         let turn = joins.or_else(|| starts.then(|| commands.spawn(TurnOf(agent)).id()));
         commands.entity(entity).try_insert(Started { at });
+        if let Some(turn) = turn.filter(|_| joins.is_none()) {
+            // What waited for a turn goes before the message that starts one.
+            let waited = inboxes.of(agent).into_iter();
+            let waited = waited
+                .filter(|(.., message)| message.mode != DeliveryMode::Queue)
+                .map(|(entity, _, message)| (entity, message));
+            let into = (Some(turn), &mut commands);
+            deliver(
+                agent,
+                connection,
+                waited,
+                &mut conversation,
+                &mut notices,
+                into,
+            );
+        }
         deliver(
             agent,
             connection,
             [(entity, message)],
             &mut conversation,
             &mut notices,
-            (turn, &marks, &mut commands),
+            (turn, &mut commands),
         );
-        let Some(turn) = turn else { continue };
+        let Some(turn) = turn else {
+            conversation.halt(Halt::Kept);
+            continue;
+        };
         if joins.is_none() {
             starting.insert(agent, turn);
             // The turn's first call is the message's work.
@@ -625,7 +686,7 @@ pub(crate) fn carry_on_accepted(
         let Some(next) = inboxes.carry_on(agent) else {
             continue;
         };
-        let into = (Some(turn), &inboxes.marks, &mut commands);
+        let into = (Some(turn), &mut commands);
         deliver(agent, connection, next, &mut log, &mut notices, into);
         take_outcome(&mut commands, turn, holds);
         commands.spawn(turn_call(turn, agent));
@@ -637,8 +698,7 @@ pub(crate) fn carry_on_accepted(
 /// decision becomes its [`Outcome`] only at Start.
 #[derive(SystemParam)]
 pub(crate) struct Inboxes<'w, 's> {
-    /// What keeps each message for a restart, for [`deliver`].
-    pub(crate) marks: Query<'w, 's, &'static InboxMark>,
+    gate: Option<Res<'w, InboxGate>>,
     work: Query<'w, 's, &'static AgentWork>,
     accepted: Query<
         'w,
@@ -672,7 +732,8 @@ pub(crate) struct Inboxes<'w, 's> {
 }
 
 impl Inboxes<'_, '_> {
-    fn pending(&self, agent: Entity) -> impl Iterator<Item = (Entity, &Effect, &Incoming)> {
+    /// What `agent` accepted and was not given yet.
+    fn accepted(&self, agent: Entity) -> impl Iterator<Item = (Entity, &Effect, &Incoming)> {
         let work = self.work.relationship_sources::<AgentWork>(agent);
         self.accepted
             .iter_many(work)
@@ -682,7 +743,18 @@ impl Inboxes<'_, '_> {
             })
     }
 
-    /// What `agent` accepted and was not given yet, oldest first.
+    /// What the [`InboxGate`] says of `message` now.
+    fn gate(&self, message: &Incoming) -> Option<bool> {
+        (self.gate.as_ref()?.0)(&message.author)
+    }
+
+    /// What a turn of `agent` may take of what it accepted.
+    fn pending(&self, agent: Entity) -> impl Iterator<Item = (Entity, &Effect, &Incoming)> {
+        self.accepted(agent)
+            .filter(|(_, _, message)| self.gate(message) != Some(false))
+    }
+
+    /// What a turn of `agent` may take of what it accepted, oldest first.
     pub(crate) fn of(&self, agent: Entity) -> Vec<(Entity, &Effect, &Incoming)> {
         let mut waiting: Vec<_> = self.pending(agent).collect();
         waiting.sort_unstable_by_key(|(_, effect, ..)| effect.id());
@@ -730,7 +802,8 @@ impl Inboxes<'_, '_> {
 /// decided it, in [`GateSystems::Fallback`](super::stage::GateSystems::Fallback):
 /// hands the user's back to the views, joined in one [`Recalled`] in the
 /// order they were sent with any [`Unanswered`] ones, and puts the others
-/// in the conversation, left halted for the next turn.
+/// in the conversation, left halted for the next turn. What the [`InboxGate`]
+/// answers for stays, to go along with the next turn and start none.
 pub(crate) fn settle_unsent(
     inboxes: Inboxes,
     mut agents: Query<
@@ -749,8 +822,18 @@ pub(crate) fn settle_unsent(
 ) {
     for (agent, mut conversation, connection, busy, unanswered) in &mut agents {
         let mut typed = Vec::new();
-        let unsent = if busy { Vec::new() } else { inboxes.of(agent) };
+        let accepted = inboxes.accepted(agent).filter(|_| !busy);
+        let mut unsent: Vec<_> = accepted.collect();
+        unsent.sort_unstable_by_key(|(_, effect, ..)| effect.id());
         for (entity, _, message) in unsent {
+            if inboxes.gate(message).is_some() {
+                if message.mode != DeliveryMode::Inform {
+                    let mut waits = message.clone();
+                    waits.mode = DeliveryMode::Inform;
+                    commands.entity(entity).try_insert(waits);
+                }
+                continue;
+            }
             if message.author == Author::user() {
                 commands
                     .entity(entity)
@@ -764,8 +847,9 @@ pub(crate) fn settle_unsent(
                 [(entity, message)],
                 &mut conversation,
                 &mut notices,
-                (None, &inboxes.marks, &mut commands),
+                (None, &mut commands),
             );
+            conversation.halt(Halt::Kept);
         }
         if let Some(Unanswered { texts, kept }) = unanswered {
             commands.entity(agent).try_remove::<Unanswered>();
@@ -826,9 +910,8 @@ pub(crate) fn message_kind(message: &Incoming) -> (HandlerKey, EffectKind) {
 }
 
 /// Puts each of `messages`, accepted by `agent`, in its `conversation`
-/// and answers it as delivered, [`DeliveredIn`] the turn `into` names. Without
-/// one it is left for the next turn. Its copy in the inbox goes in the same change
-/// of the conversation, by its mark. Each goes in as a user message of its own by its author: its parts
+/// and answers it as delivered, [`DeliveredIn`] the turn `into` names, if
+/// any. Each goes in as a user message of its own by its author: its parts
 /// in order, each attachment the model of `connection` takes and each text
 /// trimmed except literal host output. The first text is headed by its author when not the
 /// user's own. The author is kept, and logged, unless it is the plain
@@ -839,7 +922,7 @@ pub(crate) fn deliver<'a>(
     messages: impl IntoIterator<Item = (Entity, &'a Incoming)>,
     conversation: &mut Conversation,
     notices: &mut MessageWriter<Notice>,
-    (into, marks, commands): (Option<Entity>, &Query<&InboxMark>, &mut Commands),
+    (into, commands): (Option<Entity>, &mut Commands),
 ) {
     let spec = connection.map(|connection| &*connection.spec);
     for (entity, message) in messages {
@@ -886,9 +969,7 @@ pub(crate) fn deliver<'a>(
             true => entry,
             false => entry.by(message.author.clone()),
         };
-        let mark = marks.get(entity).ok().filter(|mark| mark.agent == agent);
-        let halt = into.is_none().then_some(Halt::Kept);
-        let id = conversation.take_in(entry, halt, mark.map(|mark| mark.id));
+        let id = conversation.push(entry);
         let mut delivered = commands.entity(entity);
         delivered.try_insert_if_new(Outcome::new(Resolution::custom("delivered")));
         match into {

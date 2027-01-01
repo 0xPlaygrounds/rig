@@ -1,5 +1,6 @@
 use super::*;
 use crate::tab::tests::{Seat, seat};
+use crate::tests::ordinary::Paired;
 use crate::tests::{Running, Runs, need};
 use rig_harness::companion::Partner;
 use rig_harness::rig_core::Model;
@@ -93,4 +94,30 @@ fn a_request_that_is_not_known_is_not_said_again() {
         assert_eq!(kind, Kind::Failed, "{text}");
         assert!(!text.contains("SECRETCODE"), "{text}");
     }
+}
+
+/// Who is paired cannot be saved, so the command says that it failed. Still nothing that
+/// the machine has waiting is taken from then on.
+#[test]
+fn a_machine_is_out_though_that_cannot_be_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    let (seat, paired) = (seat(), Paired::new());
+    let home = Home::at(seat.dir.path());
+    let desk = Desk {
+        node: paired.open("home"),
+        ..desk(&seat, None)
+    };
+    assert!(desk.open(&home).is_ok());
+    let own = paired.home().join("self");
+    let may_write = |mode| {
+        let mode = fs::Permissions::from_mode(mode);
+        assert!(fs::set_permissions(&own, mode).is_ok());
+    };
+    may_write(0o500);
+    let (kind, text) = said(&home, "unpair tablet");
+    may_write(0o700);
+    assert_eq!(kind, Kind::Failed, "{text}");
+    let senders = seat.running.client().senders();
+    let may = ["laptop", "tablet"].map(|peer| senders.may(peer));
+    assert_eq!(may, [Some(true), Some(false)]);
 }

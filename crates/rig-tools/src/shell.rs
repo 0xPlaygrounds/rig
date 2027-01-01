@@ -227,7 +227,8 @@ impl Shell {
                 true
             })
             .map_err(|error| {
-                ToolExecutionError::other(format!("waiting for the command failed: {error}"))
+                // It began, so nobody knows how far it came.
+                ToolExecutionError::cancelled(format!("waiting for the command failed: {error}"))
             })?;
         let silent = !kept.written;
         let (mut output, cut) = kept.text();

@@ -84,12 +84,14 @@ fn is_held(layout: &HoldLayout) -> Result<bool, Box<dyn Error>> {
     Ok(holder(layout)?.is_some())
 }
 
-/// Stops the Rig that the process `own` holds, and no other that has come since.
-fn stop_own(layout: &HoldLayout, own: u32) -> Result<(), Box<dyn Error>> {
-    if holder(layout)? == Some(own) {
+/// Stops the Rig that the process `own` holds, and no other that has come since. Whether
+/// it still held it.
+fn stop_own(layout: &HoldLayout, own: u32) -> Result<bool, Box<dyn Error>> {
+    let holds = holder(layout)? == Some(own);
+    if holds {
         stop_session(layout, HELD, GRACE + Duration::from_secs(10))?;
     }
-    Ok(())
+    Ok(holds)
 }
 
 fn start(
@@ -257,9 +259,7 @@ fn stop(
     layout: &HoldLayout,
     yes: bool,
 ) -> Result<ExitCode, Box<dyn Error>> {
-    if !is_held(layout)? {
-        return Err("no rig is held here".into());
-    }
+    let own = holder(layout)?.ok_or("no rig is held here")?;
     // Another Rig that has the links says nothing of this one.
     let working = held(home).ok().map(|(_, working)| working);
     let what = match working {
@@ -277,7 +277,11 @@ fn stop(
             return Ok(ExitCode::SUCCESS);
         }
     }
-    stop_session(layout, HELD, GRACE + Duration::from_secs(10))?;
+    if !stop_own(layout, own)? {
+        return Err(
+            "it ended by itself meanwhile. What `rig node status` shows now came later".into(),
+        );
+    }
     println!("It is stopped.");
     Ok(ExitCode::SUCCESS)
 }

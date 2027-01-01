@@ -322,9 +322,16 @@ impl Desk {
             ("invite", "") => self.invite(line),
             ("pair", "") => self.pair(line),
             ("unpair", name) if !name.is_empty() => {
-                // Its rights first, then what it has waiting.
-                let id = self.node.unpair(name).map_err(text)?;
-                let gone = self.client.remove(id);
+                // What it has waiting first, in memory: the rest can fail or wait.
+                let peers = self.node.peers().into_iter();
+                let gone = peers
+                    .filter(|(_, known)| known == name)
+                    .map(|(id, _)| self.client.remove(id))
+                    .last();
+                self.node.unpair(name).map_err(text)?;
+                let Some(gone) = gone else {
+                    return Ok(format!("{name} is out."));
+                };
                 let gone = async { timeout(DROPPED, gone).await };
                 Ok(match self.runtime.block_on(gone) {
                     Ok(Ok(())) => format!("{name} is out. What it had waiting is dropped."),

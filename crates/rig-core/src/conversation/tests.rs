@@ -126,8 +126,6 @@ fn a_fold_of_the_outbox_equals_the_live_value() {
             to: 1,
             removed: vec![MessageId(99)],
             with: Vec::new(),
-            halt: None,
-            notes: Vec::new(),
         },
         by: None,
         at: None,
@@ -691,54 +689,4 @@ fn ids_read_back_from_their_plain_form() {
     assert_eq!(aside.to_string(), format!("a{}", aside.get()));
     assert_eq!(aside.to_string().parse(), Ok(aside));
     assert_eq!("m0".parse::<AsideId>(), Err(ParseIdError("m0".to_owned())));
-}
-
-/// A message that waited goes in with one change, and comes out with one: nothing
-/// is between, and a copy that applies them is the same.
-#[test]
-fn a_message_goes_in_and_out_unanswered_in_one_change() {
-    let mut conversation = Conversation::from_messages([Message::user("a")]);
-    conversation.push(Message::assistant("b"));
-    let mut copy = conversation.clone();
-    let waits = Aside::new("inbox", Author::rig(), serde_json::json!("c"));
-    let waits = conversation.add_aside(waits);
-    let other = conversation.take_in(Message::user("other"), Some(Halt::Kept), None);
-    conversation.take_unsaved();
-    copy.clone_from(&conversation);
-
-    conversation.take_in(Message::user("c"), Some(Halt::Kept), Some(waits));
-    assert_eq!(conversation.halted(), Some(Halt::Kept));
-    assert_eq!(conversation.asides().count(), 0);
-    let at = conversation.index_of(other).expect("it is there");
-    conversation.take_out(at, Author::plugin("test"));
-    assert_eq!(conversation.halted(), Some(Halt::Kept));
-    let last = conversation.messages().len() - 1;
-    conversation.take_out(last, Author::plugin("test"));
-    assert_eq!(conversation.halted(), None, "the model answered the last");
-
-    let changes = conversation.take_unsaved();
-    assert_eq!(changes.len(), 3);
-    for change in &changes {
-        copy.apply(change).expect("it fits");
-        assert!(!copy.awaits_model(), "{change:?}");
-    }
-    assert_eq!(copy, conversation);
-}
-
-/// What an edit says of the entries it took out is in the same change.
-#[test]
-fn a_note_takes_the_place_of_an_entry_in_one_change() {
-    let mut conversation = Conversation::from_messages([Message::user("a")]);
-    conversation.take_unsaved();
-    let mut copy = conversation.clone();
-    let note = Note::new("Not answered", "a").aside(Author::user(), None);
-    conversation.restore_with_notes(.., Vec::new(), vec![note.clone()], Author::rig());
-    let changes = conversation.take_unsaved();
-    assert_eq!(changes.len(), 1);
-    for change in &changes {
-        copy.apply(change).expect("it fits");
-    }
-    assert_eq!(copy, conversation);
-    assert!(conversation.messages().is_empty());
-    assert!(conversation.asides().map(|(_, aside)| aside).eq([&note]));
 }

@@ -121,7 +121,7 @@ fn check_images(vision: bool) {
         let changes = h.app.world().resource::<Messages<ConversationChanged>>();
         let mut reports = changes.get_cursor();
         let mut reports = reports.read(changes).filter_map(|event| {
-            let Change::Push { entries, .. } = &event.change.change else {
+            let Change::Push { entries } = &event.change.change else {
                 return None;
             };
             let entry = entries
