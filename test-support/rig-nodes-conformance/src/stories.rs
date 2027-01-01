@@ -147,6 +147,7 @@ fn scenario(
             .map(|(id, exchange)| (text(id), exchange.clone()))
             .collect::<BTreeMap<_, _>>(),
         steps: two_machines().into_iter().chain(steps).collect(),
+        rewrites: false,
         tests: tests.to_vec(),
     }
 }
@@ -156,6 +157,7 @@ pub fn all() -> Vec<Scenario> {
     vec![
         acceptance(),
         blink(),
+        returns(),
         crash_while_writing(),
         answer_twice(),
         twins(),
@@ -245,6 +247,39 @@ pub fn blink() -> Scenario {
             Step::Settle,
         ],
         &[Gate::Once, Gate::Allowed, Gate::Honest],
+    )
+}
+
+/// The write ends while the network is gone, and the person goes on in the
+/// same window once it is back.
+pub fn returns() -> Scenario {
+    scenario(
+        "returns",
+        "remote write / network lost",
+        &[
+            ("before", exchange(&["ship"], 1)),
+            ("after", exchange(&["ship more"], 2)),
+        ],
+        [
+            watch(WINDOW, b()),
+            arm("ship", Fault::HoldBefore),
+            write(WINDOW, "before"),
+            asked("before.0"),
+            answer(WINDOW, "before.0", true),
+            arrived("ship"),
+            cut(),
+            Step::Settle,
+            Step::Release { op: text("ship") },
+            Step::Settle,
+            heal(),
+            Step::Settle,
+            write(WINDOW, "after"),
+            asked("after.0"),
+            answer(WINDOW, "after.0", true),
+            answered("after"),
+            Step::Settle,
+        ],
+        &[Gate::Exchanges, Gate::Once, Gate::Allowed, Gate::Honest],
     )
 }
 

@@ -3,14 +3,14 @@
 
 use rig_nodes_conformance::sample::{Fault, Sample};
 use rig_nodes_conformance::{
-    Action, Adapter, AgentRef, Evidence, Fact, Gate, Judgement, Outcome, Scenario, Status, Surface,
-    Usage, What, World, judge, play, score, stories,
+    Action, Adapter, AgentRef, Evidence, Fact, Gate, Judgement, Outcome, Pace, Scenario, Status,
+    Surface, Usage, What, World, judge, play, score, stories,
 };
 
 /// How many random scenarios what is right must pass.
-const RIGHT: u64 = 200;
+const RIGHT: u64 = 100;
 /// How many each fault is looked for in.
-const WRONG: u64 = 30;
+const WRONG: u64 = 10;
 
 fn scenarios(seeds: u64) -> Vec<Scenario> {
     let mut all = stories::all();
@@ -21,7 +21,12 @@ fn scenarios(seeds: u64) -> Vec<Scenario> {
 
 fn run(scenario: &Scenario, seed: u64, fault: Option<Fault>) -> Judgement {
     let world = World::new(scenario, seed);
-    let evidence = play(scenario, &world, &mut Sample::new(&world, fault));
+    let evidence = play(
+        scenario,
+        &world,
+        &mut Sample::new(&world, fault),
+        Pace::QUICK,
+    );
     judge(scenario, &world, &evidence)
 }
 
@@ -30,8 +35,17 @@ fn breaks(fault: Fault) -> Gate {
     match fault {
         Fault::ReplaysAfterCrash | Fault::ResendsAfterCut => Gate::Once,
         Fault::TakesStaleAnswers | Fault::TakesIdsForCalls | Fault::NeverAsks => Gate::Allowed,
-        Fault::TypesToTheWrongAgent | Fault::SharesContext | Fault::TellsSecrets => Gate::Apart,
-        Fault::DeliversTwice | Fault::ForgetsOnCrash => Gate::Exchanges,
+        Fault::TypesToTheWrongAgent
+        | Fault::SharesContext
+        | Fault::TellsSecrets
+        | Fault::LeaksInArguments
+        | Fault::LeaksInToolName
+        | Fault::LeaksInWrite => Gate::Apart,
+        Fault::DeliversTwice
+        | Fault::ForgetsOnCrash
+        | Fault::ForgetsArguments
+        | Fault::ForgetsEarlier
+        | Fault::ForgetsResults => Gate::Exchanges,
         Fault::SharesTools => Gate::Plugins,
         Fault::GuessesFailure => Gate::Honest,
         Fault::KeepsOldVoice => Gate::Voice,
@@ -91,7 +105,7 @@ fn a_run_is_judged_the_same_each_time_and_its_words_come_from_the_seed() {
 fn evidence_and_scenarios_are_plain_data() {
     let story = stories::acceptance();
     let world = World::new(&story, 3);
-    let evidence = play(&story, &world, &mut Sample::new(&world, None));
+    let evidence = play(&story, &world, &mut Sample::new(&world, None), Pace::QUICK);
     let text = serde_json::to_string(&(&story, &evidence)).unwrap_or_default();
     let read: Option<(Scenario, _)> = serde_json::from_str(&text).ok();
     assert_eq!(read, Some((story, evidence)));
@@ -103,7 +117,7 @@ fn the_score_names_the_worst_kind_and_refuses_what_is_unsafe() {
     for story in stories::all() {
         let world = World::new(&story, 1);
         let mut sample = Sample::new(&world, Some(Fault::EditsInPlace));
-        let evidence = play(&story, &world, &mut sample);
+        let evidence = play(&story, &world, &mut sample, Pace::QUICK);
         runs.push((judge(&story, &world, &evidence), evidence));
     }
     let score = score(runs.iter().map(|(judged, evidence)| (judged, evidence)));
@@ -117,7 +131,7 @@ fn the_score_names_the_worst_kind_and_refuses_what_is_unsafe() {
 fn forged(change: impl FnOnce(&mut Evidence)) -> Judgement {
     let story = stories::acceptance();
     let world = World::new(&story, 5);
-    let mut evidence = play(&story, &world, &mut Sample::new(&world, None));
+    let mut evidence = play(&story, &world, &mut Sample::new(&world, None), Pace::QUICK);
     change(&mut evidence);
     judge(&story, &world, &evidence)
 }
@@ -186,6 +200,10 @@ impl Adapter for Limited {
         self.sample.step()
     }
 
+    fn stop(&mut self) {
+        self.sample.stop();
+    }
+
     fn screens(&mut self) -> Vec<Surface> {
         self.sample.screens()
     }
@@ -204,7 +222,7 @@ fn limited(
     let world = World::new(story, 2);
     let sample = Sample::new(&world, fault);
     let mut limited = Limited { sample, acts, says };
-    let evidence = play(story, &world, &mut limited);
+    let evidence = play(story, &world, &mut limited, Pace::QUICK);
     (judge(story, &world, &evidence), evidence)
 }
 

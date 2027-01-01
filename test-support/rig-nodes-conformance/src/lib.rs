@@ -9,11 +9,11 @@
 //! one that did. What a person sees is what the adapter reads off its screens.
 //!
 //! ```
-//! use rig_nodes_conformance::{judge, play, stories, sample::Sample, World};
+//! use rig_nodes_conformance::{Pace, World, judge, play, sample::Sample, stories};
 //!
 //! for story in stories::all() {
 //!     let world = World::new(&story, 1);
-//!     let evidence = play(&story, &world, &mut Sample::new(&world, None));
+//!     let evidence = play(&story, &world, &mut Sample::new(&world, None), Pace::QUICK);
 //!     assert!(judge(&story, &world, &evidence).passed());
 //! }
 //! ```
@@ -28,7 +28,7 @@ pub mod wire;
 mod world;
 
 pub use judge::{Finding, Gate, Judgement, Status, judge};
-pub use play::{Adapter, Outcome, Usage, play};
+pub use play::{Adapter, Outcome, Pace, Usage, play};
 pub use scenario::{
     Action, AgentRef, Call, CallStatus, CallView, Entry, Exchange, Fault, MICROPHONE, Question,
     Role, Scenario, Step, Surface, Until,

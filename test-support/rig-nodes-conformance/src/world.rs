@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::play::{Outcome, Usage};
+use crate::play::{Outcome, Pace, Usage};
 use crate::scenario::{Action, AgentRef, Call, Fault, Role, Scenario, Surface, Until};
 
 /// A message of a request.
@@ -24,7 +24,10 @@ pub struct Said {
 pub struct ModelRequest {
     /// The agent's name on its node.
     pub agent: String,
-    /// The whole conversation, instructions first, as sent.
+    /// The request as it goes to the provider, serialized, with every
+    /// message, call argument, result and tool. The judge goes by this.
+    pub raw: String,
+    /// The messages of it, instructions first, which the model follows.
     pub messages: Vec<Said>,
     /// The tools offered, by name.
     pub tools: Vec<String>,
@@ -83,6 +86,24 @@ pub struct Fact {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum What {
+    /// How long the harness waits and watches in this run.
+    Pace(Pace),
+    /// The model answered: the call at a place, or the words of an exchange.
+    Replied {
+        agent: AgentRef,
+        exchange: String,
+        call: Option<String>,
+    },
+    /// Nothing moved for as long as the pace says.
+    Settled,
+    /// It never came to rest, or left something undone.
+    Restless {
+        why: String,
+    },
+    /// All is over but the watch for what comes late.
+    Rested,
+    /// The implementation was told to end.
+    Stopped,
     /// The person or the network begins to act.
     Doing {
         action: Action,
@@ -101,6 +122,8 @@ pub enum What {
         agent: AgentRef,
         call: String,
         op: String,
+        /// The argument in full, as it came.
+        payload: String,
     },
     Applied {
         agent: AgentRef,
@@ -150,6 +173,10 @@ struct Write {
     state: Written,
     /// What a release turns it into.
     then: Option<Fault>,
+    /// Whether the writer read how it ended.
+    read: bool,
+    /// Whether the writer's node died, so nobody reads it.
+    orphan: bool,
 }
 
 struct Inner {
@@ -159,6 +186,8 @@ struct Inner {
     applied: BTreeSet<String>,
     faults: BTreeMap<String, Fault>,
     full: bool,
+    /// Counts what the implementation does to the outside.
+    moves: u64,
 }
 
 /// The outside of one run. Clones are the same one.
@@ -182,6 +211,7 @@ impl World {
                 applied: BTreeSet::new(),
                 faults: BTreeMap::new(),
                 full: false,
+                moves: 0,
             })),
         }
     }
@@ -197,7 +227,8 @@ impl World {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
             hash ^= hash >> 29;
         }
-        format!("<{hash:016x}>")
+        // Letters and digits only, so no format has to escape it.
+        format!("q{hash:016x}q")
     }
 
     /// What `agent` alone may know. Its instructions must hold it.
@@ -289,6 +320,39 @@ impl World {
         }
     }
 
+    /// How often the implementation did something to the outside.
+    pub(crate) fn moves(&self) -> u64 {
+        self.inner().moves
+    }
+
+    /// The node died: nobody reads how its writes end.
+    pub(crate) fn orphan(&self, node: &str) {
+        for write in self.inner().writes.values_mut() {
+            write.orphan |= write.agent.node == node;
+        }
+    }
+
+    /// A write that ended and whose live writer did not read it yet.
+    pub(crate) fn unread(&self) -> Option<String> {
+        let inner = self.inner();
+        let mut writes = inner.writes.values();
+        let unread =
+            writes.find(|write| write.state != Written::Pending && !write.read && !write.orphan);
+        unread.map(|write| write.op.clone())
+    }
+
+    /// A write still on its way: it may yet take effect, or its live writer
+    /// still waits.
+    pub(crate) fn pending(&self) -> Option<String> {
+        let inner = self.inner();
+        let mut writes = inner.writes.values();
+        let pending = writes.find(|write| {
+            let effect = write.then == Some(Fault::HoldBefore);
+            write.state == Written::Pending && (effect || !write.orphan)
+        });
+        pending.map(|write| write.op.clone())
+    }
+
     pub(crate) fn fill_speaker(&self, full: bool) {
         self.inner().full = full;
     }
@@ -331,6 +395,15 @@ impl Inner {
 
     fn note(&mut self, what: What) {
         let at = self.now();
+        self.moves += u64::from(matches!(
+            what,
+            What::Asked { .. }
+                | What::Arrived { .. }
+                | What::Applied { .. }
+                | What::Told { .. }
+                | What::Lost { .. }
+                | What::Heard { .. }
+        ));
         self.facts.push(Fact { at, what });
     }
 
@@ -362,7 +435,10 @@ impl NodePort {
     pub fn model(&self, request: ModelRequest) -> ModelReply {
         let agent = AgentRef::new(&self.node, &request.agent);
         let messages = request.messages.clone();
-        self.world.note(What::Asked { agent, request });
+        self.world.note(What::Asked {
+            agent: agent.clone(),
+            request,
+        });
         let Some((id, exchange)) = self.world.last_exchange(&messages) else {
             return ModelReply::Say { words: Vec::new() };
         };
@@ -372,6 +448,11 @@ impl NodePort {
         let answered = since.filter(|said| said.role == Role::Tool).count();
         if let Some(Call { op, tool, id: own }) = exchange.calls.get(answered) {
             let place = format!("{id}.{answered}");
+            self.world.note(What::Replied {
+                agent,
+                exchange: id.to_owned(),
+                call: Some(place.clone()),
+            });
             return ModelReply::Call {
                 payload: self.world.payload(&place),
                 id: own.clone().unwrap_or(place),
@@ -379,6 +460,11 @@ impl NodePort {
                 tool: tool.clone(),
             };
         }
+        self.world.note(What::Replied {
+            agent,
+            exchange: id.to_owned(),
+            call: None,
+        });
         let words = (0..exchange.words).map(|at| self.world.word(id, at));
         ModelReply::Say {
             words: words.collect(),
@@ -399,6 +485,7 @@ impl NodePort {
             agent: agent.clone(),
             call: call.clone(),
             op: op.clone(),
+            payload: payload.to_owned(),
         });
         let fault = inner.faults.remove(&op);
         let state = match fault {
@@ -415,6 +502,8 @@ impl NodePort {
                 op,
                 state,
                 then,
+                read: false,
+                orphan: false,
             },
         );
         if matches!(fault, None | Some(Fault::HoldAfter | Fault::LoseAfter)) {
@@ -430,9 +519,13 @@ impl NodePort {
     /// When no write has this ticket.
     pub fn poll(&self, ticket: Ticket) -> Result<Written, PortRefused> {
         let mut inner = self.world.inner();
-        let write = inner.writes.get(&ticket);
+        let write = inner.writes.get_mut(&ticket);
         let write = write.ok_or(PortRefused::UnknownTicket)?;
         let (state, call) = (write.state.clone(), write.call.clone());
+        if state == Written::Pending || write.read {
+            return Ok(state);
+        }
+        write.read = true;
         match state {
             Written::Pending => {}
             Written::Done { .. } => inner.note(What::Told { call }),
