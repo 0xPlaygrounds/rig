@@ -227,6 +227,19 @@ await check('the corner leads back from a page that leaves nothing to click on',
   await sleep(4000)
   is('the bar, as it is not offered again', await tab.bar(), '')
 })
+await check('the corner leads back from a page that breaks each message to Rig', async () => {
+  const now = await shown()
+  await tried(more(`if (!location.search) {
+    const real = MessagePort.prototype.postMessage
+    MessagePort.prototype.postMessage = function (...said) { MessagePort.prototype.postMessage = real; setInterval(() => real.call(this, { action: { t: 'draft', target: 'k', text: 1n } }), 50); return real.apply(this, said) }
+  }`)(color('rgb(0, 80, 80)')(shipped)))
+  await offered()
+  await change('rgb(0, 80, 80)')
+  await sleep(1500)
+  await tab.click('#back', tab.outer)
+  await until('it asks which', async () => (await tab.bar()).includes('the one before'))
+  await change(now)
+})
 await check('the command leads back to the page that is built in', async () => {
   const before = await shown()
   const next = await browser.open(pathToFileURL(await rig('built-in')).href)

@@ -39,7 +39,12 @@ export async function open(src, use) {
       }
       if (listens) ready = true
       else if (fault) { faults.push(fault); use?.fails(new Error(fault), page) }
-      else if (action) { if (use) use.asked(action, page); else said.push(action) }
+      else if (action) {
+        // As frame.js sends it. What is no JSON could not be told to Rig, nor anything after it.
+        try { action = JSON.parse(JSON.stringify(action)) } catch { return }
+        if (Object(action) !== action) return
+        if (use) use.asked(action, page); else said.push(action)
+      }
       else { const { resolve, reject } = waits.get(n) ?? {}; waits.delete(n); if (error === undefined) resolve?.(value); else reject?.(new Error(error)) }
     }
     source.postMessage('rig', '*', [port2]) // a sandboxed frame has no address to name
