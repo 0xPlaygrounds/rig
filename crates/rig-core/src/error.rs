@@ -415,10 +415,14 @@ impl ErrorReport {
         class
     }
 
+    /// The provider's preserved reply, when this report carries one.
+    pub fn provider_response(&self) -> Option<&ProviderResponseError> {
+        self.provider_response.as_ref()
+    }
+
     /// The provider response body preserved on this report, if any.
     pub fn provider_response_body(&self) -> Option<&str> {
-        self.provider_response
-            .as_ref()
+        self.provider_response()
             .map(|response| response.body.as_str())
     }
 
@@ -429,8 +433,7 @@ impl ErrorReport {
 
     /// The preserved provider response headers, if any.
     pub fn provider_response_headers(&self) -> Option<&http::HeaderMap> {
-        self.provider_response
-            .as_ref()
+        self.provider_response()
             .and_then(|response| response.headers.as_ref())
     }
 
