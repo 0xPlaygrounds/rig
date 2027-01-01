@@ -462,11 +462,17 @@ fn pump(world: &mut World) {
 pub(crate) fn turn(
     companion: Res<Companion>,
     settings: Option<Res<VoiceSettings>>,
+    spoken: Query<Entity, (With<Incoming>, With<Spoken>)>,
     mut wanted: ResMut<VoiceWanted>,
     mut pipeline: ResMut<Pipeline>,
+    mut commands: Commands,
 ) {
     if pipeline.picked == *companion {
         return;
+    }
+    // What 33 has not begun with is answered without the voice.
+    for message in &spoken {
+        commands.entity(message).try_remove::<Spoken>();
     }
     pipeline.hush();
     (pipeline.aloud, pipeline.reply) = (false, None);
@@ -505,7 +511,12 @@ fn hear(world: &mut World, to: Companion, heard: Result<String, String>) {
         // Not a slash command, whatever was heard.
         let mut message = Incoming::new(text, DeliveryMode::Steer);
         message.literal = true;
-        world.spawn((message, ForAgent(me), Spoken));
+        let aloud = world.resource::<Pipeline>().picked == to;
+        let message = world.spawn((message, ForAgent(me))).id();
+        // Not if they turned away since they said it.
+        if aloud {
+            world.entity_mut(message).insert(Spoken);
+        }
     }
 }
 
