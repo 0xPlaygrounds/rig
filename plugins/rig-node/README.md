@@ -33,6 +33,10 @@ session. Leave the browser tab open. It reconnects on its own.
 **To end it:** `rig node stop`. It asks first if agents are working. In a script,
 add `--yes`.
 
+The fox and the voice speak with agent 33, or with the agent that you pick on the
+page with "Talk to this one". `/talk-to-33` in the terminal goes back to 33, also
+in a Rig that the page does not show.
+
 ## Another machine
 
 Turn the plugin on there too, and start Rig on both. Then:

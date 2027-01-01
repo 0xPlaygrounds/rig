@@ -2,6 +2,7 @@
 
 use super::ordinary::ended;
 use super::*;
+use rig_basics::compaction::{Compact, CompactionPlugin};
 use rig_harness::rig_core::test_utils::{MockError, MockStreamEvent};
 
 /// A copy of `store`, its log `cut` only as long as that says.
@@ -94,6 +95,79 @@ fn a_removal_drops_what_waits_while_another_turn_runs() {
     running.take(submit("3", "go on"));
     running.says("here");
     assert!(!told(&model).contains(TABLET));
+}
+
+/// The plugin where a conversation can be compacted.
+struct Compacting;
+
+impl Plugin for Compacting {
+    fn build(&self, app: &mut App) {
+        let known = ["laptop", "tablet"];
+        app.add_plugins((NodePlugin::new("node", "session", known), CompactionPlugin));
+    }
+}
+
+/// The same with a real `/compact` of a long conversation, whose summary the model
+/// still writes as the machine is taken out.
+#[test]
+fn a_removal_drops_what_waits_while_the_conversation_is_compacted() {
+    let store = MemoryStore::default();
+    let mut running = Running::start(&store, &calling("hang"), &Runs::default());
+    running.fill(400);
+    running.take(submit("1", "go"));
+    running.until("running call", |rows| {
+        statuses(rows) == [CallStatus::Running]
+    });
+    for (peer, text) in [("laptop", LAPTOP), ("tablet", TABLET)] {
+        let waits = Op::Submit {
+            id: "2".into(),
+            text: text.into(),
+            from: Origin::Person,
+            queue: true,
+        };
+        assert!(matches!(
+            running.ask_as(peer, waits),
+            Reply::Accepted { .. }
+        ));
+    }
+    drop(running);
+
+    let model: Model<MockScript, MockRuntime> =
+        Model::from_stream_turns([reply("here"), reply("here"), reply("here")]);
+    let mut running = Running::boot_as(app_on(&store), &model, &Runs::default(), Compacting);
+    for _ in 0..10 {
+        running.app.update();
+    }
+    let agent = running.entity();
+    let compact = Compact {
+        entity: agent,
+        focus: String::new(),
+    };
+    running.app.world_mut().trigger(compact);
+    running.app.update();
+    let busy = |running: &Running| running.app.world().get::<ActiveTurn>(agent).is_some();
+    assert!(busy(&running), "it is not compacted");
+    let mut gone = running.client().remove("tablet");
+    running.app.update();
+    assert_eq!(gone.try_recv(), Ok(()));
+    let began = Instant::now();
+    while busy(&running) {
+        running.app.update();
+        assert!(began.elapsed() < Duration::from_secs(20), "it never ends");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(requests(&model) > 0, "no summary was asked for");
+    let rows = running.rows();
+    assert_eq!(
+        (count(&rows, LAPTOP), count(&rows, TABLET)),
+        (1, 0),
+        "{rows:#?}"
+    );
+    running.take(submit("3", "go on"));
+    running.says("here");
+    let last = model.requests().into_iter().next_back();
+    let last = serde_json::to_string(&last).unwrap_or_default();
+    assert!(last.contains(LAPTOP) && !last.contains(TABLET), "{last}");
 }
 
 /// One call of a reply ended, nobody knows how, and the session dies while the
