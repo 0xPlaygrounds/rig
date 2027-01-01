@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use rig_harness::prelude::{App, Wake};
 use rig_memory::DirStore;
 use rig_node::{Client, Node as Session, NodePlugin};
-use rig_nodes::{Grant, Grants, Link, Node, Op, Reader, Reply, Request, Target};
+use rig_nodes::{Grant, Grants, Link, Node, Reader, Reply, Request, Target};
 use rig_nodes_conformance::{AgentRef, World};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::poll_fn;

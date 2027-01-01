@@ -1,4 +1,5 @@
 use super::*;
+use crate::RowKind;
 
 fn target(agent: &str) -> Target {
     Target {
@@ -228,7 +229,7 @@ fn a_lost_message_is_told_again_as_the_same() {
     assert_eq!(sent(&mut page), [(Sending::Sending, None)]);
     page.take(&first, Err(Lost::Unknown));
     let lost = (Sending::Unknown, Some("the link was lost".to_owned()));
-    assert_eq!(sent(&mut page), [lost.clone()]);
+    assert_eq!(sent(&mut page), std::slice::from_ref(&lost));
 
     page.round();
     answer(&mut page, delta(10, 4, &[]));
