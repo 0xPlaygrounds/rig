@@ -1,28 +1,44 @@
-# Temporary: the smallest cases of the faults that readers found.
+# Temporary: three tests that fail beside the repairs, on both versions and both runners.
 name: Nodes repairs
 on:
   push:
-    branches: [nodes/repairs-check, nodes/repairs-before]
+    branches: [nodes/repairs-before]
 permissions:
   contents: read
 concurrency:
   group: nodes-repairs-${{ github.ref }}
   cancel-in-progress: false
 jobs:
-  faults:
-    name: The faults by their smallest cases
+  compare:
+    name: ${{ matrix.version.name }}, ${{ matrix.runner }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - { name: old, sha: f18e587476beaccef9e8a8f271a88ad6e6df6584 }
+          - { name: repaired, sha: cdc3ca0d252670eb58b0314d22490c0cc29df4c3 }
+        runner: [together, apart]
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ matrix.version.sha }}
           persist-credentials: false
       - uses: ./.github/actions/rust-setup
+        with:
+          nextest: 'true'
       - name: Test
         shell: bash
         run: |
-          result=0
           export RUSTFLAGS=
-          cargo test --locked --no-fail-fast -p rig-node --lib tests::faults -- --test-threads=1 || result=1
-          cargo test --locked -p rig-mcp-client --lib -- stub_tools_come_and_go a_server_that_writes_and_goes || result=1
-          exit "$result"
+          result=0
+          for time in 1 2 3; do
+            echo "ROUND $time"
+            if [ "${{ matrix.runner }}" = together ]; then
+              cargo test --locked --no-fail-fast -p rig-tools -p rig-basics --lib || result=1
+            else
+              cargo nextest run --locked --no-fail-fast --retries 0 -p rig-tools -p rig-basics --lib || result=1
+            fi
+          done
+          exit $result
