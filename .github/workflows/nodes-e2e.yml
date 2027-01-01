@@ -12,6 +12,10 @@ jobs:
       fail-fast: false
       matrix:
         seed: [381923, 607108, 982371, 170032, 110437, 812036]
+        mode: [primary]
+        include:
+          - seed: 607108
+            mode: restart
     steps:
       - uses: actions/checkout@v5
         with:
@@ -49,16 +53,16 @@ jobs:
           cp target/debug/nodes-port "$LAB/port/"
       - name: Demonstrate three failures on separate copies of clean evidence
         run: timeout 400 bash scripts/nodes-e2e/run.sh controls
-      - name: Run the paired primary histories with three replays per failure
+      - name: Run paired histories or the separate twenty restart repeats
         run: |
           target/debug/story public "$LAB/public.json"
           jq -e '.[8].name == "unasked, receipt lost"' "$LAB/public.json"
-          python3 -u scripts/nodes-e2e/trials.py ${{ matrix.seed }}
+          python3 -u scripts/nodes-e2e/trials.py ${{ matrix.seed }} ${{ matrix.mode }}
       - name: Keep each story's evidence, including failed judgments
         if: always() && env.LAB != ''
         uses: actions/upload-artifact@v6
         with:
-          name: real-windows-${{ matrix.seed }}
+          name: real-windows-${{ matrix.seed }}-${{ matrix.mode }}
           path: |
             ${{ env.LAB }}/*/evidence.json
             ${{ env.LAB }}/plan.json

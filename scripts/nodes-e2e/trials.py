@@ -80,6 +80,14 @@ def trial(row, attempt):
 rows = list(plan())
 print('SHARD', SHARD, json.dumps(rows), flush=True)
 (LAB / 'plan.json').write_text(json.dumps(rows))
+if sys.argv[2:] == ['restart']:
+    row, = (r for r in rows if r['seed'] == 16158732138306128711)
+    assert row['case'] == 'repaired' and row['params'] == dict(KILL_MS=947, REMOVE_MS=3771)
+    failures = [attempt for attempt in range(1, 21) if trial(row, attempt)]
+    if failures:
+        sys.exit(f'Failed restart repeats: {failures}')
+    sys.exit(0)
+
 if sys.argv[2:] == ['replay']:
     seeds = json.loads(Path(__file__).with_name('failures.json').read_text())[str(SHARD)]
     selected = [row for row in rows if row['seed'] in seeds]

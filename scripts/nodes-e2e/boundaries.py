@@ -110,6 +110,8 @@ with ExitStack() as stack:
             server.type('/reload')
             b.ready(previous=b.pid, screen=server)
             connected(a, b)
+            # The empty pre-reload agent can remain listed beside its replacement.
+            tab.watch({'node': b.name, 'name': 'main'}, showing='slowtools')
         {'starting': starting, 'reload': starting, 'unpair': unpair}[sys.argv[1]](a, b, tab, server)
     finally:
         log('last Firefox:', tab.text())

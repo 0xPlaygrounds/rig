@@ -81,10 +81,11 @@ class Tab:
         finally:
             self.frame()
 
-    def watch(self, agent):
+    def watch(self, agent, *, showing=None):
         def button(_):
             choices = self.frame().find_elements(By.CSS_SELECTOR, '#agents button')
-            return next((item for item in choices if item.text.startswith(agent['node'] + ' / ')), None)
+            return next((item for item in choices if item.text.startswith(agent['node'] + ' / ')
+                         and (showing is None or showing in item.text)), None)
 
         def selected(_):
             choice = button(None)

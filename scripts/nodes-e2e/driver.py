@@ -226,7 +226,8 @@ class Machine:
             log(self.name, 'start to drawn seconds', round(time.monotonic() - began, 3))
             return screen
         except Exception:
-            log('start failed:', screen.text().strip()[-2400:])
+            history = tmux('capture-pane', '-pt', screen.pane, '-S', '-100')
+            log('start failed:', re.sub(r'[A-Za-z0-9_-]{64,}', '[redacted]', history).strip()[-2400:])
             build = self.home / 'build.log'
             if build.exists():
                 log('last build:', build.read_text(errors='replace')[-1600:])

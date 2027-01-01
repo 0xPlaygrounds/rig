@@ -137,6 +137,11 @@ fn held(phase: &str) -> Result<Scenario, Box<dyn Error>> {
         Step::Wait(Until::Arrived { op: op.clone() }),
     ]);
     let status = if phase == "after" {
+        story
+            .exchanges
+            .get_mut("long")
+            .ok_or("no long exchange")?
+            .words = 1;
         story.steps.extend([
             Step::Release { op: op.clone() },
             Step::Wait(Until::Answered {
