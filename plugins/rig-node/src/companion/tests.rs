@@ -373,11 +373,26 @@ fn words_that_wait_behind_a_turn_that_hangs_are_told_of() {
 #[test]
 fn without_links_nothing_is_sent_and_the_person_is_told() {
     let mut seat = seat(&["an answer"]);
+    let home = scratch_home("companion-not-sent");
+    assert!(std::fs::create_dir_all(home.node()).is_ok());
+    seat.running.app.insert_resource(RigHome(home.clone()));
+    // The link is gone, and then there is nothing to send it with at all.
+    if let Ok(mut linked) = seat.way.linked.lock() {
+        *linked = None;
+    }
+    let words = seat.say("over no link");
+    let why = seat.came_of(words);
+    assert!(
+        matches!(&why, Some(Answer::Failed(why)) if why.contains("not reachable. It is in")),
+        "{why:?}"
+    );
     seat.running.app.world_mut().remove_resource::<Reach>();
     let words = seat.say("hello");
     let why = seat.came_of(words);
     assert!(matches!(why, Some(Answer::Failed(_))), "{why:?}");
     assert_eq!(seat.heard("hello"), 0);
+    let kept = std::fs::read_to_string(home.node().join("not-sent.txt"));
+    assert_eq!(kept.ok().as_deref(), Some("over no link\nhello\n"));
 }
 
 #[test]

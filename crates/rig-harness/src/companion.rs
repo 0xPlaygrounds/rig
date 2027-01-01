@@ -37,6 +37,13 @@ pub struct Partner {
 #[reflect(Resource, Saved, Default)]
 pub struct Companion(pub Option<Partner>);
 
+impl Companion {
+    /// Whether nobody else is picked.
+    pub fn is_33(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
 /// What the person said or wrote to a picked agent. They are for `to`, whoever
 /// is picked by now.
 #[derive(Component, Clone, Debug, PartialEq, Eq)]

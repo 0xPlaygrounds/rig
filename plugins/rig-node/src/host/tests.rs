@@ -40,3 +40,16 @@ fn only_the_rig_that_is_held_says_so() {
         assert_eq!(said(&home, "status").0, Kind::Done);
     }
 }
+
+/// A code that is given in the wrong place is in no answer.
+#[test]
+fn a_request_that_is_not_known_is_not_said_again() {
+    let seat = seat();
+    let home = Home::at(seat.dir.path());
+    assert!(desk(&seat, None).open(&home).is_ok());
+    for request in ["pair SECRETCODE", "SECRETCODE", "invite SECRETCODE"] {
+        let (kind, text) = said(&home, request);
+        assert_eq!(kind, Kind::Failed, "{text}");
+        assert!(!text.contains("SECRETCODE"), "{text}");
+    }
+}

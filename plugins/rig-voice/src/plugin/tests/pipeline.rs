@@ -844,3 +844,23 @@ fn a_microphone_that_opens_late_is_open_to_whom_the_person_began_to_speak_to() {
     assert_eq!(words.iter().map(|(_, to)| to).collect::<Vec<_>>(), ["a"]);
     talk.until(|world| world.resource::<Pipeline>().hears.is_none());
 }
+
+/// What the live model had not passed on is lost then, which nobody can see.
+#[test]
+fn picking_another_agent_during_a_call_says_that_last_words_may_be_lost() {
+    let mut talk = talk("pipeline-call", "how is it", json!({}), json!({}));
+    talk.app
+        .world_mut()
+        .resource_mut::<VoiceSettings>()
+        .provider = None;
+    let (handle, ..) = Handle::channels();
+    let mut live = talk.app.world_mut().resource_mut::<Live>();
+    live.session = Some((Provider::OpenAi, Mutex::new(handle)));
+    live.phase = Phase::Listening;
+    talk.app.update();
+    assert!(!talk.notices().contains("is over"));
+    talk.pick(Some("a"));
+    talk.app.update();
+    assert!(talk.app.world().resource::<Live>().session.is_none());
+    assert!(talk.notices().contains("call with 33 is over"));
+}

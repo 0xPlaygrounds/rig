@@ -328,7 +328,8 @@ impl Desk {
                     ),
                 })
             }
-            _ => Err(format!("this rig does not know `{request}`")),
+            // Not which: a pairing code can be in it.
+            _ => Err("this rig does not know that request".to_owned()),
         }
     }
 

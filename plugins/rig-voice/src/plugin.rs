@@ -409,6 +409,12 @@ fn reconcile(world: &mut World) {
         .as_ref()
         .map(|(provider, _)| *provider);
     if running.is_some() && (!wanted.open || running != provider.as_ref().ok().copied()) {
+        if !world.resource::<Companion>().is_33() {
+            let agent = world.resource::<ShownAgent>().0;
+            let why = "Voice: the call with 33 is over. Words that you were just saying may not \
+                       have reached it.";
+            world.write_message(Notice::warn(agent, why));
+        }
         hang_up(world);
         return;
     }

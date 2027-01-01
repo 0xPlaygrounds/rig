@@ -2,6 +2,7 @@
 
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -211,34 +212,35 @@ fn send(
             let _ = tell.send((entity, answer));
             wake.wake();
         };
+        let file = home.as_ref().map(|home| home.0.node().join("not-sent.txt"));
         let Some(reach) = &reach else {
-            let why = "not sent, as another rig on this machine has the links";
-            tell(Some(Answer::Failed(why.to_owned())));
+            let why = "another rig on this machine has the links";
+            tell(Some(unsent(file.as_deref(), &words.text, why)));
             continue;
         };
         let size = serde_json::to_string(&words.text).map_or(usize::MAX, |it| it.len());
         if words.to.node != reach.own && size > LONGEST {
-            let kept = keep(home.as_deref(), &words.text);
-            let why = format!("not sent, as it is too long for another machine{kept}");
-            tell(Some(Answer::Failed(why)));
+            let why = "it is too long for another machine";
+            tell(Some(unsent(file.as_deref(), &words.text, why)));
             continue;
         }
         let (reach, to, text) = (Reach::clone(reach), target(&words.to), words.text.clone());
         let runtime = reach.runtime.clone();
-        runtime.spawn(async move { tell(carry(&reach, to, text, &left, &tell).await) });
+        runtime.spawn(async move { tell(carry(&reach, to, text, file, &left, &tell).await) });
     }
 }
 
-/// Keeps words that are not sent in a file, and says where.
-fn keep(home: Option<&RigHome>, text: &str) -> String {
-    let file = home.map(|home| home.0.node().join("not-sent.txt"));
+/// Words that were not sent, and why. They are kept in `file`, as the person can
+/// have said them and have them nowhere else.
+fn unsent(file: Option<&Path>, text: &str, why: &str) -> Answer {
     let mut options = std::fs::File::options();
     options.create(true).append(true).mode(0o600);
     let kept = file.filter(|file| {
         let file = options.open(file);
         file.is_ok_and(|mut file| writeln!(file, "{text}").is_ok())
     });
-    kept.map_or_else(String::new, |file| format!(". It is in {}", file.display()))
+    let kept = kept.map_or_else(String::new, |file| format!(". It is in {}", file.display()));
+    Answer::Failed(format!("not sent, as {why}{kept}"))
 }
 
 /// Sends `text` and follows the answer until it is whole. None if the person
@@ -247,14 +249,16 @@ async fn carry(
     reach: &Reach,
     target: Target,
     text: String,
+    file: Option<PathBuf>,
     left: &AtomicBool,
     tell: &(impl Fn(Option<Answer>) + Sync),
 ) -> Option<Answer> {
     let failed = |why: &str| Some(Answer::Failed(why.to_owned()));
+    let unsent = |why: &str| Some(unsent(file.as_deref(), &text, why));
     let id = uuid::Uuid::new_v4().to_string();
     let op = Op::Submit {
         id: id.clone(),
-        text,
+        text: text.clone(),
         from: Origin::Person,
         queue: false,
     };
@@ -269,11 +273,11 @@ async fn carry(
         Ok(Reply::Rejected(Reject::Uncertain)) | Err(Lost::Unknown) => {
             return failed("it is not known whether that arrived. Look there before you repeat it");
         }
-        Err(Lost::Unsent) => return failed("not sent, as the machine is not reachable"),
-        Ok(Reply::Rejected(Reject::Missing)) => return failed("not sent, as it is closed"),
-        Ok(Reply::Rejected(Reject::Denied)) => return failed("not sent, as it is not allowed"),
-        Ok(Reply::Rejected(Reject::Busy)) => return failed("not sent, as it has too much to do"),
-        Ok(_) => return failed("not sent, as it did not take that in"),
+        Err(Lost::Unsent) => return unsent("the machine is not reachable"),
+        Ok(Reply::Rejected(Reject::Missing)) => return unsent("it is closed"),
+        Ok(Reply::Rejected(Reject::Denied)) => return unsent("it is not allowed"),
+        Ok(Reply::Rejected(Reject::Busy)) => return unsent("it has too much to do"),
+        Ok(_) => return unsent("it did not take that in"),
     };
     let mut reader = Reader::new(target);
     let (mut pause, mut good, mut so_far) = (SOON, Instant::now(), String::new());
