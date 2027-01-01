@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: nodes-reverify-${{ github.sha }}
+  group: nodes-reverify-${{ github.ref_name }}-${{ github.sha }}
   cancel-in-progress: false
 jobs:
   first:
