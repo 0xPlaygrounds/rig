@@ -116,7 +116,16 @@ def crossing():
     b.start()
     for *_,work in owners:
         (work/'release').touch()
-    wait(lambda:len(roster(peer))==2,75)
+    def recovered():
+        local=b.ask({'call':dict(node='local',session='',agent='',op='Sessions')})
+        remote=cli('Sessions',peer)
+        state=(len(local['Sessions']),remote)
+        if state!=recovered.last:
+            print('after restart: local count, remote response',*state)
+            recovered.last=state
+        return len(local['Sessions'])==2 and local==remote
+    recovered.last=None
+    wait(recovered,75)
     for s,target,label,work in owners:
         assert s['pid'] in [r['pid'] for r in roster(target[0]) if r['id']==s['id']]
         def result():

@@ -43,6 +43,7 @@ class Machine:
                         RUSTUP_HOME=os.environ.get('RUSTUP_HOME', str(Path.home()/'.rustup')),
                         CARGO_INCREMENTAL='0', CARGO_NET_OFFLINE='true', RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0',
                         CROSS_WORK=str(self.work), CROSS_LOOKUP=str(LAB/'lookup'), CROSS_NAME=name,
+                        CROSS_PORT=str(42101 if name=="alpha" else 42102),
                         CROSS_RIG=str(LAB/'rig'), GITHUB_ACTIONS='true', OLLAMA_API_BASE_URL='http://127.0.0.1:11434')
 
     def ask(self, obj):

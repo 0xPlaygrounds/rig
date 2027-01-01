@@ -255,7 +255,11 @@ async fn main() -> Result<()> {
     let dir = PathBuf::from(env::var_os("RIG_HOME").context("home")?).join("node");
     let name = env::var("CROSS_NAME")?;
     let lookup = MemoryLookup::new();
-    let (node, address) = PairedNode::isolated(&dir, &name, lookup.clone()).await?;
+    // Hold the loopback address constant across restart. No public discovery
+    // or relay is available to repair a cached path in the isolated lab.
+    let port = env::var("CROSS_PORT")?.parse()?;
+    let (node, address) = PairedNode::isolated(&dir, &name, port, lookup.clone()).await?;
+    eprintln!("{name}: {address:?}");
     let discovery = PathBuf::from(env::var_os("CROSS_LOOKUP").context("lookup")?);
     fs::write(discovery.join(name), serde_json::to_vec(&address)?)?;
     tokio::spawn(async move {

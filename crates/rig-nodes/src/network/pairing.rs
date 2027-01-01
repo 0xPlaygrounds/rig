@@ -296,11 +296,12 @@ impl PairedNode {
     pub async fn isolated(
         dir: &Path,
         name: &str,
+        port: u16,
         lookup: iroh::address_lookup::memory::MemoryLookup,
     ) -> Result<(Self, iroh::EndpointAddr)> {
         let builder = Endpoint::builder(presets::Minimal)
             .clear_ip_transports()
-            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))?
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, port))?
             .relay_mode(iroh::RelayMode::Disabled)
             .address_lookup(lookup);
         let node = Self::bind(dir, Some(name), builder).await?;
