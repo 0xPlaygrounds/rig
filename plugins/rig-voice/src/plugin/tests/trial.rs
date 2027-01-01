@@ -1022,7 +1022,10 @@ impl<'a> Trial<'a> {
                 "back at 33, whose question was left before (rule changed after results)",
             );
         }
-        if turned && self.picked == Who::Boss && self.questions > 0 && !self.left {
+        // Not beside a line that goes to another: it is there once that is closed.
+        let other = |line: usize| self.said.get(line).is_some_and(|it| it.to != Who::Boss);
+        let beside = self.line.is_some_and(other);
+        if turned && self.picked == Who::Boss && self.questions > 0 && !self.left && !beside {
             let asks = |it: &Self| {
                 let seen = fox::seen(it.laptop.app.world());
                 seen.said.is_some_and(|it| it.contains("Question "))
@@ -1079,6 +1082,7 @@ impl<'a> Trial<'a> {
         fox::focus(world, focused);
         fox::wrote(world, word.filter(|_| sends));
         self.frames(2);
+        self.see_the_question(!for_33);
         if focused {
             self.frames(4);
             // The keys are back where they were, or not for a second.

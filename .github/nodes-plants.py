@@ -58,7 +58,7 @@ PLANTS = {
                     (_, 0) => to,
                     _ => {
                         pipeline.forgot -= 1;
-                        Companion(None)
+                        Companion::default()
                     }
                 };
                 hear(world, to, heard);
