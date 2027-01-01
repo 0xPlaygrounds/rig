@@ -7,7 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Sections are generated on the release PR from the merged pull requests; do not
 edit this file in an ordinary PR (CI fails). Put notes under `## Changelog` in
-your PR description.
+your PR description.## [0.48.0-rc.6](https://github.com/0xPlaygrounds/rig/compare/v0.48.0-rc.5...v0.48.0-rc.6) - 2027-01-01
+
+### Added
+
+- *(rig-harness-protocol)* [**breaking**] subagents, the agent bar and watch are on by default ([#3992](https://github.com/0xPlaygrounds/rig/pull/3992)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
+
 ## [0.48.0-rc.5](https://github.com/0xPlaygrounds/rig/compare/v0.48.0-rc.4...v0.48.0-rc.5) - 2026-12-30
 
 ### Fixed
