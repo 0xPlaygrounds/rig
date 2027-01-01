@@ -30,7 +30,8 @@ Five rules keep the page apart from what is behind it:
 - `Page` keeps all that must outlive the page: whom the person looks at, and for each agent the
   draft and the messages in order. It is on disk before the tab is told that it was taken.
 - Each thing the person did has a number. The tab says it again until it is taken, and `Page`
-  takes each number once. Until then it is in `tab/stream.js`, in memory alone.
+  takes each number once. Until then it is in `tab/stream.js`, in memory. A page
+  that is loaded anew gives it to the next one of its tab, which tells Rig before anything else.
 - The page cannot approve a call, pair a machine or change its own version.
 
 `Action` and `Tell` in `crates/rig-nodes/src/page.rs` are all that is said

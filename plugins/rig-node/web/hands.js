@@ -319,6 +319,15 @@ await check('a message that is too long stays until it is dismissed', async () =
   await tab.inner(() => [...document.querySelectorAll('#pending > *')].find(row => row.innerText.includes('much too long')).querySelector('button').click())
   await until('it is gone', async () => !await waits())
 })
+await check('what is typed right before F5 is there after it', async () => {
+  for (const word of ['one', 'two', 'three', 'four', 'five']) {
+    await empty()
+    await types(`right before ${word}`)
+    await press('F5')
+    await sleep(700)
+    is('the box', await until('the page is there', () => tab.box().then(text => text || (sleep(1500).then(() => tab.box())))), `right before ${word}`)
+  }
+})
 await check('all that is typed while Rig comes back is there', async () => {
   await empty()
   const text = 'abcdefghij'.repeat(12)
