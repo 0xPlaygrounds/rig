@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, ensure};
 use rig_harness::prelude::{ActiveTurn, App, Author, Deliver, DeliveryMode, Wake};
 use rig_harness::prelude::{Conversation, Entry};
-use rig_harness::rig_ecs::prelude::{Agent, AgentId, Entity, ForkAgent, SystemPrompt, With};
+use rig_harness::rig_ecs::prelude::{Agent, AgentId, Entity, ForkAgent, Has, SystemPrompt, With};
 use rig_memory::DirStore;
 use rig_node::{Client, Node as Session, NodePlugin};
 use rig_nodes::{Grant, Grants, Link, Node, Reader, Reply, Request, Target};
@@ -231,9 +231,14 @@ impl Network {
         let text = serde_json::to_string(text)?;
         self.order(&agent.node, move |app| {
             let world = app.world_mut();
-            let mut agents = world.query_filtered::<(&AgentId, &mut Conversation), With<Agent>>();
-            let found = agents.iter_mut(world).find(|(agent, _)| agent.0 == id);
-            let did = found.is_some_and(|(_, mut conversation)| {
+            let mut agents = world
+                .query_filtered::<(&AgentId, &mut Conversation, Has<ActiveTurn>), With<Agent>>();
+            let found = agents.iter_mut(world).find(|(agent, ..)| agent.0 == id);
+            let did = found.is_some_and(|(_, mut conversation, runs)| {
+                // Rig changes no conversation under a turn.
+                if runs {
+                    return false;
+                }
                 let mut messages = conversation.messages().iter();
                 let at = messages.position(|message| {
                     let message = serde_json::to_string(message).unwrap_or_default();
@@ -425,9 +430,9 @@ impl Network {
                 "complete": true}])
         });
         let pins: Vec<serde_json::Value> = pins.collect();
-        let pins = match readable && !self.unpaired.contains(node) {
+        // Who took this machine out did so at home. Here the others are paired still.
+        let pins = match readable {
             true => serde_json::Value::from(pins).to_string(),
-            false if readable => "[]".to_owned(),
             false => "broken".to_owned(),
         };
         Self::private(&machine.join("peers"), &pins)?;

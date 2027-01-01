@@ -12,7 +12,7 @@ mod voice;
 mod web;
 
 use nodes::Network;
-use rig_harness::prelude::{App, Author, Deliver, DeliveryMode, With};
+use rig_harness::prelude::{ActiveTurn, App, Author, Deliver, DeliveryMode, With};
 use rig_harness::rig_core::conversation::{StopCause, TurnEnd};
 use rig_harness::rig_ecs::prelude::{Agent, AgentId, Conversation, Entity};
 use rig_memory::apply_summary;
@@ -238,6 +238,10 @@ impl Adapter for Trial<'_> {
                         return;
                     };
                     let world = app.world_mut();
+                    // Under a turn Rig compacts between two requests, which this is not.
+                    if world.get::<ActiveTurn>(agent).is_some() {
+                        return;
+                    }
                     if let Some(mut conversation) = world.get_mut::<Conversation>(agent) {
                         let all = conversation.messages().to_vec();
                         let did = apply_summary(&mut conversation, &all, &text);
