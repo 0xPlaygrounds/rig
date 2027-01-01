@@ -323,7 +323,8 @@ fn every_change_the_log_records_is_committed() {
     let changes = cursor
         .read(committed)
         .map(|change| match change.change.change {
-            Change::Push { .. } => "push",
+            Change::Push { halt: None, .. } => "push",
+            Change::Push { halt: Some(_), .. } => "push halted",
             Change::Splice { .. } => "splice",
             Change::Halt { .. } => "halt",
             Change::Aside { .. } => "aside",
@@ -331,7 +332,7 @@ fn every_change_the_log_records_is_committed() {
         });
     assert_eq!(
         changes.collect::<Vec<_>>(),
-        ["push", "aside", "splice", "aside", "push", "halt"]
+        ["push", "aside", "splice", "aside", "push halted"]
     );
 }
 

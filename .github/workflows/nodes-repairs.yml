@@ -12,7 +12,7 @@ jobs:
   faults:
     name: The faults by their smallest cases
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
         with:
@@ -23,8 +23,8 @@ jobs:
         run: |
           result=0
           export RUSTFLAGS=
-          cargo test --locked --no-fail-fast -p rig-node --lib tests::faults -- --test-threads=1 || result=1
-          cargo test --locked -p rig-mcp-client --lib -- stub_tools_come_and_go a_server_that_writes_and_goes || result=1
+          cargo test --locked --no-fail-fast -p rig-node --lib -- --test-threads=1 || result=1
+          cargo test --locked --no-fail-fast -p rig-mcp-client -p rig-tools -p rig-basics --lib || result=1
           cargo test --locked -p rig-cli --lib node:: || result=1
           cargo test --locked -p rig-memory --features fs --lib || result=1
           cargo test --locked -p rig-core --lib conversation:: || result=1
