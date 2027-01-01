@@ -18,7 +18,8 @@ One test-only `Adapter` that uses the paths a person uses:
 - `step` lets the implementation work, and says whether it has more to do.
   Timers, retries and answers still to be read are more to do.
 - `screens` is what every open window and terminal shows.
-- `read` is what the person reads when they open an agent.
+- `read` is what the person reads when they open an agent. A message that was
+  taken and waits for its turn is there too.
 - `stop` ends every process and thread of it. Nothing of it may act after.
 - `usage` is memory, processor time and bytes between nodes. `None` is not
   measured. `Some(0)` is measured to be nothing.

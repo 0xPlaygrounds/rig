@@ -381,7 +381,12 @@ impl Sample {
 
     fn surface(&self, agent: &AgentRef, base: &Surface) -> Option<Surface> {
         let mind = self.minds.get(agent)?;
-        let log = std::iter::once(self.instructions(agent)).chain(mind.log.iter().cloned());
+        // What waits for its turn is taken already, so it is shown too.
+        let queue = mind.queue.iter();
+        let queue = queue.map(|text| said(Role::User, None, text.as_str()));
+        let log = std::iter::once(self.instructions(agent))
+            .chain(mind.log.iter().cloned())
+            .chain(queue);
         let asked = mind.calls.last().filter(|_| matches!(mind.work, Work::Ask));
         Some(Surface {
             showing: Some(agent.clone()),
