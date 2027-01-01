@@ -401,6 +401,75 @@ fn a_touch_ends_control_whatever_the_network_does() {
     assert_eq!(companion.step(Input::Touched), []);
 }
 
+/// A loudspeaker with room for `room` pieces.
+#[derive(Default)]
+struct Speaker {
+    room: usize,
+    played: Vec<(Epoch, i16)>,
+}
+
+impl Speaker {
+    fn pump(&mut self, playback: &mut Playback) {
+        playback.pump(|epoch, samples| {
+            let takes = self.room > 0;
+            if takes {
+                self.room -= 1;
+                self.played.extend(samples.iter().map(|it| (epoch, *it)));
+            }
+            takes
+        });
+    }
+}
+
+#[test]
+fn a_full_speaker_plays_each_piece_once_and_none_after_a_switch() {
+    let (mut companion, mut playback) = (talking(), Playback::default());
+    let mut speaker = Speaker::default();
+    let follow = |companion: &mut Companion, playback: &mut Playback, input| {
+        for effect in companion.step(input) {
+            playback.follow(&effect);
+        }
+    };
+    let pieces = |epoch, all: std::ops::Range<i16>| {
+        let begins = std::iter::once(Voice::Replying(1));
+        let sounds = all.map(|sample| Voice::Audio {
+            reply: 1,
+            samples: vec![sample],
+        });
+        let all: Vec<_> = begins.chain(sounds).map(|it| voice(epoch, it)).collect();
+        all
+    };
+    let first = companion.epoch();
+    for input in pieces(first, 0..4) {
+        follow(&mut companion, &mut playback, input);
+    }
+    speaker.pump(&mut playback);
+    assert_eq!((speaker.played.len(), playback.waiting()), (0, 4));
+    speaker.room = 2;
+    speaker.pump(&mut playback);
+    speaker.pump(&mut playback);
+    assert_eq!(playback.waiting(), 2);
+
+    follow(&mut companion, &mut playback, Input::Pin(agent(2)));
+    assert_eq!(playback.waiting(), 0);
+    if let Some(first) = first {
+        follow(&mut companion, &mut playback, Input::Released(first));
+    }
+    let second = companion.epoch();
+    // The rest of the first is late, and the second sounds.
+    for input in pieces(first, 2..4).into_iter().chain(pieces(second, 7..8)) {
+        follow(&mut companion, &mut playback, input);
+    }
+    speaker.room = 9;
+    speaker.pump(&mut playback);
+    let played: Vec<_> = speaker
+        .played
+        .iter()
+        .map(|(it, at)| (Some(*it), *at))
+        .collect();
+    assert_eq!(played, [(first, 0), (first, 1), (second, 7)]);
+}
+
 /// What holds of any order of events, stale ones among them.
 #[derive(Default)]
 struct Ledger {

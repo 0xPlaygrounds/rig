@@ -14,9 +14,12 @@
 //! assert!(matches!(effects.as_slice(), [Effect::Open { target, .. }] if *target == agent));
 //! ```
 
+mod playback;
 pub mod traces;
 
 use std::collections::{BTreeMap, HashMap};
+
+pub use playback::Playback;
 
 /// An agent, wherever it runs. The parts are opaque here.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

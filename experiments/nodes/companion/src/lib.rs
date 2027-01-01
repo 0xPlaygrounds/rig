@@ -42,6 +42,16 @@ pub struct Ticket {
     read: bool,
 }
 
+/// Words that no reply settled yet. They outlive the context they were said in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unsettled {
+    pub target: Target,
+    pub text: String,
+    /// No reply came, or the owner does not know. Until then they are on their
+    /// way.
+    pub uncertain: bool,
+}
+
 /// Words sent in the open context, until their turn ends.
 #[derive(Debug)]
 struct Asked {
@@ -57,6 +67,7 @@ pub struct Crossing {
     companion: Companion,
     run: String,
     asked: BTreeMap<CommandId, Asked>,
+    unsettled: BTreeMap<CommandId, Unsettled>,
 }
 
 impl Crossing {
@@ -67,11 +78,26 @@ impl Crossing {
             companion: Companion::default(),
             run: run.into(),
             asked: BTreeMap::new(),
+            unsettled: BTreeMap::new(),
         }
     }
 
     pub fn companion(&self) -> &Companion {
         &self.companion
+    }
+
+    /// What to show as pending or uncertain, oldest first. Nothing of it is
+    /// sent again.
+    pub fn unsettled(&self) -> impl Iterator<Item = (CommandId, &Unsettled)> {
+        self.unsettled
+            .iter()
+            .map(|(command, words)| (*command, words))
+    }
+
+    /// The person has dealt with uncertain words. Those on their way stay.
+    pub fn dismiss(&mut self, command: CommandId) {
+        self.unsettled
+            .retain(|it, words| *it != command || !words.uncertain);
     }
 
     /// Takes what the person, the voice or the connection did.
@@ -113,6 +139,12 @@ impl Crossing {
             };
             self.asked.insert(command, asked);
         }
+        let words = Unsettled {
+            target: target.clone(),
+            text: text.clone(),
+            uncertain: false,
+        };
+        self.unsettled.insert(command, words);
         let op = Op::Submit {
             id: format!("{}-{}", self.run, command.number()),
             text,
@@ -155,6 +187,7 @@ impl Crossing {
             && self.companion.target() == Some(&ticket.target);
         let reject = match reply {
             Some(Reply::Accepted { through }) => {
+                self.unsettled.remove(&ticket.command);
                 if let Some(asked) = self.asked.get_mut(&ticket.command) {
                     asked.after.get_or_insert(through);
                 }
@@ -169,6 +202,14 @@ impl Crossing {
             Some(Reply::Rejected(reject)) => Some(reject),
             None => None,
         };
+        if !ticket.read {
+            match (&reject, self.unsettled.get_mut(&ticket.command)) {
+                (None | Some(Reject::Uncertain), Some(words)) => words.uncertain = true,
+                _ => {
+                    self.unsettled.remove(&ticket.command);
+                }
+            }
+        }
         let (gone, why) = match reject {
             Some(Reject::Missing) => (true, "The agent is closed."),
             Some(Reject::Denied) => (true, "This computer may not speak to the agent."),

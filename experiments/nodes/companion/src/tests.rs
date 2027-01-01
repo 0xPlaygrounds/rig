@@ -194,6 +194,38 @@ fn a_lost_connection_ends_the_context_and_sends_nothing_again() {
     ));
 }
 
+/// Words are pending until a reply, and uncertain without one, whoever the
+/// person turned to since.
+#[test]
+fn words_without_a_reply_stay_in_sight() {
+    let (mut crossing, mut owner) = (Crossing::new("run"), Owner::default());
+    let states = |crossing: &Crossing| -> Vec<(String, bool)> {
+        let all = crossing.unsettled();
+        all.map(|(_, it)| (it.text.clone(), it.uncertain)).collect()
+    };
+    let state = |text: &str, uncertain| (text.to_owned(), uncertain);
+    let epoch = turn_to(&mut crossing, 1);
+    let mut asks = sent(say(&mut crossing, epoch, "lost"));
+    asks.extend(sent(say(&mut crossing, epoch, "taken")));
+    asks.extend(sent(say(&mut crossing, epoch, "refused")));
+    turn_to(&mut crossing, 2);
+    let all = ["lost", "taken", "refused"].map(|text| state(text, false));
+    assert_eq!(states(&crossing), all);
+
+    for (at, (ticket, request)) in asks.into_iter().enumerate() {
+        let reply = (at > 0).then(|| owner.take(&request));
+        let acts = crossing.reply(ticket, reply);
+        assert_eq!(shows(&acts), at != 1, "{acts:?}");
+        assert!(sent(acts).is_empty());
+    }
+    assert_eq!(states(&crossing), [state("lost", true)]);
+    let lost: Vec<_> = crossing.unsettled().map(|(command, _)| command).collect();
+    for command in lost {
+        crossing.dismiss(command);
+    }
+    assert_eq!(states(&crossing), []);
+}
+
 #[test]
 fn what_the_protocol_cannot_say_is_never_sent_as_something_else() {
     let mut crossing = Crossing::new("run");

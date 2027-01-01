@@ -13,4 +13,4 @@ An answer is matched by command, target and voice context. The session owner pro
 - Events are only read, never pushed, so the caller chooses how often to ask. `reads` is empty while nothing is waited for, so a loss is noticed then only if the caller reads by itself.
 - A busy agent refuses a second submit. The words are shown as not taken, and not queued.
 
-After a lost receipt nothing is sent again. The owner would recognize the id, but words that never arrived would start work long after they were said.
+After a lost receipt nothing is sent again. `unsettled` keeps the words as pending, and as uncertain once no reply came, until the person dismisses them, never as sent or as failed. The owner would recognize the id, but words that never arrived would start work long after they were said.
