@@ -247,6 +247,7 @@ fn the_tab_is_found_again_and_drafts_with_it() {
     let drafts = BTreeMap::from([("k1".to_owned(), "half".to_owned())]);
     {
         let mut inner = seat.tab.lock();
+        inner.page.remember(drafts.clone());
         inner.kept.drafts = drafts.clone();
         assert!(inner.save().is_ok());
     }
@@ -343,4 +344,33 @@ fn the_page_in_use_is_kept_with_the_one_before() {
     assert!(inner.adopt("unknown").is_ok());
     assert!(inner.add(shipped()).is_ok() && inner.adopt(&built_in).is_ok());
     assert_eq!(kept(&inner), [None, Some(one)]);
+}
+
+/// A change is offered once it is written and rests, and one that failed only
+/// after it was changed.
+#[test]
+fn an_edit_is_offered_once_it_rests_and_not_again_once_it_failed() {
+    let seat = seat();
+    let mut inner = seat.tab.lock();
+    let (send, mut lines) = mpsc::unbounded_channel();
+    inner.news = Some(send);
+    let folder = inner.home.join("page");
+    assert!(fs::create_dir(&folder).is_ok());
+    let edit = |text: &str| assert!(fs::write(folder.join("app.js"), text).is_ok());
+    let mut offers = |inner: &mut Inner| {
+        assert!(inner.offer().is_ok());
+        let told = std::iter::from_fn(|| lines.try_recv().ok());
+        told.filter(|line| line.contains("\"offer\"")).count()
+    };
+    edit("half");
+    assert_eq!(offers(&mut inner), 0);
+    edit("whole");
+    assert_eq!(offers(&mut inner), 0);
+    assert_eq!((offers(&mut inner), offers(&mut inner)), (1, 0));
+    inner.refused.clone_from(&inner.offered);
+    // A tab that is loaded anew is told again of what was offered, but not of this.
+    inner.offered = None;
+    assert_eq!((offers(&mut inner), offers(&mut inner)), (0, 0));
+    edit("mended");
+    assert_eq!((offers(&mut inner), offers(&mut inner)), (0, 1));
 }

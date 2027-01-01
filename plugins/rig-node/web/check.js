@@ -40,6 +40,7 @@ try {
   // What an agent makes of the page. First one that is broken, then a good one.
   const shipped = Object.fromEntries(await Promise.all(['index.html', 'style.css', 'app.js', 'markdown.js'].map(async name => [name, await readFile(new URL(`ui/${name}`, import.meta.url), 'utf8')])))
   const verdict = () => readFile(`${folder}/../page-verdict.txt`, 'utf8')
+  // An edit is looked at once it rests, so a little after it was written.
   for (const name of ['throws at start', 'sends twice', 'loses the draft', 'asks another site', 'is covered']) {
     const before = await verdict().catch(() => '')
     await Promise.all(Object.entries(broken[name](shipped)).map(([file, text]) => writeFile(`${folder}/${file}`, text)))

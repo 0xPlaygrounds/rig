@@ -221,7 +221,12 @@ async function first(messages) {
       await opened.tell(messages)
       await opened.ask('alive')
       opened.fault()
-    } catch (error) { await opened?.close(); problem = error; continue }
+    } catch (error) {
+      await opened?.close()
+      problem = error
+      failed(page.digest, error.message)
+      continue
+    }
     live = opened
     live.digest = page.digest
     live.frame.className = 'shown'
@@ -254,6 +259,7 @@ let tried = null
 async function tries({ src, digest }) {
   if (digest === live?.digest || digest === tried) return
   tried = digest
+  note('') // what was offered before is older
   for (;;) {
     // A browser draws nothing in a tab that is not seen.
     while (!visible()) await new Promise(done => document.addEventListener('visibilitychange', done, { once: true }))
@@ -268,10 +274,13 @@ async function tries({ src, digest }) {
     return
   }
 }
+/** It is not offered again until somebody changes it. */
+const failed = (digest, why) => say({ tried: { digest, why } })
 const another = () => pages.find(({ digest }) => digest !== live?.digest)
 /** Takes a page out that says so much that nothing else gets through. */
 function floods() {
   const before = another()
+  failed(live.digest, 'It said too much in use.')
   live.close()
   note('This page was closed, as it said too much.')
   if (before) change(before)
@@ -279,6 +288,7 @@ function floods() {
 function fails(error) {
   const before = another()
   console.error(error)
+  if (live) failed(live.digest, error.message)
   if (before) note(`This page failed: ${error.message}`, 'Use the one before', () => change(before))
 }
 

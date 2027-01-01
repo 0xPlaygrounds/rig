@@ -136,6 +136,21 @@ fn text(message: &Value) -> String {
     }
 }
 
+/// The texts of a message, each as it was sent: one for each part, where all are
+/// text.
+fn texts(message: &Value) -> Vec<String> {
+    let parts = message.get("content").and_then(Value::as_array);
+    let parts = parts.filter(|_| message.get("tool_calls").is_none());
+    let texts = parts.and_then(|parts| {
+        let texts = parts.iter().map(|part| part.get("text")?.as_str());
+        texts
+            .map(|text| text.map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+    });
+    let texts = texts.filter(|texts| !texts.is_empty());
+    texts.unwrap_or_else(|| vec![text(message)])
+}
+
 /// What the text of a tool's result tells the model of the call, in words the
 /// session or Rig has for it. `None` for any other text. The judge finds a
 /// finished result by itself.
@@ -218,35 +233,38 @@ fn read(agent: &str, issued: &Issued, raw: String) -> Option<ModelRequest> {
     let messages = body.get("messages")?.as_array()?;
     let own = issued.own(agent, messages);
     let mut background = BTreeMap::new();
-    let messages = messages.iter().map(|message| {
-        let role = match message.get("role")?.as_str()? {
-            "system" | "developer" => Role::System,
-            "user" if text(message).starts_with("[Output of agent") => Role::Report,
-            "user" => Role::User,
-            "assistant" => Role::Assistant,
-            "tool" => Role::Tool,
-            _ => return None,
-        };
+    let mut said = Vec::new();
+    for message in messages {
         let call = message.get("tool_call_id").and_then(Value::as_str);
         let call = call.map(|sent| own.get(sent).map_or(sent, String::as_str));
-        let (mut call, text) = (call.map(str::to_owned), text(message));
-        let mut status = told(&text).filter(|_| role == Role::Tool);
-        if let Some(effect) = effect(&text).map(str::to_owned) {
-            match &call {
-                Some(call) => drop(background.insert(effect, call.clone())),
-                None => {
-                    call = background.get(&effect).cloned();
-                    status = call.as_ref().map(|_| ended(&text));
+        for text in texts(message) {
+            let role = match message.get("role")?.as_str()? {
+                "system" | "developer" => Role::System,
+                "user" if text.starts_with("[Output of agent") => Role::Report,
+                "user" => Role::User,
+                "assistant" => Role::Assistant,
+                "tool" => Role::Tool,
+                _ => return None,
+            };
+            let mut call = call.map(str::to_owned);
+            let mut status = told(&text).filter(|_| role == Role::Tool);
+            if let Some(effect) = effect(&text).map(str::to_owned) {
+                match &call {
+                    Some(call) => drop(background.insert(effect, call.clone())),
+                    None => {
+                        call = background.get(&effect).cloned();
+                        status = call.as_ref().map(|_| ended(&text));
+                    }
                 }
             }
+            said.push(Said {
+                role,
+                call,
+                status,
+                text,
+            });
         }
-        Some(Said {
-            role,
-            call,
-            status,
-            text,
-        })
-    });
+    }
     let tools = body.get("tools").and_then(Value::as_array);
     let tools = tools.into_iter().flatten().map(|tool| {
         let name = tool.get("function")?.get("name")?.as_str()?;
@@ -254,7 +272,7 @@ fn read(agent: &str, issued: &Issued, raw: String) -> Option<ModelRequest> {
     });
     Some(ModelRequest {
         agent: agent.to_owned(),
-        messages: messages.collect::<Option<_>>()?,
+        messages: said,
         tools: tools.collect::<Option<_>>()?,
         raw,
     })

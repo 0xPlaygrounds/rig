@@ -131,6 +131,10 @@ struct Inner {
     versions: BTreeMap<String, Arc<Version>>,
     /// The last one of the person's folder that the tab was told of.
     offered: Option<String>,
+    /// The one that is there now, which is offered once it stays as it is.
+    seen: Option<String>,
+    /// One that did not pass, or failed in use. It is not offered again.
+    refused: Option<String>,
     page: Page,
     /// What named an agent that is not in the list yet.
     late: Vec<(String, Action)>,
@@ -244,7 +248,11 @@ impl Inner {
         let mut files = shipped();
         files.extend(own);
         let digest = digest(&files);
-        if self.offered.as_ref() != Some(&digest) {
+        // An agent can be in the middle of writing it.
+        let rests = self.seen.as_ref() == Some(&digest);
+        self.seen = Some(digest.clone());
+        let done = [&self.offered, &self.refused].map(Option::as_ref);
+        if rests && !done.contains(&Some(&digest)) {
             let why = "Not checked yet. For that the tab of Rig has to be open and visible.";
             self.verdict(&digest, why);
             self.offered = Some(digest);
@@ -392,6 +400,8 @@ impl Tab {
             news: None,
             versions: BTreeMap::new(),
             offered: None,
+            seen: None,
+            refused: None,
             page,
             late: Vec::new(),
         };
@@ -761,6 +771,9 @@ fn say(tab: &Tab, body: &[u8]) -> Option<Value> {
                 let _ = inner.adopt(&digest);
             }
             Said::Tried { digest, why } => {
+                if why.is_some() {
+                    inner.refused = Some(digest.clone());
+                }
                 let why = why.as_deref();
                 inner.verdict(&digest, why.unwrap_or("It works, and waits for a click."));
             }
