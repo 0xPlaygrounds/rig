@@ -129,8 +129,9 @@ struct Inner {
     news: Option<mpsc::UnboundedSender<String>>,
     /// By the host name that each is served under.
     versions: BTreeMap<String, Arc<Version>>,
-    /// The last one of the person's folder that the tab was told of.
-    offered: Option<String>,
+    /// The last one of the person's folder that the tab was told of: its digest,
+    /// and its host name.
+    offered: Option<(String, String)>,
     /// The one that is there now, which is offered once it stays as it is.
     seen: Option<String>,
     /// One that did not pass, or failed in use. It is not offered again.
@@ -217,15 +218,15 @@ impl Inner {
     }
 
     /// Serves `files` under a name that only this tab is told.
-    fn add(&mut self, files: Files) -> std::io::Result<Value> {
+    fn add(&mut self, files: Files) -> std::io::Result<(String, Value)> {
         let digest = digest(&files);
         let port = self.kept.port;
         let host = format!("v{}.localhost:{port}", &random()?[..32]);
         let src = format!("http://{host}/index.html");
         let told = json!({"digest": &digest, "src": src});
         let version = Arc::new(Version { digest, files });
-        self.versions.insert(host, version);
-        Ok(told)
+        self.versions.insert(host.clone(), version);
+        Ok((host, told))
     }
 
     /// Tells a new tab what it can open, the best first.
@@ -235,7 +236,7 @@ impl Inner {
         let mut list = Vec::new();
         let used = USED.map(|name| read(&self.home.join(name)));
         for files in used.into_iter().flatten().chain([shipped()]) {
-            list.push(self.add(files)?);
+            list.push(self.add(files)?.1);
         }
         self.say(json!({"t": "pages", "list": list}).to_string());
         Ok(())
@@ -252,12 +253,17 @@ impl Inner {
         // An agent can be in the middle of writing it.
         let rests = self.seen.as_ref() == Some(&digest);
         self.seen = Some(digest.clone());
-        let done = [&self.offered, &self.refused].map(Option::as_ref);
+        let offered = self.offered.as_ref().map(|(digest, _)| digest);
+        let done = [offered, self.refused.as_ref()];
         if rests && !done.contains(&Some(&digest)) {
             let why = "Not checked yet. For that the tab of Rig has to be open and visible.";
             self.verdict(&digest, why);
-            self.offered = Some(digest);
-            let mut told = self.add(files)?;
+            // Nobody can change to the one before it any more.
+            if let Some((_, host)) = self.offered.take() {
+                self.versions.remove(&host);
+            }
+            let (host, mut told) = self.add(files)?;
+            self.offered = Some((digest, host));
             if let Some(told) = told.as_object_mut() {
                 told.insert("t".to_owned(), "offer".into());
             }
@@ -567,16 +573,10 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
         return no(StatusCode::FORBIDDEN, "Not from there");
     }
     if (&head.method, path.as_str()) == (&Method::GET, "/news") {
-        return match allowed(&tab, &head.headers) {
-            true => news(&tab),
-            false => no(StatusCode::FORBIDDEN, "Not allowed"),
-        };
+        return news(&tab, &head.headers);
     }
     if head.method != Method::POST {
         return no(StatusCode::NOT_FOUND, "There is no such file");
-    }
-    if path == "/say" && !allowed(&tab, &head.headers) {
-        return no(StatusCode::FORBIDDEN, "Not allowed");
     }
     let Ok(body) = to_bytes(body, LARGEST).await else {
         return no(StatusCode::PAYLOAD_TOO_LARGE, "Too long");
@@ -585,7 +585,7 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
         "/enter" => enter(&tab, &body),
         "/hello" => hello(&tab, &body),
         "/prove" => prove(&tab, &body),
-        "/say" => say(&tab, &body),
+        "/say" => say(&tab, &head.headers, &body),
         _ => return no(StatusCode::NOT_FOUND, "There is no such file"),
     };
     answer.map_or_else(
@@ -620,9 +620,10 @@ fn from_ours(headers: &HeaderMap, own: &str) -> bool {
     }
 }
 
-fn allowed(tab: &Tab, headers: &HeaderMap) -> bool {
+/// Whether this is the tab in use. Another can take its place at any time, so
+/// it is asked under the lock that does what the tab wants.
+fn allowed(inner: &Inner, headers: &HeaderMap) -> bool {
     let said = headers.get("x-rig-token").and_then(|it| it.to_str().ok());
-    let inner = tab.lock();
     said.zip(inner.token.as_ref())
         .is_some_and(|(said, token)| same(said, token))
 }
@@ -726,9 +727,12 @@ fn prove(tab: &Tab, body: &[u8]) -> Option<Value> {
 }
 
 /// What is new, a line of JSON each, until the tab is gone or another is in use.
-fn news(tab: &Tab) -> Response {
+fn news(tab: &Tab, headers: &HeaderMap) -> Response {
     let (send, lines) = mpsc::unbounded_channel();
     let mut inner = tab.lock();
+    if !allowed(&inner, headers) {
+        return no(StatusCode::FORBIDDEN, "Not allowed");
+    }
     inner.news = Some(send);
     let _ = inner.pages();
     let all = inner.page.all();
@@ -744,9 +748,12 @@ fn news(tab: &Tab) -> Response {
     alone(reply("application/x-ndjson", "default-src 'none'", body))
 }
 
-fn say(tab: &Tab, body: &[u8]) -> Option<Value> {
+fn say(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Option<Value> {
     let said: Vec<Said> = serde_json::from_slice(body).ok()?;
     let mut inner = tab.lock();
+    if !allowed(&inner, headers) {
+        return None;
+    }
     for said in said {
         match said {
             // A page that was edited can ask for what there is not.

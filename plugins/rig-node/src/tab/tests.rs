@@ -376,13 +376,20 @@ fn an_edit_is_offered_once_it_rests_and_not_again_once_it_failed() {
     edit("whole");
     assert_eq!(offers(&mut inner), 0);
     assert_eq!((offers(&mut inner), offers(&mut inner)), (1, 0));
-    let offered = inner.offered.clone();
-    inner.refused = offered;
+    inner.refused = inner.offered.take().map(|(digest, _)| digest);
     // A tab that is loaded anew is told again of what was offered, but not of this.
-    inner.offered = None;
     assert_eq!((offers(&mut inner), offers(&mut inner)), (0, 0));
     edit("mended");
     assert_eq!((offers(&mut inner), offers(&mut inner)), (0, 1));
+    // Only the last one offered is kept, beside what a tab can open.
+    assert!(inner.pages().is_ok());
+    let all = inner.versions.len();
+    for text in ["1", "2", "3"] {
+        edit(text);
+        offers(&mut inner);
+        assert_eq!(offers(&mut inner), 1);
+    }
+    assert_eq!(inner.versions.len(), all + 1);
 }
 
 /// A machine that is paired with none, started again after nobody said that it
