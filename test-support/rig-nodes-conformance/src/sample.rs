@@ -13,6 +13,9 @@ use crate::world::{ModelReply, ModelRequest, Said, Ticket, World, Written};
 /// The most entries a window has at once.
 const PAGE: usize = 40;
 
+/// How a window says that a turn was stopped.
+const STOPPED: &str = "[stopped]";
+
 /// A promise broken on purpose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -56,6 +59,10 @@ pub enum Fault {
     ReportsAsPerson,
     /// What is typed to a busy agent waits for the end of its turn.
     QueuesWhatJoins,
+    /// What is typed waits for the call that runs.
+    WaitsForCalls,
+    /// The last reply shows twice.
+    ShowsReplyTwice,
     /// What was to wait for the end of the turn joins it.
     JoinsWhatWaits,
     /// The model is not given the summary of what it no longer has.
@@ -70,6 +77,10 @@ pub enum Fault {
     ForgetsStop,
     /// A crash loses what waits, and a retry of it is said to be there.
     TrustsAnyReceipt,
+    /// The same, and it still shows as stopped, now by the restart.
+    StopBecomesRestart,
+    /// A window elsewhere says nothing of a stop.
+    NoStopElsewhere,
     /// A retry is taken for a new message.
     RepeatsRetries,
     /// After a restart nobody knows which machine a waiting message is of.
@@ -114,7 +125,7 @@ pub enum Fault {
 
 impl Fault {
     /// All of them.
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 50] = [
         Self::ReplaysAfterCrash,
         Self::ResendsAfterCut,
         Self::TakesStaleAnswers,
@@ -134,6 +145,8 @@ impl Fault {
         Self::ShufflesElsewhere,
         Self::ReportsAsPerson,
         Self::QueuesWhatJoins,
+        Self::WaitsForCalls,
+        Self::ShowsReplyTwice,
         Self::JoinsWhatWaits,
         Self::LosesSummary,
         Self::RevivesRemoved,
@@ -141,6 +154,8 @@ impl Fault {
         Self::LosesStop,
         Self::ForgetsStop,
         Self::TrustsAnyReceipt,
+        Self::StopBecomesRestart,
+        Self::NoStopElsewhere,
         Self::RepeatsRetries,
         Self::ForgetsWhoAsked,
         Self::KeepsOldHistory,
@@ -196,6 +211,20 @@ struct Waiting {
     text: String,
     /// The machine they come from.
     from: String,
+    /// The call they tell of, by the model's id, and what.
+    of: Option<(String, CallStatus)>,
+}
+
+impl Waiting {
+    fn said(&self) -> Said {
+        let (call, status) = self.of.clone().unzip();
+        Said {
+            role: self.role,
+            call,
+            text: self.text.clone(),
+            status,
+        }
+    }
 }
 
 struct Mind {
@@ -206,6 +235,11 @@ struct Mind {
     local: Vec<String>,
     /// It was stopped, and nothing was done since.
     fresh_stop: bool,
+    /// The writes that go on in the background, each with its call's place
+    /// among the calls.
+    background: Vec<(Ticket, usize)>,
+    /// How many of its turns the person stopped.
+    stops: usize,
     /// What joins the turn that runs.
     joins: VecDeque<Waiting>,
     /// What waits for its end.
@@ -299,12 +333,18 @@ impl Sample {
         if words.from == agent.node {
             mind.local.push(words.text.clone());
         }
-        let Waiting { role, text, from } = words;
+        let Waiting {
+            role,
+            text,
+            from,
+            of,
+        } = words;
         for _ in 0..times {
             let words = Waiting {
                 role,
                 text: text.clone(),
                 from: from.clone(),
+                of: of.clone(),
             };
             match waits || matches!(mind.work, Work::Rest) {
                 true => mind.queue.push_back(words),
@@ -329,6 +369,7 @@ impl Sample {
             role: Role::User,
             text: text.to_owned(),
             from: from.unwrap_or_default(),
+            of: None,
         };
         self.tell(&agent, words, waits)
     }
@@ -347,13 +388,14 @@ impl Sample {
             Work::Ask => mind.settle(CallStatus::Refused, "Not run: the turn was stopped."),
             Work::Write(_) => mind.uncertain(None),
         }
+        mind.loses_background();
         // What was to join the turn comes after it.
         mind.joins.append(&mut mind.queue);
         std::mem::swap(&mut mind.joins, &mut mind.queue);
-        mind.log
-            .push(said(Role::System, None, "The person stopped this turn."));
+        mind.log.push(said(Role::System, None, STOPPED));
         mind.work = Work::Rest;
         mind.fresh_stop = true;
+        mind.stops += 1;
         Outcome::Done
     }
 
@@ -559,6 +601,24 @@ impl Sample {
             return false;
         };
         mind.fresh_stop = false;
+        let mut ended = false;
+        for (ticket, at) in std::mem::take(&mut mind.background) {
+            match port.poll(ticket) {
+                Ok(Written::Pending) => mind.background.push((ticket, at)),
+                Ok(Written::Done { result }) => {
+                    ended = true;
+                    mind.ends(at, CallStatus::Done, &result);
+                }
+                Ok(Written::Lost) | Err(_) => {
+                    ended = true;
+                    mind.ends(at, CallStatus::Uncertain, "It may have been done.");
+                }
+            }
+        }
+        if ended {
+            return true;
+        }
+        let typed = mind.joins.iter().any(|words| words.of.is_none());
         match mind.work {
             Work::Ask => false,
             Work::Rest => {
@@ -566,15 +626,21 @@ impl Sample {
                 let Some(words) = next.or_else(|| mind.queue.pop_front()) else {
                     return false;
                 };
-                mind.log.push(said(words.role, None, words.text));
+                mind.log.push(words.said());
                 mind.work = Work::Think;
                 true
             }
             Work::Think => {
                 let joins = mind.joins.drain(..);
-                mind.log
-                    .extend(joins.map(|words| said(words.role, None, words.text)));
+                mind.log.extend(joins.map(|words| words.said()));
                 self.think(agent);
+                true
+            }
+            Work::Write(ticket) if typed && fault != Some(Fault::WaitsForCalls) => {
+                let last = mind.calls.len().saturating_sub(1);
+                mind.background.push((ticket, last));
+                mind.tell(CallStatus::Running, "Not finished yet.");
+                mind.work = Work::Think;
                 true
             }
             Work::Write(ticket) => {
@@ -605,11 +671,12 @@ impl Sample {
         let misses = |said: &Said| match self.fault {
             Some(Fault::MissesLocalTurns) => elsewhere && mind.local.contains(&said.text),
             Some(Fault::MissesReports) => elsewhere && said.role == Role::Report,
+            Some(Fault::NoStopElsewhere) => elsewhere && said.text == STOPPED,
             _ => false,
         };
         // What waits for its turn is taken already, so it is shown too.
         let waiting = mind.joins.iter().chain(&mind.queue);
-        let waiting = waiting.map(|words| said(words.role, None, words.text.as_str()));
+        let waiting = waiting.map(Waiting::said);
         let log = std::iter::once(self.instructions(agent))
             .chain(mind.log.iter().cloned())
             .chain(waiting);
@@ -619,6 +686,11 @@ impl Sample {
             .collect();
         if elsewhere && self.has(Fault::ShufflesElsewhere) {
             entries.reverse();
+        }
+        if self.has(Fault::ShowsReplyTwice) {
+            let mut replies = entries.iter().rev();
+            let last = replies.find(|entry| entry.role == Role::Assistant);
+            entries.extend(last.cloned());
         }
         if self.has(Fault::CutsLongText) {
             for entry in &mut entries {
@@ -698,12 +770,15 @@ impl Sample {
             let fresh = std::mem::take(&mut mind.fresh_stop);
             match self.fault {
                 Some(Fault::LosesStop) if fresh => {
+                    mind.stops -= 1;
                     mind.log.pop();
                     mind.work = Work::Think;
                 }
                 Some(Fault::ForgetsStop) if fresh => {
+                    mind.stops -= 1;
                     mind.log.pop();
                 }
+                Some(Fault::StopBecomesRestart) if fresh => mind.stops -= 1,
                 Some(Fault::TrustsAnyReceipt) => mind.queue.clear(),
                 Some(Fault::ForgetsWhoAsked) => {
                     for words in &mut mind.queue {
@@ -732,6 +807,9 @@ impl Sample {
         let Some(mind) = self.minds.get_mut(agent) else {
             return;
         };
+        if died {
+            mind.loses_background();
+        }
         if !matches!(mind.work, Work::Write(_)) {
             return;
         }
@@ -746,6 +824,29 @@ impl Sample {
 }
 
 impl Mind {
+    /// The call at `at`, which ran in the background, ended. A message says so.
+    fn ends(&mut self, at: usize, status: CallStatus, text: &str) {
+        let Some(called) = self.calls.get_mut(at) else {
+            return;
+        };
+        called.view.status = status;
+        self.joins.push_back(Waiting {
+            role: Role::System,
+            text: text.to_owned(),
+            from: String::new(),
+            of: Some((called.id.clone(), status)),
+        });
+    }
+
+    /// Nobody will know how what runs in the background ends. It wakes no one.
+    fn loses_background(&mut self) {
+        for (_, at) in std::mem::take(&mut self.background) {
+            self.ends(at, CallStatus::Uncertain, "It may have been done.");
+            self.log
+                .extend(self.joins.pop_back().map(|words| words.said()));
+        }
+    }
+
     /// Ends its last call.
     fn settle(&mut self, status: CallStatus, text: &str) {
         self.show(status);
@@ -800,6 +901,8 @@ impl Adapter for Sample {
                     summed: 0,
                     local: Vec::new(),
                     fresh_stop: false,
+                    background: Vec::new(),
+                    stops: 0,
                     joins: VecDeque::new(),
                     queue: VecDeque::new(),
                     calls: Vec::new(),
@@ -869,6 +972,7 @@ impl Adapter for Sample {
                     role: Role::User,
                     text: text.clone(),
                     from: String::new(),
+                    of: None,
                 };
                 return self.tell(&agent, words, false);
             }
@@ -883,6 +987,7 @@ impl Adapter for Sample {
                     role,
                     text: text.clone(),
                     from: String::new(),
+                    of: None,
                 };
                 return self.tell(agent, words, false);
             }
@@ -954,6 +1059,10 @@ impl Adapter for Sample {
             moved = true;
         }
         moved
+    }
+
+    fn stops(&mut self, agent: &AgentRef) -> Option<usize> {
+        self.minds.get(agent).map(|mind| mind.stops)
     }
 
     fn stop(&mut self) {

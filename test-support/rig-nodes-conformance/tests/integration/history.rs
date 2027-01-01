@@ -3,7 +3,7 @@
 
 use rig_nodes_conformance::sample::{Fault, Sample};
 use rig_nodes_conformance::{
-    Action, Gate, Judgement, Pace, Scenario, Status, Step, Until, World, judge, play, stories,
+    Action, Gate, Judgement, Pace, Scenario, Status, Step, Until, What, World, judge, play, stories,
 };
 
 fn run(story: &Scenario, fault: Option<Fault>) -> Judgement {
@@ -34,11 +34,20 @@ fn each_scenario_passes_and_finds_its_fault() {
         (stories::reported(), Fault::ReportsAsPerson, Gate::Exchanges),
         (stories::compacted(), Fault::LosesSummary, Gate::Exchanges),
         (stories::joined(), Fault::QueuesWhatJoins, Gate::Exchanges),
+        (stories::joined(), Fault::WaitsForCalls, Gate::Exchanges),
+        // Being woken later excuses no reply that is there twice.
+        (stories::joined(), Fault::ShowsReplyTwice, Gate::Exchanges),
         (stories::waited(), Fault::JoinsWhatWaits, Gate::Exchanges),
         (stories::removed(), Fault::RevivesRemoved, Gate::Input),
         (stories::power_cut(), Fault::CallsItNotRun, Gate::Honest),
         (stories::stopped(), Fault::LosesStop, Gate::Exchanges),
         (stories::stopped(), Fault::ForgetsStop, Gate::Exchanges),
+        (
+            stories::stopped(),
+            Fault::StopBecomesRestart,
+            Gate::Exchanges,
+        ),
+        (stories::stopped(), Fault::NoStopElsewhere, Gate::Exchanges),
         (
             stories::waiting_at_two(),
             Fault::TrustsAnyReceipt,
@@ -125,4 +134,25 @@ fn a_window_that_is_old_or_does_not_open_is_incomplete() {
 fn a_chat_longer_than_one_reply_passes_at_its_full_length() {
     let judged = run(&stories::long_chat(), None);
     assert!(judged.passed(), "{:#?}", judged.findings);
+}
+
+/// A held call, a typed message, its answer, then the release: the model is
+/// asked with the message while the call runs, and again once it ended.
+#[test]
+fn a_call_in_the_background_wakes_the_model_which_says_something_new() {
+    let story = stories::joined();
+    let world = World::new(&story, 13);
+    let evidence = play(&story, &world, &mut Sample::new(&world, None), Pace::QUICK);
+    let judged = judge(&story, &world, &evidence);
+    assert!(judged.passed(), "{judged:#?}");
+    let order: Vec<&str> = evidence
+        .0
+        .iter()
+        .filter_map(|fact| match &fact.what {
+            What::Asked { .. } => Some("asked"),
+            What::Applied { .. } => Some("applied"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, ["asked", "asked", "applied", "asked"]);
 }

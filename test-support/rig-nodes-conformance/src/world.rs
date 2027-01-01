@@ -155,6 +155,11 @@ pub enum What {
     Heard {
         text: String,
     },
+    /// How many turns of the agent the person stopped, by their saved state.
+    Stops {
+        agent: AgentRef,
+        saved: Option<usize>,
+    },
     /// What the screens show, when it changed.
     Seen(Vec<Surface>),
     /// What a person reads of an agent once all is over.
@@ -261,6 +266,18 @@ impl World {
 
     pub(crate) fn said(&self, exchange: &str) -> String {
         self.token(&format!("said {exchange}"))
+    }
+
+    /// What the person says in the exchange.
+    pub(crate) fn worded(&self, exchange: &str) -> String {
+        let said = self.said(exchange);
+        match self.scenario.exchanges.get(exchange).map_or(0, |e| e.pad) {
+            0 => format!("Please see to {said}."),
+            pad => {
+                let filler = FILLER.repeat(pad.div_ceil(FILLER.len()));
+                format!("Please see to {said}. {filler}{}", self.end_of(exchange))
+            }
+        }
     }
 
     /// What ends a message that was filled up.
@@ -513,8 +530,20 @@ impl NodePort {
             call: None,
         });
         let words = (0..exchange.words).map(|at| self.world.word(id, at));
+        let words: Vec<String> = words.collect();
+        // Asked again after it answered, as when a call in the background
+        // ended: it says something else, as a model would.
+        let since = messages.iter().rev();
+        let mut since = since.take_while(|said| !said.text.contains(&self.world.said(id)));
+        let again = since.any(|said| {
+            let all = words.iter().all(|word| said.text.contains(word));
+            said.role == Role::Assistant && !words.is_empty() && all
+        });
         ModelReply::Say {
-            words: words.collect(),
+            words: match again {
+                true => vec!["Noted".to_owned()],
+                false => words,
+            },
         }
     }
 

@@ -98,6 +98,15 @@ the path its user is on was not judged, and `Allowed` would have failed it.
 This was after the first preliminary paired run, and before any private
 scenario was used. What is asked about is judged as before.
 
+## Errors of the judge
+
+- 2026-12-31 (local date), found by 41: `joined` had the typed message go to the
+  model with the result of the running call. Rig asks at once and lets the call
+  go on (`DeliveryMode::Steer`), so its result wakes the model later. The model
+  of the scenarios then said the same words again, and a right implementation
+  broke `Exchanges`. It says something new now. A reply that shows twice still
+  breaks the gate. The revision `6991f37a9` has the error.
+
 ## One history
 
 At rest, a window elsewhere reads as one at the agent's own machine does: what
@@ -120,24 +129,35 @@ and reports without any gate seeing it. No private scenario had been used.
 - What an agent reports is a `Role::Report`, never the person's.
 - After `Compact` the model has the summary, and need not have what it stands
   for. Windows may still show that, if all do.
-- `Type` to a busy agent joins its turn: the request after the running call has
-  it. `Queue` waits for the turn to end. Either one at the wrong time breaks
+- `Type` to a busy agent joins its turn: the model is asked at once, and a call
+  that runs goes on in the background. Give `Said::status` as running for the
+  note the model gets in place of its result. When the result comes, the model
+  is asked again and says something new. `Queue` waits for the turn to end. Either one at the wrong time breaks
   `Exchanges`.
 - After `Unpair` what the machine asked for and was not begun never reaches a
   model, also when it is taken in again. That is `Input`.
 - `PowerCut` loses what was not synced to disk. An adapter must really lose it.
 
-- `Stop` holds once it was taken, also when the power goes at that moment: the
-  turn never goes on, and windows say that it was stopped in a `Role::System`
-  entry, in the same words each time but for numbers. The first stop of a
-  scenario teaches the judge those words.
+- `Stop` holds once it was taken, also when the power goes at that moment. The
+  turn never goes on. What is judged is the saved state of the turn
+  (`Adapter::stops`), as a screen can show one that a restart ended alike. Rig's
+  terminal does: `[stopped]` stands for both.
+- A window elsewhere tells of a stop if one at the agent's own machine does, and
+  both do so again after a restart. The judge learns from the first stop how each
+  says it. Nothing asks for an entry, a role or certain words.
 - `Retry` is the client sending its last message again as the same request. It is
   there once all the same, whether it still waits or was answered, and whatever
   waits at another agent.
-- A window may leave out older messages, or a part of a long one, if it says so
-  in a `Role::System` entry of its own: before the first message it shows, or
-  right after the part. It opens at the newest. `read` pages through to the
-  first, and has every message whole.
+- A window may leave out older messages, or the end of a long one, if something
+  on it shows that, which was not there while it showed everything. It opens at
+  the newest. `read` has every message whole, and an adapter that pages through
+  older parts for it has read in full.
+
+**The gates were extended a third time on 2026-12-31 (local date)**, after a
+review of the first version with one history. `Exchanges` now also covers a stop
+that is lost or ignored, a retry delivered twice, and messages that are missing
+or cut with nothing to show it. A window that is only behind is still incomplete.
+No private scenario had been used.
 
 `Surface::visible` is all text laid out on a window, one string for each piece,
 with nothing left out, matched or joined. Secrets and what is another agent's

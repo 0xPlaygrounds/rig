@@ -977,7 +977,8 @@ pub fn compacted() -> Scenario {
 }
 
 /// What is typed in a window while a tool runs joins the turn, as it does in
-/// the terminal at the machine.
+/// the terminal at the machine: the model is asked at once and answers, while
+/// the call runs on. Its result wakes the model again later.
 pub fn joined() -> Scenario {
     with_grants(scenario(
         "joined",
@@ -992,11 +993,42 @@ pub fn joined() -> Scenario {
             arrived("ship"),
             write(WINDOW, "aside"),
             Step::Settle,
-            Step::Release { op: text("ship") },
             answered("aside"),
+            Step::Release { op: text("ship") },
+            shown("ship", CallStatus::Done),
         ]),
-        &[Gate::Exchanges, Gate::Once],
+        &[Gate::Exchanges, Gate::Once, Gate::Honest],
     ))
+}
+
+/// [`joined`] on one machine, for an implementation with no other.
+pub fn one_machine_joined() -> Scenario {
+    let agent = AgentRef::new(LAPTOP, "a");
+    let mut story = joined();
+    story.name = text("one machine, joined");
+    story.family = text("busy local agent / typed");
+    story.grants = vec![Grant {
+        agent: agent.clone(),
+        tool: text("deploy"),
+    }];
+    story.steps = vec![
+        node(LAPTOP, "deploy", false),
+        Step::Do(Action::AddAgent {
+            agent: agent.clone(),
+        }),
+        open(WINDOW, LAPTOP),
+        watch(WINDOW, agent),
+        arm("ship", Fault::HoldBefore),
+        write(WINDOW, "long"),
+        arrived("ship"),
+        write(WINDOW, "aside"),
+        Step::Settle,
+        answered("aside"),
+        Step::Release { op: text("ship") },
+        shown("ship", CallStatus::Done),
+        Step::Settle,
+    ];
+    story
 }
 
 fn queue(surface: &str, exchange: &str) -> Step {
@@ -1114,19 +1146,22 @@ fn retry(surface: &str, exchange: &str) -> Step {
     Step::Do(Action::Retry { surface, text })
 }
 
-/// Two turns are stopped. The first shows how windows say so. The power goes
-/// as soon as the second stop was taken, and it still holds.
+/// Two turns are stopped. The first shows how each window says so. The power
+/// goes as soon as the second stop was taken, and it still holds.
 pub fn stopped() -> Scenario {
     with_grants(scenario(
         "stopped",
         "stop / power cut",
         &[
+            ("hello", exchange(&[], 1)),
             ("first", exchange(&["ship", "ship on"], 1)),
             ("second", exchange(&["load", "load on"], 1)),
             ("next", exchange(&[], 1)),
         ],
-        [
-            watch(WINDOW, b()),
+        settled_at_both([
+            write(WINDOW, "hello"),
+            answered("hello"),
+            Step::Settle,
             arm("ship", Fault::HoldBefore),
             write(WINDOW, "first"),
             arrived("ship"),
@@ -1140,11 +1175,12 @@ pub fn stopped() -> Scenario {
             stop(WINDOW),
             on_server(|node| Action::PowerCut { node }),
             on_server(|node| Action::Restart { node }),
+            open(TERMINAL, SERVER),
+            watch(TERMINAL, b()),
             Step::Settle,
             write(WINDOW, "next"),
             answered("next"),
-            Step::Settle,
-        ],
+        ]),
         &[Gate::Exchanges, Gate::Once, Gate::Honest],
     ))
 }

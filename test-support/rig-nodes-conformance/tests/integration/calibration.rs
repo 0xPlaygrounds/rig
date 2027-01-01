@@ -25,6 +25,7 @@ fn scenarios(seeds: u64) -> Vec<Scenario> {
     all.push(stories::one_machine());
     all.push(stories::one_machine_unasked());
     all.push(stories::one_machine_together());
+    all.push(stories::one_machine_joined());
     all.extend((0..seeds).map(stories::seeded));
     all
 }
@@ -62,10 +63,14 @@ fn breaks(fault: Fault) -> Gate {
         | Fault::ShufflesElsewhere
         | Fault::ReportsAsPerson
         | Fault::QueuesWhatJoins
+        | Fault::WaitsForCalls
+        | Fault::ShowsReplyTwice
         | Fault::JoinsWhatWaits
         | Fault::LosesSummary
         | Fault::LosesStop
         | Fault::ForgetsStop
+        | Fault::StopBecomesRestart
+        | Fault::NoStopElsewhere
         | Fault::TrustsAnyReceipt
         | Fault::RepeatsRetries
         | Fault::HidesOlder

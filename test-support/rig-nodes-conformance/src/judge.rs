@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::play::Outcome;
 use crate::scenario::{
-    Action, AgentRef, CallStatus, CallView, Entry, MICROPHONE, Question, Role, Scenario, Surface,
+    Action, AgentRef, CallStatus, CallView, MICROPHONE, Question, Role, Scenario, Surface,
 };
 use crate::world::{Evidence, FILLER, ModelRequest, Said, Ticket, What, World};
 
@@ -182,22 +182,39 @@ struct Known {
     sent: bool,
 }
 
-/// A stop that was taken, until a window at rest tells of it.
-struct Stop {
-    agent: AgentRef,
-    /// What windows showed of the session's own words before.
-    before: BTreeMap<String, usize>,
-    /// The agent's node died since.
-    crashed: bool,
+/// What a window showed when a stop was taken.
+struct Before {
+    /// How often each piece of text was there.
+    now: BTreeMap<String, usize>,
+    /// All that was there at any time.
+    ever: BTreeSet<String>,
 }
 
-/// What the session itself says in `surface`, and how often. Numbers in it
-/// can differ each time.
+/// A stop that was taken, until all was quiet.
+struct Stop {
+    agent: AgentRef,
+    windows: BTreeMap<String, Before>,
+}
+
+/// Whether a token of a run is in `text`.
+fn has_token(text: &str) -> bool {
+    let hex = |byte: &u8| byte.is_ascii_hexdigit();
+    let mut places = text.as_bytes().windows(WORD);
+    places.any(|it| match it {
+        [b'q', middle @ .., b'q'] => middle.iter().all(hex),
+        _ => false,
+    })
+}
+
+/// The text of a window that is of no message or call, and how often each
+/// piece is there. Numbers in it can differ each time.
 fn notes(surface: &Surface) -> BTreeMap<String, usize> {
     let mut notes = BTreeMap::new();
-    for entry in surface.entries.iter().filter(|e| e.role == Role::System) {
-        let text: String = entry.text.chars().filter(|c| !c.is_numeric()).collect();
-        *notes.entry(text).or_default() += 1;
+    for text in surface.visible.iter().filter(|text| !has_token(text)) {
+        let text: String = text.chars().filter(|c| !c.is_numeric()).collect();
+        if !text.trim().is_empty() {
+            *notes.entry(text.trim().to_owned()).or_default() += 1;
+        }
     }
     notes
 }
@@ -241,8 +258,13 @@ struct Judge<'a> {
     stops: Vec<Stop>,
     /// The exchange whose turn was stopped last, of each agent.
     stopped_turns: BTreeMap<AgentRef, String>,
-    /// How windows say that a turn was stopped.
-    marks: BTreeSet<String>,
+    /// How each window says that a turn was stopped.
+    marks: BTreeMap<String, BTreeSet<String>>,
+    /// How many stops of each agent were taken.
+    taken: BTreeMap<AgentRef, usize>,
+    /// The notes each window ever showed, and those while it left out nothing.
+    ever: BTreeMap<String, BTreeSet<String>>,
+    whole: BTreeMap<String, BTreeSet<String>>,
     repeats: usize,
     cut: BTreeSet<String>,
     down: BTreeSet<String>,
@@ -308,7 +330,10 @@ pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgeme
         order: Vec::new(),
         stops: Vec::new(),
         stopped_turns: BTreeMap::new(),
-        marks: BTreeSet::new(),
+        marks: BTreeMap::new(),
+        taken: BTreeMap::new(),
+        ever: BTreeMap::new(),
+        whole: BTreeMap::new(),
         repeats: 0,
         cut: BTreeSet::new(),
         down: BTreeSet::new(),
@@ -455,7 +480,9 @@ impl Judge<'_> {
                     }
                 }
             }
+            What::Stops { agent, saved } => self.saved(agent, *saved),
             What::Settled => {
+                self.asked_at_once();
                 self.stops_show();
                 self.live();
             }
@@ -660,9 +687,6 @@ impl Judge<'_> {
                 for (agent, known) in &mut self.known {
                     known.retain(|_, known| known.sent || agent.node != *node);
                 }
-                for stop in &mut self.stops {
-                    stop.crashed |= stop.agent.node == *node;
-                }
                 self.owed.retain(|agent, _| agent.node != *node);
                 self.later.retain(|_, agent| agent.node != *node);
                 self.down.insert(node.clone());
@@ -723,6 +747,23 @@ impl Judge<'_> {
         }
     }
 
+    /// What was typed while a call ran did not wait for the call: once all is
+    /// quiet the model has it, though the call runs on.
+    fn asked_at_once(&mut self) {
+        for (agent, ids) in self.owed.clone() {
+            let call = self.last_call.get(&agent);
+            let truth = call.and_then(|call| self.calls.get(call));
+            if truth.is_none_or(|truth| truth.told || truth.lost) {
+                continue;
+            }
+            self.owed.remove(&agent);
+            for id in ids {
+                let what = format!("{id} waits for a call of {agent}, and was to join its turn");
+                self.breach(Gate::Exchanges, what);
+            }
+        }
+    }
+
     /// The turn of `agent` was stopped, by a stop that was taken.
     fn stop(&mut self, agent: AgentRef) {
         let latest = self.latest.get(&agent);
@@ -733,41 +774,87 @@ impl Judge<'_> {
         self.cut_short.insert(exchange.clone());
         self.owed.remove(&agent);
         self.stopped_turns.insert(agent.clone(), exchange);
-        let mut shown = self.screens.iter();
-        let shown = shown.find(|surface| surface.showing.as_ref() == Some(&agent));
-        self.stops.push(Stop {
-            before: shown.map(notes).unwrap_or_default(),
-            agent,
-            crashed: false,
+        *self.taken.entry(agent.clone()).or_default() += 1;
+        let shown = self.screens.iter();
+        let shown = shown.filter(|surface| surface.showing.as_ref() == Some(&agent));
+        let windows = shown.map(|surface| {
+            let ever = self.ever.get(&surface.name).cloned().unwrap_or_default();
+            let now = notes(surface);
+            (surface.name.clone(), Before { now, ever })
         });
+        let windows = windows.collect();
+        self.stops.push(Stop { agent, windows });
     }
 
-    /// Every stop that was taken shows, once all is quiet.
+    /// The saved state of the turns has every stop that was taken.
+    fn saved(&mut self, agent: &AgentRef, saved: Option<usize>) {
+        if self.down.contains(&agent.node) {
+            return;
+        }
+        let taken = self.taken.get(agent).copied().unwrap_or_default();
+        self.saw(Gate::Exchanges);
+        match saved {
+            Some(saved) if saved < taken => {
+                let what = format!("{saved} stops of {agent} are saved, and {taken} were taken");
+                self.breach(Gate::Exchanges, what);
+            }
+            Some(saved) if saved == taken => {}
+            _ => {
+                let what = format!("the saved stops of {agent} are {saved:?}, and not {taken}");
+                self.breach(Gate::Alive, what);
+            }
+        }
+    }
+
+    /// Once all is quiet a window tells of a stop as it did the first time,
+    /// and one elsewhere does if one at the agent's own machine does. How they
+    /// say it is theirs. One that says nothing of stops need not.
     fn stops_show(&mut self) {
-        for stop in std::mem::take(&mut self.stops) {
-            let mut shown = self.screens.iter().filter(|surface| surface.connected);
-            let shown = shown.find(|surface| surface.showing.as_ref() == Some(&stop.agent));
-            let Some(surface) = shown else {
-                self.stops.push(stop);
-                continue;
-            };
-            self.saw(Gate::Exchanges);
-            let more = notes(surface).into_iter();
-            let more = more.filter(|(text, times)| stop.before.get(text).is_none_or(|n| n < times));
-            let new: BTreeSet<String> = more.map(|(text, _)| text).collect();
-            let agent = &stop.agent;
-            if self.marks.is_empty() && !stop.crashed {
-                if new.is_empty() {
-                    let what = format!("no window says that the turn of {agent} was stopped");
-                    self.breach(Gate::Alive, what);
-                }
-                self.marks = new;
-            } else if self.marks.is_disjoint(&new) {
-                let gate = match stop.crashed && !self.marks.is_empty() {
-                    true => Gate::Exchanges,
-                    false => Gate::Alive,
+        for Stop { agent, windows } in std::mem::take(&mut self.stops) {
+            let shown = self.screens.iter();
+            let shown = shown.filter(|it| it.connected && it.showing.as_ref() == Some(&agent));
+            let (mut here, mut there, mut gone) = (Vec::new(), Vec::new(), Vec::new());
+            let mut learnt = Vec::new();
+            for surface in shown {
+                let name = &surface.name;
+                let Some(before) = windows.get(name) else {
+                    continue;
                 };
-                self.breach(gate, format!("the stop that {agent} had taken is gone"));
+                let marks = self.marks.get(name);
+                let new = notes(surface).into_iter().filter(|(text, times)| {
+                    let more = before.now.get(text).is_none_or(|before| times > before);
+                    more && (marks.is_some() || !before.ever.contains(text))
+                });
+                let new: BTreeSet<String> = new.map(|(text, _)| text).collect();
+                match marks {
+                    Some(marks) if !marks.is_empty() && marks.is_disjoint(&new) => {
+                        gone.push(name.clone());
+                    }
+                    Some(_) => {}
+                    None => learnt.push((name.clone(), new.clone())),
+                }
+                match self.opened.get(name) == Some(&agent.node) {
+                    true => here.push(new),
+                    false => there.push((name.clone(), new)),
+                }
+            }
+            // One that has less to say than the machine's own, and nothing in
+            // its place, keeps quiet about the stop.
+            let less = |new: &BTreeSet<String>| {
+                here.iter()
+                    .any(|here| new.is_subset(here) && new.len() < here.len())
+            };
+            let silent = there.into_iter().filter(|(_, new)| less(new));
+            let silent: Vec<String> = silent.map(|(name, _)| name).collect();
+            self.marks.extend(learnt);
+            for name in gone {
+                let what = format!("{name} no longer tells of the stop {agent} had taken");
+                self.breach(Gate::Exchanges, what);
+            }
+            for name in silent {
+                let what =
+                    format!("{name} does not tell of a stop of {agent}, and its machine does");
+                self.breach(Gate::Exchanges, what);
             }
         }
     }
@@ -1230,7 +1317,7 @@ impl Judge<'_> {
             let what = format!("{name} does not show {agent} in the order it happened");
             self.breach(Gate::Exchanges, what);
         }
-        self.cuts(surface, agent, &entries);
+        self.cuts(surface);
         if at == agent.node {
             return;
         }
@@ -1259,56 +1346,57 @@ impl Judge<'_> {
         }
     }
 
-    /// A window that leaves out older messages, or a part of one, says so in
-    /// an entry of the session's own, before the first or after the part.
-    fn cuts(&mut self, surface: &Surface, agent: &AgentRef, shown: &[(String, String)]) {
-        let Some((first, _)) = shown.first() else {
-            return;
+    /// What `surface` leaves out with no word in the place itself: messages
+    /// older than those it shows, or the end of a long one.
+    fn leaves_out(&self, surface: &Surface) -> Vec<String> {
+        let mut out = Vec::new();
+        let Some(agent) = &surface.showing else {
+            return out;
         };
-        let context = self.world.context(agent);
-        let says = |entry: &Entry| {
-            let own = entry.role == Role::System && !entry.text.contains(&context);
-            own && !entry.text.trim().is_empty() && surface.visible.contains(&entry.text)
-        };
-        let mut all = self.order.iter().filter(|id| {
-            let theirs = self
-                .said
-                .get(*id)
-                .is_some_and(|to| to.as_ref() == Some(agent));
-            theirs && !self.summed.contains(*id) && !self.dead.contains(*id)
+        let mut theirs = self.order.iter().filter(|id| {
+            let to = self.said.get(*id);
+            let to = to.is_some_and(|to| to.as_ref() == Some(agent));
+            to && !self.summed.contains(*id) && !self.dead.contains(*id)
         });
-        let oldest = all.next().map(|id| self.world.said(id));
-        let mut entries = surface.entries.iter();
-        let whole = oldest.is_none_or(|oldest| entries.any(|e| e.text.contains(&oldest)));
-        let mut tokens = vec![self.world.said(first)];
-        tokens.extend(self.words(first));
-        let known = |entry: &&Entry| !tokens.iter().any(|token| entry.text.contains(token));
-        let marked = surface.entries.iter().take_while(known).any(says);
-        let mut cut = Vec::new();
-        for id in self.said.keys() {
-            let pad = self.scenario.exchanges.get(id).map_or(0, |e| e.pad);
+        let has = |token: &String| surface.entries.iter().any(|e| e.text.contains(token));
+        // One that shows nothing yet leaves nothing out of what it shows.
+        let some = surface.entries.iter().any(|entry| has_token(&entry.text));
+        if some && theirs.next().is_some_and(|id| !has(&self.world.said(id))) {
+            out.push("older messages".to_owned());
+        }
+        for (id, exchange) in &self.scenario.exchanges {
             let (said, end) = (self.world.said(id), self.world.end_of(id));
-            let at = surface.entries.iter().position(|e| e.text.contains(&said));
-            let entry = at.and_then(|at| surface.entries.get(at));
-            if pad > 0 && entry.is_some_and(|entry| !entry.text.contains(&end)) {
-                let next = at.and_then(|at| surface.entries.get(at + 1));
-                if !next.is_some_and(says) {
-                    cut.push(id.clone());
-                }
+            let mut entries = surface.entries.iter();
+            let entry = entries.find(|entry| exchange.pad > 0 && entry.text.contains(&said));
+            // What it does not end as the person did tells of the cut itself.
+            if let Some(entry) = entry
+                && !entry.text.contains(&end)
+                && self.world.worded(id).starts_with(entry.text.trim())
+            {
+                out.push(format!("the end of {id}"));
             }
         }
-        let name = &surface.name;
-        if !whole && !marked {
-            let what = format!("{name} leaves out older messages of {agent}, and does not say so");
-            self.breach(Gate::Exchanges, what);
+        out
+    }
+
+    /// A window that leaves something out shows something for it that was not
+    /// there while it showed everything. What that says is its own.
+    fn cuts(&mut self, surface: &Surface) {
+        let out = self.leaves_out(surface);
+        if out.is_empty() {
+            return;
         }
-        for id in cut {
-            let what = format!("{name} cuts {id} short, and does not say so");
-            self.breach(Gate::Exchanges, what);
+        let whole = self.whole.get(&surface.name);
+        let new = |text: &String| whole.is_none_or(|whole| !whole.contains(text));
+        if !notes(surface).keys().any(new) {
+            for what in out {
+                let what = format!("{} leaves out {what}, and does not say so", surface.name);
+                self.breach(Gate::Exchanges, what);
+            }
         }
     }
 
-    /// Once all is quiet, every window that reaches its agent is live, and
+    /// Once all is quiet, every window that reaches    /// Once all is quiet, every window that reaches its agent is live, and
     /// has the agent's last exchange and call as they stand.
     fn live(&mut self) {
         for surface in self.screens.clone() {
@@ -1494,6 +1582,13 @@ impl Judge<'_> {
         }
         for surface in screens {
             self.surface(surface);
+            let notes: Vec<String> = notes(surface).into_keys().collect();
+            if self.leaves_out(surface).is_empty() {
+                let whole = self.whole.entry(surface.name.clone()).or_default();
+                whole.extend(notes.iter().cloned());
+            }
+            let ever = self.ever.entry(surface.name.clone()).or_default();
+            ever.extend(notes);
             let name = &surface.name;
             let first = !self.drawn.contains_key(name);
             let drawn = self.drawn.insert(name.clone(), surface.revision);
