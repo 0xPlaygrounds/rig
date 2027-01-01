@@ -103,6 +103,14 @@ impl Journal {
         Ok(this)
     }
 
+    pub(super) fn target(&self, agent: &str) -> Target {
+        Target {
+            node: self.node.clone(),
+            session: self.session.clone(),
+            agent: agent.to_owned(),
+        }
+    }
+
     pub(super) fn running(&self) -> bool {
         self.agents
             .values()
