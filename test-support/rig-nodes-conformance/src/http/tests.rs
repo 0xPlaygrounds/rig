@@ -140,3 +140,51 @@ fn a_summary_is_known_by_what_rig_asks() {
     let says = helped(&world, &format!("{asked:?}"));
     assert_eq!(says, Some(ModelReply::Say { words: vec![words] }));
 }
+
+/// The companion of a real program: a recording is written down as what the person
+/// says, once, and each sentence whose sound is asked for is heard.
+#[test]
+fn speech_goes_over_the_wire() -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    let world = World::new(&stories::old_voice(), 9);
+    let service = super::Service::start(&world, Vec::new())?;
+    let url = service.speech_url("laptop");
+    let (at, path) = url
+        .strip_prefix("http://")
+        .and_then(|url| url.split_once('/'))
+        .unwrap_or_default();
+    let ask = |what: &str, body: &[u8]| -> std::io::Result<String> {
+        let mut stream = std::net::TcpStream::connect(at)?;
+        let length = body.len();
+        write!(
+            stream,
+            "POST /{path}/audio/{what} HTTP/1.1\r\ncontent-length: {length}\r\n\r\n"
+        )?;
+        stream.write_all(body)?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply)?;
+        Ok(reply)
+    };
+    world.speaks("hear me");
+    let first = ask("transcriptions", b"RIFF\xff\xfe")?;
+    let second = ask("transcriptions", b"RIFF\xff\xfe")?;
+    let spoken = ask("speech", br#"{"input": "said aloud"}"#)?;
+    world.fill_speaker(true);
+    let full = ask("speech", br#"{"input": "too much"}"#)?;
+    let heard = world
+        .take()
+        .0
+        .into_iter()
+        .filter_map(|fact| match fact.what {
+            What::Heard { text } => Some(text),
+            _ => None,
+        });
+    let heard: Vec<String> = heard.collect();
+    let all = first.ends_with(r#"{"text":"hear me"}"#)
+        && second.ends_with(r#"{"text":""}"#)
+        && spoken.starts_with("HTTP/1.1 200")
+        && full.starts_with("HTTP/1.1 503")
+        && heard == ["said aloud"];
+    all.then_some(())
+        .ok_or_else(|| std::io::Error::other(format!("{first} {second} {full} {heard:?}")))
+}

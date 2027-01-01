@@ -218,6 +218,8 @@ struct Inner {
     callers: BTreeMap<String, String>,
     /// What is asked of a model for an agent and not by it.
     helps: Vec<Help>,
+    /// What the person says in the next recording.
+    spoken: Option<String>,
 }
 
 /// What a model is to say for an agent, in a request that is not its own.
@@ -253,6 +255,7 @@ impl World {
                 moves: 0,
                 callers: BTreeMap::new(),
                 helps: Vec::new(),
+                spoken: None,
             })),
         }
     }
@@ -431,6 +434,17 @@ impl World {
             .find(|(node, _)| self.node(node).key() == key)
             .map(|(node, _)| self.node(node))
             .ok_or(PortRefused::UnknownNode)
+    }
+
+    /// The next recording of the person has these words.
+    pub(crate) fn speaks(&self, words: &str) {
+        self.inner().spoken = Some(words.to_owned());
+    }
+
+    /// The words of a recording that was made now. There are none when nobody
+    /// spoke.
+    pub(crate) fn recorded(&self) -> String {
+        self.inner().spoken.take().unwrap_or_default()
     }
 
     /// The loudspeaker beside the person.

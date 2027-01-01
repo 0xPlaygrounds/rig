@@ -18,6 +18,7 @@
 //! }
 //! ```
 
+pub mod files;
 pub mod http;
 mod judge;
 mod play;
