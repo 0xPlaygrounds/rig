@@ -34,7 +34,7 @@ jobs:
           sudo apt-get install -y sway wtype wl-clipboard mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
       - run: cargo build --locked -p rig-computer-use --example life
       - name: Exercise both configurations
-        timeout-minutes: 10
+        timeout-minutes: 23
         run: |
           if [[ $RUNNER_OS == Linux ]]; then
             export XDG_RUNTIME_DIR=$(mktemp -d)
@@ -53,6 +53,11 @@ jobs:
             export WAYLAND_DISPLAY=$(basename "$(find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' -print -quit)")
           fi
           fail=0
+          if [[ $RUNNER_OS == Linux ]]; then
+            STOCK=1 FOX=1 python3 -u scripts/window-life.py || fail=1
+            FIXED=1 FOX=1 python3 -u scripts/window-life.py || fail=1
+            FIXED=1 python3 -u scripts/window-life.py || fail=1
+          fi
           FOX=1 python3 -u scripts/window-life.py || fail=1
           python3 -u scripts/window-life.py || fail=1
           exit "$fail"

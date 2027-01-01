@@ -1,6 +1,8 @@
 //! Native window lifetime probe driven by scripts/window-life.py.
 use std::{fs, path::PathBuf};
 
+use bevy::prelude::{Assets, Font, Image};
+use bevy::render::{Render, RenderApp, renderer::RenderInstance};
 use bevy::window::{PrimaryWindow, RawHandleWrapper, Window, WindowCloseRequested};
 use bevy::winit::WINIT_WINDOWS;
 use rig_computer_use::FoxPlugin;
@@ -9,6 +11,30 @@ use rig_harness::prelude::*;
 use rig_harness::rig_ecs::inbox::{Deliver, DeliveryMode};
 use rig_harness_test_support::{connect, first_agent, reply};
 use rig_tui::{Editor, MainEditor, TuiPlugin, WindowPlugin};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static SAMPLE: AtomicBool = AtomicBool::new(false);
+struct Counts;
+impl bevy::app::Plugin for Counts {
+    fn build(&self, _: &mut App) {}
+    fn finish(&self, app: &mut App) {
+        if let Some(render) = app.get_sub_app_mut(RenderApp) {
+            render.add_systems(Render, |instance: Res<RenderInstance>| {
+                if SAMPLE.swap(false, Ordering::Relaxed)
+                    && let Some(r) = instance.generate_report()
+                {
+                    println!(
+                        "GPU surfaces={} textures={} views={} buffers={}",
+                        r.surfaces.num_kept_from_user,
+                        r.hub.textures.num_kept_from_user,
+                        r.hub.texture_views.num_kept_from_user,
+                        r.hub.buffers.num_kept_from_user
+                    );
+                }
+            });
+        }
+    }
+}
 
 fn main() -> AppExit {
     let mut app = App::new();
@@ -16,8 +42,11 @@ fn main() -> AppExit {
     if std::env::var_os("FOX").is_some() {
         app.add_plugins(FoxPlugin);
     }
+    app.add_plugins(Counts);
+    let stock = std::env::var_os("STOCK").is_some();
+    let mut frames = 0u64;
     let root = PathBuf::from(std::env::var_os("RIG_LIFE").unwrap_or_default());
-    let model = Model::from_stream_turns((1..=20).map(|i| reply(&format!("answer{i:02}"))));
+    let model = Model::from_stream_turns((1..=100).map(|i| reply(&format!("answer{i:02}"))));
     let mut worker = None;
     let mut original = None;
     let mut last = String::new();
@@ -36,6 +65,14 @@ fn main() -> AppExit {
         });
     });
     app.add_systems(Update, move |world: &mut World| {
+        frames += 1;
+        if stock {
+            for mut window in world.query::<&mut Window>().iter_mut(world) {
+                if window.title == "fox" && !window.visible {
+                    window.visible = true;
+                }
+            }
+        }
         if worker.is_none() {
             let Some(id) = first_agent(world) else { return };
             let Some(connection) = connect(&model) else {
@@ -79,6 +116,7 @@ fn main() -> AppExit {
         })
         .to_string();
         if last != now {
+            println!("frame {frames}");
             let temp = root.join("new");
             if fs::write(&temp, &now).is_ok() && fs::rename(temp, root.join("report")).is_ok() {
                 last = now;
@@ -92,7 +130,18 @@ fn main() -> AppExit {
             return;
         }
         match action.as_str() {
+            "sample" => {
+                SAMPLE.store(true, Ordering::Relaxed);
+                println!(
+                    "ASSETS images={} fonts={} windows={} frames={frames}",
+                    world.resource::<Assets<Image>>().len(),
+                    world.resource::<Assets<Font>>().len(),
+                    windows.iter(world).count()
+                );
+                world.resource::<Wake>().wake();
+            }
             "close" => {
+                println!("closing at {frames}");
                 if let Some(window) = primary {
                     old = Some(window);
                     world.write_message(WindowCloseRequested { window });

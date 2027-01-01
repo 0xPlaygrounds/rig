@@ -9,6 +9,8 @@ import time
 
 mac = sys.platform == 'darwin'
 fox = 'FOX' in os.environ
+fixed = 'FIXED' in os.environ
+cycles = 20 if mac else 100
 root = Path(tempfile.mkdtemp())
 app = sp.Popen(['target/debug/examples/life', '--window'], stdin=sp.DEVNULL,
                env=dict(os.environ, RIG_LIFE=str(root), RIG_HOME=str(root/'home')))
@@ -65,21 +67,38 @@ try:
     print('started', app.pid, state)
     draft = ''
     measure('visible before')
-    for n in range(1, 21):
-        old = state['primary']
+    if 'STOCK' in os.environ:
         send('close')
-        until('destroyed', lambda s: s['primary'] is None and s['removed'])
-        if n in (1, 20):
+        time.sleep(1)
+        assert not (root/'request').exists()
+        send('sample')
+        time.sleep(5)
+        print('STOCK after extra wake', json.loads((root/'report').read_text()), 'wake pending', (root/'request').exists())
+        assert app.poll() is None
+        sys.exit(0)
+    for n in range(1, cycles + 1):
+        old = state['primary']
+        if not fixed:
+            send('close')
+            until('destroyed', lambda s: s['primary'] is None and s['removed'])
+        if not fixed and n in (1, cycles):
             measure(f'closed {n}')
         send(f'turn{n:02}')
         state = until('answered while closed', lambda s: f'answer{n:02}' in s['answers'])
-        assert state['agent'] == agent and not state['primary'] and state['fox'] == fox, state
-        send('open')
-        state = until('recreated', lambda s: s['primary'] and s['primary'] != old)
+        assert state['agent'] == agent and (state['primary'] == old if fixed else not state['primary']) and state['fox'] == fox, state
+        if not fixed:
+            send('open')
+            state = until('recreated', lambda s: s['primary'] and s['primary'] != old)
         time.sleep(1)
         draft += keys(n)
         state = until('keys and paste: '+draft, lambda s: s['input'] == draft)
-        print('PASS', n, app.pid, state)
+        print('PASS', n, app.pid, state['primary'], agent)
+        if not mac and (n == 1 or n % 10 == 0):
+            send('sample')
+            until('sampled', lambda s: not (root/'request').exists())
+            proc = Path(f'/proc/{app.pid}')
+            stats = [line for line in (proc/'smaps_rollup').read_text().splitlines() if line.split(':')[0] in ('Rss','Pss_Anon','Pss_File','Pss_Shmem')]
+            print('MEM', fox, fixed, n, len(list((proc/'fd').iterdir())), stats)
     measure('visible after')
     send('exit')
     assert app.wait(timeout=12) == 0
