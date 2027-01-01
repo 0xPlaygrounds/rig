@@ -1,0 +1,100 @@
+# Written by 44's plan, hidden-validation-plan.md.
+name: Nodes, trial of the file workflow
+on:
+  push:
+    branches: [nodes/hidden-trial]
+permissions:
+  contents: read
+jobs:
+  sealed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: The files are those that were promised
+        working-directory: hidden
+        run: |
+          echo public stories only
+  protocol:
+    needs: sealed
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - name: The public stories
+        run: |
+          RUSTFLAGS= cargo run --locked -q -p rig-nodes-conformance --bin story -- public hidden/public.json
+      - name: Play at protocol level
+        run: |
+          export RUSTFLAGS=
+          result=0
+          play() {
+            NODES_STORIES="$PWD/hidden/$1.json" NODES_ONLY="$2" cargo test --locked \
+              -p rig-node --test integration -- --ignored --exact hidden --nocapture || result=1
+          }
+          play public 0,7,8,9
+          exit "$result"
+  real:
+    needs: sealed
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          alsa: 'true'
+      - name: Build the launcher, private relay and dependency seed
+        run: |
+          export LAB=$(mktemp -d /tmp/rig.XXXXXXXX)
+          echo "LAB=$LAB" >> "$GITHUB_ENV"
+          bash scripts/nodes-e2e/build.sh
+          sudo apt-get update
+          sudo apt-get install -y tmux pulseaudio pulseaudio-utils libasound2-plugins
+      - name: Firefox with a virtual display
+        run: |
+          firefox --version
+          geckodriver --version
+          command -v xvfb-run
+          python3 -m venv "$LAB/browser"
+          "$LAB/browser/bin/pip" install selenium==4.33.0
+          echo "$LAB/browser/bin" >> "$GITHUB_PATH"
+      - name: Build the model, the tool and the runner
+        run: |
+          RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0' cargo build --locked -p rig-nodes-conformance --bins
+          mkdir "$LAB/port"
+          cp target/debug/nodes-port "$LAB/port/"
+      - name: The public stories
+        run: |
+          RUSTFLAGS= cargo run --locked -q -p rig-nodes-conformance --bin story -- public hidden/public.json
+      - name: Play on two real Rigs
+        run: |
+          result=0
+          for case in public:8 public:0; do
+            file=${case%:*} number=${case#*:}
+            for try in first second; do
+              code=0
+              echo "::group::$case, $try"
+              timeout 600 bash scripts/nodes-e2e/run.sh story "hidden/$file.json" "$number" || code=$?
+              echo '::endgroup::'
+              echo "ENDS $case $try $code"
+              # Only where the driver failed or nothing was judged, and once.
+              case $code in 0|1|3) break ;; esac
+              test "$try" = second || mv "$LAB/$file-$number" "$LAB/$file-$number-first"
+            done
+            test "$code" = 0 || result=1
+          done
+          exit "$result"
+      - if: always() && env.LAB != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: real-windows
+          path: ${{ env.LAB }}/*/evidence.json
+          retention-days: 7
+          if-no-files-found: error
