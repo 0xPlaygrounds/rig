@@ -102,7 +102,14 @@ pub(crate) fn unanswered(
 /// restart brought back.
 pub(crate) fn kept(conversation: &Conversation) -> Option<usize> {
     let halted = conversation.halted() == Some(Halt::Kept);
-    halted.then(|| conversation.start_of(conversation.turn_start()))
+    // A turn that was stopped took what it is said to have been stopped under.
+    let last = conversation.turns().next_back();
+    let taken = last.and_then(|(_, turn)| match turn.end {
+        Some(TurnEnd::Stopped { at, .. }) => conversation.index_of(at?),
+        _ => None,
+    });
+    let from = taken.map_or(0, |taken| taken + 1);
+    halted.then(|| conversation.start_of(conversation.turn_start()).max(from))
 }
 
 /// Whether someone wrote the message to the agent, and not Rig or a tool.

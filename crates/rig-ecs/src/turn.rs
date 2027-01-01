@@ -42,8 +42,8 @@ use rig_core::completion::{
 };
 use rig_core::conversation::pairing::close_pending_with;
 use rig_core::conversation::{
-    Aside, Author, AuthorKind, CallRef, Entry, Halt, MessageId, Note, StopCause, TurnEnd,
-    is_attachment_text,
+    Aside, Author, AuthorKind, CallRef, Entry, Halt, MessageId, Note, RequestId, StopCause,
+    TurnEnd, is_attachment_text,
 };
 use rig_core::effect::{self, EffectId, EffectKind, Family};
 use rig_core::error::{ErrorKind, ErrorReport};
@@ -2369,6 +2369,66 @@ impl InBackground {
         let ends = ends.filter_map(|(_, aside)| aside.read::<BackgroundEnd>(Self::KEY));
         ends.map(|end| (end.call, end)).collect()
     }
+
+    /// The request that a message about the calls at `places` answers.
+    fn names(places: &[CallRef]) -> RequestId {
+        let places: Vec<_> = places.iter().map(CallRef::wire).collect();
+        RequestId(format!("background {}", places.join(" ")))
+    }
+}
+
+/// What to tell an agent that a session brings back of each call that its `conversation`
+/// says goes on in the background, and that it has no message about: nobody runs it any
+/// more. `waiting` is who wrote what its inbox has.
+pub(crate) fn lost_in_background(
+    conversation: &rig_core::conversation::Conversation,
+    waiting: &[Author],
+) -> Vec<Incoming> {
+    let authors = conversation.entries().filter_map(|entry| entry.author);
+    let told: HashSet<&str> = authors
+        .chain(waiting)
+        .filter_map(|author| author.request.as_ref()?.0.strip_prefix("background "))
+        .flat_map(str::split_whitespace)
+        .collect();
+    let ends = InBackground::ends(conversation);
+    let mut lost = Vec::new();
+    let next = conversation.entries().skip(1);
+    for (entry, next) in conversation.entries().zip(next) {
+        let Message::Assistant(reply) = entry.message else {
+            continue;
+        };
+        let calls = CallRef::calls(entry.id, reply).map(|(at, call)| (at, &call.id));
+        let facts = next.facts.of(calls);
+        for (call, facts) in reply.tool_calls().zip(facts) {
+            let detached = facts.and_then(|facts| facts.get::<InBackground>().ok().flatten());
+            let Some(InBackground(at)) = detached else {
+                continue;
+            };
+            if told.contains(at.wire().as_str()) {
+                continue;
+            }
+            let name = call.function.name.as_str();
+            let arguments = serde_json::to_string(&call.function.arguments).unwrap_or_default();
+            let shown = arguments.get(..arguments.floor_char_boundary(300));
+            let how = match ends.get(&at) {
+                Some(_) => "ended, and its result was lost as rig ended",
+                None => "was cut off as rig ended. Nobody knows how far it came",
+            };
+            let text = format!(
+                "The background call of `{name}` with the arguments that begin `{}` {how}. No result of it \
+                 comes any more, and its effect is uncertain. Check what it did before you \
+                 repeat it.",
+                shown.unwrap_or_default()
+            );
+            let author = Author {
+                request: Some(InBackground::names(&[at])),
+                ..Author::rig().titled(name)
+            };
+            let message = Incoming::new(text, DeliveryMode::Inform);
+            lost.push(message.with_author(author).literal());
+        }
+    }
+    lost
 }
 
 /// What the model reads in place of the result of a call that is detached.
@@ -2452,9 +2512,11 @@ pub(crate) fn report_detached(
         } else {
             DeliveryMode::AfterCalls
         };
-        let mut message = Incoming::new(text, mode)
-            .with_author(Author::rig().titled(name))
-            .literal();
+        let author = Author {
+            request: Some(InBackground::names(&detached.places)),
+            ..Author::rig().titled(name)
+        };
+        let mut message = Incoming::new(text, mode).with_author(author).literal();
         if let Some(result) = result {
             for part in result.output().as_content() {
                 message.parts.push(match part {

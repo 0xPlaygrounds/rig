@@ -67,7 +67,7 @@ use super::stage::{
     Decision, ForAgent, Outcome, PendingDecision, Published, Resolution, Settled, Started,
 };
 use super::tools::{OriginalCall, ResultFilter, ToolRequest};
-use super::turn::{Stopper, not_finished, turn_call};
+use super::turn::{Stopper, lost_in_background, not_finished, turn_call};
 
 /// The kind of the aside that marks a call that may change something from
 /// its start, and any call once it settled, until its reply's results are
@@ -685,8 +685,9 @@ pub(crate) fn reconcile(world: &mut World) {
 
 /// Spawns one restored agent's work, as [`reconcile`] says, removes the
 /// marks of calls that have a result, and puts back the messages its inbox
-/// kept. The calls are a reply of a fresh effect id, as the model call
-/// that asked for them is gone.
+/// kept. It is told once of each call that went on in the background and is
+/// gone ([`lost_in_background`]). The calls are a reply of a fresh effect id,
+/// as the model call that asked for them is gone.
 fn carry_on_restored(
     In(agent): In<Entity>,
     mut agents: Query<(&AgentId, &mut Conversation)>,
@@ -734,7 +735,12 @@ fn carry_on_restored(
     }
     let at = SystemTime::now();
     let (mut texts, mut asides) = (Vec::new(), Vec::new());
-    for (mark, accepted, message) in kept(agent, id, &mut conversation) {
+    let inbox = kept(agent, id, &mut conversation);
+    let waiting = inbox.iter().map(|(_, _, message)| message.author.clone());
+    for message in lost_in_background(&conversation, &waiting.collect::<Vec<_>>()) {
+        commands.spawn((message, ForAgent(agent), Restored));
+    }
+    for (mark, accepted, message) in inbox {
         if !accepted && message.author == Author::user() {
             texts.push(message.joined_text());
             asides.push(mark.id);
