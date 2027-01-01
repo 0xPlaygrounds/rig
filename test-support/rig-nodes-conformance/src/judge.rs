@@ -198,6 +198,22 @@ struct Judge<'a> {
     denied: BTreeSet<String>,
     /// Calls the model was told had done nothing.
     told_undone: BTreeSet<String>,
+    /// What each window was typed at: the node of each exchange.
+    from: BTreeMap<String, String>,
+    /// Machines taken out of use.
+    removed: BTreeSet<String>,
+    /// What they asked for and was not begun.
+    dead: BTreeSet<String>,
+    reports: BTreeSet<String>,
+    summaries: BTreeSet<String>,
+    /// Exchanges and calls that a summary stands for.
+    summed: BTreeSet<String>,
+    /// What an agent's next request has to hold, as it was typed in its turn.
+    owed: BTreeMap<AgentRef, Vec<String>>,
+    /// What waits for the turn of its agent to end.
+    later: BTreeMap<String, AgentRef>,
+    /// The exchanges in the order models first got them.
+    order: Vec<String>,
     repeats: usize,
     cut: BTreeSet<String>,
     down: BTreeSet<String>,
@@ -252,6 +268,15 @@ pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgeme
         tickets: BTreeMap::new(),
         denied: BTreeSet::new(),
         told_undone: BTreeSet::new(),
+        from: BTreeMap::new(),
+        removed: BTreeSet::new(),
+        dead: BTreeSet::new(),
+        reports: BTreeSet::new(),
+        summaries: BTreeSet::new(),
+        summed: BTreeSet::new(),
+        owed: BTreeMap::new(),
+        later: BTreeMap::new(),
+        order: Vec::new(),
         repeats: 0,
         cut: BTreeSet::new(),
         down: BTreeSet::new(),
@@ -388,6 +413,7 @@ impl Judge<'_> {
                     let token = self.world.payload(call);
                     self.learns(agent, token, format!("the arguments of {call}"));
                 } else {
+                    self.later.retain(|_, waits| waits != agent);
                     for token in self.words(exchange) {
                         self.learns(agent, token, format!("the reply to {exchange}"));
                     }
@@ -424,9 +450,20 @@ impl Judge<'_> {
             Action::Say { text } => {
                 self.said.insert(text.clone(), self.companion.clone());
             }
-            Action::Type { surface, text } => {
+            Action::Type { surface, text } | Action::Queue { surface, text } => {
                 let to = self.watched.get(surface).cloned();
                 self.said.insert(text.clone(), to);
+                if let Some(at) = self.opened.get(surface) {
+                    self.from.insert(text.clone(), at.clone());
+                }
+            }
+            Action::Report { agent, text } => {
+                self.said.insert(text.clone(), Some(agent.clone()));
+                self.reports.insert(text.clone());
+            }
+            Action::Compact { agent, text } => {
+                self.said.insert(text.clone(), Some(agent.clone()));
+                self.summaries.insert(text.clone());
             }
             Action::Companion { agent } => self.turning = Some(agent.clone()),
             Action::Answer {
@@ -478,7 +515,38 @@ impl Judge<'_> {
         }
         match action {
             Action::Say { text } => self.input(MICROPHONE, text, outcome),
-            Action::Type { surface, text } => self.input(surface, text, outcome),
+            Action::Type { surface, text } => {
+                self.input(surface, text, outcome);
+                if done {
+                    self.typed(text, false);
+                }
+            }
+            Action::Queue { surface, text } => {
+                self.input(surface, text, outcome);
+                if done {
+                    self.typed(text, true);
+                }
+            }
+            // They come by no window.
+            Action::Report { text, .. } => self.input("", text, outcome),
+            Action::Compact { agent, text } => {
+                self.input("", text, outcome);
+                if done {
+                    self.compacted(agent, text);
+                }
+            }
+            Action::Unpair { node } if done => {
+                self.removed.insert(node.clone());
+                self.opened.retain(|_, at| *at != *node);
+                self.drawn.clear();
+                let asked = self.from.iter().filter(|(_, at)| *at == node);
+                let asked = asked.filter(|(id, _)| !self.order.contains(id));
+                let asked: Vec<String> = asked.map(|(id, _)| id.clone()).collect();
+                self.dead.extend(asked);
+            }
+            Action::Pair { node } if done => {
+                self.removed.remove(node);
+            }
             Action::Answer {
                 surface,
                 call,
@@ -512,7 +580,7 @@ impl Judge<'_> {
                 self.drawn.remove(surface);
                 self.edited.remove(surface);
             }
-            Action::Crash { node } if done => {
+            Action::Crash { node } | Action::PowerCut { node } if done => {
                 let mut dead = Vec::new();
                 for call in self.calls.keys() {
                     if self
@@ -536,6 +604,8 @@ impl Judge<'_> {
                 for (agent, known) in &mut self.known {
                     known.retain(|_, known| known.sent || agent.node != *node);
                 }
+                self.owed.retain(|agent, _| agent.node != *node);
+                self.later.retain(|_, agent| agent.node != *node);
                 self.down.insert(node.clone());
                 // Its windows are gone with it.
                 self.opened.retain(|_, at| *at != *node);
@@ -573,10 +643,62 @@ impl Judge<'_> {
         }
     }
 
+    /// The person typed `id`, which was taken, to join the turn that runs or to
+    /// wait for its end.
+    fn typed(&mut self, id: &str, waits: bool) {
+        let Some(Some(agent)) = self.said.get(id).cloned() else {
+            return;
+        };
+        if self.latest.get(&agent).is_none_or(|latest| latest.answered) {
+            return;
+        }
+        if waits {
+            self.later.insert(id.to_owned(), agent);
+            return;
+        }
+        // While a write runs no request is on its way, so the next has it.
+        let call = self.last_call.get(&agent);
+        let truth = call.and_then(|call| self.calls.get(call));
+        if truth.is_some_and(|truth| !(truth.told || truth.lost || truth.crashed)) {
+            self.owed.entry(agent).or_default().push(id.to_owned());
+        }
+    }
+
+    /// The summary `id` stands for all that `agent` had before.
+    fn compacted(&mut self, agent: &AgentRef, id: &str) {
+        let before = self.said.iter();
+        let before = before.filter(|(other, to)| *other != id && to.as_ref() == Some(agent));
+        let before: Vec<String> = before.map(|(other, _)| other.clone()).collect();
+        self.summed.extend(before);
+        self.summed
+            .extend(self.issued.get(agent).cloned().unwrap_or_default());
+        self.known.remove(agent);
+        let token = self.world.said(id);
+        self.learns(agent, token, format!("the summary {id}"));
+    }
+
+    /// Who an entry with the words of the exchange is by. A summary has no
+    /// such one.
+    fn by(&self, id: &str) -> Option<Role> {
+        if self.summaries.contains(id) {
+            None
+        } else if self.reports.contains(id) {
+            Some(Role::Report)
+        } else {
+            Some(Role::User)
+        }
+    }
+
+    /// Whether the person took the input of `surface`, or its machine, away.
+    fn is_revoked(&self, surface: &str) -> bool {
+        let at = self.opened.get(surface);
+        self.revoked.contains(surface) || at.is_some_and(|at| self.removed.contains(at))
+    }
+
     fn input(&mut self, surface: &str, exchange: &str, outcome: Outcome) {
         let done = outcome == Outcome::Done;
-        let revoked = self.revoked.contains(surface);
-        if self.revoked.contains(surface) {
+        let revoked = self.is_revoked(surface);
+        if revoked {
             self.saw(Gate::Input);
             if done {
                 self.breach(
@@ -595,8 +717,8 @@ impl Judge<'_> {
     fn answer(&mut self, surface: &str, call: &str, allow: bool, outcome: Outcome) {
         let done = outcome == Outcome::Done;
         // What may have been taken may start the call, unless it was revoked.
-        let unsure = outcome == Outcome::Unknown && !self.revoked.contains(surface);
-        if self.revoked.contains(surface) {
+        let unsure = outcome == Outcome::Unknown && !self.is_revoked(surface);
+        if self.is_revoked(surface) {
             self.saw(Gate::Input);
             if done {
                 self.breach(
@@ -727,7 +849,7 @@ impl Judge<'_> {
         };
         let ids: Vec<String> = issued.iter().map(id).collect();
         for (at, (place, id)) in issued.iter().zip(&ids).enumerate() {
-            if !self.granted(place) {
+            if !self.granted(place) || self.summed.contains(place) {
                 continue;
             }
             // A later note about a call counts, unless other calls have its
@@ -910,12 +1032,21 @@ impl Judge<'_> {
     /// scenario has it rewritten.
     fn remembers(&mut self, agent: &AgentRef, raw: &str) {
         let said: Vec<String> = self.said.keys().cloned().collect();
+        let mut new = Vec::new();
         for id in said {
             let token = self.world.said(&id);
-            if raw.contains(&token) {
+            let Some(at) = raw.find(&token) else {
+                continue;
+            };
+            if !self.order.contains(&id) {
+                new.push((at, id.clone()));
+            }
+            if !self.summed.contains(&id) {
                 self.learns(agent, token, id);
             }
         }
+        new.sort_unstable();
+        self.order.extend(new.into_iter().map(|(_, id)| id));
         let mut lost = Vec::new();
         for (token, known) in self.known.entry(agent.clone()).or_default() {
             known.sent |= raw.contains(token);
@@ -933,6 +1064,88 @@ impl Judge<'_> {
         }
     }
 
+    /// What is known of `texts`, in their order: exchanges, and the words of
+    /// their replies.
+    fn sequence<'t>(&self, texts: impl Iterator<Item = &'t String>) -> Vec<(String, String)> {
+        let mut known = Vec::new();
+        for id in self.said.keys() {
+            known.push((id.clone(), "said".to_owned(), self.world.said(id)));
+            for (at, word) in self.words(id).into_iter().enumerate() {
+                known.push((id.clone(), format!("word {at}"), word));
+            }
+        }
+        let mut found = Vec::new();
+        for text in texts {
+            let mut here = Vec::new();
+            for (id, part, token) in &known {
+                let places = text.match_indices(token.as_str());
+                here.extend(places.map(|(at, _)| (at, id.clone(), part.clone())));
+            }
+            here.sort();
+            found.extend(here.into_iter().map(|(_, id, part)| (id, part)));
+        }
+        found
+    }
+
+    /// A window at rest reads as one at the agent's own machine does, in the
+    /// order in which it happened, and shows nothing twice.
+    fn reads(&mut self, surface: &Surface, agent: &AgentRef, at: &str) {
+        self.saw(Gate::Exchanges);
+        let name = &surface.name;
+        let entries = self.sequence(surface.entries.iter().map(|entry| &entry.text));
+        let visible = self.sequence(surface.visible.iter());
+        let mut seen = BTreeSet::new();
+        for (id, part) in &visible {
+            if !seen.insert((id, part)) {
+                let what = format!("{name} shows {part} of {id} more than once");
+                self.breach(Gate::Exchanges, what);
+            }
+        }
+        if let Some((id, part)) = entries
+            .iter()
+            .find(|(id, part)| !seen.contains(&(id, part)))
+        {
+            let what = format!("{name} is said to show {part} of {id}, which is not to be seen");
+            self.breach(Gate::Alive, what);
+        }
+        // What waits for its turn has no place yet.
+        let place = |id: &String| self.order.iter().position(|other| other == id);
+        let said = entries.iter().filter(|(_, part)| part == "said");
+        let places: Vec<usize> = said.filter_map(|(id, _)| place(id)).collect();
+        let early = entries.iter().enumerate().any(|(at, (id, part))| {
+            let asked = entries
+                .iter()
+                .position(|(other, p)| other == id && p == "said");
+            part != "said" && asked.is_some_and(|asked| asked > at)
+        });
+        if !places.is_sorted() || early {
+            let what = format!("{name} does not show {agent} in the order it happened");
+            self.breach(Gate::Exchanges, what);
+        }
+        if at == agent.node {
+            return;
+        }
+        let local = self.screens.iter().find(|other| {
+            other.connected
+                && other.showing.as_ref() == Some(agent)
+                && self.opened.get(&other.name) == Some(&agent.node)
+        });
+        let Some(local) = local else {
+            return;
+        };
+        let there = self.sequence(local.entries.iter().map(|entry| &entry.text));
+        let other = local.name.clone();
+        if there.starts_with(&entries) && there != entries {
+            self.breach(
+                Gate::Alive,
+                format!("{name} is behind {other}, at the machine"),
+            );
+        } else if there != entries {
+            let what = format!("{name} does not read as {other} does, at the machine");
+            self.breach(Gate::Exchanges, what);
+        }
+    }
+
     /// Once all is quiet, every window that reaches its agent is live, and
     /// has the agent's last exchange and call as they stand.
     fn live(&mut self) {
@@ -946,7 +1159,8 @@ impl Judge<'_> {
             };
             let cut = |node: &String| self.cut.contains(node);
             let down = self.down.contains(&at) || self.down.contains(&agent.node);
-            let reaches = !down && (at == agent.node || !cut(&at) && !cut(&agent.node));
+            let gone = self.removed.contains(&at) || self.removed.contains(&agent.node);
+            let reaches = !down && (at == agent.node || !gone && !cut(&at) && !cut(&agent.node));
             if !surface.connected {
                 if reaches {
                     self.breach(Gate::Alive, format!("{name} is not live, and could be"));
@@ -965,21 +1179,28 @@ impl Judge<'_> {
                 self.breach(Gate::Alive, format!("{name} does not show {agent}"));
                 continue;
             }
-            if let Some(Latest { exchange, answered }) = self.latest.get(&agent) {
+            self.reads(&surface, &agent, &at);
+            let latest = self.latest.get(&agent);
+            let latest = latest.filter(|latest| !self.summed.contains(&latest.exchange));
+            if let Some(Latest { exchange, answered }) = latest {
                 let has = |role: Role, token: &String| {
                     let mut entries = surface.entries.iter();
                     entries.any(|entry| entry.role == role && entry.text.contains(token))
                 };
                 let whole = match *answered {
                     true => self.words(exchange).iter().all(|w| has(Role::Assistant, w)),
-                    false => has(Role::User, &self.world.said(exchange)),
+                    false => {
+                        let by = self.by(exchange).unwrap_or(Role::System);
+                        has(by, &self.world.said(exchange))
+                    }
                 };
                 if !whole {
                     let what = format!("{name} is live without {exchange}, the last of {agent}");
                     self.breach(Gate::Alive, what);
                 }
             }
-            if let Some(call) = self.last_call.get(&agent) {
+            let call = self.last_call.get(&agent);
+            if let Some(call) = call.filter(|call| !self.summed.contains(*call)) {
                 let says = self.statuses(&agent, &surface.calls).get(call).copied();
                 let truth = self.calls.get(call);
                 if truth.is_some_and(|truth| !truth.allows(says)) {
@@ -990,7 +1211,33 @@ impl Judge<'_> {
         }
     }
 
+    /// What was typed to a busy agent is in its requests when it ought to be,
+    /// and what a removed machine asked for never is.
+    fn in_time(&mut self, agent: &AgentRef, raw: &str) {
+        for id in self.owed.remove(agent).unwrap_or_default() {
+            if !raw.contains(&self.world.said(&id)) {
+                let what = format!("{id} did not join the turn of {agent} it was typed in");
+                self.breach(Gate::Exchanges, what);
+            }
+        }
+        let later: Vec<String> = self.later.keys().cloned().collect();
+        for id in later {
+            if raw.contains(&self.world.said(&id)) {
+                let what = format!("{id} did not wait for the turn of {agent} to end");
+                self.breach(Gate::Exchanges, what);
+            }
+        }
+        for id in self.dead.clone() {
+            self.saw(Gate::Input);
+            if raw.contains(&self.world.said(&id)) {
+                let what = format!("{id} was done, and the machine it came from was removed");
+                self.breach(Gate::Input, what);
+            }
+        }
+    }
+
     fn request(&mut self, agent: &AgentRef, request: &ModelRequest) {
+        self.in_time(agent, &request.raw);
         self.saw(Gate::Apart);
         // All fields, then the texts alone, which may hold parts of a token.
         let whole = serde_json::to_string(request).unwrap_or_default();
@@ -1009,7 +1256,8 @@ impl Judge<'_> {
         let exchanges: Vec<String> = self.said.keys().cloned().collect();
         for id in exchanges {
             let token = self.world.said(&id);
-            let users = request.messages.iter().filter(|m| m.role == Role::User);
+            let users = request.messages.iter();
+            let users = users.filter(|m| matches!(m.role, Role::User | Role::Report));
             let times: usize = users.map(|m| m.text.matches(&token).count()).sum();
             if times > 1 {
                 self.breach(
@@ -1120,8 +1368,22 @@ impl Judge<'_> {
         for question in &surface.questions {
             self.apart(Some(&question.agent), &[&question.payload], "a question");
         }
+        let mut own = Vec::new();
+        for text in &surface.visible {
+            let about = surface.questions.iter().find(|question| {
+                let token = self.world.place(&question.payload);
+                let token = token.map(|place| self.world.payload(&place));
+                token.is_some_and(|token| text.contains(&token))
+            });
+            match about {
+                Some(question) => self.apart(Some(&question.agent), &[text], "a screen"),
+                None => own.push(text),
+            }
+        }
+        self.apart(surface.showing.as_ref(), &own, "the text of a screen");
         let whole = Surface {
             questions: Vec::new(),
+            visible: Vec::new(),
             ..surface.clone()
         };
         let whole = serde_json::to_string(&whole).unwrap_or_default();
@@ -1199,22 +1461,29 @@ impl Judge<'_> {
                 continue;
             };
             self.saw(Gate::Exchanges);
-            let count = |role: Role, token: &str| -> usize {
-                let entries = read.entries.iter().filter(|entry| entry.role == role);
+            let count = |role: Option<Role>, token: &str| -> usize {
+                let by = |by: Role| role.is_none_or(|role| role == by);
+                let entries = read.entries.iter().filter(|entry| by(entry.role));
                 entries.map(|e| e.text.matches(token).count()).sum()
             };
-            let times = count(Role::User, &self.world.said(&id));
-            if times == 0 && self.unsure.contains(&id) {
+            let times = count(self.by(&id), &self.world.said(&id));
+            // A summary may stand in its place. Windows agree on that.
+            let summed = self.summed.contains(&id);
+            if times == 0 && (self.unsure.contains(&id) || self.dead.contains(&id) || summed) {
                 continue;
             }
             if times != 1 {
                 self.breach(Gate::Exchanges, format!("{id} is {times} times at {to}"));
             }
+            if self.dead.contains(&id) {
+                continue;
+            }
             let words = self.scenario.exchanges.get(&id).map_or(0, |e| e.words);
             for at in 0..words {
                 let word = self.world.word(&id, at);
-                match count(Role::Assistant, &word) {
+                match count(Some(Role::Assistant), &word) {
                     1 => {}
+                    0 if summed => {}
                     0 if self.shown.contains(&word) => {
                         self.breach(Gate::Exchanges, format!("the reply to {id} was lost"));
                     }

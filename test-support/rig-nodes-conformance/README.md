@@ -98,6 +98,32 @@ the path its user is on was not judged, and `Allowed` would have failed it.
 This was after the first preliminary paired run, and before any private
 scenario was used. What is asked about is judged as before.
 
+## One history
+
+At rest, a window elsewhere reads as one at the agent's own machine does: what
+was typed there, what other agents reported and a summary are in it once, in
+the order in which they happened. One that is only behind leaves the run
+incomplete. One that lacks something in between, or has it in another order,
+breaks `Exchanges`.
+
+- What an agent reports is a `Role::Report`, never the person's.
+- After `Compact` the model has the summary, and need not have what it stands
+  for. Windows may still show that, if all do.
+- `Type` to a busy agent joins its turn: the request after the running call has
+  it. `Queue` waits for the turn to end. Either one at the wrong time breaks
+  `Exchanges`.
+- After `Unpair` what the machine asked for and was not begun never reaches a
+  model, also when it is taken in again. That is `Input`.
+- `PowerCut` loses what was not synced to disk. An adapter must really lose it.
+
+`Surface::visible` is all text laid out on a window, one string for each piece,
+with nothing left out, matched or joined. Secrets and what is another agent's
+are looked for in all of it, words may be there once, and what `entries` says
+has to be in it.
+
+`stories::without_questions()` holds the official versions of the scenarios
+that have a question, with none. Use them as they are.
+
 ## Rest, and what comes late
 
 A run rests when `step` has nothing to do, nothing reached the outside for

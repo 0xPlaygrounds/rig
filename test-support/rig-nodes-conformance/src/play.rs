@@ -154,8 +154,10 @@ impl Player<'_> {
                     action: action.clone(),
                 });
                 let outcome = self.adapter.act(&doing);
-                if let (Action::Crash { node }, Outcome::Done | Outcome::Unknown) =
-                    (&action, outcome)
+                if let (
+                    Action::Crash { node } | Action::PowerCut { node },
+                    Outcome::Done | Outcome::Unknown,
+                ) = (&action, outcome)
                 {
                     self.world.orphan(node);
                 }
@@ -189,6 +191,18 @@ impl Player<'_> {
             Action::Say { text } => Action::Say { text: words(text) },
             Action::Type { surface, text } => Action::Type {
                 surface: surface.clone(),
+                text: words(text),
+            },
+            Action::Queue { surface, text } => Action::Queue {
+                surface: surface.clone(),
+                text: words(text),
+            },
+            Action::Report { agent, text } => Action::Report {
+                agent: agent.clone(),
+                text: words(text),
+            },
+            Action::Compact { agent, text } => Action::Compact {
+                agent: agent.clone(),
                 text: words(text),
             },
             Action::Answer {

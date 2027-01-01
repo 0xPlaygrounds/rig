@@ -397,7 +397,7 @@ impl World {
     /// The exchange said last in `messages`.
     fn last_exchange(&self, messages: &[Said]) -> Option<(&str, &crate::scenario::Exchange)> {
         messages.iter().rev().find_map(|said| {
-            if said.role != Role::User {
+            if !matches!(said.role, Role::User | Role::Report) {
                 return None;
             }
             let mut exchanges = self.scenario.exchanges.iter();

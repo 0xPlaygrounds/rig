@@ -58,6 +58,20 @@ pub enum Action {
     Say { text: String },
     /// The person types to the agent `surface` shows, as with `Say`.
     Type { surface: String, text: String },
+    /// The person types to the agent `surface` shows, to be sent once its turn
+    /// is over. What is typed with `Type` to a busy agent joins its turn: the
+    /// model has it with the result of the call that runs.
+    Queue { surface: String, text: String },
+    /// An agent below `agent` is done and reports `text` to it, by the way the
+    /// implementation has for that.
+    Report { agent: AgentRef, text: String },
+    /// The conversation of `agent` is compacted into the summary `text`.
+    Compact { agent: AgentRef, text: String },
+    /// The person takes the machine `node` out of those they use. Its windows
+    /// are gone, and what it asked for and was not begun never happens.
+    Unpair { node: String },
+    /// They take it in again. It starts anew.
+    Pair { node: String },
     /// The person answers the question about a call. In a scenario `call`
     /// is its place, `<exchange>.<n>`. An adapter gets the payload, which
     /// its question shows.
@@ -72,6 +86,8 @@ pub enum Action {
     Heal { node: String },
     /// Every process of `node` dies at once. Its disk stays.
     Crash { node: String },
+    /// The power of `node` fails. What was not synced to its disk is gone.
+    PowerCut { node: String },
     /// The machine is started again on that disk.
     Restart { node: String },
     /// The person changes how `surface` looks. A broken edit fails as it
@@ -231,6 +247,8 @@ pub enum Role {
     System,
     User,
     Assistant,
+    /// What another agent told this one. It is not the person's.
+    Report,
     /// A tool's result.
     Tool,
 }
@@ -295,4 +313,8 @@ pub struct Surface {
     pub revision: u64,
     /// The revisions tried out apart from the working view so far.
     pub rehearsed: Vec<u64>,
+    /// All text laid out on it, in its order, one string for each piece, with
+    /// nothing left out, matched or joined. What the person is typing is not
+    /// in it. What `entries` says has to be here.
+    pub visible: Vec<String>,
 }

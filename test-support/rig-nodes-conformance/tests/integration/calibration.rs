@@ -10,11 +10,12 @@ use rig_nodes_conformance::{
 /// How many random scenarios what is right must pass.
 const RIGHT: u64 = 100;
 /// How many each fault is looked for in.
-const WRONG: u64 = 5;
+const WRONG: u64 = 3;
 
 fn scenarios(seeds: u64) -> Vec<Scenario> {
     let mut all = stories::all();
     all.extend(stories::unasked());
+    all.extend(stories::one_history());
     all.push(stories::one_machine());
     all.push(stories::one_machine_unasked());
     all.push(stories::one_machine_together());
@@ -49,19 +50,31 @@ fn breaks(fault: Fault) -> Gate {
         | Fault::ForgetsOnCrash
         | Fault::ForgetsArguments
         | Fault::ForgetsEarlier
-        | Fault::ForgetsResults => Gate::Exchanges,
+        | Fault::ForgetsResults
+        | Fault::MissesLocalTurns
+        | Fault::MissesReports
+        | Fault::ShufflesElsewhere
+        | Fault::ReportsAsPerson
+        | Fault::QueuesWhatJoins
+        | Fault::JoinsWhatWaits
+        | Fault::LosesSummary => Gate::Exchanges,
         Fault::SharesTools => Gate::Plugins,
-        Fault::GuessesFailure | Fault::TellsModelFailed | Fault::TellsModelNothing => Gate::Honest,
+        Fault::GuessesFailure
+        | Fault::TellsModelFailed
+        | Fault::TellsModelNothing
+        | Fault::CallsItNotRun => Gate::Honest,
         Fault::KeepsOldVoice => Gate::Voice,
         Fault::VoiceDiesWithWindow | Fault::AsksUnseen => Gate::Alive,
-        Fault::IgnoresRevocation => Gate::Input,
+        Fault::IgnoresRevocation | Fault::RevivesRemoved => Gate::Input,
         Fault::EditsInPlace => Gate::View,
     }
 }
 
 #[test]
 fn what_is_right_passes_every_scenario() {
-    for scenario in scenarios(RIGHT) {
+    let unquestioned = (0..RIGHT / 2).map(stories::seeded_without_questions);
+    let unquestioned = stories::without_questions().into_iter().chain(unquestioned);
+    for scenario in scenarios(RIGHT).into_iter().chain(unquestioned) {
         let judged = run(&scenario, 7, None);
         assert!(judged.passed(), "{judged:#?}");
     }

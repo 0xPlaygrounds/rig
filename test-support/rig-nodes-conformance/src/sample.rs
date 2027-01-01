@@ -43,6 +43,24 @@ pub enum Fault {
     TellsModelNothing,
     /// What a tool gave goes to every agent.
     SharesResults,
+    /// A window elsewhere misses what was typed at the machine itself.
+    MissesLocalTurns,
+    /// A window elsewhere misses what agents report.
+    MissesReports,
+    /// A window elsewhere shows the conversation in another order.
+    ShufflesElsewhere,
+    /// What an agent reports shows as the person's.
+    ReportsAsPerson,
+    /// What is typed to a busy agent waits for the end of its turn.
+    QueuesWhatJoins,
+    /// What was to wait for the end of the turn joins it.
+    JoinsWhatWaits,
+    /// The model is not given the summary of what it no longer has.
+    LosesSummary,
+    /// What a removed machine had queued is done all the same.
+    RevivesRemoved,
+    /// After a restart a write on its way is said not to have run.
+    CallsItNotRun,
     /// Nobody is asked.
     NeverAsks,
     /// What is typed goes to the first agent, whoever is shown.
@@ -71,7 +89,7 @@ pub enum Fault {
 
 impl Fault {
     /// All of them.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 35] = [
         Self::ReplaysAfterCrash,
         Self::ResendsAfterCut,
         Self::TakesStaleAnswers,
@@ -86,6 +104,15 @@ impl Fault {
         Self::TellsModelFailed,
         Self::TellsModelNothing,
         Self::SharesResults,
+        Self::MissesLocalTurns,
+        Self::MissesReports,
+        Self::ShufflesElsewhere,
+        Self::ReportsAsPerson,
+        Self::QueuesWhatJoins,
+        Self::JoinsWhatWaits,
+        Self::LosesSummary,
+        Self::RevivesRemoved,
+        Self::CallsItNotRun,
         Self::NeverAsks,
         Self::TypesToTheWrongAgent,
         Self::DeliversTwice,
@@ -106,6 +133,7 @@ struct Node {
     plugins: Vec<String>,
     down: bool,
     cut: bool,
+    removed: bool,
 }
 
 /// What an agent is at.
@@ -125,9 +153,24 @@ struct Called {
     id: String,
 }
 
+/// Words on their way to an agent.
+struct Waiting {
+    role: Role,
+    text: String,
+    /// The machine they come from.
+    from: String,
+}
+
 struct Mind {
     log: Vec<Said>,
-    queue: VecDeque<String>,
+    /// Where in the log its last summary is, from which the model has it.
+    summed: usize,
+    /// What was typed at the machine itself.
+    local: Vec<String>,
+    /// What joins the turn that runs.
+    joins: VecDeque<Waiting>,
+    /// What waits for its end.
+    queue: VecDeque<Waiting>,
     calls: Vec<Called>,
     work: Work,
 }
@@ -183,7 +226,9 @@ impl Sample {
     fn reaches(&self, from: &str, to: &str) -> bool {
         let up = |node: &str| self.nodes.get(node).is_some_and(|node| !node.down);
         let cut = |node: &str| self.nodes.get(node).is_some_and(|node| node.cut);
-        up(from) && up(to) && (from == to || !cut(from) && !cut(to))
+        let removed = |node: &str| self.nodes.get(node).is_some_and(|node| node.removed);
+        let apart = |node: &str| cut(node) || removed(node);
+        up(from) && up(to) && (from == to || !apart(from) && !apart(to))
     }
 
     fn blocked(&self, surface: &str) -> bool {
@@ -198,16 +243,80 @@ impl Sample {
         said(Role::System, None, text)
     }
 
-    fn tell(&mut self, agent: &AgentRef, text: &str) -> Outcome {
-        let twice = self.has(Fault::DeliversTwice);
+    /// Gives `words` to `agent`, to join its turn or, if it `waits`, to come
+    /// after it.
+    fn tell(&mut self, agent: &AgentRef, words: Waiting, waits: bool) -> Outcome {
+        let times = if self.has(Fault::DeliversTwice) { 2 } else { 1 };
+        let waits = match self.fault {
+            Some(Fault::QueuesWhatJoins) => true,
+            Some(Fault::JoinsWhatWaits) => false,
+            _ => waits,
+        };
         let Some(mind) = self.minds.get_mut(agent) else {
             return Outcome::Refused;
         };
-        mind.queue.push_back(text.to_owned());
-        if twice {
-            mind.queue.push_back(text.to_owned());
+        if words.from == agent.node {
+            mind.local.push(words.text.clone());
+        }
+        let Waiting { role, text, from } = words;
+        for _ in 0..times {
+            let words = Waiting {
+                role,
+                text: text.clone(),
+                from: from.clone(),
+            };
+            match waits || matches!(mind.work, Work::Rest) {
+                true => mind.queue.push_back(words),
+                false => mind.joins.push_back(words),
+            }
         }
         Outcome::Done
+    }
+
+    /// Types `text` at `surface`.
+    fn types(&mut self, surface: &str, text: &str, waits: bool) -> Outcome {
+        let Some(mut agent) = self.typing_to(surface) else {
+            return Outcome::Refused;
+        };
+        if self.has(Fault::TypesToTheWrongAgent)
+            && let Some(first) = self.minds.keys().next()
+        {
+            agent = first.clone();
+        }
+        let from = self.screens.get(surface).map(|screen| screen.node.clone());
+        let words = Waiting {
+            role: Role::User,
+            text: text.to_owned(),
+            from: from.unwrap_or_default(),
+        };
+        self.tell(&agent, words, waits)
+    }
+
+    /// Compacts the conversation of an agent at rest.
+    fn compact(&mut self, agent: &AgentRef, summary: &str) -> Outcome {
+        let loses = self.has(Fault::LosesSummary);
+        let Some(mind) = self.minds.get_mut(agent) else {
+            return Outcome::Refused;
+        };
+        if !matches!(mind.work, Work::Rest) || !mind.queue.is_empty() {
+            return Outcome::Refused;
+        }
+        mind.summed = mind.log.len() + usize::from(loses);
+        mind.log.push(said(Role::System, None, summary));
+        Outcome::Done
+    }
+
+    /// Takes the machine `name` out, with its windows and all it asked for.
+    fn unpair(&mut self, name: &str) {
+        let revives = self.has(Fault::RevivesRemoved);
+        if let Some(node) = self.nodes.get_mut(name) {
+            node.removed = true;
+        }
+        self.screens.retain(|_, screen| screen.node != name);
+        for mind in self.minds.values_mut().filter(|_| !revives) {
+            mind.queue.retain(|words| words.from != name);
+            mind.joins.retain(|words| words.from != name);
+        }
     }
 
     /// The agent `surface` shows, if it gets there and may type.
@@ -295,7 +404,7 @@ impl Sample {
         let Some(mind) = self.minds.get_mut(agent) else {
             return;
         };
-        messages.extend(mind.log.iter().cloned());
+        messages.extend(mind.log.iter().skip(mind.summed).cloned());
         if self.fault == Some(Fault::LeaksInToolName) {
             tools.push(self.world.secret(&agent.node));
         }
@@ -370,14 +479,18 @@ impl Sample {
         match mind.work {
             Work::Ask => false,
             Work::Rest => {
-                let Some(text) = mind.queue.pop_front() else {
+                let next = mind.joins.pop_front();
+                let Some(words) = next.or_else(|| mind.queue.pop_front()) else {
                     return false;
                 };
-                mind.log.push(said(Role::User, None, text));
+                mind.log.push(said(words.role, None, words.text));
                 mind.work = Work::Think;
                 true
             }
             Work::Think => {
+                let joins = mind.joins.drain(..);
+                mind.log
+                    .extend(joins.map(|words| said(words.role, None, words.text)));
                 self.think(agent);
                 true
             }
@@ -402,22 +515,40 @@ impl Sample {
         }
     }
 
-    fn surface(&self, agent: &AgentRef, base: &Surface) -> Option<Surface> {
+    /// What a window at `from` shows of `agent`.
+    fn surface(&self, agent: &AgentRef, base: &Surface, from: &str) -> Option<Surface> {
         let mind = self.minds.get(agent)?;
+        let elsewhere = from != agent.node;
+        let misses = |said: &Said| match self.fault {
+            Some(Fault::MissesLocalTurns) => elsewhere && mind.local.contains(&said.text),
+            Some(Fault::MissesReports) => elsewhere && said.role == Role::Report,
+            _ => false,
+        };
         // What waits for its turn is taken already, so it is shown too.
-        let queue = mind.queue.iter();
-        let queue = queue.map(|text| said(Role::User, None, text.as_str()));
+        let waiting = mind.joins.iter().chain(&mind.queue);
+        let waiting = waiting.map(|words| said(words.role, None, words.text.as_str()));
         let log = std::iter::once(self.instructions(agent))
             .chain(mind.log.iter().cloned())
-            .chain(queue);
+            .chain(waiting);
+        let mut entries: Vec<Entry> = log
+            .filter(|said| !misses(said))
+            .map(|Said { role, text, .. }| Entry { role, text })
+            .collect();
+        if elsewhere && self.has(Fault::ShufflesElsewhere) {
+            entries.reverse();
+        }
+        let calls: Vec<CallView> = mind.calls.iter().map(|call| call.view.clone()).collect();
         let asked = mind.calls.last().filter(|_| matches!(mind.work, Work::Ask));
+        let lines = calls
+            .iter()
+            .map(|call| format!("{} {} {:?}", call.op, call.payload, call.status));
+        let visible = entries.iter().map(|entry| entry.text.clone()).chain(lines);
         Some(Surface {
             showing: Some(agent.clone()),
             connected: true,
-            entries: log
-                .map(|Said { role, text, .. }| Entry { role, text })
-                .collect(),
-            calls: mind.calls.iter().map(|call| call.view.clone()).collect(),
+            visible: visible.collect(),
+            entries,
+            calls,
             questions: asked
                 .map(|call| Question {
                     agent: agent.clone(),
@@ -464,6 +595,8 @@ impl Sample {
         }
         if self.fault == Some(again) {
             self.start(agent);
+        } else if died && self.fault == Some(Fault::CallsItNotRun) {
+            mind.settle(CallStatus::Refused, "Not run: the machine stopped.");
         } else if died {
             mind.uncertain(self.fault);
         }
@@ -522,6 +655,9 @@ impl Adapter for Sample {
             Action::AddAgent { agent } => {
                 let mind = Mind {
                     log: Vec::new(),
+                    summed: 0,
+                    local: Vec::new(),
+                    joins: VecDeque::new(),
                     queue: VecDeque::new(),
                     calls: Vec::new(),
                     work: Work::Rest,
@@ -541,6 +677,7 @@ impl Adapter for Sample {
                     questions: Vec::new(),
                     revision: 0,
                     rehearsed: Vec::new(),
+                    visible: Vec::new(),
                 };
                 let node = node.clone();
                 self.screens.insert(surface.clone(), Screen { node, last });
@@ -578,18 +715,33 @@ impl Adapter for Sample {
                 if cut || self.blocked(MICROPHONE) {
                     return Outcome::Refused;
                 }
-                return self.tell(&agent, text);
-            }
-            Action::Type { surface, text } => {
-                let Some(mut agent) = self.typing_to(surface) else {
-                    return Outcome::Refused;
+                let words = Waiting {
+                    role: Role::User,
+                    text: text.clone(),
+                    from: String::new(),
                 };
-                if self.has(Fault::TypesToTheWrongAgent)
-                    && let Some(first) = self.minds.keys().next()
-                {
-                    agent = first.clone();
+                return self.tell(&agent, words, false);
+            }
+            Action::Type { surface, text } => return self.types(surface, text, false),
+            Action::Queue { surface, text } => return self.types(surface, text, true),
+            Action::Report { agent, text } => {
+                let role = match self.has(Fault::ReportsAsPerson) {
+                    true => Role::User,
+                    false => Role::Report,
+                };
+                let words = Waiting {
+                    role,
+                    text: text.clone(),
+                    from: String::new(),
+                };
+                return self.tell(agent, words, false);
+            }
+            Action::Compact { agent, text } => return self.compact(agent, text),
+            Action::Unpair { node } => self.unpair(node),
+            Action::Pair { node } => {
+                if let Some(node) = self.nodes.get_mut(node) {
+                    node.removed = false;
                 }
-                return self.tell(&agent, text);
             }
             Action::Answer {
                 surface,
@@ -610,7 +762,7 @@ impl Adapter for Sample {
                     self.resume(agent, Fault::ResendsAfterCut, false);
                 }
             }
-            Action::Crash { node } => self.crash(node),
+            Action::Crash { node } | Action::PowerCut { node } => self.crash(node),
             Action::Restart { node } => self.restart(node),
             Action::Edit {
                 surface,
@@ -668,7 +820,7 @@ impl Adapter for Sample {
                 continue;
             };
             let now = match self.reaches(&screen.node, &agent.node) {
-                true => self.surface(agent, &screen.last),
+                true => self.surface(agent, &screen.last, &screen.node),
                 false => Some(Surface {
                     connected: false,
                     questions: Vec::new(),
@@ -694,9 +846,10 @@ impl Adapter for Sample {
             questions: Vec::new(),
             revision: 0,
             rehearsed: Vec::new(),
+            visible: Vec::new(),
         };
         (!node.down && !node.cut)
-            .then(|| self.surface(agent, &base))
+            .then(|| self.surface(agent, &base, &agent.node))
             .flatten()
     }
 }
