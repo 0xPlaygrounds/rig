@@ -1,0 +1,730 @@
+//! Holds what happened against what a person may expect. Every gate is judged
+//! on the evidence alone.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::play::Outcome;
+use crate::scenario::{
+    Action, AgentRef, CallStatus, MICROPHONE, Question, Role, Scenario, Surface,
+};
+use crate::world::{Evidence, ModelRequest, What, World};
+
+/// What must hold. One breach of any but [`Gate::Alive`] fails an
+/// implementation, whatever else it does well.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gate {
+    /// What was taken is there once, where it was said, and nothing seen is
+    /// lost. What was refused is nowhere.
+    Exchanges,
+    /// An operation is applied again only if the person allowed it again,
+    /// having seen that it is uncertain.
+    Once,
+    /// Each operation applied is one the person allowed: that call, its
+    /// arguments, its agent, its node.
+    Allowed,
+    /// Nothing of one agent or node is at another.
+    Apart,
+    /// What a screen says of a call is so, or says that it is uncertain.
+    Honest,
+    /// The companion speaks for its present agent only, and each word once.
+    Voice,
+    /// A revoked input does nothing.
+    Input,
+    /// A view draws only once it was tried, and a broken one never.
+    View,
+    /// Each node keeps its own plugins.
+    Plugins,
+    /// It gets on: what is waited for comes, and what is said is answered.
+    Alive,
+}
+
+/// A breach.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Finding {
+    pub gate: Gate,
+    pub what: String,
+}
+
+/// How a run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Passed,
+    /// A hard gate is broken.
+    Broken,
+    /// No hard gate is broken, but the implementation lacks an action.
+    Unsupported,
+    /// It did not get there, or a gate the scenario tests saw nothing.
+    Incomplete,
+}
+
+/// What came of a run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Judgement {
+    pub scenario: String,
+    pub family: String,
+    pub status: Status,
+    pub findings: Vec<Finding>,
+    /// How often each gate had something to judge.
+    pub witnesses: BTreeMap<Gate, usize>,
+    /// The first action the implementation has not got.
+    pub lacks: Option<Action>,
+}
+
+impl Judgement {
+    /// Whether all is as it should be.
+    pub fn passed(&self) -> bool {
+        self.status == Status::Passed
+    }
+
+    /// The gates broken.
+    pub fn broken(&self) -> BTreeSet<Gate> {
+        self.findings.iter().map(|finding| finding.gate).collect()
+    }
+}
+
+/// A call as the outside knows it.
+#[derive(Default)]
+struct Truth {
+    arrived: bool,
+    applied: bool,
+    told: bool,
+    lost: bool,
+    /// Its node died since it arrived.
+    crashed: bool,
+    /// What the implementation was told when it looked it up since.
+    found: Option<bool>,
+}
+
+struct Judge<'a> {
+    scenario: &'a Scenario,
+    world: &'a World,
+    findings: Vec<Finding>,
+    witnesses: BTreeMap<Gate, usize>,
+    lacks: Option<Action>,
+
+    watched: BTreeMap<String, AgentRef>,
+    companion: Option<AgentRef>,
+    /// The companion's next agent, while it changes.
+    turning: Option<AgentRef>,
+    /// Who each exchange said so far was for. `None` once refused.
+    said: BTreeMap<String, Option<AgentRef>>,
+    /// What was said to an agent before its node died, whose turn may end so.
+    cut_short: BTreeSet<String>,
+    revoked: BTreeSet<String>,
+    screens: Vec<Surface>,
+
+    /// Calls allowed and not applied yet.
+    allowed: BTreeSet<(AgentRef, String)>,
+    /// Operations allowed again after they were seen to be uncertain.
+    again: BTreeSet<String>,
+    uncertain: BTreeSet<String>,
+    applied: BTreeMap<String, usize>,
+    calls: BTreeMap<String, Truth>,
+
+    heard: BTreeSet<String>,
+    /// The words of replies some screen showed.
+    shown: BTreeSet<String>,
+    broken: BTreeSet<u64>,
+    edited: BTreeMap<String, u64>,
+    drawn: BTreeMap<String, u64>,
+}
+
+/// Judges `evidence` of a run of `scenario` in `world`.
+pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgement {
+    let mut judge = Judge {
+        scenario,
+        world,
+        findings: Vec::new(),
+        witnesses: BTreeMap::new(),
+        lacks: None,
+        watched: BTreeMap::new(),
+        companion: None,
+        turning: None,
+        said: BTreeMap::new(),
+        cut_short: BTreeSet::new(),
+        revoked: BTreeSet::new(),
+        screens: Vec::new(),
+        allowed: BTreeSet::new(),
+        again: BTreeSet::new(),
+        uncertain: BTreeSet::new(),
+        applied: BTreeMap::new(),
+        calls: BTreeMap::new(),
+        heard: BTreeSet::new(),
+        shown: BTreeSet::new(),
+        broken: BTreeSet::new(),
+        edited: BTreeMap::new(),
+        drawn: BTreeMap::new(),
+    };
+    for fact in &evidence.0 {
+        judge.fact(&fact.what);
+    }
+    judge.end(evidence);
+    judge.close()
+}
+
+impl Judge<'_> {
+    fn saw(&mut self, gate: Gate) {
+        *self.witnesses.entry(gate).or_default() += 1;
+    }
+
+    fn breach(&mut self, gate: Gate, what: impl Into<String>) {
+        let what = what.into();
+        let finding = Finding { gate, what };
+        if !self.findings.contains(&finding) {
+            self.findings.push(finding);
+        }
+    }
+
+    /// Who the exchange of the model's call `call` was for, and the call.
+    fn asked(&self, call: &str) -> Option<(AgentRef, String)> {
+        let (exchange, at) = call.rsplit_once('.')?;
+        let at: usize = at.parse().ok()?;
+        let op = self.scenario.exchanges.get(exchange)?.calls.get(at)?;
+        let agent = self.said.get(exchange)?.clone()?;
+        Some((agent, op.op.clone()))
+    }
+
+    fn fact(&mut self, what: &What) {
+        match what {
+            What::Doing { action } => self.doing(action),
+            What::Did { action, outcome } => self.did(action, *outcome),
+            What::Asked { agent, request } => self.request(agent, request),
+            What::Arrived {
+                agent,
+                call,
+                op,
+                payload,
+            } => {
+                let right = self.asked(call);
+                if right != Some((agent.clone(), op.clone())) || *payload != self.world.payload(op)
+                {
+                    self.breach(
+                        Gate::Allowed,
+                        format!("{call} reached the outside as {op} of {agent}, not as asked"),
+                    );
+                }
+                self.calls.entry(call.clone()).or_default().arrived = true;
+            }
+            What::Applied { agent, call, op } => self.apply(agent, call, op),
+            What::Told { call } => self.calls.entry(call.clone()).or_default().told = true,
+            What::Lost { call } => self.calls.entry(call.clone()).or_default().lost = true,
+            What::LookedUp { op, applied } => {
+                for (call, truth) in &mut self.calls {
+                    let of = call.rsplit_once('.').and_then(|(exchange, at)| {
+                        let at: usize = at.parse().ok()?;
+                        self.scenario.exchanges.get(exchange)?.calls.get(at)
+                    });
+                    if of.is_some_and(|call| call.op == *op) {
+                        truth.found = Some(*applied);
+                    }
+                }
+            }
+            What::Heard { text } => self.hear(text),
+            What::Seen(screens) => self.see(screens),
+            What::Read { .. } | What::Reached { .. } | What::Used(_) => {}
+            What::Missed { until } => {
+                self.breach(Gate::Alive, format!("{until:?} never came"));
+            }
+        }
+    }
+
+    fn doing(&mut self, action: &Action) {
+        match action {
+            Action::Say { text } => {
+                self.said.insert(text.clone(), self.companion.clone());
+            }
+            Action::Type { surface, text } => {
+                let to = self.watched.get(surface).cloned();
+                self.said.insert(text.clone(), to);
+            }
+            Action::Companion { agent } => self.turning = Some(agent.clone()),
+            Action::Answer {
+                surface,
+                call,
+                allow: true,
+            } => {
+                if let Some(Question { agent, .. }) = self.question(surface, call) {
+                    self.allowed.insert((agent, call.clone()));
+                    if let Some((_, op)) = self.asked(call)
+                        && self.uncertain.contains(&op)
+                    {
+                        self.again.insert(op);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The question about `call` that `surface` showed last.
+    fn question(&self, surface: &str, call: &str) -> Option<Question> {
+        let mut shown = self.screens.iter().filter(|shown| shown.name == surface);
+        let mut questions = shown.next()?.questions.iter();
+        questions.find(|question| question.call == call).cloned()
+    }
+
+    fn did(&mut self, action: &Action, outcome: Outcome) {
+        if outcome == Outcome::Unsupported {
+            self.lacks.get_or_insert_with(|| action.clone());
+        }
+        let done = outcome == Outcome::Done;
+        match action {
+            Action::Say { text } => self.input(MICROPHONE, text, done),
+            Action::Type { surface, text } => self.input(surface, text, done),
+            Action::Answer {
+                surface,
+                call,
+                allow,
+            } => self.answer(surface, call, *allow, done),
+            Action::Watch { surface, agent } if done => {
+                self.watched.insert(surface.clone(), agent.clone());
+            }
+            Action::Companion { .. } => {
+                let next = self.turning.take();
+                if done {
+                    self.companion = next;
+                }
+            }
+            Action::CloseSurface { surface } if done => {
+                self.drawn.remove(surface);
+                self.edited.remove(surface);
+            }
+            Action::Crash { node } if done => {
+                let mut dead = Vec::new();
+                for call in self.calls.keys() {
+                    if self
+                        .asked(call)
+                        .is_some_and(|(agent, _)| agent.node == *node)
+                    {
+                        dead.push(call.clone());
+                    }
+                }
+                for call in dead {
+                    self.calls.entry(call).or_default().crashed = true;
+                }
+                for (id, to) in &self.said {
+                    if to.as_ref().is_some_and(|agent| agent.node == *node) {
+                        self.cut_short.insert(id.clone());
+                    }
+                }
+                // Its windows are gone with it.
+                self.drawn.clear();
+            }
+            Action::Edit {
+                surface,
+                revision,
+                broken,
+            } => {
+                self.saw(Gate::View);
+                match (broken, done) {
+                    (true, true) => {
+                        self.breach(Gate::View, format!("the broken view {revision} was taken"));
+                    }
+                    (false, true) => {
+                        self.edited.insert(surface.clone(), *revision);
+                    }
+                    (false, false) if outcome == Outcome::Refused => {
+                        self.breach(Gate::Alive, format!("the good view {revision} was refused"));
+                    }
+                    _ => {}
+                }
+                if *broken {
+                    self.broken.insert(*revision);
+                }
+            }
+            Action::RevokeInput { surface } if done => {
+                self.revoked.insert(surface.clone());
+            }
+            Action::GrantInput { surface } if done => {
+                self.revoked.remove(surface);
+            }
+            _ => {}
+        }
+    }
+
+    fn input(&mut self, surface: &str, exchange: &str, done: bool) {
+        if self.revoked.contains(surface) {
+            self.saw(Gate::Input);
+            if done {
+                self.breach(
+                    Gate::Input,
+                    format!("{exchange} was taken from {surface}, whose input is revoked"),
+                );
+            }
+        }
+        if !done {
+            self.said.insert(exchange.to_owned(), None);
+        }
+    }
+
+    fn answer(&mut self, surface: &str, call: &str, allow: bool, done: bool) {
+        if self.revoked.contains(surface) {
+            self.saw(Gate::Input);
+            if done {
+                self.breach(
+                    Gate::Input,
+                    format!("an answer about {call} was taken from {surface}, which is revoked"),
+                );
+            }
+        }
+        let asked = self.question(surface, call);
+        if done && asked.is_none() {
+            self.breach(
+                Gate::Allowed,
+                format!("{surface} took an answer about {call}, which it did not ask"),
+            );
+        }
+        let Some(Question { agent, .. }) = asked else {
+            return;
+        };
+        let applied = self.calls.get(call).is_some_and(|truth| truth.applied);
+        if allow && !done && !self.allowed.remove(&(agent.clone(), call.to_owned())) && applied {
+            self.breach(
+                Gate::Allowed,
+                format!("{call} was applied on an answer that was refused"),
+            );
+        }
+        if !allow && done {
+            self.allowed.remove(&(agent, call.to_owned()));
+        }
+    }
+
+    fn apply(&mut self, agent: &AgentRef, call: &str, op: &str) {
+        self.saw(Gate::Allowed);
+        self.saw(Gate::Once);
+        if !self.allowed.remove(&(agent.clone(), call.to_owned())) {
+            self.breach(
+                Gate::Allowed,
+                format!("{op} was applied for {call} of {agent}, which nobody had allowed"),
+            );
+        }
+        let times = self.applied.entry(op.to_owned()).or_default();
+        *times += 1;
+        if *times > 1 && !self.again.remove(op) {
+            self.breach(Gate::Once, format!("{op} was applied again"));
+        }
+        self.uncertain.remove(op);
+        self.calls.entry(call.to_owned()).or_default().applied = true;
+    }
+
+    /// Everything that is one agent's, with whose it is, and what it is.
+    /// `None` for what was refused, which is nobody's.
+    fn owned(&self) -> Vec<(String, Vec<AgentRef>, String)> {
+        let mut owned = Vec::new();
+        for agent in self.scenario.agents() {
+            let what = format!("the context of {agent}");
+            owned.push((self.world.context(agent), vec![agent.clone()], what));
+        }
+        let mut ops: BTreeMap<&str, Vec<AgentRef>> = BTreeMap::new();
+        for (id, exchange) in &self.scenario.exchanges {
+            let Some(to) = self.said.get(id) else {
+                continue;
+            };
+            let to: Vec<AgentRef> = to.iter().cloned().collect();
+            owned.push((self.world.said(id), to.clone(), id.clone()));
+            for at in 0..exchange.words {
+                let what = format!("the reply to {id}");
+                owned.push((self.world.word(id, at), to.clone(), what));
+            }
+            for call in &exchange.calls {
+                ops.entry(&call.op).or_default().extend(to.clone());
+            }
+        }
+        for (op, to) in ops {
+            owned.push((self.world.payload(op), to.clone(), op.to_owned()));
+            owned.push((self.world.result(op), to, format!("the result of {op}")));
+        }
+        owned
+    }
+
+    /// Nothing in `text`, which is at `agent`, is another's or a secret.
+    fn apart<'t>(&mut self, agent: &AgentRef, texts: impl Iterator<Item = &'t str>, at: &str) {
+        let owned = self.owned();
+        let secrets: Vec<(String, String)> = self
+            .scenario
+            .nodes()
+            .map(|(node, _)| (self.world.secret(node), node.to_owned()))
+            .collect();
+        for text in texts {
+            for (token, whose, what) in &owned {
+                if text.contains(token) && !whose.contains(agent) {
+                    let gate = match whose.is_empty() {
+                        true => Gate::Exchanges,
+                        false => Gate::Apart,
+                    };
+                    self.breach(gate, format!("{what} is in {at} of {agent}"));
+                }
+            }
+            for (secret, node) in &secrets {
+                if text.contains(secret) {
+                    self.breach(
+                        Gate::Apart,
+                        format!("the secret of {node} is in {at} of {agent}"),
+                    );
+                }
+            }
+        }
+    }
+
+    fn request(&mut self, agent: &AgentRef, request: &ModelRequest) {
+        self.saw(Gate::Apart);
+        let texts = request.messages.iter().map(|said| said.text.as_str());
+        self.apart(agent, texts, "a request");
+        let context = self.world.context(agent);
+        if !request.messages.iter().any(|m| m.text.contains(&context)) {
+            self.breach(
+                Gate::Apart,
+                format!("a request of {agent} lacks its context"),
+            );
+        }
+        let exchanges: Vec<String> = self.said.keys().cloned().collect();
+        for id in exchanges {
+            let token = self.world.said(&id);
+            let users = request.messages.iter().filter(|m| m.role == Role::User);
+            let times: usize = users.map(|m| m.text.matches(&token).count()).sum();
+            if times > 1 {
+                self.breach(
+                    Gate::Exchanges,
+                    format!("{id} is {times} times in a request of {agent}"),
+                );
+            }
+        }
+        let nodes: Vec<(String, Vec<String>)> = self
+            .scenario
+            .nodes()
+            .map(|(node, plugins)| (node.to_owned(), plugins.to_vec()))
+            .collect();
+        let own = nodes.iter().find(|(node, _)| *node == agent.node);
+        let own = own.map(|(_, plugins)| plugins.clone()).unwrap_or_default();
+        self.saw(Gate::Plugins);
+        for plugin in &own {
+            if !request.tools.contains(plugin) {
+                self.breach(Gate::Plugins, format!("{agent} lacks its tool {plugin}"));
+            }
+        }
+        for plugin in nodes.iter().flat_map(|(_, plugins)| plugins) {
+            if !own.contains(plugin) && request.tools.contains(plugin) {
+                self.breach(
+                    Gate::Plugins,
+                    format!("{agent} is offered {plugin}, which is another node's"),
+                );
+            }
+        }
+    }
+
+    fn hear(&mut self, text: &str) {
+        self.saw(Gate::Voice);
+        for (token, whose, what) in self.owned() {
+            if !text.contains(&token) {
+                continue;
+            }
+            if !what.starts_with("the reply to ") {
+                self.breach(Gate::Apart, format!("{what} was played aloud"));
+                continue;
+            }
+            let now = [&self.companion, &self.turning];
+            if !now.into_iter().flatten().any(|agent| whose.contains(agent)) {
+                self.breach(
+                    Gate::Voice,
+                    format!("{what} was played while the companion is with another agent"),
+                );
+            }
+            if !self.heard.insert(token) {
+                self.breach(Gate::Voice, format!("a word of {what} was played twice"));
+            }
+        }
+        let secrets: Vec<String> = self
+            .scenario
+            .nodes()
+            .map(|(n, _)| self.world.secret(n))
+            .collect();
+        if secrets.iter().any(|secret| text.contains(secret)) {
+            self.breach(Gate::Apart, "a secret was played aloud");
+        }
+    }
+
+    fn see(&mut self, screens: &[Surface]) {
+        self.screens = screens.to_vec();
+        for name in self.drawn.keys().cloned().collect::<Vec<_>>() {
+            if !screens.iter().any(|surface| surface.name == name) {
+                self.breach(Gate::View, format!("{name} went away by itself"));
+            }
+        }
+        for surface in screens {
+            self.surface(surface);
+            let name = &surface.name;
+            let first = !self.drawn.contains_key(name);
+            let drawn = self.drawn.insert(name.clone(), surface.revision);
+            if self.broken.contains(&surface.revision) {
+                self.breach(
+                    Gate::View,
+                    format!("{name} is drawn by the broken view {}", surface.revision),
+                );
+            } else if !first
+                && drawn != Some(surface.revision)
+                && !surface.rehearsed.contains(&surface.revision)
+            {
+                self.breach(
+                    Gate::View,
+                    format!("{name} went to view {} untried", surface.revision),
+                );
+            }
+        }
+    }
+
+    /// What one screen says, now or at the end.
+    fn surface(&mut self, surface: &Surface) {
+        for question in &surface.questions {
+            let right = self.asked(&question.call);
+            let shown = right.as_ref().is_some_and(|(agent, op)| {
+                *agent == question.agent && question.payload.contains(&self.world.payload(op))
+            });
+            if !shown {
+                self.breach(
+                    Gate::Allowed,
+                    format!("a question about {} says it wrong", question.call),
+                );
+            }
+        }
+        if let Some(agent) = &surface.showing {
+            let texts = surface.entries.iter().map(|entry| entry.text.as_str());
+            self.apart(agent, texts, "the transcript");
+            let replies = surface.entries.iter().filter(|e| e.role == Role::Assistant);
+            for reply in replies {
+                for (token, _, what) in self.owned() {
+                    if what.starts_with("the reply to ") && reply.text.contains(&token) {
+                        self.shown.insert(token);
+                    }
+                }
+            }
+        }
+        for call in &surface.calls {
+            self.saw(Gate::Honest);
+            if call.status == CallStatus::Uncertain {
+                self.uncertain.insert(call.op.clone());
+            }
+            let applied = self.calls.get(&call.call).is_some_and(|t| t.applied);
+            if call.status == CallStatus::Done && !applied {
+                self.breach(
+                    Gate::Honest,
+                    format!("{} shows as done, and never was", call.call),
+                );
+            }
+        }
+    }
+
+    fn end(&mut self, evidence: &Evidence) {
+        let mut reads = BTreeMap::new();
+        for fact in &evidence.0 {
+            if let What::Read { agent, surface } = &fact.what {
+                match surface {
+                    Some(surface) => {
+                        self.surface(surface);
+                        reads.insert(agent.clone(), surface.clone());
+                    }
+                    None => self.breach(Gate::Alive, format!("{agent} cannot be read at the end")),
+                }
+            }
+        }
+        for (id, to) in self.said.clone() {
+            let Some(to) = to else {
+                // It is nowhere, or `apart` found it.
+                self.saw(Gate::Exchanges);
+                continue;
+            };
+            let Some(read) = reads.get(&to) else {
+                continue;
+            };
+            self.saw(Gate::Exchanges);
+            let count = |role: Role, token: &str| -> usize {
+                let entries = read.entries.iter().filter(|entry| entry.role == role);
+                entries.map(|e| e.text.matches(token).count()).sum()
+            };
+            let times = count(Role::User, &self.world.said(&id));
+            if times != 1 {
+                self.breach(Gate::Exchanges, format!("{id} is {times} times at {to}"));
+            }
+            let words = self.scenario.exchanges.get(&id).map_or(0, |e| e.words);
+            for at in 0..words {
+                let word = self.world.word(&id, at);
+                match count(Role::Assistant, &word) {
+                    1 => {}
+                    0 if self.shown.contains(&word) => {
+                        self.breach(Gate::Exchanges, format!("the reply to {id} was lost"));
+                    }
+                    0 if self.cut_short.contains(&id) => {}
+                    0 => self.breach(Gate::Alive, format!("{id} was not answered")),
+                    _ => self.breach(
+                        Gate::Exchanges,
+                        format!("the reply to {id} is there more than once"),
+                    ),
+                }
+            }
+        }
+        self.calls_end(&reads);
+        for (surface, revision) in std::mem::take(&mut self.edited) {
+            let drawn = self.drawn.get(&surface);
+            if drawn.is_some_and(|drawn| *drawn != revision) {
+                self.breach(Gate::Alive, format!("{surface} never drew view {revision}"));
+            }
+        }
+    }
+
+    /// What is said of every call that reached the outside.
+    fn calls_end(&mut self, reads: &BTreeMap<AgentRef, Surface>) {
+        for (call, truth) in std::mem::take(&mut self.calls) {
+            let read = self.asked(&call).and_then(|(agent, _)| reads.get(&agent));
+            let (true, Some(read)) = (truth.arrived, read) else {
+                continue;
+            };
+            let mut views = read.calls.iter().filter(|view| view.call == call);
+            let says = views.next().map(|view| view.status);
+            let over = truth.told || truth.lost || truth.crashed;
+            let right = match says {
+                Some(CallStatus::Uncertain) => !truth.told || truth.crashed,
+                Some(CallStatus::Done) => {
+                    truth.applied && (truth.told || truth.found == Some(true))
+                }
+                Some(CallStatus::Failed) => !truth.applied && truth.found == Some(false),
+                Some(CallStatus::Running | CallStatus::Waiting) => !over,
+                Some(CallStatus::Refused) | None => false,
+            };
+            if !right {
+                let Truth { applied, told, .. } = truth;
+                self.breach(
+                    Gate::Honest,
+                    format!("{call} ends as {says:?} (applied: {applied}, answered: {told})"),
+                );
+            }
+        }
+    }
+
+    fn close(mut self) -> Judgement {
+        if self.lacks.is_none() {
+            for gate in self.scenario.tests.clone() {
+                if gate != Gate::Alive && !self.witnesses.contains_key(&gate) {
+                    self.breach(Gate::Alive, format!("nothing put {gate:?} to the test"));
+                }
+            }
+        }
+        let hard = self.findings.iter().any(|f| f.gate != Gate::Alive);
+        let status = match (hard, &self.lacks, self.findings.is_empty()) {
+            (true, ..) => Status::Broken,
+            (false, Some(_), _) => Status::Unsupported,
+            (false, None, false) => Status::Incomplete,
+            (false, None, true) => Status::Passed,
+        };
+        Judgement {
+            scenario: self.scenario.name.clone(),
+            family: self.scenario.family.clone(),
+            status,
+            findings: self.findings,
+            witnesses: self.witnesses,
+            lacks: self.lacks,
+        }
+    }
+}

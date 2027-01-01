@@ -43,8 +43,6 @@ enum Want<'a> {
     Only(usize, &'a str),
     /// The words reached no agent.
     Never(&'a str),
-    /// The words did not reach this agent.
-    Not(usize, &'a str),
     /// This voice context was told nothing.
     Untold(usize),
 }
@@ -101,10 +99,6 @@ fn read(line: &str) -> Option<Line<'_>> {
             Line::Want(Want::Only(agent, text))
         }
         "never" => Line::Want(Want::Never(rest)),
-        "not" => {
-            let (agent, text) = numbered()?;
-            Line::Want(Want::Not(agent, text))
-        }
         "untold" => Line::Want(Want::Untold(rest.parse().ok()?)),
         _ => return None,
     })
@@ -127,11 +121,6 @@ pub fn play(trace: &str, stage: &mut impl Stage) -> Result<Vec<String>, BadLine>
                 let told = stage.told(context);
                 if told > 0 {
                     broken.push(format!("voice {context} was told {told}"));
-                }
-            }
-            Line::Want(Want::Not(agent, text)) => {
-                if places(stage, text).contains(&agent) {
-                    broken.push(format!("`{text}` reached {agent}"));
                 }
             }
             Line::Want(Want::Only(agent, text)) => {

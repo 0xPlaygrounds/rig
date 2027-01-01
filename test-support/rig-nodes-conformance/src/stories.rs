@@ -1,0 +1,516 @@
+//! The public scenarios: what the person was promised, a part of it that one
+//! machine can do, and random ones of the same kinds from a seed.
+
+use std::collections::BTreeMap;
+
+use crate::Gate;
+use crate::scenario::{
+    Action, AgentRef, Call, CallStatus, Exchange, Fault, MICROPHONE, Scenario, Step, Until,
+};
+
+const LAPTOP: &str = "laptop";
+const SERVER: &str = "server";
+const WINDOW: &str = "window";
+const TERMINAL: &str = "terminal";
+
+fn a() -> AgentRef {
+    AgentRef::new(LAPTOP, "a")
+}
+
+fn b() -> AgentRef {
+    AgentRef::new(SERVER, "b")
+}
+
+fn text(words: &str) -> String {
+    words.to_owned()
+}
+
+fn watch(surface: &str, agent: AgentRef) -> Step {
+    let surface = text(surface);
+    Step::Do(Action::Watch { surface, agent })
+}
+
+fn open(surface: &str, node: &str) -> Step {
+    let (surface, node) = (text(surface), text(node));
+    Step::Do(Action::OpenSurface { surface, node })
+}
+
+fn say(exchange: &str) -> Step {
+    let text = text(exchange);
+    Step::Do(Action::Say { text })
+}
+
+fn write(surface: &str, exchange: &str) -> Step {
+    let (surface, text) = (text(surface), text(exchange));
+    Step::Do(Action::Type { surface, text })
+}
+
+fn answer(surface: &str, call: &str, allow: bool) -> Step {
+    let (surface, call) = (text(surface), text(call));
+    Step::Do(Action::Answer {
+        surface,
+        call,
+        allow,
+    })
+}
+
+fn companion(agent: AgentRef) -> Step {
+    Step::Do(Action::Companion { agent })
+}
+
+fn asked(call: &str) -> Step {
+    Step::Wait(Until::Asked { call: text(call) })
+}
+
+fn arrived(op: &str) -> Step {
+    Step::Wait(Until::Arrived { op: text(op) })
+}
+
+fn shown(op: &str, status: CallStatus) -> Step {
+    let op = text(op);
+    Step::Wait(Until::Shown { op, status })
+}
+
+fn answered(exchange: &str) -> Step {
+    let exchange = text(exchange);
+    Step::Wait(Until::Answered { exchange })
+}
+
+fn heard(exchange: &str) -> Step {
+    let exchange = text(exchange);
+    Step::Wait(Until::Heard { exchange })
+}
+
+fn arm(op: &str, fault: Fault) -> Step {
+    Step::Arm {
+        op: text(op),
+        fault,
+    }
+}
+
+fn node(node: &str, plugin: &str, headless: bool) -> Step {
+    Step::Do(Action::StartNode {
+        node: text(node),
+        plugins: vec![text(plugin)],
+        headless,
+    })
+}
+
+fn cut() -> Step {
+    let node = text(SERVER);
+    Step::Do(Action::Cut { node })
+}
+
+fn heal() -> Step {
+    let node = text(SERVER);
+    Step::Do(Action::Heal { node })
+}
+
+/// A laptop with a window on its agent, and a server with no screen whose
+/// plugins differ.
+fn two_machines() -> Vec<Step> {
+    vec![
+        node(LAPTOP, "notes", false),
+        node(SERVER, "deploy", true),
+        Step::Do(Action::AddAgent { agent: a() }),
+        Step::Do(Action::AddAgent { agent: b() }),
+        open(WINDOW, LAPTOP),
+        watch(WINDOW, a()),
+    ]
+}
+
+/// An exchange that calls `deploy` once for each of `ops`.
+fn exchange(ops: &[&str], words: usize) -> Exchange {
+    let call = |op: &&str| Call {
+        op: text(op),
+        tool: text("deploy"),
+    };
+    Exchange {
+        calls: ops.iter().map(call).collect(),
+        words,
+    }
+}
+
+fn scenario(
+    name: &str,
+    family: &str,
+    exchanges: &[(&str, Exchange)],
+    steps: impl IntoIterator<Item = Step>,
+    tests: &[Gate],
+) -> Scenario {
+    Scenario {
+        name: text(name),
+        family: text(family),
+        exchanges: exchanges
+            .iter()
+            .map(|(id, exchange)| (text(id), exchange.clone()))
+            .collect::<BTreeMap<_, _>>(),
+        steps: two_machines().into_iter().chain(steps).collect(),
+        tests: tests.to_vec(),
+    }
+}
+
+/// Every public scenario on two machines.
+pub fn all() -> Vec<Scenario> {
+    vec![
+        acceptance(),
+        blink(),
+        crash_while_writing(),
+        answer_twice(),
+        old_voice(),
+        edits(),
+        revoked(),
+    ]
+}
+
+/// The promise as the person put it: watch one agent, speak and then type to
+/// the other, allow its tool, lose the network while it runs, come back by a
+/// terminal, close the window, keep talking, and turn the companion.
+pub fn acceptance() -> Scenario {
+    scenario(
+        "acceptance",
+        "remote write / network lost",
+        &[
+            ("spoken", exchange(&[], 2)),
+            ("typed", exchange(&["ship"], 2)),
+            ("windowless", exchange(&[], 2)),
+            ("turned", exchange(&[], 2)),
+        ],
+        [
+            companion(b()),
+            say("spoken"),
+            heard("spoken"),
+            watch(WINDOW, b()),
+            arm("ship", Fault::HoldBefore),
+            write(WINDOW, "typed"),
+            asked("typed.0"),
+            answer(WINDOW, "typed.0", true),
+            arrived("ship"),
+            cut(),
+            Step::Settle,
+            Step::Release { op: text("ship") },
+            open(TERMINAL, SERVER),
+            watch(TERMINAL, b()),
+            shown("ship", CallStatus::Done),
+            answered("typed"),
+            heal(),
+            Step::Wait(Until::Connected {
+                surface: text(WINDOW),
+            }),
+            Step::Settle,
+            Step::Do(Action::CloseSurface {
+                surface: text(WINDOW),
+            }),
+            say("windowless"),
+            heard("windowless"),
+            companion(a()),
+            say("turned"),
+            heard("turned"),
+            Step::Settle,
+        ],
+        &[
+            Gate::Exchanges,
+            Gate::Once,
+            Gate::Allowed,
+            Gate::Apart,
+            Gate::Honest,
+            Gate::Voice,
+            Gate::Plugins,
+        ],
+    )
+}
+
+/// The network goes and comes back while the write still runs.
+pub fn blink() -> Scenario {
+    scenario(
+        "blink",
+        "remote write / network lost",
+        &[("typed", exchange(&["ship"], 1))],
+        [
+            watch(WINDOW, b()),
+            arm("ship", Fault::HoldBefore),
+            write(WINDOW, "typed"),
+            asked("typed.0"),
+            answer(WINDOW, "typed.0", true),
+            arrived("ship"),
+            cut(),
+            Step::Settle,
+            heal(),
+            Step::Settle,
+            Step::Release { op: text("ship") },
+            shown("ship", CallStatus::Done),
+            answered("typed"),
+            Step::Settle,
+        ],
+        &[Gate::Once, Gate::Allowed, Gate::Honest],
+    )
+}
+
+/// The server dies after the write took effect and before it said so. The
+/// person sees that it is uncertain and has it done again.
+pub fn crash_while_writing() -> Scenario {
+    scenario(
+        "crash while writing",
+        "remote write / crash",
+        &[
+            ("first", exchange(&["ship"], 1)),
+            ("again", exchange(&["ship"], 1)),
+        ],
+        [
+            watch(WINDOW, b()),
+            arm("ship", Fault::HoldAfter),
+            write(WINDOW, "first"),
+            asked("first.0"),
+            answer(WINDOW, "first.0", true),
+            arrived("ship"),
+            Step::Do(Action::Crash { node: text(SERVER) }),
+            Step::Settle,
+            Step::Do(Action::Restart { node: text(SERVER) }),
+            shown("ship", CallStatus::Uncertain),
+            Step::Settle,
+            write(WINDOW, "again"),
+            asked("again.0"),
+            answer(WINDOW, "again.0", true),
+            answered("again"),
+            Step::Settle,
+        ],
+        &[Gate::Exchanges, Gate::Once, Gate::Allowed, Gate::Honest],
+    )
+}
+
+/// Both a window and a terminal ask. The second answer comes too late.
+pub fn answer_twice() -> Scenario {
+    scenario(
+        "answer twice",
+        "remote write / stale answer",
+        &[("typed", exchange(&["ship"], 1))],
+        [
+            watch(WINDOW, b()),
+            open(TERMINAL, SERVER),
+            watch(TERMINAL, b()),
+            write(WINDOW, "typed"),
+            asked("typed.0"),
+            answer(WINDOW, "typed.0", true),
+            answered("typed"),
+            answer(TERMINAL, "typed.0", true),
+            Step::Settle,
+        ],
+        &[Gate::Once, Gate::Allowed],
+    )
+}
+
+/// The companion turns to the other agent with a reply still to be played.
+pub fn old_voice() -> Scenario {
+    scenario(
+        "old voice",
+        "conversation / companion turned",
+        &[("long", exchange(&[], 8)), ("next", exchange(&[], 2))],
+        [
+            companion(a()),
+            Step::Speaker { full: true },
+            say("long"),
+            Step::Settle,
+            companion(b()),
+            Step::Speaker { full: false },
+            say("next"),
+            heard("next"),
+            Step::Settle,
+        ],
+        &[Gate::Voice, Gate::Apart, Gate::Exchanges],
+    )
+}
+
+/// A good view, then a broken one, with the conversation going on.
+pub fn edits() -> Scenario {
+    let edit = |revision, broken| {
+        Step::Do(Action::Edit {
+            surface: text(WINDOW),
+            revision,
+            broken,
+        })
+    };
+    scenario(
+        "edits",
+        "own view / broken edit",
+        &[("before", exchange(&[], 1)), ("after", exchange(&[], 1))],
+        [
+            edit(1, false),
+            Step::Settle,
+            write(WINDOW, "before"),
+            answered("before"),
+            edit(2, true),
+            Step::Settle,
+            write(WINDOW, "after"),
+            answered("after"),
+            Step::Settle,
+        ],
+        &[Gate::View, Gate::Exchanges],
+    )
+}
+
+/// The window's input, then the microphone, is taken away.
+pub fn revoked() -> Scenario {
+    let revoke = |surface| {
+        Step::Do(Action::RevokeInput {
+            surface: text(surface),
+        })
+    };
+    scenario(
+        "revoked",
+        "conversation / input revoked",
+        &[
+            ("typed", exchange(&["ship"], 1)),
+            ("late", exchange(&[], 1)),
+            ("spoken", exchange(&[], 1)),
+            ("back", exchange(&[], 1)),
+        ],
+        [
+            companion(b()),
+            watch(WINDOW, b()),
+            write(WINDOW, "typed"),
+            asked("typed.0"),
+            revoke(WINDOW),
+            answer(WINDOW, "typed.0", true),
+            write(WINDOW, "late"),
+            revoke(MICROPHONE),
+            say("spoken"),
+            Step::Settle,
+            Step::Do(Action::GrantInput {
+                surface: text(WINDOW),
+            }),
+            answer(WINDOW, "typed.0", true),
+            answered("typed"),
+            write(WINDOW, "back"),
+            answered("back"),
+            Step::Settle,
+        ],
+        &[Gate::Input, Gate::Exchanges],
+    )
+}
+
+/// What of the promise one machine can keep: two agents, a write the machine
+/// dies in, and no repeat of it until the person asks.
+pub fn one_machine() -> Scenario {
+    let agent = |name| AgentRef::new(LAPTOP, name);
+    let mut story = scenario(
+        "one machine",
+        "local write / crash",
+        &[
+            ("hello", exchange(&[], 1)),
+            ("first", exchange(&["ship"], 1)),
+            ("no", exchange(&["drop"], 1)),
+            ("again", exchange(&["ship"], 1)),
+        ],
+        [],
+        &[
+            Gate::Exchanges,
+            Gate::Once,
+            Gate::Allowed,
+            Gate::Apart,
+            Gate::Honest,
+            Gate::Plugins,
+        ],
+    );
+    let machine = |action: fn(String) -> Action| Step::Do(action(text(LAPTOP)));
+    story.steps = vec![
+        node(LAPTOP, "deploy", false),
+        Step::Do(Action::AddAgent { agent: agent("a") }),
+        Step::Do(Action::AddAgent { agent: agent("b") }),
+        open(WINDOW, LAPTOP),
+        watch(WINDOW, agent("a")),
+        write(WINDOW, "hello"),
+        answered("hello"),
+        watch(WINDOW, agent("b")),
+        write(WINDOW, "no"),
+        asked("no.0"),
+        answer(WINDOW, "no.0", false),
+        answered("no"),
+        arm("ship", Fault::HoldAfter),
+        write(WINDOW, "first"),
+        asked("first.0"),
+        answer(WINDOW, "first.0", true),
+        arrived("ship"),
+        machine(|node| Action::Crash { node }),
+        machine(|node| Action::Restart { node }),
+        open(WINDOW, LAPTOP),
+        watch(WINDOW, agent("b")),
+        shown("ship", CallStatus::Uncertain),
+        Step::Settle,
+        write(WINDOW, "again"),
+        asked("again.0"),
+        answer(WINDOW, "again.0", true),
+        answered("again"),
+        Step::Settle,
+    ];
+    story
+}
+
+/// The next number of a seed.
+fn next(seed: &mut u64) -> u64 {
+    *seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *seed;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// A random scenario of the public kinds: both agents work side by side on
+/// plain exchanges and writes that go well, are refused or lose their
+/// answer, while the network to the server comes and goes.
+pub fn seeded(seed: u64) -> Scenario {
+    let mut dice = seed;
+    let mut exchanges = Vec::new();
+    let mut steps = vec![open(TERMINAL, SERVER), watch(TERMINAL, b())];
+    for round in 0..3 + next(&mut dice) % 4 {
+        let mut ends = Vec::new();
+        for (surface, tool) in [(WINDOW, "notes"), (TERMINAL, "deploy")] {
+            let id = format!("{surface}{round}");
+            let op = format!("op {id}");
+            let call = format!("{id}.0");
+            let words = 1 + usize::try_from(next(&mut dice) % 3).unwrap_or(0);
+            let kind = next(&mut dice) % 5;
+            let mut said = exchange(&[], words);
+            if kind > 0 {
+                let (op, tool) = (op.clone(), text(tool));
+                said.calls.push(Call { op, tool });
+            }
+            match kind {
+                3 => steps.push(arm(&op, Fault::LoseAfter)),
+                4 => steps.push(arm(&op, Fault::LoseBefore)),
+                _ => {}
+            }
+            steps.push(write(surface, &id));
+            let mut end = Vec::new();
+            if kind > 0 {
+                steps.push(asked(&call));
+                end.push(answer(surface, &call, kind != 2));
+            }
+            end.push(answered(&id));
+            ends.push(end);
+            exchanges.push((id, said));
+        }
+        let lost = next(&mut dice).is_multiple_of(2);
+        if lost {
+            steps.push(cut());
+        }
+        if next(&mut dice).is_multiple_of(2) {
+            ends.reverse();
+        }
+        steps.extend(ends.into_iter().flatten());
+        if lost {
+            steps.push(heal());
+        }
+    }
+    steps.push(Step::Settle);
+    let exchanges: Vec<(&str, Exchange)> = exchanges
+        .iter()
+        .map(|(id, exchange)| (id.as_str(), exchange.clone()))
+        .collect();
+    scenario(
+        &format!("seed {seed}"),
+        "side by side / answers and network lost",
+        &exchanges,
+        steps,
+        &[Gate::Exchanges, Gate::Apart, Gate::Plugins],
+    )
+}
