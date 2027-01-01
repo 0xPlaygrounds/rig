@@ -18,14 +18,24 @@ jobs:
       max-parallel: 6
       matrix:
         include:
-          - name: The freeze
+          - name: What the page is told, on the repair
             test: -p rig-node --lib firefox_takes
+            plants: ''
+            seed: 49000
+            count: 0
+            minutes: 30
+            mode: tells
+          - name: By hand, on the repair
+            test: -p rig-node --lib the_tab_works_under_the_hands
             plants: ''
             seed: 1
             count: 0
-            minutes: 1
-            mode: tells
-            hung: 49199
+          - name: By hand, on the one before
+            test: -p rig-node --lib the_tab_works_under_the_hands
+            plants: ''
+            seed: 1
+            count: 0
+            old: '1'
     env:
       MODE: ${{ matrix.mode }}
       HUNG: ${{ matrix.hung }}
@@ -41,7 +51,7 @@ jobs:
       - uses: ./.github/actions/rust-setup
       - name: The product is the frozen one
         run: |
-          git fetch -q --depth 50 origin nodes/verify-page && git branch -f base 2e493c53da6b789a7e96a969c22a57c1348a2ec7
+          git fetch -q --depth 50 origin nodes/verify-page && git branch -f base 7608a368e766efa72981ccc1593e8a3a2475bdd9
           git diff --stat base HEAD
           git diff --quiet base HEAD -- plugins/rig-node/src/tab.rs plugins/rig-node/src/lib.rs plugins/rig-node/web/tab plugins/rig-node/web/ui crates/rig-nodes/src/page.rs crates/rig-nodes/src/page/desk.rs crates/rig-nodes/src/reader.rs
       - name: It compiles
@@ -51,6 +61,11 @@ jobs:
           cargo test --locked ${TEST% *} --no-run
           cargo test --locked -p rig-nodes --lib page::tests
           cargo test --locked -p rig-node --lib tab::tests
+          node plugins/rig-node/web/run.js
+          cargo clippy --locked --no-deps --all-targets -p rig-nodes -p rig-node --features rig-nodes/pairing || true
+      - name: The product before the repair
+        if: matrix.old
+        run: git checkout -q base~1 -- plugins/rig-node/web/ui
       - name: Pilot
         run: |
           export RUSTFLAGS=
