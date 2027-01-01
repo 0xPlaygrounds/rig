@@ -46,6 +46,7 @@ mod unix {
 
     const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
     const STATUS: u8 = b'?';
+    const INPUT: u8 = b'i';
     const WATCH: u8 = b'w';
     const STOP: u8 = b'!';
     const DONE: u8 = b'.';
@@ -154,6 +155,7 @@ mod unix {
 
     #[derive(Default)]
     pub(crate) struct Control {
+        pub(crate) input: bool,
         pending: Vec<UnixStream>,
         stopping: Vec<UnixStream>,
     }
@@ -195,6 +197,7 @@ mod unix {
                             self.pending.push(stream);
                         }
                     }
+                    Ok(1) if command == [INPUT] => self.input = true,
                     Ok(1) if command == [STOP] => self.stopping.push(stream),
                     Err(err)
                         if matches!(
@@ -257,6 +260,18 @@ mod unix {
                 leader: u32::from_le_bytes(leader),
                 stopping: stopping == [1],
             }))
+        }
+
+        /// Enable input for this launcher and every subsequent view of its terminal.
+        ///
+        /// # Errors
+        /// Returns an error on a different launcher or a broken control connection.
+        pub fn enable_input(mut self) -> Result<(), HoldError> {
+            if self.leader != std::process::id() {
+                return Err(HoldError::Disconnected);
+            }
+            self.stream.write_all(&[INPUT])?;
+            Ok(())
         }
 
         /// Ask only this holder to stop and wait for its name to be released.

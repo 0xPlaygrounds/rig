@@ -313,7 +313,7 @@ with (home / 'bin/lock').open('r+') as lock:
 if not exited(building):
     expect(building, 'qwen3')
     detach(building)
-    check('held announcement', 'in the background' in text(building), text(building))
+    check('held announcement', 'now held in the background' in text(building), text(building))
 else:
     node('start')
 modes(1)

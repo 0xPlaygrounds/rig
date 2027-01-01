@@ -36,14 +36,20 @@ Piped input alone does not open a window.
 `rig node start` runs one Rig per `RIG_HOME` in a held terminal. Use
 `rig node start -r <id-or-name>` to resume a saved session in its working
 folder. An ordinary Rig and a held Rig cannot both open the same session.
-At a terminal, start shows Rig. Otherwise it waits for Rig to signal ready.
+Keep the terminal open through the first build and any secret prompts. Until
+Rig says it is held, closing the terminal can cancel the start and status
+can say `none`. At a terminal, start shows Rig. Otherwise it waits for Rig
+to signal ready.
 `rig node status` says `none`, `starting`, `running`, `stopping` or `not answering`.
 
 Press `Ctrl+\` twice in a second to detach, or close the terminal. The agents
 keep running. Return with `rig node attach`, or `ssh -t <machine> rig node attach`
 from another machine with `rig` on the remote shell's `PATH`. Attaching moves
-the view here and ends the old view. During startup input is discarded. Ctrl+C
-leaves the starting view. This is the terminal interface, not `--window`.
+the view here and ends the old view. The starting view ignores input until
+Rig signals ready. Ctrl+C leaves that view. If a failed build starts an older
+build that may lack the signal, the launcher announces that input is enabled.
+Once enabled, input stays on, including in terminal programs run by plugins.
+This is the terminal interface, not `--window`.
 
 Start asks for missing secrets on the caller's terminal, never in the shared
 session. For unattended starts, set the named environment variables first.

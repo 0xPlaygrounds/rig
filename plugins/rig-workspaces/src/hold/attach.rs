@@ -48,11 +48,10 @@ mod unix {
         fd: RawFd,
         orig: libc::termios,
         reset_modes_on_drop: bool,
-        launcher: bool,
     }
 
     impl RawModeGuard {
-        fn enter(fd: RawFd, launcher: bool) -> io::Result<Option<Self>> {
+        fn enter(fd: RawFd) -> io::Result<Option<Self>> {
             // SAFETY: `isatty` checks whether `fd` refers to a terminal.
             if unsafe { libc::isatty(fd) } != 1 {
                 return Ok(None);
@@ -76,7 +75,6 @@ mod unix {
                 fd,
                 orig,
                 reset_modes_on_drop: true,
-                launcher,
             }))
         }
 
@@ -94,15 +92,7 @@ mod unix {
             }
             // SAFETY: restores the saved `termios` on the original TTY fd.
             unsafe {
-                libc::tcsetattr(
-                    self.fd,
-                    if self.launcher {
-                        libc::TCSAFLUSH
-                    } else {
-                        libc::TCSANOW
-                    },
-                    &self.orig,
-                );
+                libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.orig);
             }
         }
     }
@@ -158,7 +148,7 @@ mod unix {
 
         let stdin_fd = io::stdin().as_raw_fd();
         let stdout_fd = io::stdout().as_raw_fd();
-        let mut raw_guard = RawModeGuard::enter(stdin_fd, launcher)?;
+        let mut raw_guard = RawModeGuard::enter(stdin_fd)?;
         let winch = Arc::new(AtomicBool::new(false));
         let terminate = Arc::new(AtomicBool::new(false));
         let mut signals = Signals::install(&[
@@ -179,7 +169,7 @@ mod unix {
         };
         let mut ready = !launcher;
         let mut discarding = false;
-        let mut modes = 0;
+        let mut startup = VecDeque::new();
         let mut stdin_eof = false;
         let mut input = Input::Open;
         let mut deadline = None;
@@ -284,20 +274,15 @@ mod unix {
                 while let Some(frame) = decoder.next_server_frame().map_err(HoldError::Protocol)? {
                     match frame {
                         ServerFrame::Output(bytes) => {
-                            if launcher {
-                                // Rig enters raw mode before enabling mouse input, and
-                                // disables it again before giving up the terminal on reload.
-                                const MODE: &[u8] = b"\x1b[?1006";
-                                for &byte in &bytes {
-                                    if modes == MODE.len() && matches!(byte, b'h' | b'l') {
-                                        ready = byte == b'h';
-                                    }
-                                    modes = if MODE.get(modes) == Some(&byte) {
-                                        modes + 1
-                                    } else {
-                                        usize::from(byte == 27)
-                                    };
-                                }
+                            // Only the holder can send an empty frame, never a PTY program.
+                            if !ready && bytes.is_empty() {
+                                ready = true;
+                                startup.clear();
+                                continue;
+                            }
+                            if !ready {
+                                startup.extend(bytes.iter().copied());
+                                startup.drain(..startup.len().saturating_sub(4096));
                             }
                             stdout.write_all(&bytes)?;
                             stdout.flush()?;
@@ -308,6 +293,15 @@ mod unix {
                         ServerFrame::Exit(code) => {
                             if !launcher && let Some(guard) = &mut raw_guard {
                                 guard.program_exited_cleanly();
+                            }
+                            if !ready && code != 0 {
+                                drop(raw_guard);
+                                let text = String::from_utf8_lossy(startup.make_contiguous());
+                                if let Some(line) =
+                                    text.lines().rev().find(|line| !line.trim().is_empty())
+                                {
+                                    eprintln!("{}", line.replace(char::is_control, ""));
+                                }
                             }
                             return Ok(AttachOutcome::Exited(code));
                         }

@@ -42,8 +42,8 @@ rig
 
 It runs on Linux and macOS with Rust 1.97.1 or newer.
 
-- `rig node start` runs Rig in a held terminal. Close the terminal and the agents
-  keep running. Return with `rig node attach` or `ssh -t <machine> rig node attach`.
+- `rig node start` builds in the foreground. Once Rig says it is held, close
+  the terminal and the agents keep running. Return with `rig node attach` or `ssh -t <machine> rig node attach`.
   SSH needs `rig` on the remote shell's `PATH`. Logout can still stop Rig on
   systems that clean up user processes. See [held terminals](crates/rig-cli/README.md)
   for persistent services. A crash works as in ordinary Rig.

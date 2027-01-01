@@ -25,7 +25,7 @@ pub enum FilterOutcome {
 pub struct DetachFilter {
     pressed: Option<Instant>,
     escape: Vec<u8>,
-    partial: Option<Instant>,
+    expires: Option<Instant>,
     reserve: bool,
 }
 
@@ -58,7 +58,7 @@ impl DetachFilter {
     /// Time to the next pending key or incomplete escape timeout.
     pub fn next_timeout(&self, now: Instant) -> Option<Duration> {
         let press = self.pressed.map(|at| at + DETACH_WINDOW);
-        let escape = self.partial.map(|at| at + Duration::from_millis(100));
+        let escape = self.expires.map(|at| at + Duration::from_millis(100));
         press
             .into_iter()
             .chain(escape)
@@ -78,7 +78,7 @@ impl DetachFilter {
             out.append(&mut self.escape);
         }
         self.escape.clear();
-        self.partial = None;
+        self.expires = None;
     }
 
     /// Flush expired input without swallowing an ordinary Escape key.
@@ -91,7 +91,7 @@ impl DetachFilter {
             self.single(&mut out);
         }
         if self
-            .partial
+            .expires
             .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(100))
         {
             self.finish(&mut out);
@@ -103,7 +103,7 @@ impl DetachFilter {
     pub fn feed(&mut self, bytes: &[u8], now: Instant) -> FilterOutcome {
         let mut out = self.flush_expired(now);
         for &byte in bytes {
-            if (byte == 27 || byte == DETACH_BYTE) && self.partial.take().is_some() {
+            if (byte == 27 || byte == DETACH_BYTE) && !self.escape.is_empty() {
                 self.finish(&mut out);
             }
             if self.escape.is_empty()
@@ -121,7 +121,7 @@ impl DetachFilter {
                 if !PRESS.contains(&key) {
                     if IGNORE.contains(&key) {
                         self.escape.clear();
-                        self.partial = None;
+                        self.expires = None;
                     } else if key.len() < 128
                         && (if self.reserve {
                             incomplete(key)
@@ -129,14 +129,14 @@ impl DetachFilter {
                             PRESS.iter().chain(IGNORE).any(|seq| seq.starts_with(key))
                         })
                     {
-                        self.partial = Some(now);
+                        self.expires = (!self.reserve || key == [27]).then_some(now);
                     } else {
                         self.finish(&mut out);
                     }
                     continue;
                 }
                 self.escape.clear();
-                self.partial = None;
+                self.expires = None;
             }
             if self.pressed.replace(now).is_some() {
                 self.pressed = None;

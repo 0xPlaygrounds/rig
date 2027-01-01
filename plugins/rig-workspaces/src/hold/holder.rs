@@ -567,6 +567,7 @@ mod unix {
             if signal.revents & libc::POLLIN != 0 {
                 signals.drain_pipe();
             }
+            let enabled = control.input;
             let stop = control_fds.iter().any(|p| p.revents != 0)
                 && control.serve(
                     &admin,
@@ -574,6 +575,11 @@ mod unix {
                     !matches!(phase, Running),
                     clients.iter().any(|c| c.state == ClientState::Attached),
                 );
+            if layout.is_launcher() && !enabled && control.input {
+                for client in &mut clients {
+                    client.enqueue_encoded(&data_header(0), config.client_queue_limit);
+                }
+            }
             if matches!(phase, Running) && (stop || stop_requested.load(Ordering::SeqCst)) {
                 pty.hang_up();
                 phase = Grace(Instant::now());
@@ -649,6 +655,9 @@ mod unix {
                         layout.is_launcher().then_some(&mut paste),
                     );
                     takeover = joining && client.state == ClientState::Attached;
+                    if takeover && control.input {
+                        client.enqueue_encoded(&data_header(0), config.client_queue_limit);
+                    }
                 }
                 // On Linux closing with unread output can report POLLERR as
                 // well as POLLHUP while the peer's input is still readable.
