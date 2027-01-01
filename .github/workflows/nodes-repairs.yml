@@ -2,7 +2,7 @@
 name: Nodes repairs
 on:
   push:
-    branches: [nodes/repairs-check]
+    branches: [nodes/gate-before]
 permissions:
   contents: read
 concurrency:
@@ -23,35 +23,21 @@ jobs:
           nextest: "true"
           alsa: "true"
           components: clippy
-      - name: Test, each in its own process
-        shell: bash
-        run: |
-          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev || exit 1
-          result=0
-          lint=$RUSTFLAGS
-          export RUSTFLAGS=
-          cargo nextest run --locked --no-fail-fast --retries 0 -p rig-memory -p rig-ecs -p rig-nodes -p rig-node -p rig-harness -p rig-cli -p rig-tui -p rig-tools -p rig-basics -p rig-mcp-client --features rig-memory/fs,rig-nodes/pairing || result=1
-          cargo nextest run --locked --no-fail-fast --retries 0 -p rig-core --lib -E 'test(/^conversation::/)' || result=1
-          node plugins/rig-node/web/run.js || result=1
-          for plugin in rig-voice rig-computer-use; do
-            if grep -q "plugins/$plugin" <(sed -n '/^exclude/,/]/p' Cargo.toml); then
-              cp Cargo.lock "plugins/$plugin/Cargo.lock"
-              where=(--manifest-path "plugins/$plugin/Cargo.toml" --target-dir "target/$plugin")
-            else
-              where=(--locked -p "$plugin")
-            fi
-            cargo nextest run --no-fail-fast --retries 0 "${where[@]}" || result=1
-            RUSTFLAGS=$lint cargo clippy --no-deps --all-targets "${where[@]}" || result=1
-          done
-          exit "$result"
-      - name: A lost call hides no answer, without the exception for it
-        if: ${{ !cancelled() }}
+      - name: What the old test sees, and the new one
         shell: bash
         run: |
           set +e
-          export RUSTFLAGS=
-          sed -i 's/ && author.kind != AuthorKind::Rig$//' plugins/rig-basics/src/subagents/lifecycle.rs
-          git diff --exit-code plugins/rig-basics/src/subagents/lifecycle.rs && exit 1
-          cargo nextest run --color never --locked --retries 0 -p rig-basics --lib -E 'test(a_report_the_parents_log_failed_to_keep)' > out.txt 2>&1
-          cat out.txt
-          grep -q '1 test run: 0 passed, 1 failed' out.txt && grep -q 'leaves: true' out.txt
+          export RUSTFLAGS= CARGO_TERM_COLOR=never NO_COLOR=1
+          cargo nextest run --locked --no-run -p rig-node --lib || exit 1
+          rounds=0; new=0; old=0; lost=0; end=$((SECONDS + 2400)); : > all.txt
+          while [ $rounds -lt 300 ] && [ $SECONDS -lt $end ]; do
+            # The other tests run beside them, as load.
+            cargo nextest run --color never --locked --no-fail-fast --retries 0 --success-output final -p rig-node --lib -E 'test(/^tests::/) and not test(/load|killed/)' > out.txt 2>&1
+            grep -q 'Summary' out.txt || { lost=$((lost + 1)); tail -5 out.txt; [ $lost -gt 5 ] && break; continue; }
+            rounds=$((rounds + 1))
+            grep -o 'DIAG.*' out.txt | sort -u >> all.txt
+            grep -qE 'FAIL .*while_the_conversation_is_compacted' out.txt && { new=$((new + 1)); grep -A4 'panicked at' out.txt | head -20; }
+            grep -qE 'FAIL .*diagnose_the_old_test' out.txt && { old=$((old + 1)); grep -A4 'panicked at' out.txt | head -20; }
+          done
+          echo "COUNT rounds=$rounds new_failed=$new old_failed_otherwise=$old lost=$lost"
+          sort all.txt | uniq -c
