@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::need_ok;
+use crate::test_support::{need, need_ok};
 use rig_memory::{MemoryStore, Writer, history, load};
 use std::{io, sync::Arc};
 
@@ -379,4 +379,21 @@ fn r1_a_tip_on_a_split_is_a_child_of_the_foldable_split_row() {
         );
         assert!(matches!(rows.get(picker.selected), Some(Row::Tip(tip)) if *tip == left));
     }
+}
+
+#[test]
+fn a_fork_path_keeps_numbered_entries_once_even_when_archives_cycle() {
+    let (store, writer, live) = need_ok!(open_root([Message::user("a"), Message::assistant("b")]));
+    need_ok!(writer.flush());
+    let mut branch = need_ok!(snapshot(&store, live));
+    let a = need!(branch.live.entry(0));
+    let b = need!(branch.live.entry(1));
+    let (first, second) = (need!(a.id), need!(b.id));
+    branch.archives.insert(first, vec![b]);
+    branch
+        .archives
+        .insert(second, vec![a, Entry::new(Message::user("unnumbered"))]);
+    let tree = project_tree(&[branch], Entity::PLACEHOLDER);
+    let ids: Vec<_> = tree.nodes.iter().filter_map(|node| node.entry.id).collect();
+    assert_eq!(ids, [second, first]);
 }

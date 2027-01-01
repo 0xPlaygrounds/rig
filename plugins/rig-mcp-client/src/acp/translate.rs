@@ -3,7 +3,7 @@
 //! session's replay, and a call's id is where it sits in the conversation,
 //! so a replayed tool call has the id and look it had live.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 
 use agent_client_protocol::schema::v1 as acp;
@@ -13,7 +13,7 @@ use rig_harness::rig_core::completion::message::{
     self, AssistantContent, DocumentSourceKind, Image, ImageMediaType, MimeType, StopReason,
     ToolCall, ToolResultContent, UserContent,
 };
-use rig_harness::rig_core::conversation::{Author, AuthorKind, Conversation, Entry, MessageId};
+use rig_harness::rig_core::conversation::{AuthorKind, Conversation, Entry, MessageId};
 use rig_harness::rig_tools::workspace::Workspace;
 use rig_harness::services::WorkDir;
 use serde_json::Value;
@@ -188,7 +188,6 @@ pub(crate) fn replay(
     let mut updates = Vec::new();
     let mut waiting: HashMap<_, VecDeque<(usize, String)>> = HashMap::new();
     let mut unnumbered = 0;
-    let mut expanded = HashSet::new();
     let mut emit = |id, message: &message::Message| match message {
         message::Message::User { content } => {
             for part in content.iter() {
@@ -256,47 +255,16 @@ pub(crate) fn replay(
         }
         message::Message::System { .. } => {}
     };
-    for entry in conversation.entries() {
-        expand(
-            Some(entry.id),
-            entry.author,
-            entry.message,
-            replaced,
-            &mut expanded,
-            &mut emit,
-        );
+    for entry in rig_harness::rig_memory::ordered_history(conversation, Some(replaced)) {
+        if entry.summary.is_none()
+            && entry
+                .author
+                .is_none_or(|author| author.kind == AuthorKind::User)
+        {
+            emit(entry.id, entry.message);
+        }
     }
     updates.into_iter().flatten().collect()
-}
-
-/// Visit the original user and model messages instead of summaries. Each
-/// summary expands once, so a cycle ends.
-fn expand(
-    id: Option<MessageId>,
-    author: Option<&Author>,
-    message: &message::Message,
-    replaced: &BTreeMap<MessageId, Vec<Entry>>,
-    expanded: &mut HashSet<MessageId>,
-    emit: &mut impl FnMut(Option<MessageId>, &message::Message),
-) {
-    if let Some(id) = id
-        && let Some(entries) = replaced.get(&id)
-    {
-        if expanded.insert(id) {
-            for entry in entries {
-                expand(
-                    entry.id,
-                    entry.author.as_ref(),
-                    &entry.message,
-                    replaced,
-                    expanded,
-                    emit,
-                );
-            }
-        }
-    } else if author.is_none_or(|author| author.kind == AuthorKind::User) {
-        emit(id, message);
-    }
 }
 
 /// The resource `uri`'s `text` in a fence longer than any run of backticks

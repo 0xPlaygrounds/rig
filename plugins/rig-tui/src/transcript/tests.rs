@@ -2110,3 +2110,39 @@ fn a_relayed_provider_failure_never_prints_its_legacy_body() {
         assert!(text.is_some_and(|text| !text.contains("SYNTHETIC_BODY")));
     }
 }
+
+#[test]
+fn a_cycle_expands_once_but_keeps_each_occurrence_and_the_live_index() {
+    let mut c = rig_core::conversation::Conversation::from_messages([
+        Message::user("inner"),
+        Message::user("outer"),
+    ]);
+    let inner = need!(c.entry(0));
+    let outer = need!(c.entry(1));
+    let (a, b) = (need!(inner.id), need!(outer.id));
+    c.splice(..1, [], Author::user());
+    let archive = crate::Replaced(
+        [
+            (b, vec![inner]),
+            (a, vec![outer, Entry::new(Message::user("leaf"))]),
+        ]
+        .into(),
+    );
+    let shown = ShownEntries::new(&c, Some(&archive));
+    let entries: Vec<_> = shown
+        .ordered
+        .iter()
+        .map(|e| (e.id, e.archived, e.summary))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            (Some(b), true, Some(0)),
+            (None, true, None),
+            (Some(a), true, Some(2)),
+            (Some(b), false, Some(2))
+        ]
+    );
+    assert_eq!(shown.of_live(0), Some(3));
+    assert_eq!(shown.of_id(b), Some(3));
+}

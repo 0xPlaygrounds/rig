@@ -73,10 +73,10 @@ mod writer;
 
 pub use blobs::BLOBS;
 pub use compaction::{
-    CompactionCut, CompactionSettings, already_compacted, apply_summary, compaction_reasoning,
-    extract_summary, find_cut_point, may_keep_from, plan_compaction, plan_compaction_at,
-    previous_summary, serialize_for_budget, summarized_in_log, summarized_prefix, summary_author,
-    summary_body, summary_in, summary_request,
+    CompactionCut, CompactionSettings, HistoryEntry, already_compacted, apply_summary,
+    compaction_reasoning, extract_summary, find_cut_point, may_keep_from, ordered_history,
+    plan_compaction, plan_compaction_at, previous_summary, serialize_for_budget, summarized_in_log,
+    summarized_prefix, summary_author, summary_body, summary_in, summary_request,
 };
 #[cfg(feature = "fs")]
 pub use dir::{DirFiles, DirStore, SYNCED_KINDS};

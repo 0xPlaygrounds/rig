@@ -3,7 +3,7 @@
 //! resulting summary atomically when the replaced prefix is unchanged.
 
 use std::borrow::{Borrow, Cow};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use rig_core::catalog::{ModelSpec, ReasoningSupport};
@@ -11,7 +11,9 @@ use rig_core::completion::{
     AssistantContent, CacheRetention, CompletionRequest, CompletionResponse, Effort, Message,
     Reasoning, UnsupportedOption,
 };
-use rig_core::conversation::{Author, Change, Conversation, Entry, MessageId, Spliced, pairing};
+use rig_core::conversation::{
+    Author, Change, Conversation, Entry, MessageId, ResultFacts, Spliced, pairing,
+};
 use rig_core::error::{ResponseError, ResponseFault};
 use rig_core::message::{StopReason, UserContent};
 use serde::{Deserialize, Serialize};
@@ -544,6 +546,100 @@ pub fn summarized_in_log(
     .read(store, log)
     .and_then(crate::session::conversation_of)?;
     Ok(replaced)
+}
+
+/// A live or archived entry, borrowed from its conversation or archive.
+#[derive(Clone, Copy)]
+pub struct HistoryEntry<'a> {
+    /// The message shared with the conversation or its archive.
+    pub message: &'a Arc<Message>,
+    /// The original id, if numbered.
+    pub id: Option<MessageId>,
+    /// Who supplied the message.
+    pub author: Option<&'a Author>,
+    /// What the calls answered by this entry published.
+    pub facts: &'a ResultFacts,
+    /// Whether this entry marks a stopped turn.
+    pub stop: bool,
+    /// Whether a summary removed this entry from the live conversation.
+    pub archived: bool,
+    /// Whether this occurrence was reached before any other with this id.
+    pub first: bool,
+    /// For a summary, the number of originals expanded before it. Zero on a repeat.
+    pub summary: Option<usize>,
+    made: Option<u64>,
+}
+
+impl From<HistoryEntry<'_>> for Entry {
+    fn from(item: HistoryEntry<'_>) -> Self {
+        Self {
+            message: item.message.clone(),
+            id: item.id,
+            made: item.made,
+            author: item.author.cloned(),
+            facts: item.facts.clone(),
+        }
+    }
+}
+
+/// The live entries with their archived originals immediately before them.
+/// Follows each id once across the whole conversation, even in a cycle.
+pub fn ordered_history<'a>(
+    conversation: &'a Conversation,
+    replaced: Option<&'a BTreeMap<MessageId, Vec<Entry>>>,
+) -> Vec<HistoryEntry<'a>> {
+    let mut ordered = Vec::with_capacity(conversation.messages().len());
+    let replaced = replaced.filter(|map| !map.is_empty());
+    let mut seen = HashSet::new();
+    let mut pending = Vec::new();
+    let mut leaves = 0;
+    for (message, live) in conversation.messages().iter().zip(conversation.entries()) {
+        let root = HistoryEntry {
+            message,
+            id: Some(live.id),
+            author: live.author,
+            made: Some(live.made),
+            facts: live.facts,
+            stop: live.is_stop_marker(),
+            archived: false,
+            summary: None,
+            first: true,
+        };
+        pending.push((root, None));
+        while let Some((mut item, before)) = pending.pop() {
+            if let Some(before) = before {
+                item.summary = Some(leaves - before);
+            } else if let Some(id) = item.id
+                && let Some(archive) = replaced
+            {
+                item.first = seen.insert(id);
+                if let Some(entries) = archive.get(&id) {
+                    item.summary = Some(0);
+                    if item.first {
+                        // Return to this summary after counting the leaves of its subtree.
+                        pending.push((item, Some(leaves)));
+                        for entry in entries.iter().rev() {
+                            let child = HistoryEntry {
+                                message: &entry.message,
+                                id: entry.id,
+                                author: entry.author.as_ref(),
+                                made: entry.made,
+                                facts: &entry.facts,
+                                stop: entry.is_stop_marker(),
+                                archived: true,
+                                ..root
+                            };
+                            pending.push((child, None));
+                        }
+                        continue;
+                    }
+                }
+            }
+            leaves += usize::from(item.summary.unwrap_or_default() == 0);
+            ordered.push(item);
+        }
+    }
+    ordered
 }
 
 #[cfg(test)]

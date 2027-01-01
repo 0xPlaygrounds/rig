@@ -680,7 +680,8 @@ fn lay_out_transcript(
         let stands_for = entries
             .ordered
             .get(index)
-            .map_or(0, |entry| entry.stands_for);
+            .and_then(|entry| entry.summary)
+            .unwrap_or_default();
         if stands_for > 0 {
             let text = match stands_for {
                 1 => "── 1 message above was compacted ──".to_owned(),

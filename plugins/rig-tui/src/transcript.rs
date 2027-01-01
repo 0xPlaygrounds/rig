@@ -40,13 +40,14 @@ use rig_ecs::prelude::{Aside, AsideId, Author, AuthorKind, MessageId};
 use rig_ecs::stage::{EffectRecorded, Outcome, Resolution};
 use rig_ecs::tools::ToolRequest;
 use rig_ecs::turn::{ModelRequest, SentTo};
+use rig_harness::rig_memory::{HistoryEntry, ordered_history};
 
 /// What the view knows of the effects that settled, in this run and, once
 /// [`PastEffects`] brought them, before it: how long each tool call ran,
 /// by its agent and [`CallRef`]; and which calls each effect started,
 /// through any effect between, for [`ToolRender::children`]. All of it
 /// comes from the kernel's effect records. What a call published comes
-/// from its result's entry ([`ShownEntry::facts`]), which the session
+/// from its result's entry ([`HistoryEntry::facts`]), which the session
 /// keeps.
 #[derive(Resource, Default)]
 pub(crate) struct CallFacts {
@@ -685,32 +686,12 @@ impl Hash for Children<'_> {
 #[derive(Component, Clone, Debug, Default)]
 pub struct Replaced(pub BTreeMap<MessageId, Vec<conversation::Entry>>);
 
-/// An entry the transcript draws: one of the conversation's, or an
-/// archived one, which an entry of it replaced ([`Replaced`]).
-#[derive(Clone, Copy)]
-pub(crate) struct ShownEntry<'a> {
-    pub(crate) message: &'a Arc<Message>,
-    pub(crate) id: Option<MessageId>,
-    pub(crate) author: Option<&'a Author>,
-    /// What the calls its results answer published: all a call's row
-    /// draws of its facts, live and after a resume alike.
-    pub(crate) facts: &'a ResultFacts,
-    /// Whether it is the note rig puts after a request the user stopped.
-    pub(crate) stop: bool,
-    /// Whether it is archived: drawn, but no item to select, rewind to or
-    /// fork from.
-    pub(crate) archived: bool,
-    /// How many archived entries it stands for, drawn above it; an
-    /// archived entry that stands for others counts as those.
-    pub(crate) stands_for: usize,
-}
-
 /// The entries the transcript draws, in order: each entry of the
 /// conversation after the archived entries it stands for, each of those
 /// after the ones it stands for in turn.
 #[derive(Default)]
 pub(crate) struct ShownEntries<'a> {
-    pub(crate) ordered: Vec<ShownEntry<'a>>,
+    pub(crate) ordered: Vec<HistoryEntry<'a>>,
     /// Where each entry of the conversation is among them.
     live: Vec<usize>,
     /// Where each entry with an id is among them.
@@ -724,59 +705,18 @@ impl<'a> ShownEntries<'a> {
         conversation: &'a conversation::Conversation,
         replaced: Option<&'a Replaced>,
     ) -> Self {
-        let mut shown = Self::default();
-        let mut expanded = HashSet::new();
-        for (message, entry) in conversation.messages().iter().zip(conversation.entries()) {
-            let stands_for = shown.archive(replaced, entry.id, &mut expanded);
-            shown.live.push(shown.ordered.len());
-            shown.ids.insert(entry.id, shown.ordered.len());
-            shown.ordered.push(ShownEntry {
-                message,
-                id: Some(entry.id),
-                author: entry.author,
-                facts: entry.facts,
-                stop: entry.is_stop_marker(),
-                archived: false,
-                stands_for,
-            });
-        }
-        shown
-    }
-
-    /// Adds the archived entries `id` stands for, each after those it
-    /// stands for in turn; how many. Each id is followed once, so a cycle
-    /// ends.
-    fn archive(
-        &mut self,
-        replaced: Option<&'a Replaced>,
-        id: MessageId,
-        expanded: &mut HashSet<MessageId>,
-    ) -> usize {
-        let taken = replaced.and_then(|replaced| replaced.0.get(&id));
-        let Some(taken) = taken.filter(|_| expanded.insert(id)) else {
-            return 0;
-        };
-        let mut count = 0;
-        for entry in taken {
-            let below = entry
-                .id
-                .map_or(0, |id| self.archive(replaced, id, expanded));
-            count += below.max(1);
-            let stop = entry.is_stop_marker();
-            if let Some(id) = entry.id {
-                self.ids.insert(id, self.ordered.len());
+        let ordered = ordered_history(conversation, replaced.map(|r| &r.0));
+        let mut live = Vec::new();
+        let mut ids = HashMap::new();
+        for (at, entry) in ordered.iter().enumerate() {
+            if !entry.archived {
+                live.push(at);
             }
-            self.ordered.push(ShownEntry {
-                message: &entry.message,
-                id: entry.id,
-                author: entry.author.as_ref(),
-                facts: &entry.facts,
-                stop,
-                archived: true,
-                stands_for: below,
-            });
+            if let Some(id) = entry.id {
+                ids.insert(id, at);
+            }
         }
-        count
+        Self { ordered, live, ids }
     }
 
     /// Where entry `index` of the conversation is among them.
@@ -1523,8 +1463,8 @@ fn answers<'a>(
 /// message supplies results for a reply or calls whose results to skip
 /// for a user message. Archived entries have no item ranges.
 fn message_rows(
-    (entry, at): (&ShownEntry<'_>, usize),
-    adjacent: Option<&ShownEntry<'_>>,
+    (entry, at): (&HistoryEntry<'_>, usize),
+    adjacent: Option<&HistoryEntry<'_>>,
     look: &Look<'_>,
     inputs: &EntryLook<'_>,
 ) -> Wrapped {
