@@ -18,13 +18,13 @@ fn need<T>(value: Option<T>, what: &str) -> T {
     value.unwrap_or_else(|| std::process::abort())
 }
 
-fn agent(name: &str) -> AgentRef {
+pub(super) fn agent(name: &str) -> AgentRef {
     AgentRef::new("server", name)
 }
 
 /// Each agent writes once. The writes of `a` and `b` are held at the same
 /// time, and the others come to their end meanwhile.
-fn story() -> Scenario {
+pub(super) fn story() -> Scenario {
     let exchange = |name: &str| Exchange {
         calls: vec![Call {
             op: format!("op {name}"),

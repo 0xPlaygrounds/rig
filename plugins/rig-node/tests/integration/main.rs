@@ -5,6 +5,7 @@ mod many;
 mod nodes;
 mod ports;
 mod screen;
+mod web;
 
 use nodes::Network;
 use rig_harness::prelude::{App, Author, Deliver, DeliveryMode, With};

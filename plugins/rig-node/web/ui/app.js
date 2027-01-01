@@ -1,0 +1,292 @@
+// The editable client. Rig tells it what to show and it may ask for seven
+// things: prompt, show, stop, draft, place, older, whole. It keeps nothing that would be
+// missed: a replacement is told everything again. ../README.md lists the
+// messages.
+import { render } from './markdown.js'
+
+const $ = id => document.getElementById(id)
+const [log, input] = [$('log'), $('input')]
+const row = (className, textContent) => Object.assign(document.createElement('div'), { className, textContent })
+
+let agents = []
+let target = null
+
+// --- conversations. One that was drawn stays, hidden, so that going back to it
+// draws only what is new. style.css leaves out of the layout what is far away.
+
+const KEPT = 24
+/** By target, the one looked at longest ago first. */
+const views = new Map()
+let view = null
+
+const draw = {
+  user: ({ text }) => row('user', text),
+  text({ text }) { const node = row('answer', ''); render(node, text); return node },
+  thought: ({ text }) => row('thought', text),
+  /** One line and a little of its output, until it is opened. All of it is there to be found. */
+  tool({ name, args, output, status = output === null ? 'running' : 'done' }) {
+    const node = row(`tool ${status}`, '')
+    // No <button>, as what is in one cannot be selected.
+    const head = row('head', `${ENDED[status] ?? 'how it ended was not understood:'} ${name} ${args}`.trim())
+    const toggle = () => head.setAttribute('aria-expanded', node.classList.toggle('open'))
+    for (const [attribute, value] of Object.entries({ role: 'button', tabindex: 0, 'aria-expanded': false })) head.setAttribute(attribute, value)
+    head.onclick = () => { if (getSelection().isCollapsed) toggle() }
+    head.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle() } }
+    node.append(head, row('output', output ?? ''))
+    return node
+  },
+}
+const ENDED = { waiting: 'has not started:', running: 'running:', done: '', failed: 'failed:', refused: 'refused, did not run:', uncertain: 'not known whether this happened:' }
+
+function fresh() {
+  const node = row('chat', '')
+  const reply = row('answer', '')
+  node.append(reply)
+  log.append(node)
+  sizes.observe(node)
+  /** `first` is how many rows there are above those that are here, and `ids` names these. */
+  return { node, reply, said: '', seen: [], ids: [], first: 0, asked: false }
+}
+
+const rowOf = item => {
+  const node = (draw[item.k] ?? draw.thought)(item)
+  if (item.by) node.prepend(row('by', item.by))
+  if (item.cut) node.append(wholeOf(item))
+  return node
+}
+const nameOf = (item, i) => item.id ?? `#${i}`
+
+/** Puts `items` in place of all from `at` on. */
+function put(at, items) {
+  const { node, reply, seen, ids } = view
+  reply.remove()
+  while (node.childNodes.length > at) node.lastChild.remove()
+  seen.splice(at, seen.length, ...items.map(item => JSON.stringify(item)))
+  ids.splice(at, ids.length, ...items.map((item, i) => nameOf(item, at + i)))
+  node.append(...items.map(rowOf), reply)
+}
+
+/** Asks for the rows above, once at a time. */
+function more() {
+  if (!view?.first || view.asked) return
+  view.asked = true
+  rig.send({ t: 'older', target })
+  offerOlder()
+}
+function offerOlder() {
+  older.hidden = !view?.first
+  older.textContent = view?.asked ? 'Fetching older messages' : `${view?.first} older messages`
+}
+const older = Object.assign(document.createElement('button'), { type: 'button', id: 'older', hidden: true, onclick: more })
+log.append(older)
+
+/** What a row that was shortened offers. The rest may be long, so it is fetched only if it is wanted. */
+function wholeOf({ id }) {
+  const button = Object.assign(document.createElement('button'), { type: 'button', className: 'whole', textContent: 'Shortened. Show all of it' })
+  button.onclick = () => {
+    button.disabled = true
+    button.textContent = 'Fetching all of it'
+    rig.send({ t: 'whole', target, id })
+  }
+  return button
+}
+
+function say(text) {
+  view.said = text
+  render(view.reply, text)
+}
+
+/** Shows the conversation of `chat`, and draws what is not as it was. */
+function turnTo({ target, items, first = 0 }) {
+  if (view) view.node.hidden = true
+  view = views.get(target) ?? fresh()
+  views.delete(target)
+  views.set(target, view)
+  view.node.hidden = false
+  if (views.size > KEPT) {
+    const [oldest, { node }] = views.entries().next().value
+    sizes.unobserve(node)
+    node.remove()
+    views.delete(oldest)
+  }
+  let same = 0
+  while (same < items.length && view.seen[same] === JSON.stringify(items[same])) same++
+  put(same, items.slice(same))
+  Object.assign(view, { first, asked: false })
+  offerOlder()
+  say('')
+}
+
+// --- where the person reads. Heights of what is far away are a guess until it
+// is near, so the place is kept as a row and an offset and not as a number. The
+// row goes by its name, as older ones can come above it.
+
+/** '' is the end, and stays there as the chat grows. Else `row offset`. */
+let place = ''
+/** How often older rows were fetched to find the place. */
+let sought = 0
+/** Where go() left the log: elsewhere, somebody scrolled. */
+let top = 0
+let later
+
+function go() {
+  const gap = place.lastIndexOf(' ')
+  const offset = Number(place.slice(gap + 1))
+  const node = place && view?.node.children[view.ids.indexOf(place.slice(0, gap))]
+  // It can be above what is here, as after Rig began anew and told only the newest.
+  if (place && !node && view?.first && sought < 20) {
+    if (!view.asked) { sought++; more() }
+    top = log.scrollTop // or this would pass for a scroll, and the place with it
+    return
+  }
+  sought = 0
+  // A row that is gone, or a place another version of this page wrote down.
+  if (!node || Number.isNaN(offset)) place = ''
+  const atEnd = place === ''
+  if (atEnd) log.scrollTop = log.scrollHeight
+  // Only if it moved: in WebKit any write undoes a scroll that is still on its way.
+  const off = atEnd ? 0 : node.getBoundingClientRect().top - log.getBoundingClientRect().top - offset
+  if (Math.abs(off) >= 1) log.scrollTop += off
+  top = log.scrollTop
+}
+
+/** The first row in sight, and how far its top is from that of the log. */
+function here() {
+  const edge = log.getBoundingClientRect().top
+  const rows = view.node.children
+  let [from, to] = [0, rows.length - 1]
+  while (from < to) {
+    const middle = from + to >> 1
+    if (rows[middle].getBoundingClientRect().bottom > edge) to = middle
+    else from = middle + 1
+  }
+  const at = Math.min(from, view.ids.length - 1) // the reply that grows has no name yet
+  return at < 0 ? '' : `${view.ids[at]} ${Math.round(rows[at].getBoundingClientRect().top - edge)}`
+}
+
+const keep = () => { clearTimeout(later); if (target !== null) rig.send({ t: 'place', target, at: place }) }
+
+/** Notes where somebody scrolled to, if they did. */
+function look() {
+  if (!view || Math.abs(log.scrollTop - top) < 1) return
+  const up = log.scrollTop < top
+  top = log.scrollTop
+  // Close to the end is the end, but not for one who just leaves it.
+  place = log.scrollHeight - top - log.clientHeight < (up ? 1 : 80) ? '' : here()
+  clearTimeout(later)
+  later = setTimeout(keep, 200)
+  if (log.scrollTop < 800) more() // before one has to wait for them
+}
+log.onscroll = look
+// From the first notch up nothing pulls back to the end, even before the log has moved.
+addEventListener('wheel', ({ deltaY, target }) => { if (deltaY < 0 && place === '' && log.contains(target) && log.scrollTop > 0) place = here() }, { passive: true })
+const sizes = new ResizeObserver(go)
+sizes.observe(log)
+
+// --- what Rig says
+
+/** The agent asked for last, until it is shown: who presses a key twice goes two on. */
+let wanted = null
+const show = next => { if (next) { look(); keep(); wanted = next.target; rig.send({ t: 'show', target: next.target }) } }
+
+/** Says which agent is shown, and offers to stop it while it works. */
+function mark() {
+  for (const [i, button] of [...$('agents').children].entries()) button.setAttribute('aria-current', agents[i].target === target)
+  $('stop').hidden = !agents.find(agent => agent.target === target)?.busy
+}
+
+const hear = {
+  world({ nodes, agents: now, companion }) {
+    agents = now
+    // The buttons stay, or a click that began on one would end on another.
+    const bar = $('agents')
+    while (bar.children.length > agents.length) bar.lastChild.remove()
+    while (bar.children.length < agents.length) {
+      const button = Object.assign(document.createElement('button'), { type: 'button' })
+      button.append(row('name', ''), row('status', ''))
+      bar.append(button)
+    }
+    for (const [i, agent] of agents.entries()) {
+      const fox = agent.target === companion ? ' (fox)' : ''
+      const words = [`${agent.node} / ${agent.name}${fox}`, agent.status]
+      const button = bar.children[i]
+      for (const [j, text] of words.entries()) if (button.children[j].textContent !== text) button.children[j].textContent = text
+      button.title = words.join(', ')
+      button.dataset.state = agent.state ?? ''
+      button.onclick = () => show(agent)
+    }
+    $('nodes').replaceChildren(...nodes.filter(node => node.why).map(node => row('', `${node.name}: ${node.why}`)))
+    mark()
+  },
+  chat(chat) {
+    const moved = chat.target !== target
+    if (moved) keep()
+    // The same conversation told again must not undo what was typed meanwhile.
+    if (chat.target !== target) input.value = chat.draft
+    target = chat.target
+    if (wanted === target) wanted = null
+    turnTo(chat)
+    if (moved) place = chat.place ?? ''
+    hear.pending(chat)
+    mark()
+  },
+  items({ at, items }) { put(at, items) },
+  /** Rows above those of a conversation, which need not be the one in sight any more. */
+  older({ target: whose, first, items }) {
+    const its = views.get(whose)
+    if (!its) return
+    its.node.prepend(...items.map(rowOf))
+    its.seen.unshift(...items.map(item => JSON.stringify(item)))
+    its.ids.unshift(...items.map(nameOf))
+    Object.assign(its, { first, asked: false })
+    offerOlder()
+  },
+  /** All of a row that was shortened, or `why` there is no more. */
+  whole({ target: whose, id, item, why }) {
+    const its = views.get(whose)
+    const node = its?.node.children[its.ids.indexOf(id)]
+    if (!node) return
+    if (item) node.replaceWith(rowOf({ ...item, cut: false }))
+    else Object.assign(node.querySelector('.whole') ?? {}, { textContent: `Shortened. ${why}`, disabled: true })
+  },
+  live({ fresh, text }) { say(fresh ? text : view.said + text) },
+  pending({ pending }) { $('pending').replaceChildren(...pending.map(({ text, state, why }) => row('', `${state}${why ? ` (${why})` : ''}: ${text}`))) },
+  notice({ text }) {
+    const note = row('', text)
+    $('notices').append(note)
+    setTimeout(() => note.remove(), 8000)
+  },
+}
+
+// --- what the person does
+
+input.oninput = () => rig.send({ t: 'draft', target, text: input.value })
+input.onkeydown = event => {
+  if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return
+  event.preventDefault()
+  const text = input.value
+  if (!text.trim() || target === null) return
+  input.value = ''
+  rig.send({ t: 'prompt', target, text }) // which ends the draft too
+  place = ''
+  keep()
+  go()
+}
+$('stop').onclick = () => rig.send({ t: 'stop', target })
+// Alt with an arrow is the agent before or after, with a digit one of the first nine.
+addEventListener('keydown', event => {
+  if (!event.altKey || event.isComposing) return
+  const step = { ArrowUp: -1, ArrowDown: 1 }[event.key]
+  const digit = /^Digit([1-9])$/.exec(event.code)?.[1]
+  if (!step && !digit) return
+  event.preventDefault()
+  const at = agents.findIndex(agent => agent.target === (wanted ?? target))
+  show(agents[digit ? digit - 1 : (at + step + agents.length) % agents.length])
+})
+
+rig.listen(messages => {
+  look() // or go() would undo a scroll that was not told of yet
+  for (const message of messages) hear[message.t]?.(message)
+  go()
+})
+input.focus()

@@ -25,4 +25,8 @@ jobs:
           cargo test --locked -p rig-nodes --features network -- --nocapture --test-threads=1 || result=1
           cargo test --locked --no-fail-fast -p rig-node -- --nocapture --test-threads=1 || result=1
           cargo clippy --locked -p rig-memory -p rig-nodes -p rig-node --no-deps --keep-going --all-targets --features rig-nodes/network,rig-memory/fs || result=1
+          cargo test --locked -p rig-node --test integration -- --ignored --nocapture || result=1
+          cd plugins/rig-node/web
+          node run.js plain || result=1
+          npm install --no-package-lock && node run.js chrome || result=1
           exit "$result"
