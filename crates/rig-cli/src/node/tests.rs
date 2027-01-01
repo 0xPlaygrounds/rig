@@ -24,7 +24,7 @@ fn links(home: &Home, kind: Kind, text: &'static str) {
 }
 
 fn with_plugin(name: &str) -> TempHome {
-    let home = TempHome::new("rig-node", name);
+    let home = TempHome::created("rig-node", name);
     let on = format!("[plugins]\nenable = [\"{PLUGIN}\"]\n");
     assert!(fs::write(home.settings(), on).is_ok());
     home

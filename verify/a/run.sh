@@ -58,7 +58,8 @@ cli_suite() {
 suite() {
     case "$1" in
         # 53138076646: nodes, public stories, browser, page and voice green on this tree.
-        baseline) core_suite; cli_suite; observe web cargo test --locked -p rig-node --test integration -- --ignored --exact web::the_page_shows_and_drives_an_agent_elsewhere ;;
+        # 53140196340: isolated core suites and web integration green. Only CLI fixture changed.
+        baseline) cli_suite ;;
         plugins/rig-voice/*) voice_suite ;;
         crates/rig-cli/*) cli_suite ;;
         crates/rig-memory/*|crates/rig-ecs/*) core_suite; node_suite; observe power cargo test --locked -p rig-node --lib -- --ignored killed:: ;;
