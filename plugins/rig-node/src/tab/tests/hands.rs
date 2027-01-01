@@ -8,7 +8,7 @@ use super::*;
 
 /// The tab on a runtime of its own, so that it can end while the session and
 /// the links go on, as when Rig is updated.
-fn open(home: &Path, node: &PairedNode, reach: &Reach) -> (Runtime, Tab) {
+pub(super) fn open(home: &Path, node: &PairedNode, reach: &Reach) -> (Runtime, Tab) {
     let web = need(Runtime::new().ok(), "no runtime");
     let (node, reach) = (node.clone(), reach.clone());
     let tab = Tab::open(

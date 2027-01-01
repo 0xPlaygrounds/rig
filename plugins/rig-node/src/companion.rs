@@ -414,4 +414,4 @@ fn answer(rows: &[Row], id: &str, works: bool) -> Found {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

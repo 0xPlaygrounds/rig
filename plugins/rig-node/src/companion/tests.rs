@@ -684,3 +684,43 @@ fn a_model_that_fails_is_told_of_with_its_reason() {
     assert_eq!(seat.came_of(words), said("an answer"));
     assert_eq!(seat.heard("the first words"), 0);
 }
+
+/// A session of another machine for the tests of the tab, which asks it over a real
+/// link for as long as `stands`.
+pub(crate) struct Other {
+    pub(crate) running: Running,
+    pub(crate) target: Target,
+    _laptop: Endpoint,
+}
+
+/// How the tab of `own` asks its own session, by `client`, and the other machine, which
+/// it knows by the pairing `pairing`.
+pub(crate) fn other(
+    (own, pairing): (String, String),
+    client: Client,
+    runtime: Handle,
+    answers: &[&str],
+    stands: impl Fn() -> bool + Send + Sync + 'static,
+) -> (Other, Reach) {
+    let server = machine(answers);
+    let laptop = server.running.runtime.block_on(Endpoint::loopback());
+    let (laptop, way) = (need(laptop.ok(), "no endpoint"), Way::default());
+    server.lets_in(&laptop, &way);
+    let linked = way.linked;
+    let reach = Reach {
+        own,
+        client,
+        link_to: Arc::new(move |node| {
+            let linked = linked.lock().ok()?.clone();
+            linked.filter(|_| node == pairing && stands())
+        }),
+        runtime,
+        patience: PATIENCE,
+    };
+    let other = Other {
+        running: server.running,
+        target: server.target,
+        _laptop: laptop,
+    };
+    (other, reach)
+}

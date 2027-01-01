@@ -1,0 +1,98 @@
+# Temporary: random input at the doors of the page, and random use of it, against the
+# frozen product. Each part first has to notice faults that are planted in it.
+name: Nodes verify page
+on:
+  push:
+    branches: [nodes/verify-page]
+permissions:
+  contents: read
+concurrency:
+  group: nodes-verify-page-${{ github.sha }}
+jobs:
+  part:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        include:
+          - name: Requests at the door of the tab
+            test: -p rig-node --lib no_request_gets
+            plants: door-code-twice door-proof-twice door-token-early door-no-origin
+            seed: 46000
+            count: 0
+          - name: What machines say to the page
+            test: -p rig-nodes --lib machines_that_say
+            plants: page-removed-stays page-goes-again page-older-wrong
+            seed: 47000
+            count: 0
+            checks: 'false'
+          - name: Random use in Firefox
+            test: -p rig-node --lib whatever_a_person_does
+            plants: use-twice use-other-agent use-draft-lost use-removed-stays
+            seed: 48000
+            count: 8
+          - name: What the page is told, in Firefox
+            test: -p rig-node --lib firefox_takes
+            plants: tells-html tells-keep-old tells-loose-id
+            seed: 49000
+            count: 0
+            mode: tells
+          - name: What the page tells its tab, in Firefox
+            test: -p rig-node --lib firefox_takes
+            plants: frame-may-change frame-html frame-stuck
+            seed: 50000
+            count: 0
+            mode: frame
+          - name: Which text is slow, in Firefox
+            test: -p rig-node --lib firefox_takes
+            plants: ''
+            seed: 1
+            count: 0
+            mode: slow
+            minutes: 40
+    env:
+      MODE: ${{ matrix.mode }}
+      CARGO_PROFILE_DEV_OVERFLOW_CHECKS: ${{ matrix.checks || 'true' }}
+      SEED: ${{ matrix.seed }}
+      COUNT: ${{ matrix.count }}
+      TEST: ${{ matrix.test }}
+      MINUTES: ${{ matrix.minutes || 2 }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - name: The product is the frozen one
+        run: |
+          git fetch -q --depth 50 origin nodes/verify-page && git branch -f base 0a0cf011f8247d7d736653aa12455e089da4709e
+          git diff --stat base HEAD
+          git diff --quiet base HEAD -- plugins/rig-node/src/tab.rs plugins/rig-node/src/lib.rs plugins/rig-node/web/tab plugins/rig-node/web/ui crates/rig-nodes/src/page.rs crates/rig-nodes/src/page/desk.rs crates/rig-nodes/src/reader.rs
+      - name: It compiles
+        run: |
+          export RUSTFLAGS=
+          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends xvfb xauth python3-xlib
+          cargo test --locked ${TEST% *} --no-run
+          cargo test --locked -p rig-nodes --lib page::tests
+          cargo test --locked -p rig-node --lib tab::tests
+      - name: Pilot
+        run: |
+          export RUSTFLAGS=
+          [ "$COUNT" = 0 ] || export MINUTES=15
+          xvfb-run -a -s '-screen 0 1100x900x24' cargo test --locked $TEST -- --ignored --nocapture
+      - name: Planted faults
+        if: ${{ !cancelled() }}
+        run: |
+          export RUSTFLAGS= SHRINK=0
+          [ "$COUNT" = 0 ] || export COUNT=12 MINUTES=8
+          for plant in ${{ matrix.plants }}; do
+            python3 -I plugins/rig-node/web/plants/plant.py "$plant"
+            if xvfb-run -a -s '-screen 0 1100x900x24' cargo test --locked $TEST -- --ignored --nocapture > "$plant.log" 2>&1; then
+              echo "MISSED $plant"
+            elif grep -E 'FOUND|WRONG' "$plant.log" | cut -c1-260 | head -8; then echo "CAUGHT $plant"
+            else echo "BROKEN $plant"; tail -40 "$plant.log"; fi
+            grep -A14 'smallest:' "$plant.log" | cut -c1-260 | head -16 || true
+            git checkout -q -- plugins/rig-node crates/rig-nodes
+          done

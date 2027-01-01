@@ -1,6 +1,8 @@
 use super::*;
 use crate::RowKind;
 
+mod doors;
+
 /// When the tests begin.
 const NOW: u64 = 1_000_000_000;
 

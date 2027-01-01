@@ -7,7 +7,9 @@ use rig_harness_test_support::MemoryStore;
 use super::*;
 use crate::tests::{Running, Runs, calling, need, submit};
 
+mod doors;
 mod hands;
+mod random;
 
 /// A session, and the tab of its machine. Nothing of it is the user's own.
 pub(crate) struct Seat {
