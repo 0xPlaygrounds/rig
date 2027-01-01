@@ -226,6 +226,21 @@ terminal and its page both do. Questions are not read off the text yet.
 given, or `/compact`, and the model gives the words when the helper or the
 summary asks for them. `real::saved_stops` counts stops in the saved session.
 
+### Scenarios from a file
+
+`files::Chosen` plays scenarios of a JSON list by their numbers, for an adapter.
+`story <file> <number> <driver>..` plays one on real programs. It ends with 0 if it
+passed, 1 if not, 2 if the driver failed, and 3 if it needs an answer and was not
+started. `story public <file>` writes the public ones, to try a runner with.
+
+### The companion
+
+The harness is both speech services (`http::Service::speech_url`). It gives the words
+of a recording and hears what is to be spoken, so the driver says nothing of either.
+A sentence counts as heard when its sound is asked for, which can be before it is
+played. So that a sound which was fetched is dropped as the companion turns is not
+shown, and neither is that it came out of a loudspeaker.
+
 ## Limits
 
 - The harness attests requests, effects and sound. What a screen shows is the

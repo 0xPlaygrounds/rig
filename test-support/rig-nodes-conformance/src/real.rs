@@ -70,6 +70,12 @@ pub trait Driver {
     fn windows(&mut self) -> Vec<Window>;
     /// The agent from its first message on, all its pages in one.
     fn whole(&mut self, agent: &AgentRef) -> Option<Window>;
+    /// What stands where the person speaks, such as the terminal at their machine.
+    /// It says what became of words that were not sent. `Say` is to record once:
+    /// what is said then is the harness's.
+    fn voice(&mut self) -> Vec<String> {
+        Vec::new()
+    }
     /// How many turns the person stopped, by the saved turns on the disk.
     fn stops(&mut self, agent: &AgentRef) -> Option<usize>;
     /// Ends every program.
@@ -87,6 +93,9 @@ pub struct Words {
     pub refused: &'static [&'static str],
     pub pending: &'static [&'static str],
     pub unknown: &'static [&'static str],
+    /// Spoken words that were not sent, and those of which nobody knows.
+    pub unsaid: &'static [&'static str],
+    pub unsure: &'static [&'static str],
     /// How a call stands. One with its result below it is done.
     pub waiting: &'static [&'static str],
     /// How a call begins whose line says how it stands unless it has not started,
@@ -109,6 +118,8 @@ impl Words {
         refused: &["refused ("],
         pending: &["sending"],
         unknown: &["unknown ("],
+        unsaid: &["not sent, as"],
+        unsure: &["it is not known whether that arrived"],
         waiting: &["has not started:", "· held"],
         bare: &["$ "],
         running: &["running:", "· running"],
@@ -513,6 +524,38 @@ impl<D: Driver> Real<D> {
     }
 }
 
+impl<D: Driver> Real<D> {
+    /// Says `text` to the companion, which is with `agent`. It is taken once it is
+    /// among the messages there.
+    fn speaks(&mut self, action: &Action, agent: &AgentRef, text: &str) -> Outcome {
+        let Some(token) = self.known(text).first().map(|(_, it, _)| (*it).to_owned()) else {
+            return Outcome::Unknown;
+        };
+        let Words { unsaid, unsure, .. } = self.words;
+        let count = |this: &mut Self, words: &[&str]| {
+            let text = this.driver.voice();
+            text.iter().filter(|piece| says(piece, words)).count()
+        };
+        let before = (count(self, unsaid), count(self, unsure));
+        self.world.speaks(text);
+        if let Err(outcome) = self.does(action) {
+            return outcome;
+        }
+        self.until(|this| {
+            let (not, unknown) = (count(this, unsaid), count(this, unsure));
+            if not > before.0 {
+                return Some(Outcome::Refused);
+            }
+            if unknown > before.1 {
+                return Some(Outcome::Unknown);
+            }
+            let text = this.shown(Err(agent))?.text;
+            let here = text.iter().any(|piece| piece.contains(&token));
+            here.then_some(Outcome::Done)
+        })
+    }
+}
+
 impl<D: Driver> Adapter for Real<D> {
     fn act(&mut self, action: &Action) -> Outcome {
         match action {
@@ -521,7 +564,7 @@ impl<D: Driver> Adapter for Real<D> {
             | Action::Retry { surface, text } => return self.sends(action, Ok(surface), text),
             Action::Say { text } => {
                 return match self.companion.clone() {
-                    Some(agent) => self.sends(action, Err(&agent), text),
+                    Some(agent) => self.speaks(action, &agent, text),
                     None => Outcome::Refused,
                 };
             }
