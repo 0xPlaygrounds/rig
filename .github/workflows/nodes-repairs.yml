@@ -12,7 +12,7 @@ jobs:
   compare:
     name: ${{ matrix.version.name }}, ${{ matrix.runner }}
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
@@ -33,13 +33,29 @@ jobs:
         run: |
           export RUSTFLAGS=
           result=0
-          cargo nextest run --locked --no-run -p rig-basics --lib
-          failed=0
-          for time in $(seq 400); do
-            # The rest runs beside it, as load, as in a full run.
-            cargo nextest run --locked --no-fail-fast --retries 0 -p rig-basics --lib -E 'test(/^reload::/)' > out.txt 2>&1 || {
+          set +e
+          export CARGO_TERM_COLOR=never NO_COLOR=1
+          cargo nextest run --locked --no-run -p rig-basics --lib || exit 1
+          one=a_rebuild_whose_reader_cannot_start_leaves_no_build
+          rounds=0; failed=0; others=0; lost=0
+          end=$((SECONDS + 4200))
+          while [ $rounds -lt 400 ] && [ $SECONDS -lt $end ]; do
+            # The other tests of /reload run beside it, as load, as in a full run.
+            cargo nextest run --color never --locked --no-fail-fast --retries 0 -p rig-basics --lib -E 'test(/^reload::/)' > out.txt 2>&1
+            code=$?
+            if ! grep -q 'Summary' out.txt; then
+              lost=$((lost + 1)); tail -5 out.txt
+              [ $lost -gt 5 ] && break
+              continue
+            fi
+            rounds=$((rounds + 1))
+            [ $code -eq 0 ] && continue
+            names=$(grep -E '^ *FAIL ' out.txt | awk '{print $NF}' | sort -u)
+            echo "RED round $rounds: $names"
+            if echo "$names" | grep -q "$one"; then
               failed=$((failed + 1))
-              grep -E 'FAIL ' out.txt | sort -u
-            }
+              [ $failed -eq 1 ] && grep -A3 'panicked at' out.txt
+            fi
+            echo "$names" | grep -qv "$one" && others=$((others + 1))
           done
-          echo "FAILED $failed of 400"
+          echo "COUNT rounds=$rounds this=$failed others=$others lost=$lost"
