@@ -77,11 +77,15 @@ async function startShell() {
     window = (await screen('windows')).find(id => !known.has(id))
     if (over || performance.now() > end) { child.kill('SIGKILL'); throw new Error('Servo has no window') }
   }
-  const raise = async () => { if (front !== window) { await screen('front', window, WIDTH, HEIGHT); front = window } }
+  // Its own size until a page is shown: it hears of no change before, and then keeps the old one.
+  let size = [1280, 720]
+  const raise = async () => { if (front !== window) { await screen('front', window, ...size); front = window } }
   await raise()
   let version = 0
   const shell = {
     home, raise, pid: child.pid,
+    /** Once a page is shown. */
+    async fit() { if (size[0] !== WIDTH) { size = [WIDTH, HEIGHT]; front = null; await raise() } },
     over: () => over,
     next: () => ++version,
     say: value => { child.stdin.write(`${JSON.stringify(value)}\n`) },
@@ -195,6 +199,7 @@ async function openPage(shell, files, close) {
   // It takes the window once it took something.
   await within(ANSWER, tell([]), 'The page did not answer')
   if (!shown) throw new Error('It did not get the window')
+  await shell.fit()
   // As large as the page of the other drivers, once it has heard of it.
   for (const end = performance.now() + ANSWER; await within(ANSWER, evaluate(() => innerWidth), 'The page did not answer') !== WIDTH; await sleep(10)) if (performance.now() > end) throw new Error('The window keeps its size')
   return Object.assign(pageOf({ said, faults, evaluate, view, close, context: null, marked: () => marked, tell }), { pid: shell.pid })
