@@ -221,14 +221,19 @@ fn a_message_a_restart_brings_back_is_not_spoken() {
 #[test]
 fn restored_voice_preferences_do_not_open_the_microphone() {
     let store = MemoryStore::default();
-    let (mut app, _) = session(&store, true);
+    let (mut app, _) = open(&store, true, true);
+    // Resource changes alone do not start a session log.
+    let me = orchestrator::find(app.world_mut()).expect("33");
+    let message = Incoming::new("save this session", DeliveryMode::Steer);
+    app.world_mut().spawn((message, ForAgent(me), Restored));
+    app.update();
     app.insert_resource(VoiceWanted {
         open: true,
         provider: Some("gemini".into()),
     });
     app.update();
     drop(app);
-    let (app, _) = session(&store, false);
+    let (app, _) = open(&store, false, true);
     let wanted = app.world().resource::<VoiceWanted>();
     assert_eq!(wanted.provider.as_deref(), Some("gemini"));
     assert!(!wanted.open);
