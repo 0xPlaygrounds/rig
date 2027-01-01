@@ -6,11 +6,13 @@ export function fakeNodes(targets) {
   const logs = new Map(targets.map(target => [place(target), { events: [], done: new Map() }]))
   const ledger = []
   const add = (target, kind, text) => { const { events } = logs.get(place(target)); events.push({ seq: events.length + 1, kind, text }) }
-  const faults = { down: false, loseNextReply: false, holdNextRead: null, nextReply: null, refuseNext: null }
+  const faults = { down: false, loseNextReply: false, holdNextRead: null, nextReply: null, refuseNext: null, unsent: false }
   return {
     ledger, faults, add,
     async call(target, op) {
       if (faults.down) throw new Error('down')
+      const size = Buffer.byteLength(JSON.stringify({ target, op }))
+      if (faults.unsent || size > 65_536) throw Object.assign(new Error('not sent'), { unsent: true })
       const log = logs.get(place(target))
       const through = () => log.events.length
       const [[kind, { id, text, after }]] = Object.entries(op)

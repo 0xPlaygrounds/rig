@@ -5,7 +5,7 @@ export async function open() {
   const said = []
   const rows = () => [
     ...agents.map(({ node, name, status }) => `${node} ${name} ${status}`), ...nodes.map(({ why }) => why ?? ''),
-    ...items.map(item => item.text ?? `${item.name} ${item.output}`), live, ...pending.map(({ text, why }) => `${text} ${why ?? ''}`), ...notices,
+    ...items.map(item => item.text ?? `${item.name} ${item.output}`), live, ...pending.map(({ text, state, why }) => `${state}${why ? ` (${why})` : ''}: ${text}`), ...notices,
   ]
   const hear = {
     world(message) { ({ agents, nodes } = message) },

@@ -1,17 +1,18 @@
 // The trusted half: turns the node protocol (rig-nodes-transport at ea4f9fd7b)
 // into what the page is told, and what the page asks into requests. It knows
 // no engine and no network. `call(target, op)` resolves to a Reply, or rejects
-// when the link is lost. A native shell does the same in its own language.
+// when the link is lost. It rejects with `unsent: true` only if nothing of it left. A native shell does the same in its own language.
 //
 //   grants   [{ target: { node, session, agent }, node, name, write }]
 //   greet()  tells a new page everything      asked(action)  does what it asks
 //   show(key)  read()  resume() after a lost link
-/** In bytes of JSON. The link ends a request of more than 64 KiB, and the rest of one needs room too. */
-const LONGEST = 60 * 1024
-const size = text => new TextEncoder().encode(JSON.stringify(text)).length
+/** The link's limit for a whole request as JSON, in bytes: target, ID, escapes and all. */
+const LONGEST = 64 * 1024
+const size = request => new TextEncoder().encode(JSON.stringify(request)).length
+const submission = ({ target: { node, session, agent } }, { id, text }) => ({ target: { node, session, agent }, op: { Submit: { id, text } } })
 const ENDS = ['answer', 'cancelled', 'failed']
 const SHAPES = { prompt: ['target', 'text'], draft: ['target', 'text'], show: ['target'], stop: ['target'] }
-const WHY = { Denied: 'not allowed', Conflict: 'already used for something else', Stale: 'out of date', Busy: 'the agent is busy', Missing: 'no longer there', Invalid: 'not understood', Uncertain: 'it may have happened' }
+const WHY = { Denied: 'not allowed', Conflict: 'already used for something else', Stale: 'out of date', Busy: 'the agent is busy', Missing: 'no longer there', Invalid: 'not understood', Uncertain: 'it may have happened', Unsent: 'not sent' }
 
 /** JSON rounds a larger number without a word, and two cursors become one. */
 const cursor = value => {
@@ -115,11 +116,13 @@ export function openShell({ grants, call, tell, newId }) {
     Object.assign(entry, { state: 'sending', why: null })
     tellPending(view)
     try {
-      const [[kind, body]] = Object.entries(await call(view.target, { Submit: { id: entry.id, text: entry.text } }))
+      const [[kind, body]] = Object.entries(await call(view.target, submission(view, entry).op))
       if (kind === 'Accepted') entry.through = cursor(body.through)
       else Object.assign(entry, { state: body === 'Uncertain' ? 'unknown' : 'refused', why: WHY[body] ?? 'refused', lost: false })
-    } catch {
-      Object.assign(entry, { state: 'unknown', why: 'the link was lost', lost: true })
+    } catch (error) {
+      // Of a repeated one, an earlier try may have arrived all the same.
+      if (error?.unsent === true && !entry.lost) Object.assign(entry, { state: 'refused', why: 'not sent' })
+      else Object.assign(entry, { state: 'unknown', why: 'the link was lost', lost: true })
     }
     view.pending = view.pending.filter(({ through }) => through === null || through > view.at)
     tellPending(view)
@@ -153,19 +156,20 @@ export function openShell({ grants, call, tell, newId }) {
       }
       // With the prompt, or a page that replaces this one would offer it again.
       if (t === 'prompt') view.draft = ''
-      if (t === 'prompt' && size(text) > LONGEST) return refuse('too long to send')
       if (t === 'show') await show(target)
       else if (t === 'draft') view.draft = text
       else if (!view.write) return refuse('you may only read here')
       else if (t === 'prompt') {
         view.pending = view.pending.filter(({ state }) => state !== 'refused') // read by now
         const entry = { id: newId(), text, state: 'sending', why: null, through: null, lost: false }
+        if (!text.isWellFormed()) return refuse('not sent, as it holds half a character')
+        if (size(submission(view, entry)) > LONGEST) return refuse('not sent, as it is too long')
         view.pending.push(entry)
         await submit(view, entry)
       } else if (t === 'stop') {
         const now = turn(view)
         if (!now) return true
-        const reply = await call(view.target, { Cancel: { id: newId(), turn: String(now.seq) } }).catch(() => ({ Rejected: 'Uncertain' }))
+        const reply = await call(view.target, { Cancel: { id: newId(), turn: String(now.seq) } }).catch(error => ({ Rejected: error?.unsent === true ? 'Unsent' : 'Uncertain' }))
         const why = reply.Rejected
         if (why) tell([{ t: 'notice', level: 'error', text: why === 'Uncertain' ? 'Not known whether it stopped' : `Not stopped: ${WHY[why] ?? 'refused'}` }])
       }

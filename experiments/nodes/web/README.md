@@ -114,8 +114,9 @@ title from two agents; Enter typed as it opens; a page that hangs meanwhile. In
 each the node must see no decision, or only the one for what the window showed.
 
 What it cannot stop is a page that lies about what the window means. The
-protocol has `Approve` but no way to refuse: that takes `Cancel`, which ends the
-turn. Whether windows are told apart on a real desktop cannot be shown in CI.
+protocol has `Approve` but no way to refuse one call, so refusing is
+`Unsupported`. "Stop turn" is another action, says what it ends, and is never
+offered as a refusal. Whether windows are told apart on a real desktop cannot be shown in CI.
 
 ## Engines, on paper
 
@@ -176,5 +177,7 @@ between them.
 - A prompt can show twice for a moment, when its event arrives before its
   receipt. A snapshot that leaves out old prompts is taken at its word.
 - `call` must end by itself. One that never does holds up `resume`.
+- The link ends a reply of more than 512 KiB, so a conversation whose snapshot
+  is longer can never be read.
 - No pagination: `chat` carries the conversation whole.
 - The evaluator has not seen these cases, and their author wrote the client.

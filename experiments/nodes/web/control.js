@@ -54,7 +54,7 @@ const cases = {
     await it.shell.read(); await it.settle()
     await it.play([{ once: 'hello' }, { once: 'found' }, { box: '' }])
     deepStrictEqual(it.nodes.ledger, [sent(DEN, 'hello')])
-  }, 'call(view.target, { Submit', 'call(views.get("k1").target, { Submit', /hello should be there once/],
+  }, 'call(view.target, submission', 'call(views.get("k1").target, submission', /hello should be there once/],
   'drops an answer to an earlier selection': [async it => {
     it.nodes.add(BURROW, 'answer', 'late')
     let release
@@ -77,7 +77,7 @@ const cases = {
     await it.shell.resume(); await it.settle()
     await it.play([{ once: 'hello' }, { once: 'found' }, { hides: 'the link was lost' }, { hides: 'not reachable' }])
     deepStrictEqual(it.nodes.ledger, [sent(BURROW, 'hello')])
-  }, 'id: entry.id, text', 'id: newId(), text', /hello should be there once/],
+  }, 'Submit: { id, text }', 'Submit: { id: globalThis.crypto.randomUUID(), text }', /hello should be there once/],
   'keeps a prompt when the page is replaced': [async it => {
     it.nodes.faults.loseNextReply = true
     await it.ask('k1', 'hello')
@@ -126,12 +126,39 @@ const cases = {
     await it.play([{ shows: 'Not stopped: not allowed' }])
     deepStrictEqual(it.nodes.ledger, [])
   }, "if (why) tell([{ t: 'notice'", "if (false) tell([{ t: 'notice'", /Not stopped: not allowed cannot be read/],
-  'says so when a prompt is too long for the link': [async it => {
-    deepStrictEqual(await it.shell.asked({ t: 'prompt', target: 'k1', text: 'long '.repeat(14_000) }), false)
-    await it.settle()
-    await it.play([{ shows: 'too long to send' }])
-    deepStrictEqual(it.nodes.ledger, [])
-  }, 'size(text) > LONGEST', 'false', /true/],
+  // Each of these takes more bytes as JSON than it has letters.
+  'sends all that fits the link and not a byte more': [async it => {
+    const empty = Buffer.byteLength(JSON.stringify({ target: BURROW, op: { Submit: { id: 'id1', text: '' } } }))
+    for (const letter of ['"', 'ż', '🦊', '\u0001']) {
+      const each = Buffer.byteLength(JSON.stringify(letter)) - 2
+      const room = 65_536 - empty
+      const text = letter.repeat(Math.floor(room / each)) + 'a'.repeat(room % each)
+      const before = it.nodes.ledger.length
+      deepStrictEqual(await it.shell.asked({ t: 'prompt', target: 'k1', text }), true)
+      deepStrictEqual(it.nodes.ledger.length, before + 1)
+      it.nodes.add(BURROW, 'answer', 'done')
+      await it.shell.read(); await it.settle()
+      deepStrictEqual(await it.shell.asked({ t: 'prompt', target: 'k1', text: `${text}a` }), false)
+      await it.settle()
+      deepStrictEqual(it.nodes.ledger.length, before + 1)
+      await it.play([{ shows: 'not sent, as it is too long' }])
+    }
+  }, 'size(submission(view, entry)) > LONGEST', 'false', /true/],
+  'knows what was not sent from what may have arrived': [async it => {
+    it.nodes.faults.unsent = true
+    await it.ask('k1', 'first')
+    await it.play([{ shows: 'refused (not sent)' }])
+    it.nodes.faults.unsent = false
+    it.nodes.faults.loseNextReply = true
+    await it.ask('k1', 'second')
+    it.nodes.faults.unsent = true
+    await it.shell.resume(); await it.settle()
+    await it.play([{ shows: 'unknown (the link was lost)' }, { hides: 'not sent' }])
+    it.nodes.faults.unsent = false
+    await it.shell.resume(); await it.settle()
+    await it.play([{ once: 'second' }, { hides: 'the link was lost' }])
+    deepStrictEqual(it.nodes.ledger, [sent(BURROW, 'second')])
+  }, ' && !entry.lost', '', /the link was lost\) cannot be read/],
   'sends nothing without the right to': [async it => {
     await it.ask('k1', 'hello')
     await it.play([{ shows: 'you may only read here' }])

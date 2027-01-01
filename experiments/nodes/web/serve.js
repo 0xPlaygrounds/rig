@@ -4,7 +4,8 @@
 //
 //   in   { id, do, ... }              screen | step | evidence | show { key } | resume
 //                                     write { text } | enter | press { words } | offer { files } | goBack | close
-//   in   { reply: n, value }          the Reply to call n, or { reply: n, lost: true }
+//   in   { reply: n, value }          the Reply to call n, or { reply: n, lost: true }, or
+//                                     { reply: n, unsent: true } if nothing of it left
 //   out  { id, value } or { id, error }
 //   out  { call: n, target, op }      a request for a node
 // The first line in is { grants, files }; without `files` it is the shipped page.
@@ -49,7 +50,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (told.reply !== undefined) {
     const call = waiting.get(told.reply)
     waiting.delete(told.reply)
-    if (told.lost) call?.reject(new Error('lost'))
+    if (told.lost || told.unsent) call?.reject(Object.assign(new Error('lost'), { unsent: told.unsent === true }))
     else call?.resolve(told.value)
     continue
   }
