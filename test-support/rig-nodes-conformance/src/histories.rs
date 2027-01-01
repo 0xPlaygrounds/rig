@@ -299,6 +299,17 @@ impl Maker {
     /// What another machine sent often still waits as the session dies, and as it goes
     /// on without the links or the machine is taken out. By luck alone it seldom does.
     fn follows(&mut self, kind: Kind) -> Option<Kind> {
+        // A message waits only while a write runs.
+        if matches!(kind, Kind::Hold | Kind::Both) && self.real && self.chance(45) {
+            let held = |mind: &Mind| !mind.held.is_empty();
+            let views = self.windows(held).into_iter();
+            let mut views = views.filter_map(|at| self.views.get(at));
+            let others = views.any(|view| {
+                let to = self.minds.get(view.agent);
+                to.is_some_and(|mind| mind.at.node != view.node)
+            });
+            return others.then_some(Kind::Queue);
+        }
         let waits = self.minds.iter().position(|mind| mind.others);
         let near = waits.filter(|_| self.real)?;
         let down = self.minds.get(near).is_some_and(|mind| {
@@ -306,10 +317,12 @@ impl Maker {
             machine.is_some_and(|machine| machine.down)
         });
         let next = match kind {
-            Kind::Queue if !down && self.chance(45) => vec![Kind::Crash, Kind::Power],
-            Kind::Crash | Kind::Power if down && self.chance(60) => {
+            Kind::Queue if !down && self.chance(60) => vec![Kind::Crash, Kind::Power],
+            Kind::Crash | Kind::Power if down && self.chance(75) => {
                 vec![Kind::Sealed, Kind::Sealed, Kind::Apart, Kind::Unpair]
             }
+            // Then a session that looks who was taken out has something to find.
+            Kind::Unpair if down && self.chance(60) => vec![Kind::Apart, Kind::Sealed],
             Kind::Sealed if down && self.chance(40) => {
                 vec![Kind::Unpair, Kind::Apart, Kind::Restart]
             }
@@ -805,6 +818,20 @@ impl Maker {
             }
             Kind::Steer | Kind::Queue => {
                 let all = self.windows(held);
+                // What is queued comes from another machine, if one has a window there.
+                let others = all.iter().filter(|at| {
+                    let view = self.views.get(**at);
+                    view.is_some_and(|view| {
+                        let to = self.minds.get(view.agent);
+                        to.is_some_and(|mind| mind.at.node != view.node)
+                    })
+                });
+                let others: Vec<usize> = others.copied().collect();
+                let prefer = self.real && kind == Kind::Queue && !others.is_empty();
+                let all = match prefer && self.chance(75) {
+                    true => others,
+                    false => all,
+                };
                 let Some(view) = self.pick(all) else { return };
                 let id = self.exchange(Vec::new(), 0, 0);
                 self.types(kind, view, &id, kind == Kind::Queue);

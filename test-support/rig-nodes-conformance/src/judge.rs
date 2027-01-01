@@ -1094,6 +1094,8 @@ impl Judge<'_> {
             let shown = shown.filter(|it| it.connected && it.showing.as_ref() == Some(&agent));
             let (mut here, mut there, mut gone) = (Vec::new(), Vec::new(), Vec::new());
             let mut said_more = BTreeMap::new();
+            // All that each says now, and how often.
+            let (mut full, mut own) = (BTreeMap::new(), Vec::new());
             let mut learnt = Vec::new();
             for surface in shown {
                 let name = &surface.name;
@@ -1121,6 +1123,12 @@ impl Judge<'_> {
                     Some(_) => {}
                     None => learnt.push((name.clone(), new.clone())),
                 }
+                full.insert(name.clone(), notes(surface));
+                if self.opened.get(name) == Some(&agent.node) {
+                    let mut all = notes(surface);
+                    all.retain(|text, _| new.contains(text));
+                    own.push(all);
+                }
                 match self.opened.get(name) == Some(&agent.node) {
                     true => here.push(new),
                     false => there.push((name.clone(), new)),
@@ -1132,9 +1140,15 @@ impl Judge<'_> {
                 here.iter()
                     .any(|here| new.is_subset(here) && new.len() < here.len())
             };
-            let silent = there
-                .into_iter()
-                .filter(|(name, new)| less(new) && said_more.get(name).is_none_or(&less));
+            let silent = there.into_iter().filter(|(name, new)| {
+                // One that had a line of it before the stop has it all the same.
+                let lacks = full.get(name).is_none_or(|full| {
+                    own.iter()
+                        .flatten()
+                        .any(|(text, times)| full.get(text) < Some(times))
+                });
+                lacks && less(new) && said_more.get(name).is_none_or(&less)
+            });
             let silent: Vec<String> = silent.map(|(name, _)| name).collect();
             self.marks.extend(learnt);
             for name in gone {
