@@ -117,7 +117,10 @@ fn talk(name: &str, heard: &'static str, stt: Value, tts: Value) -> Talk {
         ..VoiceSettings::default()
     })
     .init_resource::<VoiceTuning>()
-    .add_systems(Update, reconcile.after(crate::pipeline::turn));
+    .add_systems(
+        Update,
+        reconcile.after(crate::pipeline::turn).after(AgentLoop),
+    );
     collect::<Notice>(&mut app);
     app.world_mut().resource_mut::<VoiceWanted>().open = true;
     app.update();
@@ -513,7 +516,8 @@ fn partner(name: &str) -> Partner {
 
 impl Talk {
     fn pick(&mut self, name: Option<&str>) {
-        self.app.insert_resource(Companion(name.map(partner)));
+        let mut companion = self.app.world_mut().resource_mut::<Companion>();
+        companion.pick(name.map(partner));
         self.app.update();
     }
 
@@ -865,7 +869,8 @@ fn a_microphone_that_opens_late_is_open_to_whom_the_person_began_to_speak_to() {
     talk.pick(Some("b"));
     talk.until(|world| world.resource::<Pipeline>().doing == Doing::Recording);
     let hears = talk.app.world().resource::<Pipeline>().hears.clone();
-    assert_eq!(hears, Some(Companion(Some(partner("a")))));
+    let hears = hears.and_then(|hears| hears.partner().cloned());
+    assert_eq!(hears, Some(partner("a")));
     talk.press();
     let words = talk.words(1);
     assert_eq!(words.iter().map(|(_, to)| to).collect::<Vec<_>>(), ["a"]);
@@ -890,4 +895,75 @@ fn picking_another_agent_during_a_call_says_that_last_words_may_be_lost() {
     talk.app.update();
     assert!(talk.app.world().resource::<Live>().session.is_none());
     assert!(talk.notices().contains("call with 33 is over"));
+}
+
+/// That a command goes back to 33, in the agents' pass as any does.
+#[derive(Resource)]
+struct GoesBack;
+
+/// A command is run later in the frame than what the page does. The voice has to
+/// turn all the same before it opens or closes anything.
+#[test]
+fn a_command_that_goes_back_to_33_opens_no_microphone_and_loses_no_words() {
+    let local = json!({"base_url": LOCAL, "model": "m", "voice": "v"});
+    let stt = json!({"base_url": LOCAL, "model": "m"});
+    let mut talk = talk("pipeline-command", "", stt, local);
+    let back = |mut companion: ResMut<Companion>, mut commands: Commands| {
+        companion.pick(None);
+        commands.remove_resource::<GoesBack>();
+    };
+    talk.app.add_message::<TalkKey>().add_systems(
+        Update,
+        (
+            follow_key.after(crate::pipeline::turn).before(reconcile),
+            back.in_set(AgentLoop).run_if(resource_exists::<GoesBack>),
+        ),
+    );
+    // 33 has a live model, which could not be opened in secret: it has no key.
+    let home = talk.app.world().resource::<RigHome>().0.clone();
+    assert!(std::fs::remove_dir_all(home.root().join("auth")).is_ok());
+    if let Ok(mut script) = talk.services.script.lock() {
+        script.push_back((150, Some("slow words".to_owned())));
+    }
+    talk.pick(Some("a"));
+    talk.app
+        .world_mut()
+        .resource_mut::<VoiceSettings>()
+        .provider = None;
+    let down = Instant::now();
+    talk.app.world_mut().write_message(TalkKey::Down(down));
+    talk.until(|world| world.resource::<Pipeline>().doing == Doing::Recording);
+    let up = down + Duration::from_millis(500);
+    talk.app.world_mut().write_message(TalkKey::Up(up));
+    talk.until(|world| world.resource::<Pipeline>().doing == Doing::Transcribing);
+    talk.app.insert_resource(GoesBack);
+    talk.app.update();
+    assert!(!talk.app.world().contains_resource::<GoesBack>());
+    assert!(!talk.notices().contains("API key"), "{}", talk.notices());
+    assert!(!talk.app.world().resource::<VoiceWanted>().open);
+    let words = talk.words(1);
+    assert_eq!(words.iter().map(|(_, to)| to).collect::<Vec<_>>(), ["a"]);
+    talk.until(|world| !world.resource::<Pipeline>().is_open());
+}
+
+/// It is an answer to what was said before they turned away.
+#[test]
+fn an_answer_is_not_spoken_though_the_person_turned_back_before_the_words_were_there() {
+    let mut talk = talk("pipeline-again", "", json!({}), json!({}));
+    if let Ok(mut script) = talk.services.script.lock() {
+        script.push_back((150, Some("slow words".to_owned())));
+    }
+    talk.pick(Some("a"));
+    talk.speak();
+    talk.pick(Some("b"));
+    talk.pick(Some("a"));
+    let words = talk.words(1);
+    let (words, to) = words.first().expect("words");
+    assert_eq!(to, "a");
+    talk.answers(*words, Reply::Said("Old answer.".into()));
+    for _ in 0..30 {
+        talk.app.update();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(talk.spoken(), Vec::<String>::new());
 }

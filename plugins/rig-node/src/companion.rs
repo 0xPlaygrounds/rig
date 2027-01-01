@@ -125,11 +125,13 @@ pub(crate) fn add(app: &mut App) {
         .init_resource::<Companion>()
         .init_resource::<Choice>()
         .insert_resource(Line(tell, Mutex::new(told)))
-        .add_systems(
-            PreUpdate,
-            (choose, leave.run_if(resource_changed::<Companion>), hear).chain(),
-        )
-        .add_systems(PostUpdate, send);
+        .add_systems(PreUpdate, (choose, leave, hear).chain())
+        .add_systems(PostUpdate, send)
+        .add_command(
+            "talk-to-33",
+            "Have the fox and the voice talk to agent 33 of this rig again",
+            |_: In<NoArgs>, mut companion: ResMut<Companion>| companion.pick(None),
+        );
 }
 
 /// Takes what the page picked, and tells it who is.
@@ -149,9 +151,9 @@ fn choose(
     };
     if let Some(picked) = chosen.picked.take() {
         let picked = Some(picked).filter(|it| target(it) != agent_33);
-        companion.set_if_neq(Companion(picked));
+        companion.pick(picked);
     }
-    chosen.now = companion.0.as_ref().map(target);
+    chosen.now = companion.partner().map(target);
     chosen.agent_33 = Some(agent_33);
 }
 
@@ -165,9 +167,11 @@ fn target(partner: &Partner) -> Target {
 
 /// Nothing that was said before the person turned to another agent is answered
 /// here, also if they turn back.
-fn leave(under: Query<&Under>) {
-    for words in &under {
-        words.left.store(true, Ordering::SeqCst);
+fn leave(under: Query<(&Words, &Under)>, companion: Res<Companion>) {
+    for (words, under) in &under {
+        if !companion.has_begun(words) {
+            under.left.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -204,7 +208,7 @@ fn send(
                 commands.entity(entity).try_despawn();
             }
         }
-        let left = companion.0.as_ref() != Some(&words.to);
+        let left = !companion.has_begun(words);
         let left = Arc::new(AtomicBool::new(left));
         commands.entity(entity).insert(Under { left: left.clone() });
         let (tell, wake) = (line.0.clone(), wake.clone());
