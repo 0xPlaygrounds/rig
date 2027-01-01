@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use rig_harness_test_support::MemoryStore;
 
 use super::*;
-use crate::tests::{Running, Runs, calling, need};
+use crate::tests::{Running, Runs, calling, need, submit};
 
 mod hands;
 
@@ -375,6 +375,9 @@ fn an_edit_is_offered_once_it_rests_and_not_again_once_it_failed() {
 #[test]
 fn a_machine_that_was_never_paired_is_the_same_after_a_restart() {
     let mut seat = seat();
+    // An agent that nobody spoke with is not saved.
+    seat.running.take(submit("1", "go"));
+    seat.running.says("finished");
     let home = seat.dir.path().join("node");
     let _lines = listen(&seat);
     let target = shown(&mut seat);

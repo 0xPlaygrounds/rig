@@ -57,7 +57,14 @@ const press = browser.press
 const offered = () => until('a new version is offered', async () => (await tab.bar()).includes('new version'))
 const shown = () => tab.inner(() => getComputedStyle(document.body).backgroundColor)
 const into = async () => { await tab.click('textarea'); await until('the cursor is in the box', () => tab.inner(() => document.activeElement?.localName === 'textarea')) }
-const empty = async () => { await into(); await press('Control+A', 'Delete'); await until('the box is empty', async () => await tab.box() === '') }
+/** Presses again if it has to: Firefox drops what is pressed in the first moment of a page. */
+const empty = () => until('the box is empty', async () => {
+  if (await tab.box() === '') return true
+  await into()
+  await press('Control+A', 'Delete')
+  await sleep(200)
+  return await tab.box() === ''
+})
 const types = async text => { const before = await tab.box(); await browser.type(text); await until(`${text} is typed`, async () => await tab.box() === before + text) }
 /** Presses the button that is offered, and waits for the page that has `background`, and then as long as a hand takes. Firefox drops what is pressed in the first moment of a page. */
 async function change(background, rest = 500) {

@@ -120,7 +120,7 @@ fn target(agent: &str) -> Target {
     }
 }
 
-fn submit(id: &str, text: &str) -> Op {
+pub(crate) fn submit(id: &str, text: &str) -> Op {
     Op::Submit {
         id: id.into(),
         text: text.into(),
@@ -224,7 +224,11 @@ impl Running {
     }
 
     fn ask_as(&mut self, peer: &str, op: Op) -> Reply {
-        let target = target(&self.agent);
+        let node = self.app.world().resource::<Node>().node.clone();
+        let target = Target {
+            node,
+            ..target(&self.agent)
+        };
         self.ask_for(peer, Request { target, op })
     }
 
@@ -245,7 +249,7 @@ impl Running {
         self.ask_as("laptop", op)
     }
 
-    fn take(&mut self, op: Op) {
+    pub(crate) fn take(&mut self, op: Op) {
         let taken = self.ask(op.clone());
         assert!(matches!(taken, Reply::Accepted { .. }), "{op:?}: {taken:?}");
     }
@@ -291,7 +295,7 @@ impl Running {
         }
     }
 
-    fn says(&mut self, text: &str) -> Vec<Row> {
+    pub(crate) fn says(&mut self, text: &str) -> Vec<Row> {
         self.until(text, |rows| {
             let mut rows = rows.iter();
             rows.any(|row| row.kind == RowKind::Agent && row.text == text)
