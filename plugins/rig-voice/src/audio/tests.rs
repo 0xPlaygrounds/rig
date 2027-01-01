@@ -47,3 +47,15 @@ fn a_stream_passes_the_same_in_parts_and_unchanged_to_a_higher_rate() {
         assert_eq!(LowPass::new(48_000, to).pass(&stream), stream);
     }
 }
+
+#[test]
+fn a_gap_in_the_sound_is_no_failure_and_a_lost_device_is() {
+    let shared = Arc::default();
+    let device = Device::pretend(48_000, &shared);
+    let mut fails = failing(&shared);
+    fails(ErrorKind::Xrun.into());
+    fails(ErrorKind::RealtimeDenied.into());
+    assert_eq!(device.give(vec![1, 2]), Ok(()));
+    fails(ErrorKind::DeviceNotAvailable.into());
+    assert!(device.give(vec![3]).is_err());
+}
