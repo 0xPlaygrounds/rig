@@ -2,6 +2,7 @@ use super::{Connection, DEADLINE, Grant, Grants, Link, Node, Pending};
 use crate::{Reply, Target};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD as BASE64};
+use futures::StreamExt;
 use iroh::{
     Endpoint, EndpointId,
     endpoint::{Builder, WeakConnectionHandle, presets},
@@ -543,7 +544,27 @@ impl PairedNode {
     async fn dial(&self, id: EndpointId) -> Result<Connection> {
         let with = || self.pairing.lock().store.with(id).context("unpaired");
         let pairing = with()?;
-        let conn = self.node.endpoint.connect(id, PAIRED).await?;
+        // The previous path may still be cached after the peer changes ports.
+        // Give fresh discovery a short head start, then fall back to dialing by ID.
+        let endpoint = &self.node.endpoint;
+        let mut results = std::pin::pin!(endpoint.address_lookup()?.resolve(id));
+        let fresh = async {
+            while let Some(result) = results.next().await {
+                if let Ok(Ok(item)) = result
+                    && item.endpoint_id() == id
+                    && item.has_addrs()
+                {
+                    return Some(item.into_endpoint_addr());
+                }
+            }
+            None
+        };
+        let addr = timeout(Duration::from_secs(1), fresh)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| iroh::EndpointAddr::new(id));
+        let conn = endpoint.connect(addr, PAIRED).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
         send.write_all(b"open").await?;
         send.finish()?;

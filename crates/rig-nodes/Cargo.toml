@@ -18,7 +18,7 @@ network = ["dep:anyhow", "dep:iroh", "dep:tokio"]
 test-utils = ["network"]
 # An identity that stays, and the machines it was paired with. On Unix only.
 pairing = [
-    "network", "dep:base64", "dep:bip39", "dep:getrandom", "dep:rustix", "dep:subtle",
+    "network", "dep:futures", "dep:base64", "dep:bip39", "dep:getrandom", "dep:rustix", "dep:subtle",
     "dep:tempfile", "dep:time", "dep:uuid", "dep:zeroize", "tokio/macros",
 ]
 
