@@ -396,7 +396,7 @@ impl Page {
             if session.under.is_some() || session.rests {
                 continue;
             }
-            let view = self.views.iter_mut();
+            let view = self.views.iter();
             let view = view
                 .filter(|view| view.is_in(session) && !view.gone)
                 .find(|view| Some(&view.key) == shown.as_ref());
@@ -418,7 +418,7 @@ impl Page {
                 read.or(list).or(older).or(whole)
             };
             session.under = match view {
-                Some(view) => asks_for(&*view),
+                Some(view) => asks_for(view),
                 None => session.list.then(|| Request {
                     target: Target {
                         node: session.node.clone(),

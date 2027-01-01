@@ -153,7 +153,7 @@ impl Node {
 }
 
 /// Answers other machines. It needs the kernel's `AgentPlugin` and
-/// `SessionLogPlugin`.
+/// `SessionLogPlugin`, and the harness's `ActivityPlugin`.
 pub struct NodePlugin {
     node: String,
     session: String,

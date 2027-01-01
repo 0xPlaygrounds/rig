@@ -5,6 +5,7 @@ use std::sync::mpsc::Receiver as Wakes;
 use std::time::Instant;
 
 use rig_basics::coding_tools::AttachPlugin;
+use rig_harness::activity::ActivityPlugin;
 use rig_harness::ask::AskPlugin;
 use rig_harness::rig_core::Model;
 use rig_harness::rig_core::completion::Message;
@@ -153,6 +154,7 @@ impl Running {
         app.add_plugins((
             AgentPlugin,
             SessionLogPlugin,
+            ActivityPlugin,
             AskPlugin,
             AttachPlugin,
             NodePlugin::new("node", "session", known.iter().copied()),
@@ -790,7 +792,8 @@ fn the_list_says_what_each_agent_does() {
     };
     let states = |running: &mut Running| {
         let rows = list(running);
-        [&first, "second"].map(|agent| rows.get(agent).map(|row| (row.state, row.tool.clone())))
+        [first.as_str(), "second"]
+            .map(|agent| rows.get(agent).map(|row| (row.state, row.tool.clone())))
     };
     let idle = Some((AgentState::Idle, None));
     assert_eq!(states(&mut running), [idle.clone(), idle.clone()]);

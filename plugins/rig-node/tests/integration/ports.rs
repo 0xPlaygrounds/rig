@@ -1,6 +1,7 @@
 //! Bind one session's model and approved tools to its node's outside port.
 
 use anyhow::ensure;
+use rig_harness::activity::ActivityPlugin;
 use rig_harness::rig_core::catalog::Catalog;
 use rig_harness::rig_core::http_client::{
     Error as HttpError, HttpClientExt, Request, RequestBody, Response, ResponseBody, StatusCode,
@@ -363,7 +364,7 @@ pub(super) fn app(
     .insert_resource(SessionStore::new(store))
     .insert_resource(Secrets::from_iter([("node", outside.secret(node))]))
     .insert_resource(Port { node: port, writes })
-    .add_plugins((AgentPlugin, SessionLogPlugin, plugin))
+    .add_plugins((AgentPlugin, SessionLogPlugin, ActivityPlugin, plugin))
     .add_systems(Startup, root.before(StartupSystems::FirstAgent))
     .add_systems(Update, written);
     for plugin in plugins {
