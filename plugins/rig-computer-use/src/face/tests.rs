@@ -314,8 +314,9 @@ fn she_shows_the_answer_of_the_picked_agent_and_any_words_that_failed() {
     let said = |app: &App| app.world().resource::<Face>().said.clone();
     let words = picked("a").words("do it");
     let say = |app: &mut App, reply: Reply| {
-        let words = words.clone().expect("words");
-        app.world_mut().spawn((words, reply));
+        if let Some(words) = words.clone() {
+            app.world_mut().spawn((words, reply));
+        }
         app.update();
     };
     say(&mut app, Reply::Saying("so far".to_owned()));
