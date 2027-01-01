@@ -48,6 +48,7 @@ const acts = {
   close: () => client.close(),
 }
 
+process.on('SIGTERM', async () => { await open.end?.(); process.exit(0) })
 for await (const line of createInterface({ input: process.stdin })) {
   const told = JSON.parse(line)
   if (told.reply !== undefined) {
@@ -61,4 +62,5 @@ for await (const line of createInterface({ input: process.stdin })) {
   const act = Object.hasOwn(acts, told.do ?? 'start') ? acts[told.do ?? 'start'] : async () => { throw new Error(`There is no ${told.do}`) }
   Promise.resolve().then(() => act(told)).then(value => say({ id: told.id, value: value ?? null }), error => say({ id: told.id, error: error.message }))
 }
+await open.end?.() // or a browser stays, and covers what comes after
 process.exit(0) // whoever started it is gone

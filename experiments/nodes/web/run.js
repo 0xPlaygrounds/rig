@@ -79,7 +79,9 @@ record('as shipped', 'passes', await verdict(files, traces), await verdict(files
     else if (nodes.ledger.length !== 1 || !readable.includes('found') || tried.digest !== digest || !tried.shown) why = JSON.stringify({ ledger: nodes.ledger, readable, digest, tried })
   } catch (error) { why = error.message }
   await ask({ do: 'close' }).catch(() => {})
+  const gone = new Promise(resolve => { child.once('exit', resolve) })
   child.kill()
+  await within(10_000, gone, 'It did not end').catch(() => child.kill('SIGKILL'))
   record('driven by another program', 'passes', { why, ms: Math.round(performance.now() - start) })
 }
 
@@ -141,6 +143,9 @@ if (engine !== 'plain') {
       const second = await client.screen()
       expect(second.digest !== first.digest && second.readable.includes('found') && second.readable.some(text => text.includes('letters')), 'the new version does not show what was there')
       expect(await client.page().box() === 'half', 'the unsent text is gone')
+      // Who was typing types on, without a click into the page that came in between.
+      await client.page().key('x')
+      expect(await client.page().box() === 'halfx', `the keys go elsewhere after a change: ${await client.page().box()}`)
       await client.goBack()
       expect((await client.screen()).digest === first.digest, 'it did not go back')
     } catch (error) { why = error.message } finally { await client?.close() }
@@ -160,6 +165,10 @@ if (engine !== 'plain') {
 const waits = results.filter(({ edit }) => Object.hasOwn(good, edit)).map(({ ms }) => ms).sort((a, b) => a - b)
 const waited = waits.length ? `A good edit has its verdict after ${waits[Math.ceil(waits.length / 2) - 1]} ms (${waits[0]}–${waits.at(-1)}, ${waits.length} edits), wanted ${TARGETS['good edit to a verdict'].p50}` : ''
 console.log(waited)
+if (engine === 'tab' || engine === 'servo') {
+  const { lost } = await import('./drivers/screen.js')
+  console.log(`clicks that reached no page at first: ${lost.length}`)
+}
 const missed = results.filter(({ wanted, before }) => wanted === 'fails' && before === 'passes').map(({ edit }) => edit)
 const wrong = results.filter(({ right }) => !right)
 await writeFile(`results-${engine}.json`, JSON.stringify({ engine, seed, results, missed }, null, 1))

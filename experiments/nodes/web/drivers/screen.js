@@ -41,15 +41,18 @@ export async function newWindow(known, size, over, patience = 20_000) {
   return window
 }
 
+/** Clicks that reached no page, and were made again. A person would notice each. */
+export const lost = []
+
 /** What a driver calls `view`. `corner()` is where the page begins on the screen, and `notch` how far one turn of the wheel goes. */
 export function screenView({ evaluate, window, notch, corner = () => [0, 0] }) {
   /** Does `act`, and waits until the page has heard `n` more events of this name. */
-  async function heard(name, n, act) {
+  async function heard(name, n, act, patience = ANSWER) {
     const now = () => evaluate(name => window.__seen[name], name)
     const before = await now()
     await window.raise()
     await act()
-    for (const end = performance.now() + ANSWER; await now() < before + n; await sleep(5)) if (performance.now() > end) throw new Error(`The page heard no ${name}`)
+    for (const end = performance.now() + patience; await now() < before + n; await sleep(5)) if (performance.now() > end) throw new Error(`The page heard no ${name}`)
   }
   const at = (x, y) => [x + corner()[0], y + corner()[1]]
   const turns = by => Math.sign(by) * Math.max(1, Math.round(Math.abs(by) / notch))
@@ -67,7 +70,14 @@ export function screenView({ evaluate, window, notch, corner = () => [0, 0] }) {
     },
     mouse: {
       move: async (x, y) => { await window.raise(); await screen('move', ...at(x, y)) },
-      click: (x, y) => heard('click', 1, async () => { await screen('move', ...at(x, y)); await screen('click') }),
+      async click(x, y) {
+        const press = async () => { await screen('move', ...at(x, y)); await screen('click') }
+        for (let tries = 0; ; tries++) {
+          const from = Date.now()
+          try { return await heard('click', 1, press, 700) } catch (error) { if (tries === 2) throw error }
+          lost.push({ at: from, x, y })
+        }
+      },
       spin: async (_, by) => { await screen('wheel', turns(by)) },
       wheel: (_, by) => heard('wheel', 1, () => screen('wheel', turns(by))),
     },
