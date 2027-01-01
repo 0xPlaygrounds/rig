@@ -87,7 +87,8 @@ pub struct Listening(pub Option<Companion>);
 #[derive(Resource, Clone, Copy, Debug, Default)]
 pub struct CanTalk;
 
-/// On a message to 33 that the user spoke.
+/// On a message to 33 that the user spoke, until they turn to another agent: its
+/// answer is spoken.
 #[derive(Component)]
 pub struct Spoken;
 
