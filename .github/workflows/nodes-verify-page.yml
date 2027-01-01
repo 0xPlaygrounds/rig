@@ -18,13 +18,14 @@ jobs:
       max-parallel: 6
       matrix:
         include:
-          - name: What the page is told
+          - name: The freeze
             test: -p rig-node --lib firefox_takes
             plants: ''
-            seed: 49000
+            seed: 1
             count: 0
-            minutes: 30
+            minutes: 1
             mode: tells
+            hung: 49199
     env:
       MODE: ${{ matrix.mode }}
       HUNG: ${{ matrix.hung }}
