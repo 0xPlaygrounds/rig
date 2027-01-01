@@ -699,12 +699,12 @@ impl<'a> Trial<'a> {
         let _ = std::fs::create_dir_all(&node);
         let _ = std::fs::remove_file(node.join("not-sent.txt"));
         *locked(&net.way) = Way {
-            pairing: Some("pair 0".to_owned()),
+            pairing: Some("pair-0".to_owned()),
             up: true,
             ..Way::default()
         };
         let stores = (MemoryStore::default(), MemoryStore::default());
-        let server = server(net, &stores.1, 0, Some("pair 0".to_owned()));
+        let server = server(net, &stores.1, 0, Some("pair-0".to_owned()));
         net.connect();
         let now: Now = Arc::new(Mutex::new((Who::Boss, 0, Instant::now())));
         let laptop = laptop(net, &stores.0, 0, live, &now);
@@ -867,7 +867,7 @@ impl<'a> Trial<'a> {
             Who::B => {
                 let pairing = self.paired.unwrap_or(self.pairings - 1);
                 (
-                    format!("pair {pairing}"),
+                    format!("pair-{pairing}"),
                     "server",
                     self.server.b_id.clone(),
                 )
@@ -1017,6 +1017,11 @@ impl<'a> Trial<'a> {
     }
 
     fn see_the_question(&mut self, turned: bool) {
+        if turned && self.picked == Who::Boss && self.left {
+            self.count_one(
+                "back at 33, whose question was left before (rule changed after results)",
+            );
+        }
         if turned && self.picked == Who::Boss && self.questions > 0 && !self.left {
             let asks = |it: &Self| {
                 let seen = fox::seen(it.laptop.app.world());
@@ -1139,7 +1144,7 @@ impl<'a> Trial<'a> {
                     let pairing = self.pairings;
                     self.pairings += 1;
                     self.paired = Some(pairing);
-                    locked(&self.net.way).pairing = Some(format!("pair {pairing}"));
+                    locked(&self.net.way).pairing = Some(format!("pair-{pairing}"));
                     self.grant();
                     self.net.connect();
                 }
@@ -1182,7 +1187,7 @@ impl<'a> Trial<'a> {
         locked(&self.net.way).pairing = None;
         self.net.cut();
         let client = locked(&self.net.way).client.clone();
-        let gone = client.map(|client| client.remove(format!("pair {pairing}")));
+        let gone = client.map(|client| client.remove(format!("pair-{pairing}")));
         self.frames(3);
         drop(gone);
         // What waited there is dropped (?2). What an agent has begun with stays.
@@ -1435,6 +1440,9 @@ impl<'a> Trial<'a> {
                 .cloned()
                 .collect();
             let says = |text: &str| about.iter().any(|it| it.contains(text));
+            if *to == Who::B && there && says("not found here") {
+                self.count_one("its answer was not found");
+            }
             // M7
             if there && says("not sent") {
                 self.breaks("M7", format!("{said:?} is there, she said {about:?}"));
