@@ -759,7 +759,16 @@ impl Judge<'_> {
                     self.compacted(agent, text);
                 }
             }
-            Action::Fork { agent, fork } if done => self.forked(agent, fork),
+            Action::Fork {
+                agent,
+                fork,
+                before,
+            } if done => {
+                self.forked(agent, fork);
+                if let Some(before) = before {
+                    self.branched(fork, before);
+                }
+            }
             Action::Rewind { agent, text } if done => self.takes_back(agent, text),
             Action::Unpair { node } if done => {
                 self.removed.insert(node.clone());
@@ -1117,10 +1126,8 @@ impl Judge<'_> {
         let said = said.filter(|(_, to)| to.as_ref() == Some(agent));
         let mut all: BTreeSet<String> = said.map(|(id, _)| id.clone()).collect();
         all.extend(self.inherited.get(agent).cloned().unwrap_or_default());
-        // What was taken back is in its log too, and is back if the power goes now.
-        let back = self.rewound.iter().filter(|(of, _)| of == agent);
-        let back: Vec<_> = back.map(|(_, id)| (fork.clone(), id.clone())).collect();
-        self.rewound.extend(back);
+        // What was cut out of the conversation where it stood is in its log still, and
+        // a fork ends with a turn. So it may have that again.
         self.inherited.insert(fork.clone(), all);
         let issued = self.issued.get(agent).cloned().unwrap_or_default();
         self.issued.insert(fork.clone(), issued);
@@ -1136,6 +1143,20 @@ impl Judge<'_> {
         });
         let known = known.collect();
         self.known.insert(fork.clone(), known);
+    }
+
+    /// `fork` has nothing of `id` and what came after it.
+    fn branched(&mut self, fork: &AgentRef, id: &str) {
+        let from = self.order.iter().position(|other| other == id);
+        let after = self.order.iter().skip(from.unwrap_or(usize::MAX));
+        let all = self.inherited.get(fork).cloned().unwrap_or_default();
+        let gone = after.filter(|id| all.contains(*id) && !self.summaries.contains(*id));
+        let gone: Vec<String> = gone.cloned().collect();
+        self.rewound
+            .extend(gone.into_iter().map(|id| (fork.clone(), id)));
+        // It ends with a turn, so what was said during that can be missing too.
+        self.lacking.insert(fork.clone());
+        self.known.remove(fork);
     }
 
     /// Whether the exchange is one of `agent`, also by what it was forked from.
@@ -1981,7 +2002,8 @@ impl Judge<'_> {
             self.breach(Gate::Alive, what);
             return;
         }
-        if self.idle.contains(agent) {
+        // Other implementations may go on with a turn. Rig stops it.
+        if self.idle.contains(agent) && self.scenario.family.ends_with("of Rig") {
             let what = format!("{agent} began by itself after its session had died");
             self.breach(Gate::Exchanges, what);
         }

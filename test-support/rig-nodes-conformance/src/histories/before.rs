@@ -217,7 +217,7 @@ impl Maker {
             dice: seed ^ 0x5eed_0b0b_cafe_f00d,
             story: Scenario {
                 name: String::new(),
-                family: "random history".to_owned(),
+                family: "random history of Rig".to_owned(),
                 exchanges: BTreeMap::new(),
                 steps: Vec::new(),
                 grants: Vec::new(),
@@ -960,6 +960,7 @@ impl Maker {
                     Action::Fork {
                         agent: at,
                         fork: to,
+                        before: None,
                     },
                 );
                 self.enter(fork);

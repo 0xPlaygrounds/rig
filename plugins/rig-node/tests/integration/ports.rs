@@ -135,6 +135,14 @@ impl Issued {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The id of the call of `agent` whose payload is in `text`.
+    fn by_payload(&self, agent: &str, text: &str) -> Option<String> {
+        let issued = self.of();
+        let mut calls = issued.get(agent)?.iter();
+        let found = calls.find(|(payload, _)| text.contains(payload));
+        found.map(|(_, id)| id.clone())
+    }
+
     /// `fork` has all that `agent` has.
     pub(super) fn copy(&self, agent: &str, fork: &str) {
         let mut issued = self.of();
@@ -302,6 +310,12 @@ fn read(agent: &str, issued: &Issued, raw: String) -> Option<ModelRequest> {
             };
             let mut call = call.map(str::to_owned);
             let mut status = told(&text).filter(|_| role == Role::Tool);
+            // What a restart says of a call that went on in the background names it by
+            // its arguments.
+            if call.is_none() && text.contains("The background call of `") {
+                call = issued.by_payload(agent, &text);
+                status = call.as_ref().and_then(|_| told(&text));
+            }
             if let Some(effect) = effect(&text).map(str::to_owned) {
                 match &call {
                     Some(call) => drop(background.insert(effect, call.clone())),

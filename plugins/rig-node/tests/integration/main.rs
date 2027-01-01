@@ -294,7 +294,11 @@ impl Adapter for Trial<'_> {
                     Outcome::Unknown
                 }
             },
-            Action::Fork { agent, fork } => done(network.fork(self.world, agent, fork)),
+            Action::Fork {
+                agent,
+                fork,
+                before,
+            } => done(network.fork(self.world, (agent, before.as_deref()), fork)),
             Action::Rewind { agent, text } => done(network.rewind(agent, text)),
             Action::Unpair { node } => {
                 self.screens.retain(|_, screen| screen.from != *node);

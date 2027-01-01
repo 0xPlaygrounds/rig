@@ -243,7 +243,10 @@ impl Maker {
             dice: seed ^ 0x5eed_0b0b_cafe_f00d,
             story: Scenario {
                 name: String::new(),
-                family: "random history".to_owned(),
+                family: match real {
+                    true => "random history of Rig".to_owned(),
+                    false => "random history".to_owned(),
+                },
                 exchanges: BTreeMap::new(),
                 steps: Vec::new(),
                 grants: Vec::new(),
@@ -1043,13 +1046,16 @@ impl Maker {
             _ => {
                 let fork = AgentRef::new(&at.node, "f");
                 let to = fork.clone();
-                self.does(
-                    kind,
-                    Action::Fork {
-                        agent: at,
-                        fork: to,
-                    },
-                );
+                let before = match self.chance(50) {
+                    true => self.pick(said),
+                    false => None,
+                };
+                let act = Action::Fork {
+                    agent: at,
+                    fork: to,
+                    before,
+                };
+                self.does(kind, act);
                 self.enter(fork);
             }
         }

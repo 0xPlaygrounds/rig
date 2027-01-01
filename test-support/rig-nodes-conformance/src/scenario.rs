@@ -74,8 +74,14 @@ pub enum Action {
     Report { agent: AgentRef, text: String },
     /// The conversation of `agent` is compacted into the summary `text`.
     Compact { agent: AgentRef, text: String },
-    /// A new agent `fork` goes on from all that `agent` has, which rests.
-    Fork { agent: AgentRef, fork: AgentRef },
+    /// A new agent `fork` goes on from all that `agent` has, which rests. Or from
+    /// what it had before the person said `before`, as Rig takes something back.
+    Fork {
+        agent: AgentRef,
+        fork: AgentRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+    },
     /// The person takes back what they said to `agent` from `text` on. It rests.
     Rewind { agent: AgentRef, text: String },
     /// The person types `text` at `surface`, and takes its machine `node` out before

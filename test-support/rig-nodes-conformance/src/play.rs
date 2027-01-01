@@ -262,6 +262,15 @@ impl Player<'_> {
                 text: words(text),
                 readable: *readable,
             },
+            Action::Fork {
+                agent,
+                fork,
+                before,
+            } => Action::Fork {
+                agent: agent.clone(),
+                fork: fork.clone(),
+                before: before.as_deref().map(words),
+            },
             Action::Rewind { agent, text } => Action::Rewind {
                 agent: agent.clone(),
                 text: words(text),

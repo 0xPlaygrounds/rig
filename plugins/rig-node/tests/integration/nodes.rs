@@ -144,9 +144,10 @@ impl Network {
     pub(super) fn fork(
         &mut self,
         outside: &World,
-        agent: &AgentRef,
+        (agent, before): (&AgentRef, Option<&str>),
         fork: &AgentRef,
     ) -> Result<()> {
+        let cut = before.map(str::to_owned);
         let source = self.id(agent).context("no such agent")?;
         let (send, before) = channel();
         self.order(&agent.node, move |app| {
@@ -156,12 +157,32 @@ impl Network {
                 .iter(world)
                 .map(|(entity, id)| (entity, id.0.clone()))
                 .collect();
-            if let Some((entity, _)) = all.iter().find(|(_, id)| *id == source) {
-                world.spawn(ForkAgent::new(*entity, None));
+            let source = all.iter().find(|(_, id)| *id == source).map(|(it, _)| *it);
+            let conversation = source.and_then(|it| world.get::<Conversation>(it));
+            // The last message it keeps, if it is not to have all.
+            let through = cut.as_ref().map(|text| {
+                let conversation = conversation?;
+                let mut messages = conversation.messages().iter();
+                let at = messages.position(|message| {
+                    let message = serde_json::to_string(message).unwrap_or_default();
+                    message.contains(text.as_str())
+                })?;
+                conversation.id(at.checked_sub(1)?)
+            });
+            let asked = match (source, through) {
+                (Some(source), None) => Some(ForkAgent::new(source, None)),
+                (Some(source), Some(Some(through))) => Some(ForkAgent::new(source, Some(through))),
+                // It was the first, so there is nothing to go on from.
+                _ => None,
+            };
+            let asks = asked.is_some();
+            if let Some(asked) = asked {
+                world.spawn(asked);
             }
-            let _ = send.send(all.into_iter().map(|(_, id)| id).collect::<BTreeSet<_>>());
+            let ids = all.into_iter().map(|(_, id)| id);
+            let _ = send.send(asks.then(|| ids.collect::<BTreeSet<_>>()));
         })?;
-        let before: BTreeSet<String> = before.recv()?;
+        let before: BTreeSet<String> = before.recv()?.context("nothing is before that")?;
         let began = std::time::Instant::now();
         let id = loop {
             let (send, now) = channel();
