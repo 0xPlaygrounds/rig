@@ -178,3 +178,40 @@ fn a_session_that_restarted_gives_it_anew_wherever_it_counts() {
         assert_eq!(reader.rows(), rows(&["a"]));
     }
 }
+
+/// Another machine can send any number. One that no row can have is refused, and
+/// what is here stays.
+#[test]
+fn places_that_no_row_can_have_are_refused() {
+    let most = usize::MAX;
+    let mut fresh = Reader::new(target("a"));
+    let asked = fresh.next();
+    for first in [most, most - 1] {
+        let all = snapshot("run", 10, first, &["c", "d"]);
+        assert_eq!(fresh.take(&asked, all), None, "{first}");
+    }
+    assert_eq!(fresh.at(), None);
+
+    let mut old = reader();
+    let asked = old.older();
+    assert!(asked.is_some());
+    for first in [most, most - 1] {
+        let rows = rows(&["a", "b"]);
+        let above = Reply::Older { first, rows };
+        let taken = asked.as_ref().and_then(|asked| old.take(asked, above));
+        assert_eq!(taken, None, "{first}");
+    }
+    let asked = old.next();
+    for at in [most, most - 1, 6] {
+        assert_eq!(old.take(&asked, delta(11, at, &["x", "y"])), None, "{at}");
+    }
+    assert_eq!((old.first(), old.rows()), (2, &*rows(&["c", "d", "e"])));
+
+    // The last places that there are, and then one more than that.
+    let end = snapshot("run", 10, most - 1, &["c"]);
+    let asked = fresh.next();
+    assert_eq!(fresh.take(&asked, end), Some(Change::All));
+    let asked = fresh.next();
+    assert_eq!(fresh.take(&asked, delta(11, most, &["d"])), None);
+    assert_eq!(fresh.rows(), rows(&["c"]));
+}
