@@ -3,8 +3,6 @@
 import { sleep, within } from './play.js'
 
 const [START, ANSWER] = [5000, 3000]
-/** More than this in a second is no person and no work of a page. */
-const FLOOD = 500
 
 /** Opens a version. Without `use`, which hears what it asks for and how it fails, it is on trial: nobody sees it, and its keys are made up. */
 export async function open(src, use) {
@@ -32,10 +30,8 @@ export async function open(src, use) {
     if (source !== frame.contentWindow || port || data !== 'rig') return
     const { port1, port2 } = new MessageChannel()
     port = port1
-    let [since, heard] = [0, 0]
-    port.onmessage = ({ data: { n, value, error, action, fault, ready: listens } }) => {
-      if (performance.now() - since > 1000) [since, heard] = [performance.now(), 0]
-      if (++heard > FLOOD) {
+    port.onmessage = ({ data: { n, value, error, action, fault, flood, ready: listens } }) => {
+      if (flood) { // and it says no more
         port.close()
         faults.push('It says too much')
         use?.floods(page)

@@ -7,7 +7,15 @@
   let port = null
   const early = []
   let hear = null
-  const post = message => { if (port) port.postMessage(message); else early.push(message) }
+  /** More than this in a second is no person and no work of a page. It is counted here, as a tab that gets it all falls behind and never sees how much it is. */
+  const FLOOD = 500
+  let [since, said] = [0, 0]
+  const post = message => {
+    if (said > FLOOD) return
+    if (performance.now() - since > 1000) [since, said] = [performance.now(), 0]
+    if (++said > FLOOD) message = { flood: true }
+    if (port) port.postMessage(message); else early.push(message)
+  }
 
   /** Where `word` is laid out, and where it can be read now. */
   function count(word) {
