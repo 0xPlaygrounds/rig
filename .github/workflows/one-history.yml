@@ -1,0 +1,28 @@
+name: One history
+on:
+  push:
+    branches: [nodes/one-history-walk]
+permissions:
+  contents: read
+jobs:
+  history:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: clippy
+          alsa: 'true'
+      - name: Archive, transcript, compaction, forks and ACP
+        shell: bash
+        run: |
+          packages=(-p rig-ecs -p rig-tui -p rig-basics -p rig-mcp-client --features rig-mcp-client/acp)
+          result=0
+          cargo test --locked --lib --no-fail-fast --keep-going "${packages[@]}" -- fork:: transcript:: view:: compaction:: sessions::forks:: acp:: || result=1
+          cargo test --locked --doc -p rig-ecs archive:: || result=1
+          cargo clippy --locked --no-deps --keep-going --tests "${packages[@]}" || result=1
+          cargo clippy --locked --no-deps --no-default-features -p rig-basics || result=1
+          exit "$result"
