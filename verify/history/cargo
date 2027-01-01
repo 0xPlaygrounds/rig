@@ -5,6 +5,7 @@ case "$1" in
     build)
         echo "$$" >> "$HISTORY/builds"
         while test -e "$HISTORY/gate"; do sleep .01; done
+        if test -e "$HISTORY/old"; then echo "error: cannot build" >&2; exit 101; fi
         dir="$HISTORY/home/target/debug"
         mkdir -p "$dir"
         cp "$FIXTURE/agent" "$dir/new"

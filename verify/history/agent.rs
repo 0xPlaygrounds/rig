@@ -26,9 +26,16 @@ fn scripted_history_terminal() -> std::io::Result<()> {
         let line = format!("{name}\t{pid}\t{session}\t{run}\t{}\n", cwd.display());
         out.write_all(line.as_bytes())
     };
+    // An older build neither marks itself ready nor asks for the mouse.
+    let old = lab.join("old").exists();
     let emit = || -> std::io::Result<()> {
         let mut out = std::io::stdout().lock();
-        write!(out, "\x1b[?2004h\x1b[?1006hVIEW:{pid}\n")?;
+        let mouse = if old || lab.join("no-mouse").exists() {
+            ""
+        } else {
+            "\x1b[?1006h"
+        };
+        write!(out, "\x1b[?2004h{mouse}VIEW:{pid}\n")?;
         out.flush()
     };
     let tick = Duration::from_millis(5);
@@ -71,7 +78,9 @@ fn scripted_history_terminal() -> std::io::Result<()> {
     while lab.join("before-screen").exists() {
         std::thread::sleep(tick);
     }
-    app.cleanup();
+    if !old {
+        app.cleanup();
+    }
     event("screen")?;
     if lab.join("early-mode").exists() {
         emit()?;
@@ -79,7 +88,9 @@ fn scripted_history_terminal() -> std::io::Result<()> {
     while lab.join("before-ready").exists() {
         std::thread::sleep(tick);
     }
-    app.update();
+    if !old {
+        app.update();
+    }
     event("ready")?;
     emit()?;
     loop {
@@ -91,13 +102,28 @@ fn scripted_history_terminal() -> std::io::Result<()> {
             let mut out = std::io::stdout().lock();
             out.write_all(b"\x1b[?1006l\x1b[?2004l")?;
             out.flush()?;
+            if action == "program" {
+                // Another program has the terminal; its input lands in the same ledger.
+                write!(out, "PROGRAM\n")?;
+                out.flush()?;
+                drop(out);
+                while !lab.join("program-done").exists() {
+                    std::thread::sleep(tick);
+                }
+                fs::remove_file(lab.join("program-done"))?;
+                emit()?;
+                event("back")?;
+                continue;
+            }
             if action == "reload" || action.starts_with("switch ") {
                 fs::write(std::path::Path::new(&run).join("end"), action)?;
                 std::process::exit(75);
             }
             std::process::exit(0);
         }
-        app.update();
+        if !old {
+            app.update();
+        }
         if app.should_exit().is_some() {
             std::process::exit(1);
         }

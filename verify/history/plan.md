@@ -7,3 +7,7 @@ First diagnostic freeze ab107e720a193771ba6e073a3d722b0e9cd66753, 216 initial hi
 ## Blind comparison with the reader's seven on ab107e720
 
 Five of seven found by the sealed model: the build before anything is held, a paste opener split by a pause, leftover input in rig-hold, marks that fail, stale marks. Missed: a failed build that falls back to an older agent, whose view never gets its sign, so typing is ignored for good; and RunInTerminal, after which input stays shut. Both transitions are added only after the 90-fault exam.
+
+## Second model, written after the exam had started
+
+New transitions: a failed build that falls back to an older agent, and another program in the terminal. Changed expectations for 62a049dd9, as decided by its contract: a build is not held, so status is `none` and the caller's window says so; input stays open across a reload and a split paste arrives whole. A lone Escape after 100 ms is a key. An agent killed while its launcher waits for the build lock must not read as running; a launcher that is itself stopped cannot know, and that case is no longer counted. 240 histories from seed 700000 on both revisions first, then the 2,000.

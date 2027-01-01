@@ -66,7 +66,7 @@ KEYS = [b'q', b'\r', b'\x1b[A', b'\x1bOD', '犬'.encode(), '🦊'.encode(), b'\x
 PASTE = b'\x1b[200~first\rsecond\nlast\x1b[201~'
 ATOMS = KEYS + [PASTE]
 FAMILIES = ('life', 'handoff', 'gate', 'epoch', 'mark', 'ordinary', 'race', 'disk',
-            'cut', 'split', 'late', 'reload', 'debris', 'crash', 'pause', 'homes', 'stale', 'transition')
+            'cut', 'split', 'late', 'reload', 'debris', 'crash', 'pause', 'homes', 'stale', 'transition', 'fallback', 'program')
 
 
 def generate(seed):
@@ -96,6 +96,17 @@ def generate(seed):
         add('deny', 'space' if family == 'disk' else 'access')
         add('release')
         add('restore')
+    elif family == 'stale' and seed % 3:
+        add('stale', 'agent')
+        return steps
+    elif family == 'fallback':
+        add('fallback')
+        for _ in range(r.randint(1, 3)):
+            add('input', r.randrange(len(ATOMS)))
+            add(pick(['close', 'open']))
+        add('input', r.randrange(len(ATOMS)))
+        add('stop')
+        return steps
     elif family == 'gate':
         start(gate='gate')
         op=pick(['status', 'status', 'stop-building', 'interrupt'])
@@ -112,8 +123,11 @@ def generate(seed):
             add('old', pick(['pid', 'socket', 'lock']))
         start()
     if family == 'stale':
-        add('stale', pick(['agent','launcher']))
+        add('stale', 'launcher')
         return steps
+    if family == 'program':
+        add('program', r.randrange(len(ATOMS)), bool(r.getrandbits(1)))
+        input_step()
     if family == 'transition':
         add('transition', r.randrange(1,7), pick([25,150,300]))
     if family in ('handoff', 'cut', 'split', 'life'):

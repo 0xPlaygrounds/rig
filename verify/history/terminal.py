@@ -152,6 +152,8 @@ class Terminal:
         return self.command('status').stdout.decode().strip()
 
     def expect(self,status):
+        if status=='running' and (self.lab/'old').exists():
+            status='starting'
         check('status',status,self.status())
 
     def event(self, name, exclude=0):
@@ -289,16 +291,15 @@ class Terminal:
             self.start(args[1],args[0],'',True)
         elif op=='status':
             if self.gate=='gate':
-                check('discoverable-build','starting',self.status())
+                # The build stays in the caller's window. Nothing is held, and the caller is told so.
+                self.expect('none')
+                check('build-says-so',True,bool(await_(lambda:b'Not yet in the background' in self.pending.read(),1)))
             else:
                 self.expect(self.m.status)
         elif op=='stop-building':
             require(self.gate=='gate')
             check('stoppable-build',0,self.command('stop','--yes').returncode)
-            self.pending.exit('stoppable-build')
-            self.expect('none')
-            self.m.end()
-            self.gate=''
+            check('build-goes-on',None,self.pending.p.poll())
         elif op=='interrupt':
             require(self.gate=='gate')
             self.pending.p.send_signal(signal.SIGINT)
@@ -379,6 +380,8 @@ class Terminal:
                 # Accept a closed prefix of a paste, but no torn delimiter or key.
                 actual=self.ledger.read_bytes()
                 choices=[prior]
+                if n==1 and pause>=100 and atom[:1]==b'\x1b':
+                    choices.append(prior+b'\x1b')  # By then it is an Escape key.
                 if key==7 and n>=6:
                     choices.append(prior+atom[:min(n,len(atom)-6)]+atom[-6:])
                 if actual not in choices:
@@ -408,22 +411,55 @@ class Terminal:
                 check('late-answer',True,code!=0)
             self.asked=None
         elif op=='stale':
-            require(self.m.ready)
-            # A dead agent cannot possibly own a ready terminal, even if its
-            # launcher is stopped before it could process the exit status.
+            require(self.m.ready==(args[0]=='launcher'))
+            # The launcher still waits to promote the dead agent's build: another holds the lock.
             if args[0]=='agent':
-                os.kill(self.launcher,signal.SIGSTOP)
-                try:
+                self.start(False,'','before-ready')
+                with (self.home/'bin/lock').open('a') as lock:
+                    fcntl.flock(lock,fcntl.LOCK_EX)
+                    (self.lab/'before-ready').unlink()
+                    self.event('ready',self.old_pid)
+                    time.sleep(.15)
                     os.kill(self.pid,signal.SIGKILL)
                     check('agent-died',True,bool(await_(lambda:not live(self.pid))))
+                    time.sleep(.4)
                     check('dead-ready',False,self.status()=='running')
-                finally:
-                    os.kill(self.launcher,signal.SIGCONT)
+                self.gate=''
             else:
                 os.kill(self.launcher,signal.SIGKILL)
                 await_(lambda:not live(self.launcher))
                 check('dead-ready',False,self.status()=='running')
             self.m.end()
+        elif op=='fallback':
+            require(not self.m.owner)
+            (self.home/'bin').mkdir(exist_ok=True)
+            shutil.copy2(Path(os.environ['FIXTURE'])/'agent',self.home/'bin/good')
+            (self.lab/'old').touch()
+            self.old_pid=self.pid
+            self.event_offset=self.events.stat().st_size
+            self.m.start('')
+            self.view=Client(self,[self.rig,'node','start'],True)
+            self.m.present()
+            self.born(self.old_pid)
+            self.view.until(f'VIEW:{self.pid}'.encode())
+            self.m.ready=True
+            time.sleep(1)
+        elif op=='program':
+            require(self.m.ready)
+            self.focus()
+            atom=ATOMS[args[0]]
+            (self.lab/'next').write_text('program')
+            (self.lab/'next').replace(self.lab/'action')
+            self.view.until(b'PROGRAM')
+            self.view.send(atom)
+            self.m.send(self.m.current,atom)
+            await_(lambda:self.ledger.stat().st_size>=len(self.m.text),.6)
+            check('program-input',self.m.text,self.ledger.read_bytes())
+            if args[1]:
+                (self.lab/'no-mouse').touch()
+            (self.lab/'program-done').touch()
+            self.event('back')
+            time.sleep(.05)
         elif op=='transition':
             self.focus()
             n,delay=args
@@ -431,7 +467,8 @@ class Terminal:
             self.old_pid=self.pid
             self.event_offset=self.events.stat().st_size
             self.m.ready=False
-            (self.lab/'action').write_text('reload')
+            (self.lab/'next').write_text('reload')
+            (self.lab/'next').replace(self.lab/'action')
             self.born(self.old_pid)
             self.event('screen',self.old_pid)
             self.expect('starting')
@@ -441,8 +478,10 @@ class Terminal:
             (self.lab/'before-ready').unlink()
             self.reached()
             self.view.send(atom[n:])
-            time.sleep(.12)
-            check('cross-ready',b'',self.ledger.read_bytes())
+            await_(lambda:self.ledger.stat().st_size>=len(atom),.6)
+            # Once open, input stays open across a reload, and a paste stays whole.
+            check('cross-ready',atom,self.ledger.read_bytes())
+            self.m.text=atom
         elif op=='restart':
             require(self.m.ready)
             action=args[0]
