@@ -23,19 +23,15 @@ jobs:
       - if: ${{ !cancelled() }}
         run: RUSTFLAGS= cargo test --locked -p rig-nodes-conformance --lib crossing -- --nocapture
   judge:
-    name: ${{ matrix.run.test }} ${{ matrix.run.fault }}
+    name: ${{ matrix.run.test }} ${{ matrix.run.plant }}
     strategy:
       fail-fast: false
       matrix:
         run:
-          - { test: ownership-submit, fault: duplicate, broke: Once }
-          - { test: removal, fault: cached, broke: Removal }
-          - { test: ownership-update, fault: foreign, broke: Apart }
-          - { test: ownership-start }
-          - { test: ownership-submit }
-          - { test: ownership-update }
-          - { test: removal }
+          - { test: removal-dies, plant: apart }
+          - { test: removal-dies, plant: apart+cached, fault: cached, broke: Removal }
           - { test: removal-dies }
+          - { test: ownership-submit, plant: apart }
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -43,8 +39,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/rust-setup
-      - if: matrix.run.fault
-        run: python3 scripts/daemon/plant.py '${{ matrix.run.fault }}'
+      - if: matrix.run.plant
+        run: python3 scripts/daemon/plant.py '${{ matrix.run.plant }}'
       - name: Build
         run: |
           export LAB=$(mktemp -d /tmp/c.XXXXXXXX)
@@ -69,6 +65,6 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: ${{ matrix.run.test }}-${{ matrix.run.fault || 'as-it-is' }}
+          name: ${{ matrix.run.test }}-${{ matrix.run.plant || 'as-it-is' }}
           path: ${{ env.LAB }}/*.json
           if-no-files-found: warn

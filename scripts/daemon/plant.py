@@ -22,9 +22,17 @@ FAULTS = {
                 '            req.target.session = id.clone();\n'
                 '            req.target.agent = agent.agent.clone();\n'
                 '        }\n'),
+    # No fault, but what the design asks for: an OS session of its own for each owner.
+    'apart': ('crates/rig-nodes/examples/router.rs',
+              'let mut cmd = Command::new(env::var_os("CROSS_RIG").context("launcher")?);\n'
+              '        cmd.current_dir(work)\n            .process_group(0)\n',
+              'let mut cmd = Command::new("setsid");\n'
+              '        cmd.arg(env::var_os("CROSS_RIG").context("launcher")?);\n'
+              '        cmd.current_dir(work)\n'),
 }
-path, old, new = FAULTS[sys.argv[1]]
-text = open(path).read()
-assert text.count(old) == 1, text.count(old)
-open(path, 'w').write(text.replace(old, new))
-print('planted', sys.argv[1])
+for fault in sys.argv[1].split('+'):
+    path, old, new = FAULTS[fault]
+    text = open(path).read()
+    assert text.count(old) == 1, text.count(old)
+    open(path, 'w').write(text.replace(old, new))
+    print('planted', fault)

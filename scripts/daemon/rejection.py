@@ -40,10 +40,21 @@ def owners(name):
     return found
 
 
+def sid(pid):
+    return int(Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[3])
+
+
 def kill(name):
     daemon = daemons[name]
+    # What the kernel does to the others then is told by this.
+    before = [(it['session'], it['pid'], sid(it['pid'])) for it in owners(name)]
     daemon.kill()
     daemon.wait()
+    time.sleep(.5)
+    after = {it['pid'] for it in owners(name)}
+    for session, pid, where in before:
+        print('daemon', daemon.pid, 'died, owner', pid, 'of OS session', where,
+              'lives' if pid in after else 'DIED', file=sys.stderr, flush=True)
 
 
 def start(name):
