@@ -1130,10 +1130,13 @@ impl Judge<'_> {
                 Some(CallStatus::Refused) => truth.allows(Some(CallStatus::Failed)),
                 status => truth.allows(status),
             };
-            let quoted = result.map(|said| serde_json::to_string(&said.text).unwrap_or_default());
-            let quoted = quoted
-                .as_deref()
-                .map(|text| text.trim_matches('"').to_owned());
+            // A request can have a text in parts, each of whole lines.
+            let lines = result.into_iter().flat_map(|said| said.text.lines());
+            let mut lines = lines.filter(|line| !line.trim().is_empty());
+            let missing = lines.any(|line| {
+                let quoted = serde_json::to_string(line).unwrap_or_default();
+                !request.raw.contains(quoted.trim_matches('"'))
+            });
             self.saw(Gate::Honest);
             match (result, status) {
                 (None, _) => self.breach(
@@ -1150,7 +1153,7 @@ impl Judge<'_> {
                 ),
                 _ => {}
             }
-            if quoted.is_some_and(|text| !request.raw.contains(&text)) {
+            if missing {
                 self.breach(
                     Gate::Alive,
                     format!("the request does not have what the model is told of {place}"),

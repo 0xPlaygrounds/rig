@@ -498,6 +498,17 @@ impl World {
         unread.map(|write| write.op.clone())
     }
 
+    /// How many agents have a write on its way that the harness holds. They work,
+    /// and can do nothing about it.
+    pub(crate) fn holding(&self) -> usize {
+        let inner = self.inner();
+        let held = inner.writes.values();
+        let held = held.filter(|write| write.state == Written::Pending && !write.orphan);
+        held.map(|write| &write.agent)
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
     /// A write still on its way: it may yet take effect, or its live writer
     /// still waits.
     pub(crate) fn pending(&self) -> Option<String> {

@@ -35,6 +35,12 @@ impl Pace {
         quiet: 250,
         watch: 3_000,
     };
+    /// For real programs, which take a moment to begin what they were told.
+    pub const REAL: Self = Self {
+        wait: 60_000,
+        quiet: 1_500,
+        watch: 3_000,
+    };
     /// For what runs on the calling thread, such as the sample.
     pub const QUICK: Self = Self {
         wait: 40,
