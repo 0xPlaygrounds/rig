@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        area: [fixture]
+        area: [0, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -32,7 +32,7 @@ jobs:
       - run: |
           export FREEZE=ab107e720a193771ba6e073a3d722b0e9cd66753
           source verify/history/setup.sh
-          python3 -u "$FIXTURE/smoke.py"
+          bash "$FIXTURE/trial.sh" 483300 216 6 "${{ matrix.area }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
