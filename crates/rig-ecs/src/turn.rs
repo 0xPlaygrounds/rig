@@ -861,7 +861,7 @@ impl Stopper<'_, '_> {
             //    save it, and notify views before calls settle.
             let results =
                 tool_results_entry(slots.iter().map(|&(ref original, ref asked, entity)| {
-                    let kept = facts(world.get(entity), world.get(entity));
+                    let kept = world.get::<Published>(entity).map(Published::kept);
                     let outcome = world.get::<Outcome>(entity);
                     let outcome = outcome.map(|outcome| Cow::Borrowed(&**outcome));
                     (original, asked, kept, outcome)

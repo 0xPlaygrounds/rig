@@ -24,10 +24,8 @@ fn links(home: &Home, kind: Kind, text: &'static str) {
 }
 
 fn with_plugin(name: &str) -> TempHome {
-    let home = TempHome::new("rig-node", name);
     let on = format!("[plugins]\nenable = [\"{PLUGIN}\"]\n");
-    assert!(fs::write(home.settings(), on).is_ok());
-    home
+    TempHome::with_settings("rig-node", name, &on)
 }
 
 const OTHER: &str = "the rig with process 4711, which `rig node` does not hold, has the links";
