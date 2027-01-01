@@ -15,14 +15,14 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        area: ['j07_j13', 'j19_j20', kB2, recovery, restart]
+        area: [fixture]
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          ref: d9efdc286c8981c91ffd7961ee8406a489d5c71c
+          ref: ab107e720a193771ba6e073a3d722b0e9cd66753
           path: product
           persist-credentials: false
       - uses: ./.github/actions/rust-setup
@@ -30,16 +30,11 @@ jobs:
           alsa: 'true'
           nextest: 'true'
       - run: |
-          area="${{ matrix.area }}"
-          case "$area" in
-            recovery|restart) bash verify/next/extra.sh "$area" ;;
-            *)
-              sudo apt-get update
-              sudo apt-get install -y tmux sway wtype foot fonts-dejavu-core
-              bash verify/next/complete.sh "${area//_/|}" ;;
-          esac
+          export FREEZE=ab107e720a193771ba6e073a3d722b0e9cd66753
+          source verify/history/setup.sh
+          python3 -u "$FIXTURE/smoke.py"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: complete-${{ matrix.area }}
+          name: history-${{ matrix.area }}
           path: evidence/

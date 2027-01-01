@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+if test -n "${RIG_DESCRIBE:-}"; then
+    printf 'rig-describe 1\n' > "$RIG_DESCRIBE"
+    exit 0
+fi
+exec "$SCRIPTED_AGENT" scripted_history_terminal --nocapture --test-threads=1
