@@ -582,12 +582,22 @@ fn server(net: &Net, store: &MemoryStore, run: usize, known: Option<String>) -> 
     .init_resource::<Slow>()
     .add_systems(AgentPass, hold.in_set(Stage::Gate))
     .add_systems(Update, let_go.before(AgentLoop));
+    // It has its model before its first turn, also after a restart.
+    let model = answers(Who::B, run);
+    let connects = move |new: Query<Entity, Added<Agent>>, mut commands: Commands| {
+        for agent in &new {
+            commands
+                .entity(agent)
+                .insert(model_of(&model).expect("a model"));
+        }
+    };
+    app.add_systems(PreUpdate, connects);
+    collect::<Notice>(&mut app);
+    collect::<Recalled>(&mut app);
     app.finish();
     app.cleanup();
     app.update();
     let b = first_agent(app.world_mut()).expect("B");
-    let model = model_of(&answers(Who::B, run)).expect("a model");
-    app.world_mut().entity_mut(b).insert(model);
     if run == 0 {
         begun(&mut app, b);
         app.update();
@@ -1303,9 +1313,19 @@ impl<'a> Trial<'a> {
         self.keep();
         self.judge();
         if !self.wrong.is_empty() {
+            let waits = self.waits_at_b();
+            let world = self.server.app.world();
+            let notices = &world.resource::<Collected<Notice>>().0;
+            let notices: Vec<_> = notices.iter().map(|it| it.text.clone()).collect();
+            let back = &world.resource::<Collected<Recalled>>().0;
+            let back: Vec<_> = back.iter().map(|it| it.text.clone()).collect();
+            let all = tools::conversation(world, self.server.b);
             let seen = format!(
-                "SEEN: she said {:#?}, notices {:#?}",
-                self.told, self.notices
+                "SEEN: she said {:?}, notices {:?}, accepted {:?}. B has {all:?}, waiting \
+                 {waits:?}, notices {notices:?}, given back {back:?}",
+                self.told,
+                self.notices,
+                locked(&self.net.way).accepted,
             );
             self.wrong.push(seen);
         }
@@ -1503,7 +1523,7 @@ fn shrink(net: &Net, live: bool, steps: &[Step], wanted: &str) -> Vec<Step> {
     };
     let (mut steps, mut size) = (steps.to_vec(), steps.len() / 2);
     let began = Instant::now();
-    while size > 0 && began.elapsed() < Duration::from_secs(300) {
+    while size > 0 && began.elapsed() < Duration::from_secs(env("TRIAL_SHRINK", 300)) {
         let mut at = 0;
         while at < steps.len() {
             let end = (at + size).min(steps.len());

@@ -10,10 +10,10 @@ concurrency:
   cancel-in-progress: false
 jobs:
   first:
-    name: It builds, and the first schedules
+    name: It builds, the first schedules, and the planted faults
     if: github.ref == 'refs/heads/nodes/reverify-47-check'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
         with:
@@ -26,7 +26,22 @@ jobs:
           sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev || exit 1
           export RUSTFLAGS= CARGO_PROFILE_DEV_OPT_LEVEL=1
           cp Cargo.lock plugins/rig-voice/Cargo.lock
-          TRIAL_FROM=1 TRIAL_COUNT=150 TRIAL_THREADS=6 cargo test --manifest-path plugins/rig-voice/Cargo.toml --target-dir target/voice --lib -- --ignored --nocapture whoever_is_picked
+          play() {
+            cargo test --manifest-path plugins/rig-voice/Cargo.toml --target-dir target/voice --lib -- --ignored --nocapture whoever_is_picked 2>&1 | grep -vE "^ +(Compiling|Downloaded|Downloading) |^ +[0-9]+: |^ +at " | cut -c1-6000
+            return "${PIPESTATUS[0]}"
+          }
+          export TRIAL_FROM=1 TRIAL_COUNT=1000 TRIAL_THREADS=8 TRIAL_SHRINK=60
+          echo "== UNPLANTED"
+          result=0
+          play || result=1
+          export TRIAL_COUNT=300 TRIAL_SHRINK=15
+          for plant in P1 P2 P3 P4 P5 P6; do
+            python3 .github/nodes-plants.py "$plant" || exit 1
+            echo "== PLANT $plant"
+            play || true
+            git checkout -q -- crates plugins/rig-node plugins/rig-computer-use plugins/rig-voice/src
+          done
+          exit "$result"
   doors:
     name: The doors build, and 60 s each
     if: github.ref == 'refs/heads/nodes/reverify-47-doors'
