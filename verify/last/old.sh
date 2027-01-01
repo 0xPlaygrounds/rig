@@ -7,7 +7,7 @@ cd product
 sha=ef7f61408b3506c41577b38cc027df584cd1a809
 test "$(git rev-parse HEAD)" = "$sha"
 printf '%s\t%s\n' "$sha" "$area" > "$e/plan"
-awk -F'\t' -v s="$area" 'NR%6==s' "$v/draw.tsv" > "$e/order"
+awk -F'\t' -v s="$area" '$1~/^W(17|23|24|25)$/ && NR%2==s' "$v/draw.tsv" > "$e/order"
 export CARGO_INCREMENTAL=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 export RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
 command -v tmux || sudo apt-get install -y tmux

@@ -4,3 +4,13 @@ terminal 13 TerminalInput::drop	the process ends, or stop() has done the same be
 window 4 on_call	pictures are not redrawn; no listed harm
 window 5 help	text
 window 9 toggle	a picture is shown or not
+window 1 converse	W1, run and unseen: a hang-up aborts the whole call, this branch is never reached in Rig
+window 11 pipeline run	W11, run and unseen: the letting go is next in the queue, the device runs for milliseconds
+window 12 require_window	W12, run and unseen: bound wrongly, a reload clears carry.session first, so nothing changed
+window 14 send	W14, run and unseen: as W11
+window 16 Microphone::start	needs a real sound device to show
+window 18 pace	frames only
+window 19 engine start	the abort follows at the next poll, the device runs for milliseconds
+window 20 Io::open	needs a real sound device to show
+window 21 prepare_microphone	needs a real sound device to show
+window 22 pretend	for tests

@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        area: [old-0, model-0, old-1, model-1, old-2, model-2, old-3, model-3, old-4, model-4, old-5, model-5]
+        area: [old-0, old-1, model-0, model-1, proof-0]
         freeze: [ef7f61408b3506c41577b38cc027df584cd1a809]
     steps:
       - uses: actions/checkout@v5
@@ -38,5 +38,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: last-${{ matrix.area }}-${{ matrix.freeze }}
+          name: lastb-${{ matrix.area }}-${{ matrix.freeze }}
           path: evidence/

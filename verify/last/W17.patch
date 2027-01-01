@@ -1,0 +1,11 @@
+--- a/plugins/rig-voice/src/plugin.rs
++++ b/plugins/rig-voice/src/plugin.rs
+@@ -271,7 +271,7 @@
+ fn connect(app: &mut App) {
+     app.init_resource::<VoiceWanted>()
+         .add_systems(PostStartup, |mut wanted: ResMut<VoiceWanted>| {
+-            wanted.open = false
++            let _ = &mut wanted;
+         })
+         .init_resource::<CanTalk>()
+         .init_resource::<Live>()

@@ -1,0 +1,24 @@
+T1	plugins/rig-workspaces/src/hold/paths.rs	An ordinary rig-hold program is treated as a held Rig: its views drop what is typed.
+T2	plugins/rig-workspaces/src/hold/holder.rs	An ordinary workspace is started in the held Rig's place: one named node is taken for Rig and ended by `rig node stop`.
+T3	plugins/rig-tui/src/input.rs	A paste of several lines loses all but its first line.
+T5	crates/rig-cli/src/node.rs	What was typed while a start failed goes to the shell.
+T7	plugins/rig-workspaces/src/hold/state.rs	The window agent stops listening after 250 ms, so a closed window cannot be brought back.
+T8	plugins/rig-workspaces/src/hold/state.rs	A stop that was asked for is not noticed: Rig cannot be ended.
+T9	plugins/rig-workspaces/src/hold/state.rs	Stop says `stopped` although the holder never confirmed it.
+T10	crates/rig-cli/src/node.rs	Status says `running` while input is still thrown away.
+T11	crates/rig-cli/src/node.rs	From another desktop `rig --window` says it worked and shows the window there.
+T12	plugins/rig-workspaces/src/hold/detach.rs	A key whose bytes arrive apart is torn.
+T14	plugins/rig-workspaces/src/hold/detach.rs	The rest of a key cut off by a pause is typed into Rig as text.
+T15	plugins/rig-workspaces/src/hold/pty.rs	The holder names itself as the launcher, so the state of the run is never found.
+W1	plugins/rig-voice/src/engine.rs	After voice is stopped the microphone stays open until the provider closes.
+W2	plugins/rig-tui/src/window.rs	Rig no longer knows its own window: closing does nothing and each show opens one more.
+W3	plugins/rig-voice/src/engine.rs	A voice session that is let go keeps the microphone while it still connects.
+W6	crates/rig-cli/src/run.rs	A pasted secret keeps the end-of-paste marker.
+W7	plugins/rig-tui/src/window/resident.rs	After a reload with the window closed, nothing knows it is closed: the microphone can open.
+W8	crates/rig-cli/src/run.rs	After an update the launcher no longer knows that it is held: it asks for a secret nobody sees, or ends.
+W10	plugins/rig-voice/src/plugin.rs	With the window closed, voice can be switched on.
+W11	plugins/rig-voice/src/pipeline.rs	A key let go while the device is found still starts the recording.
+W12	crates/rig-cli/src/run.rs	A new build without a window replaces the one that has it: the agents end on a reload.
+W13	crates/rig-harness/src/host/launcher.rs	After one failed mark the status stays `starting` for good.
+W14	plugins/rig-voice/src/pipeline.rs	Letting the key go does not call off a recording that is still to begin.
+W15	plugins/rig-tui/src/window/resident.rs	Showing a closed window reports failure, and the next reload hides it again.

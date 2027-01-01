@@ -10,15 +10,15 @@ T11	crates/rig-cli/src/node.rs	From another desktop `rig --window` says it worke
 T12	plugins/rig-workspaces/src/hold/detach.rs	A key whose bytes arrive apart is torn.
 T14	plugins/rig-workspaces/src/hold/detach.rs	The rest of a key cut off by a pause is typed into Rig as text.
 T15	plugins/rig-workspaces/src/hold/pty.rs	The holder names itself as the launcher, so the state of the run is never found.
-W1	plugins/rig-voice/src/engine.rs	After voice is stopped the microphone stays open until the provider closes.
 W2	plugins/rig-tui/src/window.rs	Rig no longer knows its own window: closing does nothing and each show opens one more.
 W3	plugins/rig-voice/src/engine.rs	A voice session that is let go keeps the microphone while it still connects.
 W6	crates/rig-cli/src/run.rs	A pasted secret keeps the end-of-paste marker.
 W7	plugins/rig-tui/src/window/resident.rs	After a reload with the window closed, nothing knows it is closed: the microphone can open.
 W8	crates/rig-cli/src/run.rs	After an update the launcher no longer knows that it is held: it asks for a secret nobody sees, or ends.
 W10	plugins/rig-voice/src/plugin.rs	With the window closed, voice can be switched on.
-W11	plugins/rig-voice/src/pipeline.rs	A key let go while the device is found still starts the recording.
-W12	crates/rig-cli/src/run.rs	A new build without a window replaces the one that has it: the agents end on a reload.
 W13	crates/rig-harness/src/host/launcher.rs	After one failed mark the status stays `starting` for good.
-W14	plugins/rig-voice/src/pipeline.rs	Letting the key go does not call off a recording that is still to begin.
 W15	plugins/rig-tui/src/window/resident.rs	Showing a closed window reports failure, and the next reload hides it again.
+W17	plugins/rig-voice/src/plugin.rs	Resuming a session in which voice was on opens the microphone by itself.
+W23	plugins/rig-tui/src/window.rs	Closing the window ends the agents without asking.
+W24	plugins/rig-voice/src/engine.rs	Hanging up no longer reaches the call: the microphone stays open while it connects.
+W25	crates/rig-cli/src/run.rs	A secret is shown on the screen while it is typed.

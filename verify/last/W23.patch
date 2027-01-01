@@ -1,0 +1,11 @@
+--- a/plugins/rig-tui/src/window.rs
++++ b/plugins/rig-tui/src/window.rs
+@@ -278,7 +278,7 @@
+     {
+         #[cfg(unix)]
+         if let Some(mut resident) = resident {
+-            return resident.close(close.window, &home, &mut commands);
++            let _ = (&mut resident, &home);
+         }
+         commands.trigger(Exit(ExitReason::Quit));
+     }

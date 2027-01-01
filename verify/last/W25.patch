@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/run.rs
++++ b/crates/rig-cli/src/run.rs
+@@ -1427,7 +1427,7 @@
+     let (watch, mut input) = (stop::Watch::start(), stop::Stdin);
+     #[cfg(not(unix))]
+     let mut input = std::io::stdin().lock();
+-    let mode = TypeAhead::set(launch, &["-echo", "-icanon", "-isig"]);
++    let mode = TypeAhead::set(launch, &["-icanon", "-isig"]);
+     let mut stderr = std::io::stderr();
+     write!(stderr, "{} ({}): ", secret.help, secret.name)?;
+     stderr.flush()?;

@@ -1,0 +1,12 @@
+--- a/plugins/rig-voice/src/engine.rs
++++ b/plugins/rig-voice/src/engine.rs
+@@ -178,7 +178,8 @@
+ 
+ impl Handle {
+     pub(crate) fn channels() -> (Self, Sender<Up>, Receiver<Down>, AbortRegistration) {
+-        let (interrupt, stop) = AbortHandle::new_pair();
++        let (interrupt, _) = AbortHandle::new_pair();
++        let (_, stop) = AbortHandle::new_pair();
+         let (up, ups) = channel();
+         let (down, downs) = channel();
+         (

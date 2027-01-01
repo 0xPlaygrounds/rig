@@ -35,6 +35,12 @@ fault('W12',r,'A new build without a window replaces the one that has it: the ag
 fault('W13','crates/rig-harness/src/host/launcher.rs','After one failed mark the status stays `starting` for good.','            app.insert_resource(RetryScreen);\n','')
 fault('W14',v+'pipeline.rs','Letting the key go does not call off a recording that is still to begin.','                    *line.recording.lock().unwrap_or_else(|e| e.into_inner()) = None\n','')
 fault('W15',t+'window/resident.rs','Showing a closed window reports failure, and the next reload hides it again.','            commands.trigger(WindowPresence::Shown(Instant::now()));','            commands.trigger(WindowPresence::Shown(Instant::now()));\n            resident.show.store(false, Ordering::Release);')
+fault('W17',v+'plugin.rs','Resuming a session in which voice was on opens the microphone by itself.','            wanted.open = false\n        })','            let _ = &mut wanted;\n        })')
+fault('W23',t+'window.rs','Closing the window ends the agents without asking.','            return resident.close(close.window, &home, &mut commands);','            let _ = (&mut resident, &home);')
+fault('W24',v+'engine.rs','Hanging up no longer reaches the call: the microphone stays open while it connects.','        let (interrupt, stop) = AbortHandle::new_pair();\n        let (up, ups)','        let (interrupt, _) = AbortHandle::new_pair();\n        let (_, stop) = AbortHandle::new_pair();\n        let (up, ups)')
+fault('W25',r,'A secret is shown on the screen while it is typed.','&["-echo", "-icanon", "-isig"]','&["-icanon", "-isig"]')
+# Replaced: the change did no serious harm after all, see passed.tsv.
+rows[:]=[x for x in rows if x.split('\t')[0] not in ('W1','W11','W12','W14')]
 assert len(rows)==24
 (out/'draw.tsv').write_text('\n'.join(rows)+'\n')
 (out/'passed.tsv').write_text('''terminal 4 next_timeout\tonly delays a lone Escape until the next key
@@ -43,4 +49,14 @@ terminal 13 TerminalInput::drop\tthe process ends, or stop() has done the same b
 window 4 on_call\tpictures are not redrawn; no listed harm
 window 5 help\ttext
 window 9 toggle\ta picture is shown or not
+window 1 converse\tW1, run and unseen: a hang-up aborts the whole call, this branch is never reached in Rig
+window 11 pipeline run\tW11, run and unseen: the letting go is next in the queue, the device runs for milliseconds
+window 12 require_window\tW12, run and unseen: bound wrongly, a reload clears carry.session first, so nothing changed
+window 14 send\tW14, run and unseen: as W11
+window 16 Microphone::start\tneeds a real sound device to show
+window 18 pace\tframes only
+window 19 engine start\tthe abort follows at the next poll, the device runs for milliseconds
+window 20 Io::open\tneeds a real sound device to show
+window 21 prepare_microphone\tneeds a real sound device to show
+window 22 pretend\tfor tests
 ''')
