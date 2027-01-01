@@ -48,15 +48,20 @@ jobs:
           google-chrome --version && firefox --version
           grep -m1 'model name' /proc/cpuinfo
       - run: npm install --no-package-lock
+      # In seconds, before what takes minutes. One that fails is left out, and the others go on.
+      - name: See that keys and clicks arrive
+        id: smoke
+        continue-on-error: true
+        run: xvfb-run -a -s "$SCREEN" node drivers/smoke.js chrome servo tab
       - run: node run.js plain
       # Each says something of its own, also after another failed.
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && contains(steps.smoke.outputs.engines, 'tab') }}
         run: xvfb-run -a -s "$SCREEN" node run.js tab
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && contains(steps.smoke.outputs.engines, 'servo') }}
         run: xvfb-run -a -s "$SCREEN" node run.js servo
       # Its table is in the summary of the run. There is no GPU here.
-      - if: ${{ !cancelled() }}
-        run: xvfb-run -a -s "$SCREEN" node bench/bench.js chrome,servo,tab
+      - if: ${{ !cancelled() && steps.smoke.outputs.engines != '' }}
+        run: xvfb-run -a -s "$SCREEN" node bench/bench.js ${{ steps.smoke.outputs.engines }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
