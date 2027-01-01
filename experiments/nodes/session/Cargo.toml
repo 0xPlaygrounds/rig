@@ -1,0 +1,25 @@
+[package]
+name = "rig-nodes-session"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+bevy_ecs = { version = "=0.20.1", default-features = false }
+rig-harness = { path = "../../../crates/rig-harness" }
+rig-nodes-transport = { path = "../transport" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+rig-basics = { path = "../../../plugins/rig-basics", default-features = false }
+rig-harness-test-support = { path = "../../../test-support/rig-harness-test-support", default-features = false }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[profile.dev]
+debug = 0

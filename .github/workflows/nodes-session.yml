@@ -1,0 +1,25 @@
+name: Node session trial
+on:
+  pull_request:
+    paths:
+      - .github/workflows/nodes-session.yml
+      - experiments/nodes/session/**
+permissions:
+  contents: read
+jobs:
+  session:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - name: Headless turn, ledger and read trials
+        working-directory: experiments/nodes/session
+        run: cargo test -- --nocapture --test-threads=1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: session-resolution
+          path: experiments/nodes/session/Cargo.lock
