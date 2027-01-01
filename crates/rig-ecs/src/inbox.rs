@@ -323,8 +323,16 @@ pub(crate) struct Unanswered {
 /// The kind of the aside that keeps a message its agent accepted, its value
 /// the message, saved with the conversation until it is answered.
 const INBOX: &str = "rig.inbox";
-/// The same of a message its agent had not accepted when the app exited.
+/// The same of a message its agent had not accepted yet, as at an exit, or when
+/// it is [`Promised`].
 const INBOX_HELD: &str = "rig.inbox.held";
+
+/// On a message whose sender was told that it arrived: it is kept for a restart
+/// from its first frame on, and not only once its agent accepted it. Spawn it
+/// with the message. What a restart brings back is [`Restored`] instead.
+#[derive(Component, Reflect, Clone, Copy, Debug, Default)]
+#[reflect(Component, Default)]
+pub struct Promised;
 
 /// On a message kept for a restart: the aside that keeps it, and the agent
 /// whose conversation has it. The message may be [`ForAgent`] another by now,
@@ -347,8 +355,9 @@ fn drop_copy(mut world: DeferredWorld, context: HookContext) {
 
 /// Keeps each message for a restart as it is at the end of the frame, in the
 /// conversation of the agent it is for by then ([`SaveInbox`](crate::SaveInbox)):
-/// one its agent accepted, one a restart brought back, and at an exit every
-/// other. Not one that is decided, replaced, settled, or for no agent.
+/// one its agent accepted, one that is [`Promised`] or that a restart brought
+/// back, and at an exit every other. Not one that is decided, replaced, settled,
+/// or for no agent.
 pub(crate) fn save_inbox(
     open: Query<
         (
@@ -357,7 +366,12 @@ pub(crate) fn save_inbox(
             &Incoming,
             Option<&ForAgent>,
             &Decision,
-            (Has<Started>, Has<Restored>, Has<SupersededBy>),
+            (
+                Has<Started>,
+                Has<Restored>,
+                Has<Promised>,
+                Has<SupersededBy>,
+            ),
             Option<&InboxMark>,
         ),
         (
@@ -378,8 +392,9 @@ pub(crate) fn save_inbox(
     mut commands: Commands,
 ) {
     let open = open.iter().sort_by_key::<&Effect, _>(|effect| effect.id());
-    for (entity, _, message, of, decision, (accepted, restored, replaced), mark) in open {
-        let keeps = accepted || restored || exiting.is_some();
+    for (entity, _, message, of, decision, state, mark) in open {
+        let (accepted, restored, promised, replaced) = state;
+        let keeps = accepted || restored || promised || exiting.is_some();
         let agent = of.filter(|_| keeps && !replaced && !decision.is_decided());
         let Some((agent, (owner, mut conversation))) =
             agent.and_then(|&ForAgent(agent)| Some((agent, agents.get_mut(agent).ok()?)))

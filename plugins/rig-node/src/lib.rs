@@ -774,7 +774,7 @@ impl Agents<'_, '_> {
                 // Literal, so that a `/` at its start runs nothing.
                 let message = Incoming::new(text, mode).with_author(author).literal();
                 self.commands
-                    .spawn((message, ForAgent(agent), TypedElsewhere));
+                    .spawn((message, ForAgent(agent), TypedElsewhere, Promised));
             }
             Op::Cancel { turn, .. } => {
                 let runs = active.and_then(|active| self.turns.get(active.turn()).ok());

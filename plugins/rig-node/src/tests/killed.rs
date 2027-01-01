@@ -9,11 +9,16 @@ const HOME: &str = "NODES_KILLED_SESSION";
 const TRACED: &str = "NODES_TRACED_SESSION";
 
 fn open(dir: &Path, model: &Scripted, runs: &Runs) -> (Running, DirStore) {
+    open_with(dir, model, runs, &["laptop", "tablet", "phone"])
+}
+
+/// The same, where only the machines `known` are still let in.
+fn open_with(dir: &Path, model: &Scripted, runs: &Runs, known: &[&str]) -> (Running, DirStore) {
     let store = need(DirStore::open(dir.join("session")).ok(), "no store");
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(SessionStore::new(store.clone()))
         .insert_resource(Ledger(dir.join("ledger")));
-    (Running::boot(app, wakes, model, runs), store)
+    (Running::boot_with((app, wakes), model, runs, known), store)
 }
 
 fn ledger(dir: &Path) -> String {
@@ -97,6 +102,52 @@ fn a_power_cut_loses_neither_the_command_nor_the_start_of_the_write() {
     drop(running);
     cut_power(&store);
     goes_on(dir.path());
+}
+
+/// Three machines write while a server of tools is still coming, so no agent took
+/// that in yet. One is taken out before the power is cut, and one after. What the
+/// third was told is accepted is there once, and nothing of the others.
+#[test]
+fn a_power_cut_loses_no_message_that_waits_for_the_tools() {
+    let dir = need(tempfile::tempdir().ok(), "no directory");
+    let model = calling("work");
+    let (mut running, store) = open(dir.path(), &model, &Runs::default());
+    wait_for_tools(&mut running.app);
+    let server = (Name::new("mcp:files"), Starting);
+    running.app.world_mut().spawn(server);
+    let from = |peer: &str| submit("1", &format!("from the {peer}"));
+    for peer in ["laptop", "tablet", "phone"] {
+        let taken = running.ask_as(peer, from(peer));
+        assert!(matches!(taken, Reply::Accepted { .. }), "{peer}: {taken:?}");
+    }
+    let mut gone = running.client().remove("phone");
+    running.app.update();
+    assert_eq!(gone.try_recv(), Ok(()));
+    // Written after it, so that the power cut keeps what was told of the phone.
+    let more = submit("2", "one more from the laptop");
+    running.take(more);
+    assert_eq!(requests(&model), 0, "it did not wait");
+    drop(running);
+    cut_power(&store);
+
+    let model: Scripted = Model::from_stream_turns([reply("here again")]);
+    let (mut running, _) = open_with(dir.path(), &model, &Runs::default(), &["laptop"]);
+    let has = |rows: &[Row], text: &str| rows.iter().filter(|row| row.text == text).count();
+    let all = ["laptop", "tablet", "phone"].map(|peer| format!("from the {peer}"));
+    let there = |rows: &[Row]| all.each_ref().map(|text| has(rows, text));
+    let rows = running.rows();
+    assert_eq!(there(&rows), [1, 0, 0], "{rows:#?}");
+    assert_eq!(has(&rows, "one more from the laptop"), 1, "{rows:#?}");
+    // Sent again it is known, and is not there twice.
+    running.take(from("laptop"));
+    assert_eq!(there(&running.rows()), [1, 0, 0]);
+    assert_eq!(requests(&model), 0, "the restart asked the model");
+    running.take(submit("3", "go on"));
+    let rows = running.says("here again");
+    assert_eq!(there(&rows), [1, 0, 0], "{rows:#?}");
+    let told = told(&model);
+    let told = all.each_ref().map(|text| told.contains(text.as_str()));
+    assert_eq!(told, [true, false, false]);
 }
 
 /// A stop that was accepted is there after the power was cut, and so is not
