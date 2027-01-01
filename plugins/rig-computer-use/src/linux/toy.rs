@@ -4,6 +4,7 @@
 //! `layer` has the surface, `listen` the thread that sleeps until the compositor says something. The
 //! systems here do the rest, where Bevy has winit's runner for its windows.
 
+mod kwin;
 mod layer;
 mod listen;
 

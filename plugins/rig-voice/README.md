@@ -64,6 +64,8 @@ She glows green while the microphone is open.
 
 - **Hyprland:** choose one, `hl.bind("SUPER + D", hl.dsp.global("rig:talk"))` in a
   Lua configuration or `bind = SUPER, D, global, rig:talk` in one of the older kind.
+- **KDE Plasma:** give "Talk to agent 33" a key in System Settings > Keyboard > Shortcuts, under Rig. It is
+  listed once Rig ran with the fox there.
 - **macOS:** Control+Option+Command+T, by its place on a US keyboard.
 
 Anywhere, holding the fox still is holding the key, with the mouse or a finger. `/voice` alone does

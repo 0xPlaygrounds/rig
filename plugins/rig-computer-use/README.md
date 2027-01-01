@@ -70,6 +70,7 @@ for the open line. To call her, click or tap her, or use a key:
 With voice on, hold her still to talk to agent 33: she is the talk key then.
 
 A second key talks to agent 33, with the [voice plugin](../rig-voice/README.md#the-talk-key): `rig:talk` on Hyprland,
+"Talk to agent 33" under Rig in the shortcuts of Plasma's System Settings once Rig ran with her there, and
 Control+Option+Command+T on macOS.
 
 The line has the keys of Rig's own input, your bindings included, and Ctrl+V or Cmd+V pastes. On Linux, dead keys

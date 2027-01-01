@@ -5,11 +5,13 @@ use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::sync::mpsc::Sender;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use bevy::input::ButtonState;
 use bevy::input::keyboard::{Key, KeyCode, NativeKeyCode};
 use bevy::input::mouse::MouseButton;
+use bevy::log::warn;
 use bevy::math::{DVec2, IVec2};
 use bevy::winit::converters::convert_physical_key_code;
 use rig_harness::prelude::Wake;
@@ -56,6 +58,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 use winit::keyboard::PhysicalKey;
 use winit::platform::scancode::PhysicalKeyExtScancode;
 
+use super::kwin;
 use super::layer::{Role, Screen, Spot};
 use rig_basics::orchestrator::TalkKey;
 
@@ -207,6 +210,9 @@ impl Listener {
 
     /// Hands on what the compositor says until it is told to end, waking the app for it.
     pub fn live(mut self, mut queue: EventQueue<Self>, wake: &Wake) {
+        if self.kwin {
+            self.follow_kwin(wake.clone());
+        }
         while !self.ended {
             let went = self.step(&mut queue);
             if went.is_err() {
@@ -216,6 +222,25 @@ impl Listener {
             if std::mem::take(&mut self.told) {
                 wake.wake();
             }
+        }
+    }
+
+    /// Hands on KWin's global shortcuts, which are no part of Wayland.
+    fn follow_kwin(&self, wake: Wake) {
+        let tell = self.tell.clone();
+        let follow = move || {
+            let said = kwin::follow(|key| {
+                let heard = tell.send(Told::Talk(key)).is_ok();
+                wake.wake();
+                heard
+            });
+            if let Err(why) = said {
+                warn!("no key to talk: {why}");
+            }
+        };
+        let thread = thread::Builder::new().name("fox-keys".to_owned());
+        if let Err(why) = thread.spawn(follow) {
+            warn!("no key to talk: {why}");
         }
     }
 
