@@ -17,6 +17,7 @@ fn scenarios(seeds: u64) -> Vec<Scenario> {
     all.extend(stories::unasked());
     all.push(stories::one_machine());
     all.push(stories::one_machine_unasked());
+    all.push(stories::one_machine_together());
     all.extend((0..seeds).map(stories::seeded));
     all
 }

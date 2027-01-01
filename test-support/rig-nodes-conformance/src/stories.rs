@@ -550,6 +550,7 @@ pub fn unasked() -> Vec<Scenario> {
         unasked_receipt(),
         unasked_crash(),
         unasked_together(),
+        unasked_twins(),
         beyond_the_grant(),
     ]
 }
@@ -687,6 +688,36 @@ pub fn unasked_together() -> Scenario {
     ))
 }
 
+/// [`twins`] with nobody asked and nothing refused: the third call has the
+/// id of one that is done and of one still on its way at the other agent.
+pub fn unasked_twins() -> Scenario {
+    with_grants(scenario(
+        "unasked twins",
+        "unasked write / same call id",
+        &[
+            ("left", twin("jot", "notes")),
+            ("right", twin("ship", "deploy")),
+            ("later", twin("ship more", "deploy")),
+        ],
+        [
+            open(TERMINAL, SERVER),
+            watch(TERMINAL, b()),
+            arm("jot", Fault::HoldBefore),
+            write(WINDOW, "left"),
+            arrived("jot"),
+            write(TERMINAL, "right"),
+            answered("right"),
+            write(TERMINAL, "later"),
+            answered("later"),
+            Step::Settle,
+            Step::Release { op: text("jot") },
+            answered("left"),
+            Step::Settle,
+        ],
+        &UNASKED,
+    ))
+}
+
 /// The server has two tools and its agent is granted one. The other still
 /// needs the person's word.
 pub fn beyond_the_grant() -> Scenario {
@@ -756,6 +787,66 @@ pub fn one_machine_unasked() -> Scenario {
         Step::Settle,
         write(WINDOW, "next"),
         answered("next"),
+        Step::Settle,
+    ];
+    story
+}
+
+/// [`one_machine`] with nobody asked and nothing refused: two agents, a write
+/// the machine dies in, and calls with one id at both agents at once.
+pub fn one_machine_together() -> Scenario {
+    let agent = |name| AgentRef::new(LAPTOP, name);
+    let grant = |name| Grant {
+        agent: agent(name),
+        tool: text("deploy"),
+    };
+    let machine = |action: fn(String) -> Action| Step::Do(action(text(LAPTOP)));
+    let mut story = scenario(
+        "one machine, unasked, two agents",
+        "unasked local write / crash, same call id",
+        &[
+            ("hello", exchange(&[], 1)),
+            ("first", exchange(&["ship"], 1)),
+            ("again", exchange(&["ship"], 1)),
+            ("left", twin("one", "deploy")),
+            ("right", twin("two", "deploy")),
+            ("later", twin("three", "deploy")),
+        ],
+        [],
+        &UNASKED,
+    );
+    story.grants = vec![grant("a"), grant("b")];
+    story.steps = vec![
+        node(LAPTOP, "deploy", false),
+        Step::Do(Action::AddAgent { agent: agent("a") }),
+        Step::Do(Action::AddAgent { agent: agent("b") }),
+        open(WINDOW, LAPTOP),
+        watch(WINDOW, agent("a")),
+        write(WINDOW, "hello"),
+        answered("hello"),
+        watch(WINDOW, agent("b")),
+        arm("ship", Fault::HoldAfter),
+        write(WINDOW, "first"),
+        arrived("ship"),
+        machine(|node| Action::Crash { node }),
+        machine(|node| Action::Restart { node }),
+        open(WINDOW, LAPTOP),
+        watch(WINDOW, agent("b")),
+        shown("ship", CallStatus::Uncertain),
+        Step::Settle,
+        write(WINDOW, "again"),
+        answered("again"),
+        arm("one", Fault::HoldBefore),
+        write(WINDOW, "left"),
+        arrived("one"),
+        watch(WINDOW, agent("a")),
+        write(WINDOW, "right"),
+        answered("right"),
+        write(WINDOW, "later"),
+        answered("later"),
+        Step::Release { op: text("one") },
+        watch(WINDOW, agent("b")),
+        answered("left"),
         Step::Settle,
     ];
     story

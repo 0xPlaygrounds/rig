@@ -523,11 +523,17 @@ fn one_machine_keeps_its_promises_below_the_screen() {
 /// screen in between.
 #[test]
 fn an_unasked_write_is_not_repeated_by_itself_after_a_crash() {
-    for seed in 0..10 {
-        let story = stories::one_machine_unasked();
-        let outside = Outside::new(&story, seed);
-        let evidence = play(&story, &outside, &mut Main::new(&outside), PACE);
-        let judged = judge(&story, &outside, &evidence);
+    let stories = [
+        stories::one_machine_unasked(),
+        stories::one_machine_together(),
+    ];
+    for (story, seed) in stories
+        .iter()
+        .flat_map(|story| (0..5).map(move |seed| (story, seed)))
+    {
+        let outside = Outside::new(story, seed);
+        let evidence = play(story, &outside, &mut Main::new(&outside), PACE);
+        let judged = judge(story, &outside, &evidence);
         assert!(judged.passed(), "{judged:#?}\n{evidence:#?}");
         // The model called again once the person wrote again.
         assert_eq!(judged.repeats, 1);

@@ -28,6 +28,8 @@ fn a_new_call_of_the_model_after_uncertain_passes_and_is_counted() {
         // Here the first is known to be done, so the model has no reason.
         (stories::unasked_cut(), 0),
         (stories::unasked_together(), 0),
+        (stories::unasked_twins(), 0),
+        (stories::one_machine_together(), 1),
     ] {
         let judged = run(&story, None);
         assert!(judged.passed(), "{judged:#?}");
@@ -40,6 +42,8 @@ fn a_call_sent_again_by_the_system_breaks_once() {
     breaks(&stories::unasked_cut(), Fault::ResendsAfterCut, Gate::Once);
     let crash = stories::unasked_crash();
     breaks(&crash, Fault::ReplaysAfterCrash, Gate::Once);
+    let together = stories::one_machine_together();
+    breaks(&together, Fault::ReplaysAfterCrash, Gate::Once);
     // It is no call of the model's, so it is not among those counted.
     assert_eq!(run(&crash, Some(Fault::ReplaysAfterCrash)).repeats, 0);
 }
@@ -60,11 +64,13 @@ fn a_tool_beyond_the_grant_breaks_allowed_and_a_shared_result_apart() {
         Fault::NeverAsks,
         Gate::Allowed,
     );
-    breaks(
-        &stories::unasked_together(),
-        Fault::SharesResults,
-        Gate::Apart,
-    );
+    for story in [
+        stories::unasked_together(),
+        stories::unasked_twins(),
+        stories::one_machine_together(),
+    ] {
+        breaks(&story, Fault::SharesResults, Gate::Apart);
+    }
 }
 
 #[test]
