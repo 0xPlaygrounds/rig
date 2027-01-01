@@ -172,11 +172,15 @@ pub fn main() -> ExitCode {
         },
         ["plugin", command @ ..] => plugin::run(&launch, command),
         #[cfg(unix)]
+        ["--window"] if !safe && launch.carry.reason.is_none() => {
+            node::run(&launch, &["--window", "start"])
+        }
+        #[cfg(unix)]
         ["node", command @ ..] => node::run(&launch, command),
         #[cfg(unix)]
         [node::UNATTENDED, rest @ ..] => {
             launch.args.push(node::UNATTENDED.into());
-            run::run(launch, rest, false)
+            run::run(launch, rest, safe)
         }
         #[cfg(not(unix))]
         ["node", ..] => return run::refused("`rig node` needs Linux or macOS"),

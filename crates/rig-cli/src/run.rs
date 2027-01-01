@@ -549,6 +549,19 @@ fn run_agent(
             version: LONG_VERSION,
             launcher: Some(installed),
         });
+        #[cfg(unix)]
+        let resident = invocation.has_flag(WINDOW_FLAG)
+            && launch
+                .args
+                .first()
+                .is_some_and(|arg| arg == crate::node::UNATTENDED);
+        #[cfg(unix)]
+        if resident {
+            let channel = std::os::fd::OwnedFd::from(crate::node::channel(&launch)?);
+            command
+                .stdin(std::process::Stdio::from(channel))
+                .env(rig_harness_protocol::env::WINDOW_CONTROL, "1");
+        }
         let mut watch = stop::Watch::start();
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -698,6 +711,13 @@ fn run_agent(
                     .chain(resume.into_iter().flatten())
                     .chain(args)
                     .collect();
+                #[cfg(unix)]
+                if resident {
+                    launch.args.insert(
+                        usize::from(launch.args.first().is_some_and(|arg| arg == "--safe")),
+                        crate::node::UNATTENDED.into(),
+                    );
+                }
                 return Ok(Ended {
                     code: ExitCode::SUCCESS,
                     reexec: Some(launch),

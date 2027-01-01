@@ -156,6 +156,9 @@ mod unix {
     pub(crate) struct Control {
         pending: Vec<UnixStream>,
         stopping: Vec<UnixStream>,
+        window: Option<UnixStream>,
+        closed: bool,
+        showing: Vec<UnixStream>,
     }
 
     impl Control {
@@ -163,7 +166,12 @@ mod unix {
             let incoming = std::iter::once(listener.handle.as_raw_fd());
             fds.extend(
                 incoming
-                    .chain(self.pending.iter().map(|s| s.as_raw_fd()))
+                    .chain(
+                        self.pending
+                            .iter()
+                            .chain(&self.window)
+                            .map(|s| s.as_raw_fd()),
+                    )
                     .map(|fd| slot(Some(fd), true, false)),
             );
         }
@@ -174,7 +182,29 @@ mod unix {
             leader: u32,
             stopping: bool,
             attached: bool,
+            desktop: bool,
         ) -> bool {
+            // The window agent reports visibility on its own control connection.
+            // Keep the last choice across a reload, even when no agent is connected.
+            if let Some(mut view) = self.window.take() {
+                loop {
+                    let mut reply = [0];
+                    match view.read(&mut reply) {
+                        Ok(1) if reply == *b"-" => self.closed = true,
+                        Ok(1) if reply == *b"+" => {
+                            self.closed = false;
+                            for mut client in self.showing.drain(..) {
+                                let _ = client.write_all(&[DONE]);
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            self.window = Some(view);
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
             if let Ok((stream, _)) = listener.handle.accept()
                 && stream.set_nonblocking(true).is_ok()
             {
@@ -194,6 +224,23 @@ mod unix {
                         {
                             self.pending.push(stream);
                         }
+                    }
+                    Ok(1) if desktop && command == *b"W" => {
+                        let hidden = self.closed && self.showing.is_empty();
+                        if stream.write_all(&[u8::from(hidden)]).is_ok() {
+                            if !self.showing.is_empty() {
+                                let _ = stream.write_all(b"S");
+                            }
+                            self.window = Some(stream);
+                        }
+                    }
+                    Ok(1) if desktop && !stopping && command == *b"S" => {
+                        if self.showing.is_empty()
+                            && let Some(view) = &mut self.window
+                        {
+                            let _ = view.write_all(b"S");
+                        }
+                        self.showing.push(stream);
                     }
                     Ok(1) if command == [STOP] => self.stopping.push(stream),
                     Err(err)
@@ -257,6 +304,34 @@ mod unix {
                 leader: u32::from_le_bytes(leader),
                 stopping: stopping == [1],
             }))
+        }
+
+        /// Ask this instance to show its primary window and wait for confirmation.
+        ///
+        /// # Errors
+        /// Fails if the holder disconnects or does not answer before the timeout.
+        pub fn show(mut self, timeout: Duration) -> Result<(), HoldError> {
+            self.stream.set_read_timeout(Some(timeout))?;
+            self.stream.write_all(b"S")?;
+            let mut answer = [0];
+            self.stream.read_exact(&mut answer)?;
+            if answer != [DONE] {
+                return Err(HoldError::Disconnected);
+            }
+            Ok(())
+        }
+
+        /// Give the window agent a wake channel across which it reports closing.
+        ///
+        /// # Errors
+        /// Refuses a different launcher or a holder that is stopping.
+        pub fn window(mut self) -> Result<UnixStream, HoldError> {
+            if self.leader != std::process::id() || self.stopping {
+                return Err(HoldError::Disconnected);
+            }
+            self.stream.write_all(b"W")?;
+            self.stream.set_read_timeout(None)?;
+            Ok(self.stream)
         }
 
         /// Ask only this holder to stop and wait for its name to be released.

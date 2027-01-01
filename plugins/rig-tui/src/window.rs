@@ -57,6 +57,8 @@ use crate::{CopyToClipboard, KeyInput, PendingInput, TuiSystems, WindowPlugin, i
 
 #[cfg(target_os = "macos")]
 mod quit;
+#[cfg(unix)]
+mod resident;
 
 impl WindowPlugin {
     /// Returns a marker bundle that hosts the graphical terminal surface inside
@@ -174,8 +176,18 @@ fn install(app: &mut App) {
         priority: WgpuSettingsPriority::WebGPU,
         ..Default::default()
     };
+    #[cfg(unix)]
+    let primary = match resident::install(app, window) {
+        Ok(primary) => primary,
+        Err(e) => {
+            app.refuse_run(format!("window holder: {e}"));
+            return;
+        }
+    };
+    #[cfg(not(unix))]
+    let primary = Some(window);
     app.insert_resource(Selected)
-        .add_plugins(window_plugins(Some(window), render.into()))
+        .add_plugins(window_plugins(primary, render.into()))
         .add_systems(Startup, warm_up_highlight)
         .add_systems(Update, (compose, closed))
         .configure_sets(
@@ -226,21 +238,19 @@ fn compose(mut windows: Query<&mut Window, (With<PrimaryWindow>, Added<RawHandle
     }
 }
 
-/// Closing Rig's window is `/quit`.
 fn closed(
     mut asked: MessageReader<WindowCloseRequested>,
     own: Query<Entity, With<PrimaryWindow>>,
+    #[cfg(unix)] resident: Option<ResMut<resident::Resident>>,
+    #[cfg(unix)] home: Res<rig_harness::prelude::RigHome>,
     mut commands: Commands,
 ) {
-    if asked.read().any(|asked| own.contains(asked.window)) {
-        if std::env::var_os("RIG_LIFE").is_some() {
-            commands.trigger(crate::WindowPresence::Closed);
-            for entity in &own {
-                commands.entity(entity).despawn();
-            }
-        } else {
-            commands.trigger(Exit(ExitReason::Quit));
+    if let Some(close) = asked.read().find(|asked| own.contains(asked.window)) {
+        #[cfg(unix)]
+        if let Some(mut resident) = resident {
+            return resident.close(close.window, &home, &mut commands);
         }
+        commands.trigger(Exit(ExitReason::Quit));
     }
 }
 

@@ -140,6 +140,8 @@ pub mod env {
     /// started, as [`Stamp::text`](super::Stamp::text) writes it: the
     /// agent tells from it whether the launcher was replaced since.
     pub const LAUNCHER_STAMP: &str = "RIG_LAUNCHER_STAMP";
+    /// The agent's stdin is its window control channel, not a terminal.
+    pub const WINDOW_CONTROL: &str = "RIG_WINDOW_CONTROL";
     /// What the launcher tells the agent it runs, and only that agent: a
     /// command the agent runs, such as a nested agent while working on
     /// rig-harness itself, must not act as this agent. Without [`SESSION`]
@@ -153,6 +155,7 @@ pub mod env {
         RUN,
         START,
         LAUNCHER_STAMP,
+        WINDOW_CONTROL,
     ];
     /// On every process the agent starts for its tools: the path of the
     /// launcher's [`RunDir::groups`](super::RunDir::groups), which the

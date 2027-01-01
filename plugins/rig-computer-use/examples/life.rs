@@ -48,7 +48,6 @@ fn main() -> AppExit {
     let root = PathBuf::from(std::env::var_os("RIG_LIFE").unwrap_or_default());
     let model = Model::from_stream_turns((1..=100).map(|i| reply(&format!("answer{i:02}"))));
     let mut worker = None;
-    let mut original = None;
     let mut last = String::new();
     let mut old = None;
     let request = root.join("request");
@@ -90,7 +89,6 @@ fn main() -> AppExit {
         for (entity, window, main, ready) in windows.iter(world) {
             if main && ready {
                 primary = Some(entity);
-                original.get_or_insert_with(|| window.clone());
             }
             if window.title == "fox" && ready {
                 fox = true;
@@ -145,12 +143,6 @@ fn main() -> AppExit {
                 if let Some(window) = primary {
                     old = Some(window);
                     world.write_message(WindowCloseRequested { window });
-                }
-            }
-            "open" => {
-                if let Some(window) = original.clone() {
-                    world.spawn((window, PrimaryWindow));
-                    world.trigger(rig_tui::WindowPresence::Shown(std::time::Instant::now()));
                 }
             }
             "exit" => {

@@ -1,0 +1,174 @@
+//! The primary window of a session kept by the launcher.
+
+use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use super::*;
+use crate::WindowPresence;
+use rig_harness::harness_protocol::{env, fs};
+use rig_harness::prelude::{AppCommandsExt, CommandArgs, Notice, Picked, Picker, RigHome};
+
+#[derive(Resource)]
+pub(super) struct Resident {
+    channel: UnixStream,
+    window: Window,
+    show: Arc<AtomicBool>,
+    asking: bool,
+}
+
+pub(super) fn install(app: &mut App, window: Window) -> io::Result<Option<Window>> {
+    if std::env::var_os(env::WINDOW_CONTROL).is_none() {
+        return Ok(Some(window));
+    }
+    let mut channel = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    let mut hidden = [0];
+    channel.read_exact(&mut hidden)?;
+    let show = Arc::new(AtomicBool::new(false));
+    app.insert_resource(Resident {
+        channel,
+        window: window.clone(),
+        show,
+        asking: false,
+    })
+    .add_command("window", "On close: keep, quit or ask", preference)
+    .add_systems(Startup, listen)
+    .add_systems(First, reveal);
+    if hidden == [1] {
+        app.add_systems(PostStartup, |mut commands: Commands| {
+            commands.trigger(WindowPresence::Closed)
+        });
+        return Ok(None);
+    }
+    Ok(Some(window))
+}
+
+fn listen(resident: Res<Resident>, wake: Res<Wake>) -> bevy_ecs::error::Result {
+    let mut read = resident.channel.try_clone()?;
+    let show = resident.show.clone();
+    let wake = (*wake).clone();
+    std::thread::Builder::new()
+        .name("rig-window".into())
+        .spawn(move || {
+            while read.read_exact(&mut [0]).is_ok() {
+                show.store(true, Ordering::Release);
+                wake.wake();
+            }
+        })?;
+    Ok(())
+}
+
+fn reveal(
+    mut resident: ResMut<Resident>,
+    own: Query<(Entity, Has<RawHandleWrapper>), With<PrimaryWindow>>,
+    mut commands: Commands,
+) {
+    if !resident.show.load(Ordering::Acquire) {
+        return;
+    }
+    match own.single() {
+        Ok((entity, true)) => {
+            resident.show.store(false, Ordering::Release);
+            WINIT_WINDOWS.with_borrow(|all| {
+                if let Some(w) = all.get_window(entity) {
+                    w.set_minimized(false);
+                    w.focus_window();
+                }
+            });
+            let _ = resident.channel.write_all(b"+");
+        }
+        Ok((_, false)) => {}
+        Err(_) => {
+            commands.spawn((resident.window.clone(), PrimaryWindow));
+            commands.trigger(WindowPresence::Shown(Instant::now()));
+        }
+    }
+}
+
+fn preference(In(args): In<CommandArgs>, home: Res<RigHome>, mut notices: MessageWriter<Notice>) {
+    let path = home.0.root().join("window-close");
+    let text = args.args.trim();
+    let notice = match text {
+        "keep" | "quit" | "ask" => match fs::replace(&path, text.as_bytes()) {
+            Ok(()) => Notice::info(args.agent, format!("On close: {text}")),
+            Err(e) => Notice::error(args.agent, e.to_string()),
+        },
+        _ => Notice::info(args.agent, "/window keep, /window quit or /window ask"),
+    };
+    notices.write(notice);
+}
+
+impl Resident {
+    pub(super) fn close(&mut self, entity: Entity, home: &RigHome, commands: &mut Commands) {
+        let path = home.0.root().join("window-close");
+        match std::fs::read_to_string(&path).as_deref() {
+            Ok("keep") => self.hide(entity, commands),
+            Ok("quit") => commands.trigger(Exit(ExitReason::Quit)),
+            _ if self.asking => commands.trigger(Exit(ExitReason::Quit)),
+            _ => {
+                self.asking = true;
+                commands
+                    .spawn(
+                        Picker::new("When closing this window? Change later with /window")
+                            .item("Quit", "")
+                            .item("Keep Rig running", ""),
+                    )
+                    .observe(
+                        move |picked: On<Picked>,
+                              mut resident: ResMut<Resident>,
+                              mut commands: Commands| {
+                            resident.asking = false;
+                            let choice = picked
+                                .chosen
+                                .as_ref()
+                                .and_then(|c| c.items.first())
+                                .copied();
+                            if choice == Some(1) {
+                                let _ = fs::replace(&path, b"keep");
+                                resident.hide(entity, &mut commands);
+                            } else {
+                                if choice == Some(0) {
+                                    let _ = fs::replace(&path, b"quit");
+                                }
+                                commands.trigger(Exit(ExitReason::Quit));
+                            }
+                        },
+                    );
+            }
+        }
+    }
+
+    fn hide(&mut self, entity: Entity, commands: &mut Commands) {
+        if self.channel.write_all(b"-").is_err() {
+            commands.trigger(Exit(ExitReason::Quit));
+            return;
+        }
+        commands.trigger(WindowPresence::Closed);
+        commands.entity(entity).despawn();
+        std::thread::spawn(|| {
+            #[cfg(target_os = "macos")]
+            let args = [
+                "/usr/bin/osascript",
+                "-e",
+                r#"display notification "Run rig --window to return" with title "Rig is still running""#,
+            ];
+            #[cfg(not(target_os = "macos"))]
+            let args = [
+                "/usr/bin/notify-send",
+                "Rig is still running",
+                "Run rig --window to return",
+            ];
+            let [program, title, message] = args;
+            if !std::process::Command::new(program)
+                .args([title, message])
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                bevy_log::warn!("Rig is still running. Run rig --window to return.");
+            }
+        });
+    }
+}

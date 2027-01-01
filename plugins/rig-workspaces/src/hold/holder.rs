@@ -624,6 +624,7 @@ mod unix {
                     pty.leader(),
                     !matches!(phase, Running),
                     clients.iter().any(|c| c.state == ClientState::Attached),
+                    layout.is_launcher() && config.name.starts_with("window-"),
                 );
             if matches!(phase, Running) && (stop || stop_requested.load(Ordering::SeqCst)) {
                 pty.hang_up();

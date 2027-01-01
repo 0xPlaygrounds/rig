@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess as sp
+import socket
 import sys
 import tempfile
 import time
@@ -10,10 +11,16 @@ import time
 mac = sys.platform == 'darwin'
 fox = 'FOX' in os.environ
 fixed = 'FIXED' in os.environ
-cycles = 20 if mac else 100
+cycles = int(os.environ.get("CYCLES", 20 if mac else 100))
 root = Path(tempfile.mkdtemp())
-app = sp.Popen(['target/debug/examples/life', '--window'], stdin=sp.DEVNULL,
-               env=dict(os.environ, RIG_LIFE=str(root), RIG_HOME=str(root/'home')))
+(root/'home').mkdir()
+(root/'home/window-close').write_text('keep')
+channel, agent_end = socket.socketpair()
+channel.settimeout(12)
+channel.sendall(b'\0')
+app = sp.Popen(['target/debug/examples/life', '--window'], stdin=agent_end,
+               env=dict(os.environ, RIG_LIFE=str(root), RIG_WINDOW_CONTROL='1', RIG_HOME=str(root/'home')))
+agent_end.close()
 
 
 def send(action):
@@ -87,7 +94,9 @@ try:
         state = until('answered while closed', lambda s: f'answer{n:02}' in s['answers'])
         assert state['agent'] == agent and (state['primary'] == old if fixed else not state['primary']) and state['fox'] == fox, state
         if not fixed:
-            send('open')
+            assert channel.recv(1) == b'-'
+            channel.sendall(b'S')
+            assert channel.recv(1) == b'+'
             state = until('recreated', lambda s: s['primary'] and s['primary'] != old)
         time.sleep(1)
         draft += keys(n)
