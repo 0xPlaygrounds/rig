@@ -45,7 +45,8 @@ pub fn ordered<'a>(
     conversation: &'a conversation::Conversation,
     replaced: Option<&'a BTreeMap<MessageId, Vec<Entry>>>,
 ) -> Vec<HistoryEntry<'a>> {
-    let mut ordered = Vec::new();
+    let mut ordered = Vec::with_capacity(conversation.messages().len());
+    let replaced = replaced.filter(|map| !map.is_empty());
     let mut seen = HashSet::new();
     let mut pending = Vec::new();
     let mut leaves = 0;
@@ -70,29 +71,25 @@ pub fn ordered<'a>(
                 && let Some(archive) = replaced
             {
                 item.first = seen.insert(id);
-                if let Some(entries) = archive.get(&id) {
-                    item.summary = true;
-                    if item.first {
-                        pending.push((item, Some(leaves)));
-                        pending.extend(entries.iter().rev().map(|entry| {
-                            (
-                                HistoryEntry {
-                                    message: &entry.message,
-                                    id: entry.id,
-                                    author: entry.author.as_ref(),
-                                    made: entry.made,
-                                    facts: &entry.facts,
-                                    stop: entry.is_stop_marker(),
-                                    archived: true,
-                                    summary: false,
-                                    first: true,
-                                    stands_for: 0,
-                                },
-                                None,
-                            )
-                        }));
-                        continue;
+                let entries = archive.get(&id);
+                item.summary = entries.is_some();
+                if let Some(entries) = entries.filter(|_| item.first) {
+                    // Return to this summary after counting the leaves of its subtree.
+                    pending.push((item, Some(leaves)));
+                    for entry in entries.iter().rev() {
+                        let child = HistoryEntry {
+                            message: &entry.message,
+                            id: entry.id,
+                            author: entry.author.as_ref(),
+                            made: entry.made,
+                            facts: &entry.facts,
+                            stop: entry.is_stop_marker(),
+                            archived: true,
+                            ..root
+                        };
+                        pending.push((child, None));
                     }
+                    continue;
                 }
             }
             leaves += usize::from(item.stands_for == 0);
@@ -102,9 +99,7 @@ pub fn ordered<'a>(
     ordered
 }
 
-/// Drops what an agent's summaries replaced before its conversation was replaced whole, as a
-/// restart from its log, which reads nothing across the reset, does. A summary saved after the
-/// reset keeps what it replaced. Changing the archive lays the transcript out again.
+/// Retains only summaries made since the last reset in this batch.
 pub(crate) fn forget_at_resets(
     mut changed: MessageReader<ConversationChanged>,
     mut agents: Query<&mut Replaced>,
@@ -126,14 +121,13 @@ pub(crate) fn forget_at_resets(
     }
 }
 
-/// Keeps `taken`, the entries `spliced`, a summary just put in `agent`'s
-/// conversation, took out of it, on screen.
+/// Records the entries removed by `apply_summary` before the log is flushed.
 pub fn keep(commands: &mut Commands, agent: Entity, spliced: &Spliced, taken: Vec<Entry>) {
     let Some(&summary) = spliced.changed.first() else {
         return;
     };
-    let mut agent = commands.entity(agent);
-    agent
+    commands
+        .entity(agent)
         .entry::<Replaced>()
         .or_default()
         .and_modify(move |mut replaced| {
@@ -141,8 +135,7 @@ pub fn keep(commands: &mut Commands, agent: Entity, spliced: &Spliced, taken: Ve
         });
 }
 
-/// What each restored agent's summaries replaced, read from its log; an
-/// agent with no summary has nothing to read.
+/// Reads the logs of restored agents that have summaries.
 pub(crate) fn replaced_from_logs(
     store: Option<Res<SessionStore>>,
     agents: Query<(Entity, &AgentId, &Conversation)>,
@@ -158,9 +151,7 @@ pub(crate) fn replaced_from_logs(
     }
 }
 
-/// What a fork's summaries replaced, read from its own log, a copy of its
-/// source's up to where it forked: a summary its source made later is no
-/// part of it.
+/// A fork's log stops at its cut, unlike the source's archive.
 pub(crate) fn replaced_in_fork(
     forked: On<AgentForked>,
     store: Option<Res<SessionStore>>,
@@ -172,19 +163,16 @@ pub(crate) fn replaced_in_fork(
     }
 }
 
-/// Puts what the summaries in `agent`'s log, `id`, replaced on it.
 fn read_replaced(store: &SessionStore, (agent, id): (Entity, &AgentId), commands: &mut Commands) {
     match summarized_in_log(&*store.0, &id.0) {
         Ok(replaced) if replaced.is_empty() => {}
         Ok(replaced) => {
             commands.entity(agent).try_insert(Replaced(replaced));
         }
-        Err(error) => {
-            bevy_log::warn!(
-                "what the compactions of {} replaced is not shown: {error}",
-                id.0
-            );
-        }
+        Err(error) => bevy_log::warn!(
+            "what the compactions of {} replaced is not shown: {error}",
+            id.0
+        ),
     }
 }
 
@@ -196,10 +184,12 @@ pub(crate) fn load_missing(
     mut commands: Commands,
 ) {
     let Some(store) = store else { return };
+    let mut loaded = HashSet::new();
     for ConversationChanged { agent, change } in changed.read() {
         if let Some(summary) = summary_in(&change.change)
             && let Ok((id, archive)) = agents.get(*agent)
             && archive.is_none_or(|archive| !archive.0.contains_key(&summary))
+            && loaded.insert(*agent)
         {
             read_replaced(&store, (*agent, id), &mut commands);
         }

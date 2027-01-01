@@ -363,11 +363,11 @@ fn a_local_file_with_a_colon_in_its_name_has_a_location() {
 fn replay_expands_nested_summaries_once_and_keeps_unnumbered_originals() {
     let conversation =
         Conversation::from_messages([message::Message::user("a"), message::Message::user("b")]);
-    let (Some(a), Some(b)) = (conversation.entry(0), conversation.entry(1)) else {
-        panic!("missing entries")
-    };
-    let (Some(first), Some(second)) = (a.id, b.id) else {
-        panic!("missing ids")
+    let entries = conversation.entry(0).zip(conversation.entry(1));
+    let numbered = entries.and_then(|(a, b)| Some((a.id?, b.id?, a, b)));
+    assert!(numbered.is_some());
+    let Some((first, second, a, b)) = numbered else {
+        return;
     };
     let original = Entry::new(message::Message::user("original"));
     let replaced = BTreeMap::from([(first, vec![b]), (second, vec![a, original])]);

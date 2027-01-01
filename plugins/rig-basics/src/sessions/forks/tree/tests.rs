@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::need_ok;
+use crate::test_support::{need, need_ok};
 use rig_memory::{MemoryStore, Writer, history, load};
 use std::{io, sync::Arc};
 
@@ -386,12 +386,9 @@ fn a_fork_path_keeps_numbered_entries_once_even_when_archives_cycle() {
     let (store, writer, live) = need_ok!(open_root([Message::user("a"), Message::assistant("b")]));
     need_ok!(writer.flush());
     let mut branch = need_ok!(snapshot(&store, live));
-    let (Some(a), Some(b)) = (branch.live.entry(0), branch.live.entry(1)) else {
-        panic!("no entries")
-    };
-    let (Some(first), Some(second)) = (a.id, b.id) else {
-        panic!("no ids")
-    };
+    let a = need!(branch.live.entry(0));
+    let b = need!(branch.live.entry(1));
+    let (first, second) = (need!(a.id), need!(b.id));
     branch.archives.insert(first, vec![b]);
     branch
         .archives

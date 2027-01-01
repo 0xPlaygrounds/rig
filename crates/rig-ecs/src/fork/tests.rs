@@ -321,6 +321,8 @@ fn a_fork_keeps_nested_archives_when_the_source_resets_and_after_restore() {
         });
         first.update();
     }
+    // A fork ends at a resting boundary, not the summary awaiting a reply.
+    say_pair(&mut first, source, "after", "done");
     let fork = need!(fork_now(&mut first, source));
     let id = need!(first.world().get::<AgentId>(fork)).clone();
     let count = |app: &App, agent| app.world().get::<Replaced>(agent).map_or(0, |r| r.0.len());
