@@ -275,8 +275,11 @@ impl Adapter for Trial<'_> {
                     Ok(_) => Outcome::Unknown,
                     Err(error) => {
                         eprintln!("It was not taken out as meant: {error}");
-                        let _ = network.unpair(node);
-                        Outcome::Unknown
+                        // Without a link its words stay there.
+                        match network.unpair(node) {
+                            Ok(()) => Outcome::Refused,
+                            Err(_) => Outcome::Unknown,
+                        }
                     }
                 }
             }

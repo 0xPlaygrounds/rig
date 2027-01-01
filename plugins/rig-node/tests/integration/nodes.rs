@@ -427,7 +427,13 @@ impl Network {
         while rests < 30 {
             app.update();
             let works = app.world().get::<ActiveTurn>(entity).is_some();
-            ran |= works;
+            // A turn can begin and end in one frame.
+            let taken = app.world().get::<Conversation>(entity).is_some_and(|it| {
+                let messages = it.messages().iter();
+                let mut texts = messages.map(|it| serde_json::to_string(it).unwrap_or_default());
+                texts.any(|it| it.contains(text))
+            });
+            ran |= works || taken;
             rests = if ran && !works { rests + 1 } else { 0 };
             ensure!(began.elapsed() < Duration::from_secs(10), "no answer came");
             thread::sleep(Duration::from_millis(1));

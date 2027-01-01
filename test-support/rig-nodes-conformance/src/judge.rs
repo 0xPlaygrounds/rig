@@ -275,6 +275,9 @@ struct Judge<'a> {
     unanswered: BTreeMap<AgentRef, Vec<String>>,
     /// What was asked about in a turn whose model failed for good.
     handed: BTreeSet<String>,
+    /// Those of them that wait again or were given back, whichever the disk had as
+    /// the power went.
+    either: BTreeSet<String>,
     /// Calls a model was told go on in the background.
     went_on: BTreeSet<String>,
     /// Calls of what the person took back.
@@ -371,6 +374,7 @@ pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgeme
         lacking: BTreeSet::new(),
         unanswered: BTreeMap::new(),
         handed: BTreeSet::new(),
+        either: BTreeSet::new(),
         went_on: BTreeSet::new(),
         taken_back: BTreeSet::new(),
         rewound: BTreeSet::new(),
@@ -880,6 +884,11 @@ impl Judge<'_> {
         });
         let other: Vec<String> = other.cloned().collect();
         self.unsure.extend(other.iter().cloned());
+        let handed = self.handed.iter().filter(|id| {
+            let to = self.said.get(*id).and_then(Option::as_ref);
+            to.is_some_and(here)
+        });
+        self.either.extend(handed.cloned().collect::<Vec<_>>());
         // So may that something was taken back, or went into a summary.
         self.rewound.retain(|(agent, _)| !here(agent));
         for (agent, known) in &mut self.known {
@@ -1608,7 +1617,9 @@ impl Judge<'_> {
         }
         // What waits for its turn has no place yet.
         let place = |id: &String| self.order.iter().position(|other| other == id);
-        let said = entries.iter().filter(|(_, part)| part == "said");
+        // What was given back stands where the page puts it.
+        let said = entries.iter();
+        let said = said.filter(|(id, part)| part == "said" && !self.handed.contains(id));
         let places: Vec<usize> = said.filter_map(|(id, _)| place(id)).collect();
         let early = entries.iter().enumerate().any(|(at, (id, part))| {
             let asked = entries
@@ -1885,7 +1896,8 @@ impl Judge<'_> {
         for id in self.handed.clone() {
             let given = !self.reports.contains(&id) && !self.summaries.contains(&id);
             let to = self.said.get(&id).and_then(Option::as_ref);
-            if given && to == Some(agent) && raw.contains(&self.world.said(&id)) {
+            let either = self.either.contains(&id);
+            if given && !either && to == Some(agent) && raw.contains(&self.world.said(&id)) {
                 let what = format!("{id} was given back as its model failed, and went out again");
                 self.breach(Gate::Exchanges, what);
             }

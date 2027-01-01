@@ -467,7 +467,10 @@ impl Sample {
             node.removed = true;
         }
         self.screens.retain(|_, screen| screen.node != name);
-        for mind in self.minds.values_mut().filter(|_| !revives) {
+        // What was typed at the machine itself to its own agents stays.
+        let others = self.minds.iter_mut();
+        let others = others.filter(|(agent, _)| !revives && agent.node != name);
+        for (_, mind) in others {
             mind.queue.retain(|words| words.from != name);
             mind.joins.retain(|words| words.from != name);
         }
