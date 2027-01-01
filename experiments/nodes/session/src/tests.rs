@@ -311,3 +311,88 @@ fn a_remote_prompt_is_not_typed_input_for_local_plugins() {
             .any(|part| matches!(part, MessagePart::Attachment(_)))
     }));
 }
+
+#[test]
+fn restart_replays_the_original_prompt_receipt_not_the_head() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("journal");
+    let open = || Journal::open(&path, "remote".into(), "s".into());
+    let mut journal = open()?;
+    let first = submit("one");
+    let second = Op::Submit {
+        id: "p2".into(),
+        text: "two".into(),
+    };
+    for op in [&first, &second] {
+        let Op::Submit { text, .. } = op else {
+            return Err(io::Error::other("expected prompt"));
+        };
+        journal.append(
+            "a",
+            Some(("peer".into(), op.clone())),
+            "prompt",
+            text.clone(),
+        )?;
+        journal.append("a", None, "answer", format!("reply: {text}"))?;
+    }
+    drop(journal);
+    let journal = open()?;
+    let retry = |peer, op: &Op| journal.check(peer, &target("a"), op, Vec::new());
+    if retry("peer", &first) != Some(Reply::Accepted { through: 1 })
+        || retry("peer", &second) != Some(Reply::Accepted { through: 3 })
+        || retry("peer", &submit("changed")) != Some(Reply::Rejected(Reject::Conflict))
+        || retry("another peer", &first).is_some()
+        || !matches!(retry("peer", &Op::Read { after: Some(0) }), Some(Reply::Delta { through: 4, events }) if events.iter().map(|e| e.seq).eq(1..=4))
+    {
+        return Err(io::Error::other(
+            "lost command identity or advanced the read cursor",
+        ));
+    }
+    drop(journal);
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)?
+        .write_all(b"{\"target\":")?;
+    if open().is_ok() {
+        return Err(io::Error::other("torn receipt admitted"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_historical_agent_name_confers_no_rights_even_if_reused() {
+    let dir = tempfile::tempdir();
+    assert!(dir.is_ok());
+    let Ok(dir) = dir else { return };
+    let (mut app, _wakes) = app_on(&MemoryStore::default());
+    app.add_plugins(AgentPlugin);
+    let id = AgentId("orchestrator".into());
+    let original = spawn_root(app.world_mut(), id.clone()).id();
+    app.finish();
+    app.cleanup();
+    app.update();
+    let session = Session::open(app, &dir.path().join("log"), "remote".into(), "s".into());
+    assert!(session.is_ok());
+    let Ok(mut session) = session else { return };
+    let read = Op::Read { after: None };
+    assert_eq!(
+        ask(&mut session, &id.0, read.clone()),
+        Reply::Rejected(Reject::Denied)
+    );
+    session.grant("peer".into(), id.0.clone(), Some(Rights::default()));
+    assert!(matches!(
+        ask(&mut session, &id.0, read.clone()),
+        Reply::Snapshot { .. }
+    ));
+    assert_eq!(
+        ask(&mut session, &id.0, submit("hi")),
+        Reply::Rejected(Reject::Denied)
+    );
+    session.app.world_mut().despawn(original);
+    spawn_root(session.app.world_mut(), id.clone());
+    assert_eq!(
+        ask(&mut session, &id.0, read),
+        Reply::Rejected(Reject::Missing)
+    );
+}
