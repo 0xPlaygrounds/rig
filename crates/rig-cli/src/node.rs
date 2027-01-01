@@ -137,18 +137,21 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
                 return show(&layout, Some((link, run)));
             }
             let began = Instant::now();
-            // A non-interactive start observes this exact holder, not a terminal view.
+            // Keep the handshake across the build even if the socket name moves.
             drop(link);
+            let input = if window {
+                None
+            } else {
+                Some(Held::contact(&layout, HELD)?.ok_or(HoldError::Disconnected)?)
+            };
             loop {
                 if let Some(status) = holder.try_wait()? {
                     return Err(format!("Rig ended before it was ready ({status}). Run `rig node start` at a terminal to see why").into());
                 }
-                if run.heard_ready()
-                    && let Ok(Some(held)) = Held::contact(&layout, HELD)
-                    && held.leader == leader
-                    && running(&run, &held)
-                    && holder.try_wait()?.is_none()
-                {
+                if ready(&run, window) && holder.try_wait()?.is_none() {
+                    if let Some(held) = input {
+                        held.enable_input(leader)?;
+                    }
                     println!("running");
                     break;
                 }
@@ -201,14 +204,11 @@ pub(crate) fn enable_input(home: &Home) -> bool {
     let Ok(Some(held)) = Held::contact(&layout, HELD) else {
         return false;
     };
-    held.enable_input().is_ok()
+    held.enable_input(std::process::id()).is_ok()
 }
 
-fn running(run: &RunDir, held: &Held) -> bool {
-    !held.stopping
-        && (held.desktop.is_some() || (held.input_enabled && run.took_screen()))
-        && run.heard_ready()
-        && !is_free(&run.lock())
+fn ready(run: &RunDir, window: bool) -> bool {
+    run.heard_ready() && (window || run.took_screen()) && !is_free(&run.lock())
 }
 
 fn status(home: &Home, layout: &HoldLayout) -> &'static str {
@@ -220,7 +220,8 @@ fn status(home: &Home, layout: &HoldLayout) -> &'static str {
             if let Some(display) = &held.desktop {
                 eprintln!("Window Rig on {display:?}. End with `rig node stop`.");
             }
-            if running(&home.run(held.leader), &held) {
+            let window = held.desktop.is_some();
+            if (window || held.input_enabled) && ready(&home.run(held.leader), window) {
                 "running"
             } else {
                 "starting"

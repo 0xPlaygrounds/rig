@@ -272,7 +272,10 @@ mod unix {
                         }
                         self.showing.push(stream);
                     }
-                    Ok(1) if command == [INPUT] => self.input = true,
+                    Ok(1) if launcher && !stopping && command == [INPUT] => {
+                        self.input = true;
+                        let _ = stream.write_all(&[DONE]);
+                    }
                     Ok(1) if command == [STOP] => self.stopping.push(stream),
                     Err(err)
                         if matches!(
@@ -381,15 +384,21 @@ mod unix {
             Ok(self.stream)
         }
 
-        /// Enable input for this launcher and every subsequent view of its terminal.
+        /// Enable input after the launcher or its starter observed readiness.
+        /// `leader` is the launcher PID from the start handshake.
         ///
         /// # Errors
         /// Returns an error on a different launcher or a broken control connection.
-        pub fn enable_input(mut self) -> Result<(), HoldError> {
-            if self.leader != std::process::id() {
+        pub fn enable_input(mut self, leader: u32) -> Result<(), HoldError> {
+            if self.leader != leader || self.stopping || self.desktop.is_some() {
                 return Err(HoldError::Disconnected);
             }
             self.stream.write_all(&[INPUT])?;
+            let mut answer = [0];
+            self.stream.read_exact(&mut answer)?;
+            if answer != [DONE] {
+                return Err(HoldError::Disconnected);
+            }
             Ok(())
         }
 
