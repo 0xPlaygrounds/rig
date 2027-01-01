@@ -767,10 +767,22 @@ fn a_machine_removed_while_the_session_was_down_has_nothing_waiting() {
     let rows = running.rows();
     let has = |text: &str| rows.iter().filter(|row| row.text == text).count();
     assert_eq!((has("from the laptop"), has("from the tablet")), (1, 0));
+    // It does not begin by itself, and says so.
+    let laptops = rows.iter().find(|row| row.text == "from the laptop");
+    assert_eq!(laptops.map(|row| row.kind), Some(RowKind::Kept));
+    let Reply::Agents { agents, .. } = running.ask(Op::List) else {
+        return;
+    };
+    assert_eq!(
+        agents.iter().map(|row| row.kept).collect::<Vec<_>>(),
+        [true]
+    );
+    assert_eq!(requests(&model), 0);
     running.take(submit("3", "go on"));
     running.says("here again");
     let told = told(&model);
     assert!(told.contains("from the laptop") && !told.contains("from the tablet"));
+    assert!(running.rows().iter().all(|row| row.kind != RowKind::Kept));
     drop(running);
 
     // It is gone from the disk too, should the tablet come back.
