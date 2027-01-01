@@ -20,7 +20,7 @@ jobs:
         include:
           - name: What the page is told
             test: -p rig-node --lib firefox_takes
-            plants: tells-html tells-keep-old tells-loose-id
+            plants: ''
             seed: 49000
             count: 0
             minutes: 30

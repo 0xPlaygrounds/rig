@@ -195,10 +195,11 @@ async function tells() {
       console.log(`${lives ? 'SILENT' : 'FOUND'} seed ${seed}: ${error.message}, after ${seed - since} cases in this Firefox. The page ${lives ? 'takes what is typed' : 'takes no key'}. ${at.slice(0, lives ? 60 : 2500)}`)
       silent++
       if (!lives) found.set('HANG', (found.get('HANG') ?? 0) + 1)
-      now.kill()
-      await sleep(1500)
+      // The new one is there before the old one goes.
+      const old = now
       now = await firefox(await rig('more'))
       Object.assign(tab, now.tab)
+      old.kill()
       await until('the agents are there', () => tab.inner(() => document.querySelectorAll('#agents button').length >= 3), 40_000)
       // Once more in the new one, which has to get through it.
       if (since !== seed) { since = seed; seed-- }
