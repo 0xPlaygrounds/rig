@@ -596,8 +596,55 @@ fn forget(node: Res<Node>, mut unasked: Unasked, mut waiting: ResMut<Waiting>) {
     }
 }
 
+/// That no agent begins before the sources of tools are in or failed.
+#[derive(Resource)]
+struct Patient;
+
+/// The sources of tools that are still coming, such as MCP servers.
+#[derive(SystemParam)]
+struct Coming<'w, 's> {
+    patient: Option<Res<'w, Patient>>,
+    sources: Query<'w, 's, &'static Name, With<Starting>>,
+}
+
+impl Coming<'_, '_> {
+    /// Their names, if agents wait for them.
+    fn names(&self) -> Option<String> {
+        self.patient.as_ref()?;
+        let names = self.sources.iter().map(Name::as_str);
+        let names = names.map(|name| name.strip_prefix("mcp:").unwrap_or(name));
+        let names = names.collect::<Vec<_>>().join(", ");
+        (!names.is_empty()).then_some(names)
+    }
+}
+
+/// Has the agents begin only once every tool is there or failed: who writes from
+/// another machine does not see that one is still coming. The terminal and the
+/// readers say what they wait for. Each source limits how long.
+fn wait_for_tools(app: &mut App) {
+    app.run_after_start()
+        .insert_resource(Patient)
+        .add_message::<Notice>()
+        .add_systems(Update, say_coming);
+}
+
+/// Says once in the terminal what the agents wait for.
+fn say_coming(coming: Coming, mut notices: MessageWriter<Notice>, mut said: Local<bool>) {
+    if let Some(names) = coming.names().filter(|_| !*said) {
+        *said = true;
+        let text = format!("The agents begin once {names} is ready or failed.");
+        notices.write(Notice::info(None, text));
+    }
+}
+
 /// Answers what was asked since the last frame, at most as much as can wait.
-fn answer(mut node: ResMut<Node>, mut agents: Agents, mut waiting: ResMut<Waiting>, log: Log) {
+fn answer(
+    mut node: ResMut<Node>,
+    mut agents: Agents,
+    mut waiting: ResMut<Waiting>,
+    log: Log,
+    coming: Coming,
+) {
     let node = &mut *node;
     for _ in 0..PLACES {
         let asked = match node.asked.get_mut() {
@@ -614,9 +661,10 @@ fn answer(mut node: ResMut<Node>, mut agents: Agents, mut waiting: ResMut<Waitin
             }
         };
         if target.node == node.node && op == Op::List {
+            let sources = coming.names();
             let rows = agents.agents.iter();
             let rows = rows.map(|(_, id, conversation, _, _, _, names, activity)| {
-                listed(id, names, activity, conversation)
+                listed(id, names, activity, conversation, sources.as_deref())
             });
             let mut rows: Vec<_> = rows.collect();
             rows.drain(..newest(&rows));

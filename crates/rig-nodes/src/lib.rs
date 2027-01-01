@@ -184,7 +184,7 @@ pub struct AgentRow {
     /// Whether a message waits that goes to it only with the next one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kept: bool,
-    /// A tool that it runs now.
+    /// A tool that it runs now, or what it waits for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
 }
@@ -195,6 +195,9 @@ pub struct AgentRow {
 pub enum AgentState {
     /// It was never asked anything.
     Idle,
+    /// It begins nothing before the sources of its tools are ready or failed,
+    /// which [`AgentRow::tool`] names.
+    Starting,
     Working,
     /// It has a question for the person at the machine.
     Asking,

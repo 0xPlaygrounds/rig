@@ -319,6 +319,10 @@ impl View {
             None if self.gone => ("Unknown", "no longer there".to_owned()),
             None => ("Unknown", "not read yet".to_owned()),
             Some((AgentState::Idle, _)) => ("Idle", "idle".to_owned()),
+            Some((AgentState::Starting, what)) => {
+                let what = what.map_or("its tools", String::as_str);
+                ("Starting", format!("begins once {what} is ready or failed"))
+            }
             Some((AgentState::Working, Some(tool))) => ("Working", format!("runs {tool}")),
             Some((AgentState::Working, None)) => ("Working", "working".to_owned()),
             Some((AgentState::Asking, _)) => ("Waiting", "waits for you at the machine".to_owned()),

@@ -16,7 +16,7 @@ use tokio::time::timeout;
 
 use crate::companion::{self, Choice, Reach};
 use crate::tab::Tab;
-use crate::{Client, join, systems};
+use crate::{Client, join, systems, wait_for_tools};
 
 /// How long an invitation waits for the other machine.
 const INVITED: Duration = Duration::from_secs(600);
@@ -87,6 +87,9 @@ impl Plugin for RigNodePlugin {
         }
         let held = invoked.flag_value(HELD_FLAG).map(str::to_owned);
         let is_held = held.is_some();
+        if is_held {
+            wait_for_tools(app);
+        }
         let notice = match open(app, held) {
             Ok(()) if is_held => Notice::info(
                 None,

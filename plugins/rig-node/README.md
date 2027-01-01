@@ -80,6 +80,9 @@ machines speak and how much, but not what.
 - **The page says "reconnecting":** Rig dials that machine again by itself. After
   one of them slept this can take about 20 seconds, sometimes longer. What the page
   shows of it can be out of date until then.
+- **An agent "begins once … is ready or failed":** Rig waits for the MCP servers, for
+  each at most 30 seconds unless you set it otherwise, so that no agent works
+  without its tools. A Rig started with plain `rig` does not wait.
 - **The tab says that it is not connected:** run `rig node open` again.
 
 `rig help node` lists every command. How an agent can change the page is in

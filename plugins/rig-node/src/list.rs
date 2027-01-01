@@ -49,6 +49,7 @@ pub(crate) fn listed(
     (title, name): (Option<&AgentTitle>, Option<&Name>),
     activity: &Activity,
     conversation: &Conversation,
+    coming: Option<&str>,
 ) -> AgentRow {
     let title = title
         .map(|title| title.0.trim())
@@ -58,6 +59,7 @@ pub(crate) fn listed(
         ActivityStatus::Asking(_) => AgentState::Asking,
         _ => AgentState::Working,
     };
+    let state = coming.map_or(state, |_| AgentState::Starting);
     let mut tools = activity.tools.iter();
     let tool = tools.find(|tool| !tool.waiting && tool.held_by.is_empty());
     AgentRow {
@@ -65,6 +67,6 @@ pub(crate) fn listed(
         title: short(title.or(name.map(Name::as_str)).unwrap_or(&id.0)),
         kept: state != AgentState::Working && keeps(conversation),
         state,
-        tool: tool.map(|tool| short(&tool.name)),
+        tool: coming.or(tool.map(|tool| tool.name.as_str())).map(short),
     }
 }

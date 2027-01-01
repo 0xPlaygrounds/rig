@@ -1166,3 +1166,33 @@ fn a_fork_has_what_was_compacted_before_it() {
         (texts(&wanted), asked)
     );
 }
+
+/// A server of tools is still coming. What is said meanwhile is taken and waits,
+/// every reader sees for what, and the model is asked only once the tool is there.
+#[test]
+fn no_agent_begins_before_its_tools_are_there() {
+    let (mut running, model) = Running::of("work");
+    wait_for_tools(&mut running.app);
+    let server = (Name::new("mcp:files"), Starting);
+    let server = running.app.world_mut().spawn(server).id();
+    running.take(submit("1", "go"));
+    for _ in 0..20 {
+        running.app.update();
+    }
+    assert_eq!(requests(&model), 0, "asked without the tool");
+    let state = |running: &mut Running| {
+        let Reply::Agents { agents, .. } = running.ask(Op::List) else {
+            return None;
+        };
+        agents.first().map(|row| (row.state, row.tool.clone()))
+    };
+    let waits = (AgentState::Starting, Some("files".to_owned()));
+    assert_eq!(state(&mut running), Some(waits));
+    let rows = running.rows();
+    assert_eq!(kinds(&rows), [RowKind::Waiting]);
+    // It failed, or is in: the agents begin either way.
+    running.app.world_mut().despawn(server);
+    running.says("finished");
+    assert!(requests(&model) > 0);
+    assert_eq!(state(&mut running), Some((AgentState::Done, None)));
+}
