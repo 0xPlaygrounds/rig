@@ -1,0 +1,33 @@
+name: Node transport trial
+on:
+  pull_request:
+    paths:
+      - .github/workflows/nodes-transport.yml
+      - experiments/nodes/transport/**
+permissions:
+  contents: read
+jobs:
+  crossing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - name: Protocol alone, then headless network and private relay
+        working-directory: experiments/nodes/transport
+        run: |
+          cargo check --lib --no-default-features
+          cargo tree --locked --edges normal --features network --prefix none > dependencies.txt
+          if grep -E '^(bevy|winit|cpal|alsa|servo|cef|webkit2gtk)( |_)' dependencies.txt; then
+            exit 1
+          fi
+          cargo test --locked --features network -- --nocapture --test-threads=1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: transport-resolution
+          path: |
+            experiments/nodes/transport/Cargo.lock
+            experiments/nodes/transport/dependencies.txt
