@@ -18,7 +18,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        engine: [chrome, webkit]
+        include:
+          - engine: chrome # the runner has it already
+          # With WebKit and its libraries in it. Ubuntu's mirror gave them at
+          # 77 kB/s to one job and at 55 MB/s to the next.
+          - engine: webkit
+            container: mcr.microsoft.com/playwright:v1.66.1-noble
+    container: ${{ matrix.container }}
     defaults:
       run:
         working-directory: experiments/nodes/web
@@ -31,9 +37,6 @@ jobs:
           node-version: 24
       - run: node run.js plain
       - run: npm install --no-package-lock
-      # The runner has Chrome already.
-      - if: matrix.engine != 'chrome'
-        run: npx playwright install --with-deps ${{ matrix.engine }}
       - run: node run.js ${{ matrix.engine }}
       - uses: actions/upload-artifact@v4
         if: always()
