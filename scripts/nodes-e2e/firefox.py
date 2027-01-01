@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess as sp
 import sys
+import time
 
 from selenium import webdriver
 from selenium.common.exceptions import NoSuchElementException, StaleElementReferenceException, TimeoutException
@@ -12,6 +13,9 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.firefox.service import Service
 from selenium.webdriver.support.ui import WebDriverWait
+
+
+UNREACHABLE = 'The agent you talk to cannot be reached now'
 
 
 class Tab:
@@ -55,6 +59,21 @@ class Tab:
         self.browser.switch_to.frame(frame)
         return self.browser
 
+    def selection(self, phase, choice=None):
+        lab = Path(os.environ['LAB'])
+        tablet = lab.name in ('removed', 'repaired') and self.machine.name == 'tablet'
+        if not tablet and lab.name != 'unpair':
+            return
+        # Keep the actual displayed list, including any old selection that
+        # survives unpair. No internal page keys are available to the person.
+        frame = self.browser if choice is not None else self.frame()
+        buttons = frame.find_elements(By.CSS_SELECTOR, '#agents button')
+        rows = [(item.text, item.get_dom_attribute('aria-current')) for item in buttons]
+        clicked = buttons.index(choice) if choice in buttons else None
+        stem = f'choices-{time.monotonic_ns()}-{phase}'
+        print(stem, 'buttons:', rows, 'click index:', clicked, file=sys.stderr)
+        self.browser.save_screenshot(str(lab / (stem + '.png')))
+
     def watch(self, agent):
         def button(_):
             choices = self.frame().find_elements(By.CSS_SELECTOR, '#agents button')
@@ -65,7 +84,9 @@ class Tab:
             return choice and choice.get_dom_attribute('aria-current') == 'true'
 
         try:
-            self.wait.until(button).click()
+            choice = self.wait.until(button)
+            self.selection('before', choice)
+            choice.click()
             try:
                 WebDriverWait(self.browser, 4, poll_frequency=.1,
                               ignored_exceptions=(StaleElementReferenceException,)).until(selected)
@@ -75,9 +96,12 @@ class Tab:
                 print('selection not shown after click:', agent, self.text(), file=sys.stderr)
                 choice = self.wait.until(button)
                 if choice.get_dom_attribute('aria-current') != 'true':
+                    self.selection('again', choice)
                     choice.click()
                 self.wait.until(selected)
+            self.selection('selected')
         except TimeoutException as error:
+            self.selection('timeout')
             raise TimeoutError(f'cannot select {agent} on {self.machine.name}: {self.text()}') from error
         self.agent = agent
 
@@ -116,6 +140,7 @@ class Tab:
         self.wait.until(lambda _: any(button.text.startswith(machine.name + ' / ')
                                       and '(fox)' in button.text
                                       for button in self.frame().find_elements(By.CSS_SELECTOR, '#agents button')))
+        assert UNREACHABLE not in self.text(), 'reachable companion marked unreachable'
 
     def draft(self):
         return self.frame().find_element(By.ID, 'input').get_property('value')

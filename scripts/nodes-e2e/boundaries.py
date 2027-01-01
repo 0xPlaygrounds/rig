@@ -6,7 +6,7 @@ import sys
 import time
 
 from driver import Driver, connected, log, pair, until
-from firefox import Tab
+from firefox import Tab, UNREACHABLE
 from lifecycle import requests, start_model
 
 
@@ -63,10 +63,22 @@ def unpair(a, b, tab, server):
     assert tab.browser.current_window_handle == handle
     until('orphaned chat identified', lambda: 'no longer there' in tab.text())
     assert tab.draft() == 'PrivateDraft'
+    assert UNREACHABLE not in tab.text(), 'unpair warned about a companion never picked'
     tab.watch({'node': a.name, 'name': 'main'})
     assert 'OnlyOnBravo' not in tab.text() and tab.draft() == ''
     tab.type('OnlyOnAlpha')
     until('local agent usable', lambda: 'FAKE-MODEL turns: OnlyOnAlpha' in tab.text())
+    assert UNREACHABLE not in tab.text()
+    log('PASS no unreachable companion notice without a pick before or after unpair')
+    # Keep a copyable draft so the old entry has to remain on screen even
+    # after the same machines have made a new pairing.
+    b.cli('node', 'unpair', a.name)
+    pair(a, b)
+    tab.watch({'node': b.name, 'name': 'main'})
+    until('new pairing shows the remote conversation', lambda: 'OnlyOnBravo' in tab.text())
+    assert tab.draft() == '' and 'no longer there' in tab.text()
+    assert UNREACHABLE not in tab.text()
+    log('PASS fresh pairing selected beside the retained draft:', tab.text())
     assert [q['chat'] for q in requests(11436) if 'chat' in q] == [['OnlyOnAlpha']]
     assert [q['chat'] for q in requests(11437) if 'chat' in q] == [['OnlyOnBravo']]
     log('PASS unpair cleared selected remote history without transferring its draft')
@@ -85,6 +97,7 @@ with ExitStack() as stack:
     tab = Tab(a)
     stack.callback(tab.detach)
     tab.watch({'node': b.name, 'name': 'main'})
+    assert UNREACHABLE not in tab.text(), 'warned before any companion selection'
     try:
         {'starting': starting, 'unpair': unpair}[sys.argv[1]](a, b, tab, server)
     finally:

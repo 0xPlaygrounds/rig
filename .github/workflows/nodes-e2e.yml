@@ -134,6 +134,7 @@ jobs:
           path: |
             ${{ env.LAB }}/*/evidence.json
             ${{ env.LAB }}/removed/laptop.trace
+            ${{ env.LAB }}/*/choices-*.png
           retention-days: 7
           if-no-files-found: error
       - name: Require every case
