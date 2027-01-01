@@ -138,13 +138,24 @@ impl Running {
     }
 
     /// Starts `app`, which has its store.
-    fn boot(mut app: App, wakes: Wakes<()>, model: &Scripted, runs: &Runs) -> Self {
+    fn boot(app: App, wakes: Wakes<()>, model: &Scripted, runs: &Runs) -> Self {
+        let known = ["laptop", "tablet", "phone"];
+        Self::boot_with((app, wakes), model, runs, &known)
+    }
+
+    /// The same, where only the machines `known` are still let in.
+    fn boot_with(
+        (mut app, wakes): (App, Wakes<()>),
+        model: &Scripted,
+        runs: &Runs,
+        known: &[&str],
+    ) -> Self {
         app.add_plugins((
             AgentPlugin,
             SessionLogPlugin,
             AskPlugin,
             AttachPlugin,
-            NodePlugin::new("node", "session"),
+            NodePlugin::new("node", "session", known.iter().copied()),
         ))
         .insert_resource(runs.clone())
         .add_systems(Update, let_go.before(AgentLoop))
@@ -667,5 +678,52 @@ fn a_long_conversation_is_read_from_its_end_and_back() {
     assert_eq!(
         reader.rows().first().map(|row| row.text.get(..2)),
         Some(Some("0 "))
+    );
+}
+
+/// The tablet is taken out while the session is down. Its message never goes
+/// to the model, also when the agent works on at once. The laptop's does.
+#[test]
+fn a_machine_removed_while_the_session_was_down_has_nothing_waiting() {
+    let store = MemoryStore::default();
+    let (model, runs) = (calling("hang"), Runs::default());
+    let mut running = Running::start(&store, &model, &runs);
+    running.take(submit("1", "go"));
+    running.until("running call", |rows| {
+        statuses(rows) == [CallStatus::Running]
+    });
+    for peer in ["tablet", "laptop"] {
+        let waits = Op::Submit {
+            id: "2".into(),
+            text: format!("from the {peer}"),
+            from: Origin::Person,
+            queue: true,
+        };
+        let taken = running.ask_as(peer, waits);
+        assert!(matches!(taken, Reply::Accepted { .. }));
+    }
+    drop(running);
+
+    let model: Scripted = Model::from_stream_turns([reply("here again")]);
+    let app = app_on(&store);
+    let mut running = Running::boot_with(app, &model, &runs, &["laptop"]);
+    let waiting = |rows: &[Row]| {
+        let waiting = rows.iter().filter(|row| row.kind == RowKind::Waiting);
+        waiting.map(|row| row.text.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(waiting(&running.rows()), ["from the laptop"]);
+    running.take(submit("3", "go on"));
+    running.says("here again");
+    let told = told(&model);
+    assert!(told.contains("from the laptop") && !told.contains("from the tablet"));
+    drop(running);
+
+    // It is gone from the disk too, should the tablet come back.
+    let model: Scripted = Model::from_stream_turns([reply("once more")]);
+    let mut running = Running::start(&store, &model, &runs);
+    let rows = running.rows();
+    assert!(
+        !rows.iter().any(|row| row.text == "from the tablet"),
+        "{rows:#?}"
     );
 }

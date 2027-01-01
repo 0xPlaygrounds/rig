@@ -8,7 +8,8 @@
 //! use rig_node::{Node, NodePlugin};
 //!
 //! let mut app = App::new();
-//! app.add_plugins(NodePlugin::new("this node", "this session"));
+//! let paired = ["a laptop"];
+//! app.add_plugins(NodePlugin::new("this node", "this session", paired));
 //! app.finish();
 //! let client = app.world().resource::<Node>().client();
 //! ```
@@ -151,22 +152,36 @@ impl Node {
 pub struct NodePlugin {
     node: String,
     session: String,
+    known: Vec<String>,
 }
 
 impl NodePlugin {
     /// For the session `session` of the machine `node`, by the names the
-    /// targets of requests give them.
-    pub fn new(node: impl Into<String>, session: impl Into<String>) -> Self {
-        let (node, session) = (node.into(), session.into());
-        Self { node, session }
+    /// targets of requests give them. `known` are the other machines that are
+    /// let in now. What any other has waiting from an earlier run is dropped
+    /// before an agent can begin it. `node` itself is always known.
+    pub fn new<T: Into<String>>(
+        node: impl Into<String>,
+        session: impl Into<String>,
+        known: impl IntoIterator<Item = T>,
+    ) -> Self {
+        let node = node.into();
+        let known = known.into_iter().map(Into::into);
+        Self {
+            known: known.chain([node.clone()]).collect(),
+            session: session.into(),
+            node,
+        }
     }
 }
 
 impl Plugin for NodePlugin {
     fn build(&self, app: &mut App) {
-        app.add_observer(say_uncertain)
+        let known = Known(self.known.clone());
+        app.insert_resource(known)
+            .add_observer(say_uncertain)
             .init_resource::<Waiting>()
-            .add_systems(PostStartup, read_replaced)
+            .add_systems(PostStartup, (read_replaced, forget_unknown))
             .add_systems(PreUpdate, (forget, answer).chain())
             .add_systems(Persist, (keep_replaced, confirm).chain().after(WriteLogs));
     }
@@ -409,6 +424,23 @@ impl Log<'_> {
         let log = self.log.as_ref().is_some_and(|log| log.failure().is_none());
         self.store.is_some() && self.restored.is_some() && log
     }
+}
+
+/// The machines that were let in as the session started.
+#[derive(Resource)]
+struct Known(Vec<String>);
+
+/// Drops what is left from an earlier run of a machine that is not known any
+/// more. It runs before the first pass of the agents.
+fn forget_unknown(known: Res<Known>, messages: Query<(Entity, &Incoming)>, mut commands: Commands) {
+    for (message, sent) in &messages {
+        let request = sent.author.request.as_ref();
+        let of = request.and_then(|request| request.0.strip_prefix("node ")?.split_once(' '));
+        if of.is_some_and(|(peer, _)| !known.0.iter().any(|known| known == peer)) {
+            commands.entity(message).try_despawn();
+        }
+    }
+    commands.remove_resource::<Known>();
 }
 
 /// Drops what removed machines have waiting. The copy of a message that is kept

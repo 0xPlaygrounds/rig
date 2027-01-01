@@ -252,7 +252,7 @@ impl Network {
 
     /// Starts the session of `node`, from its disk if it had one.
     pub(super) fn boot(&mut self, outside: &World, node: &str) -> Result<()> {
-        let host = self.hosts.get_mut(node).context("unknown host")?;
+        let host = self.hosts.get(node).context("unknown host")?;
         ensure!(host.owner.is_none(), "it runs already");
         let home = host.home.as_ref().context("no session")?;
         let store = DirStore::open(home.dir.path())?;
@@ -261,7 +261,12 @@ impl Network {
         let (agents, id) = (home.agents.clone(), home.session.clone());
         let kept = (store.clone(), writes.clone(), home.issued.clone());
         let busy = writes.clone();
-        let plugin = NodePlugin::new(host.endpoint.id(), id);
+        let known = self
+            .hosts
+            .iter()
+            .filter(|(other, _)| !self.unpaired.contains(*other));
+        let known: Vec<_> = known.map(|(_, host)| host.endpoint.id()).collect();
+        let plugin = NodePlugin::new(host.endpoint.id(), id, known);
         let (orders, todo) = channel::<Order>();
         let (ready, started) = channel();
         let task = thread::spawn(move || {
@@ -314,7 +319,7 @@ impl Network {
                 })
                 .await;
         });
-        host.owner = Some(Owner {
+        let owner = Owner {
             client,
             orders,
             wake,
@@ -324,7 +329,10 @@ impl Network {
             store,
             serve,
             task,
-        });
+        };
+        if let Some(host) = self.hosts.get_mut(node) {
+            host.owner = Some(owner);
+        }
         self.grant();
         Ok(())
     }
@@ -404,7 +412,7 @@ impl Network {
         let (to, host) = hosts.find(|(_, host)| host.endpoint.id() == request.target.node)?;
         if to == from {
             let client = &host.owner.as_ref()?.client;
-            let asked = client.request("this machine".to_owned(), request);
+            let asked = client.request(host.endpoint.id(), request);
             return Some(self.runtime.block_on(asked));
         }
         let link = self.links.get(&(from.to_owned(), to.clone()))?;

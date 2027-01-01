@@ -81,8 +81,7 @@ pub struct Client {
 impl Client {
     /// Has the session drop what the machine `peer` sent and no agent has begun,
     /// before it takes anything more. First take its right to ask, which is the
-    /// transport's. At the start of a session do so for each machine that is no
-    /// longer known: what waits outlives a restart.
+    /// transport's.
     pub fn remove(&self, peer: impl Into<String>) {
         let mut removed = self.removed.lock().unwrap_or_else(PoisonError::into_inner);
         removed.push(peer.into());
