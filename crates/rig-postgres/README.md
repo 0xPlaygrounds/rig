@@ -23,8 +23,8 @@ Add the companion crate to your `Cargo.toml`, along with the rig-core crate:
 
 ```toml
 [dependencies]
-rig-core = "0.47.0"
-rig-postgres = "0.47.0"
+rig-core = "0.48.0"
+rig-postgres = "0.48.0"
 ```
 
 You can also run `cargo add rig-core rig-postgres` to add the most recent versions of the dependencies to your project.
@@ -42,7 +42,7 @@ rig-ecs world. It needs no extension.
 
 ```toml
 [dependencies]
-rig-postgres = { version = "0.47.0", features = ["memory"] }
+rig-postgres = { version = "0.48.0", features = ["memory"] }
 ```
 
 `PostgresSessionStore::open(pool)` makes three tables in the connection's
