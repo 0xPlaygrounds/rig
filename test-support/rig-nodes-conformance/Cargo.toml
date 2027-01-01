@@ -12,6 +12,9 @@ workspace = true
 doctest = false
 
 [dependencies]
+# The saved turns of a real session, for its stops.
+rig-core = { path = "../../crates/rig-core", default-features = false }
+rig-memory = { path = "../../crates/rig-memory", features = ["fs"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 

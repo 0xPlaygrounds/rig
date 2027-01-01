@@ -335,7 +335,8 @@ impl PairedNode {
     /// The link to the machine `id`, if there is one now.
     pub fn link_to(&self, id: &str) -> Option<Link> {
         let book = self.pairing.lock();
-        let conn = book.outgoing.get(&id.parse().ok()?)?;
+        let id: EndpointId = id.parse().ok()?;
+        let conn = book.outgoing.get(&id)?;
         conn.close_reason().is_none().then(|| Link(conn.clone()))
     }
 

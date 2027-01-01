@@ -12,34 +12,25 @@ description = "An optional rig-harness plugin: a session's agents reached from t
 workspace = true
 
 [features]
-default = ["host"]
 # `NodePlugin`, which answers without an identity or links of its own.
 test-utils = []
-# The plugin for the agent, with this machine's identity and links. Without it
-# the crate is what answers requests, whatever brings them.
-host = [
-    "dep:axum", "dep:futures", "dep:getrandom", "dep:hmac", "dep:rustix", "dep:sha2", "dep:subtle",
-    "rig-nodes/pairing", "tokio/macros", "tokio/net", "tokio/rt",
-]
 
 [dependencies]
+axum = { workspace = true }
 bevy_ecs = { workspace = true }
+futures = { workspace = true }
+getrandom = { version = "0.4", features = ["std"] }
+hmac = { workspace = true }
 rig-harness = { path = "../../crates/rig-harness", version = "0.48.0" }
 rig-memory = { path = "../../crates/rig-memory", version = "0.48.0", default-features = false }
-rig-nodes = { path = "../../crates/rig-nodes", version = "0.48.0" }
+rig-nodes = { path = "../../crates/rig-nodes", version = "0.48.0", features = ["pairing"] }
+rustix = { workspace = true, features = ["system"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["sync", "time"] }
+sha2 = { workspace = true }
+subtle = { version = "2" }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 uuid = { workspace = true, features = ["v4"] }
-
-[target.'cfg(unix)'.dependencies]
-axum = { workspace = true, optional = true }
-futures = { workspace = true, optional = true }
-getrandom = { version = "0.4", features = ["std"], optional = true }
-hmac = { workspace = true, optional = true }
-rustix = { workspace = true, features = ["system"], optional = true }
-sha2 = { workspace = true, optional = true }
-subtle = { version = "2", optional = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }

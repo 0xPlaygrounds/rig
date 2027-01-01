@@ -148,6 +148,11 @@ and reports without any gate seeing it. No private scenario had been used.
 - `Retry` is the client sending its last message again as the same request. It is
   there once all the same, whether it still waits or was answered, and whatever
   waits at another agent.
+- **After a crash, what waited keeps waiting.** It is there once each, starts
+  nothing by itself, and goes with what the person says to its agent next, in
+  order. Decided by 33 on 2026-12-31 (local date), as Rig's terminal does so and
+  it is the careful choice after a crash. Before, `waiting at two` had it start by
+  itself. That was the story and no fault of an implementation.
 - A window may leave out older messages, or the end of a long one, if something
   on it shows that, which was not there while it showed everything. It opens at
   the newest. `read` has every message whole, and an adapter that pages through
@@ -181,6 +186,25 @@ watches as long again. What comes then is judged like all else, and leaves the
 run incomplete if nothing worse. Runs that are compared use `Pace::FULL`: 30 s
 to wait, 250 ms of quiet, and 3 s of watching, twice. The pace is in the
 evidence.
+
+## On real programs
+
+`real::Driver` works real programs as a person does and gives the text of each
+window, with nothing left out. `real::Real` makes the adapter of it. It knows
+from the tokens what is there, in what order and how often, and from a table of
+the product's words (`real::Words`) how a call stands. A call is done where its
+result is seen. Words that are in no list leave the run incomplete.
+
+`http::serve` is the model for such programs, one address for each node, and
+`nodes-port write <op> <payload>` is the effect of a tool for any program that can
+run a command.
+
+A report shows as another agent's where a line above it says so, as Rig's
+terminal and its page both do. Questions are not read off the text yet.
+
+`Report` and `Compact` are carried out by the product: the driver types what it is
+given, or `/compact`, and the model gives the words when the helper or the
+summary asks for them. `real::saved_stops` counts stops in the saved session.
 
 ## Limits
 

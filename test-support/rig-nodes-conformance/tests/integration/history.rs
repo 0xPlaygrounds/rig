@@ -59,6 +59,16 @@ fn each_scenario_passes_and_finds_its_fault() {
             Gate::Exchanges,
         ),
         (
+            stories::waiting_at_two(),
+            Fault::StartsWhatWaited,
+            Gate::Exchanges,
+        ),
+        (
+            stories::waiting_at_two(),
+            Fault::DoublesWhatWaited,
+            Gate::Exchanges,
+        ),
+        (
             stories::removed_after_restart(),
             Fault::ForgetsWhoAsked,
             Gate::Input,

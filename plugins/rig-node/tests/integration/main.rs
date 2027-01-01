@@ -1,6 +1,8 @@
 //! The public stories, played over Iroh links between sessions with the
 //! plugin.
 
+#![cfg(unix)]
+
 mod many;
 mod nodes;
 mod ports;

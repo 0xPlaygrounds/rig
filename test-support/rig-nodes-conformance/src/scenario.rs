@@ -288,6 +288,8 @@ pub enum CallStatus {
     Refused,
     /// It may have been done. The person has to look.
     Uncertain,
+    /// What is shown of it says none of these in words that are known.
+    Unclear,
 }
 
 /// A call on a screen.

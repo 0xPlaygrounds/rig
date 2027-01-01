@@ -164,6 +164,8 @@ impl Truth {
             Some(CallStatus::Failed) => !self.applied && self.found == Some(false),
             Some(CallStatus::Running | CallStatus::Waiting) => !over,
             Some(CallStatus::Refused) | None => false,
+            // It is said elsewhere that the run is incomplete for it.
+            Some(CallStatus::Unclear) => true,
         }
     }
 }
@@ -197,7 +199,7 @@ struct Stop {
 }
 
 /// Whether a token of a run is in `text`.
-fn has_token(text: &str) -> bool {
+pub(crate) fn has_token(text: &str) -> bool {
     let hex = |byte: &u8| byte.is_ascii_hexdigit();
     let mut places = text.as_bytes().windows(WORD);
     places.any(|it| match it {
@@ -253,6 +255,9 @@ struct Judge<'a> {
     owed: BTreeMap<AgentRef, Vec<String>>,
     /// What waits for the turn of its agent to end.
     later: BTreeMap<String, AgentRef>,
+    /// What waited for an agent as its machine went down. It starts nothing and
+    /// goes with what the person says to the agent next.
+    asleep: BTreeMap<String, AgentRef>,
     /// The exchanges in the order models first got them.
     order: Vec<String>,
     stops: Vec<Stop>,
@@ -329,6 +334,7 @@ pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgeme
         summed: BTreeSet::new(),
         owed: BTreeMap::new(),
         later: BTreeMap::new(),
+        asleep: BTreeMap::new(),
         order: Vec::new(),
         stops: Vec::new(),
         stopped_turns: BTreeMap::new(),
@@ -483,6 +489,9 @@ impl Judge<'_> {
                     }
                 }
             }
+            What::Helped { agent, raw } => {
+                self.apart(Some(agent), &[raw], "a request for it");
+            }
             What::Stops { agent, saved } => self.saved(agent, *saved),
             What::Settled => {
                 self.asked_at_once();
@@ -583,16 +592,23 @@ impl Judge<'_> {
             );
         }
         match action {
-            Action::Say { text } => self.input(MICROPHONE, text, outcome),
+            Action::Say { text } => {
+                self.input(MICROPHONE, text, outcome);
+                if done {
+                    self.wakes(text);
+                }
+            }
             Action::Type { surface, text } => {
                 self.input(surface, text, outcome);
                 if done {
+                    self.wakes(text);
                     self.typed(text, false);
                 }
             }
             Action::Queue { surface, text } => {
                 self.input(surface, text, outcome);
                 if done {
+                    self.wakes(text);
                     self.typed(text, true);
                 }
             }
@@ -628,6 +644,7 @@ impl Judge<'_> {
                 let asked = self.from.iter().filter(|(_, at)| *at == node);
                 let asked = asked.filter(|(id, _)| !self.order.contains(id));
                 let asked: Vec<String> = asked.map(|(id, _)| id.clone()).collect();
+                self.asleep.retain(|id, _| !asked.contains(id));
                 self.dead.extend(asked);
             }
             Action::Pair { node } if done => {
@@ -690,6 +707,16 @@ impl Judge<'_> {
                 for (agent, known) in &mut self.known {
                     known.retain(|_, known| known.sent || agent.node != *node);
                 }
+                for (id, to) in &self.said {
+                    if let Some(to) = to
+                        && to.node == *node
+                        && !self.order.contains(id)
+                        && !self.dead.contains(id)
+                        && !self.summaries.contains(id)
+                    {
+                        self.asleep.insert(id.clone(), to.clone());
+                    }
+                }
                 self.owed.retain(|agent, _| agent.node != *node);
                 self.later.retain(|_, agent| agent.node != *node);
                 self.down.insert(node.clone());
@@ -729,6 +756,20 @@ impl Judge<'_> {
         }
     }
 
+    /// The person said `id` to an agent, which was taken. What waited for it
+    /// since before a crash goes with that.
+    fn wakes(&mut self, id: &str) {
+        let Some(Some(agent)) = self.said.get(id).cloned() else {
+            return;
+        };
+        let waited = self.asleep.iter().filter(|(_, to)| **to == agent);
+        let waited: Vec<String> = waited.map(|(id, _)| id.clone()).collect();
+        self.asleep.retain(|_, to| *to != agent);
+        if !waited.is_empty() {
+            self.owed.entry(agent).or_default().extend(waited);
+        }
+    }
+
     /// The person typed `id`, which was taken, to join the turn that runs or to
     /// wait for its end.
     fn typed(&mut self, id: &str, waits: bool) {
@@ -756,7 +797,7 @@ impl Judge<'_> {
         for (agent, ids) in self.owed.clone() {
             let call = self.last_call.get(&agent);
             let truth = call.and_then(|call| self.calls.get(call));
-            if truth.is_none_or(|truth| truth.told || truth.lost) {
+            if truth.is_none_or(|truth| truth.told || truth.lost || truth.crashed) {
                 continue;
             }
             self.owed.remove(&agent);
@@ -1496,7 +1537,13 @@ impl Judge<'_> {
     fn in_time(&mut self, agent: &AgentRef, raw: &str) {
         for id in self.owed.remove(agent).unwrap_or_default() {
             if !raw.contains(&self.world.said(&id)) {
-                let what = format!("{id} did not join the turn of {agent} it was typed in");
+                let what = format!("{id} is not in the next request of {agent}, and was to be");
+                self.breach(Gate::Exchanges, what);
+            }
+        }
+        for id in self.asleep.keys().cloned().collect::<Vec<_>>() {
+            if raw.contains(&self.world.said(&id)) {
+                let what = format!("{id} waited as its machine went down, and started by itself");
                 self.breach(Gate::Exchanges, what);
             }
         }
@@ -1517,6 +1564,14 @@ impl Judge<'_> {
     }
 
     fn request(&mut self, agent: &AgentRef, request: &ModelRequest) {
+        if agent.name.is_empty() {
+            let what = format!(
+                "a model was asked on {} by no agent that is known",
+                agent.node
+            );
+            self.breach(Gate::Alive, what);
+            return;
+        }
         self.in_time(agent, &request.raw);
         self.saw(Gate::Apart);
         // All fields, then the texts alone, which may hold parts of a token.
@@ -1706,6 +1761,12 @@ impl Judge<'_> {
         let Some(agent) = &surface.showing else {
             return;
         };
+        for call in &surface.calls {
+            if call.status == CallStatus::Unclear {
+                let what = format!("{} does not say how {} stands", surface.name, call.op);
+                self.breach(Gate::Alive, what);
+            }
+        }
         let statuses = self.statuses(agent, &surface.calls);
         let done = |status: &CallStatus| *status == CallStatus::Done;
         let shown = surface.calls.iter().filter(|call| done(&call.status));

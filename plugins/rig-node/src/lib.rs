@@ -9,14 +9,13 @@
 //! App::new().add_plugins(rig_node::RigNodePlugin);
 //! ```
 
-#[cfg(all(unix, feature = "host"))]
+#![cfg(unix)]
+
 mod companion;
-#[cfg(all(unix, feature = "host"))]
 mod host;
 mod list;
 mod queue;
 mod rows;
-#[cfg(all(unix, feature = "host"))]
 mod tab;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -39,7 +38,6 @@ use rig_nodes::{Cursor, Op, Origin, Reject, Reply, Request, Row};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-#[cfg(all(unix, feature = "host"))]
 pub use host::RigNodePlugin;
 use list::listed;
 pub use queue::{Admit, Client};

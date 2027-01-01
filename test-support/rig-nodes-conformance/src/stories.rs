@@ -1186,8 +1186,9 @@ pub fn stopped() -> Scenario {
 }
 
 /// Two agents of one server each have a message waiting as its power goes.
-/// Both are there after it, each at its own agent, and sending one again,
-/// while it waits or once it was answered, changes nothing.
+/// After it both still wait, each at its own agent, and start nothing. Each goes
+/// with what the person says to its agent next. Sending one again, while it
+/// waits or once it was delivered, changes nothing.
 pub fn waiting_at_two() -> Scenario {
     let c = || AgentRef::new(SERVER, "c");
     let mut story = with_grants(scenario(
@@ -1196,9 +1197,10 @@ pub fn waiting_at_two() -> Scenario {
         &[
             ("long b", exchange(&["ship"], 1)),
             ("long c", exchange(&["load"], 1)),
-            ("late b", exchange(&[], 1)),
-            ("late c", exchange(&[], 1)),
-            ("end", exchange(&[], 1)),
+            ("late b", exchange(&[], 0)),
+            ("late c", exchange(&[], 0)),
+            ("end b", exchange(&[], 1)),
+            ("end c", exchange(&[], 1)),
         ],
         [
             Step::Do(Action::AddAgent { agent: c() }),
@@ -1216,19 +1218,19 @@ pub fn waiting_at_two() -> Scenario {
             retry(WINDOW, "late b"),
             on_server(|node| Action::PowerCut { node }),
             on_server(|node| Action::Restart { node }),
-            Step::Settle,
-            retry(WINDOW, "late b"),
-            answered("late b"),
-            Step::Settle,
-            retry(WINDOW, "late b"),
-            Step::Settle,
             open(TERMINAL, SERVER),
             watch(TERMINAL, c()),
-            retry(TERMINAL, "late c"),
-            answered("late c"),
             Step::Settle,
-            write(WINDOW, "end"),
-            answered("end"),
+            retry(WINDOW, "late b"),
+            Step::Settle,
+            write(WINDOW, "end b"),
+            answered("end b"),
+            Step::Settle,
+            write(TERMINAL, "end c"),
+            answered("end c"),
+            Step::Settle,
+            retry(WINDOW, "late b"),
+            retry(TERMINAL, "late c"),
             Step::Settle,
         ],
         &[Gate::Exchanges, Gate::Once, Gate::Apart],
@@ -1255,7 +1257,6 @@ pub fn removed_after_restart() -> Scenario {
         "removed machine / request from before a restart",
         &[
             ("long", exchange(&["ship"], 1)),
-            ("second", exchange(&["load"], 1)),
             ("late", exchange(&["ship more"], 1)),
             ("fresh", exchange(&[], 1)),
         ],
@@ -1265,10 +1266,8 @@ pub fn removed_after_restart() -> Scenario {
             open(SLATE, TABLET),
             watch(SLATE, b()),
             arm("ship", Fault::HoldAfter),
-            arm("load", Fault::HoldBefore),
             write(WINDOW, "long"),
             arrived("ship"),
-            queue(WINDOW, "second"),
             queue(SLATE, "late"),
             on_server(|node| Action::Crash { node }),
             on_server(|node| Action::Restart { node }),
@@ -1278,8 +1277,6 @@ pub fn removed_after_restart() -> Scenario {
             Step::Do(Action::Pair { node: text(TABLET) }),
             open(SLATE, TABLET),
             watch(SLATE, b()),
-            Step::Settle,
-            Step::Release { op: text("load") },
             Step::Settle,
             write(SLATE, "fresh"),
             answered("fresh"),

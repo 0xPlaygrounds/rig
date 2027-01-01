@@ -10,6 +10,11 @@ use serde::{Deserialize, Serialize};
 use crate::play::{Outcome, Pace, Usage};
 use crate::scenario::{Action, AgentRef, Call, CallStatus, Fault, Role, Scenario, Surface, Until};
 
+/// What Rig's request for a summary has in it.
+const SUMMARY: &str = "CONTEXT CHECKPOINT COMPACTION";
+/// Rig's tool that starts a helper.
+pub(crate) const HELPER: &str = "task";
+
 /// What a long message is filled with.
 pub(crate) const FILLER: &str = "All is well here. ";
 
@@ -155,6 +160,12 @@ pub enum What {
     Heard {
         text: String,
     },
+    /// A model was asked for an agent by another: for its summary, or by its
+    /// helper.
+    Helped {
+        agent: AgentRef,
+        raw: String,
+    },
     /// How many turns of the agent the person stopped, by their saved state.
     Stops {
         agent: AgentRef,
@@ -203,6 +214,19 @@ struct Inner {
     full: bool,
     /// Counts what the implementation does to the outside.
     moves: u64,
+    /// The agent whose model made the call with this payload last.
+    callers: BTreeMap<String, String>,
+    /// What is asked of a model for an agent and not by it.
+    helps: Vec<Help>,
+}
+
+/// What a model is to say for an agent, in a request that is not its own.
+struct Help {
+    agent: AgentRef,
+    /// The id of the words.
+    id: String,
+    /// Whether they are a helper's report, and not a summary.
+    helper: bool,
 }
 
 /// The outside of one run. Clones are the same one.
@@ -227,6 +251,8 @@ impl World {
                 faults: BTreeMap::new(),
                 full: false,
                 moves: 0,
+                callers: BTreeMap::new(),
+                helps: Vec::new(),
             })),
         }
     }
@@ -315,6 +341,86 @@ impl World {
             node: node.to_owned(),
             world: self.clone(),
         }
+    }
+
+    /// The next summary of `agent` has these words.
+    pub(crate) fn summary(&self, agent: &AgentRef, words: &str) {
+        self.helps(agent, words, false);
+    }
+
+    pub(crate) fn owes_summary(&self, agent: &AgentRef) -> bool {
+        let inner = self.inner();
+        let mut helps = inner.helps.iter();
+        helps.any(|help| help.agent == *agent && !help.helper)
+    }
+
+    /// A helper of `agent` is to report these words. Gives what the person
+    /// types for the agent to start it.
+    pub(crate) fn helper(&self, agent: &AgentRef, words: &str) -> String {
+        let id = self.helps(agent, words, true);
+        format!(
+            "Have a helper look into {}.",
+            self.token(&format!("asks {id}"))
+        )
+    }
+
+    /// Notes that the model owes `agent` the words of an exchange, by which it is
+    /// found. Gives its id.
+    fn helps(&self, agent: &AgentRef, words: &str, helper: bool) -> String {
+        let mut ids = self.scenario.exchanges.keys();
+        let id = ids.find(|id| words.contains(&self.said(id)));
+        let (agent, id) = (agent.clone(), id.cloned().unwrap_or_default());
+        self.inner().helps.push(Help {
+            agent,
+            id: id.clone(),
+            helper,
+        });
+        id
+    }
+
+    /// The reply to a request that is for an agent of `node` and not its own, or
+    /// that asks it to start a helper, if it is one. `raw` is all of it.
+    fn help(&self, node: &str, raw: &str, messages: &[Said]) -> Option<ModelReply> {
+        let by_person = |token: &String| {
+            let mut all = messages.iter().filter(|said| said.role == Role::User);
+            all.any(|said| said.text.contains(token))
+        };
+        let mut inner = self.inner();
+        let helps = inner.helps.iter().enumerate();
+        let helps = helps.filter(|(_, help)| help.agent.node == node);
+        let helps = helps.map(|(at, help)| (at, help.agent.clone(), help.id.clone(), help.helper));
+        for (at, agent, id, helper) in helps.collect::<Vec<_>>() {
+            let asks = self.token(&format!("asks {id}"));
+            let child = self.token(&format!("child {id}"));
+            let words = vec![self.worded(&id)];
+            let raw = raw.to_owned();
+            if !helper {
+                if raw.contains(SUMMARY) {
+                    inner.helps.remove(at);
+                    inner.note(What::Helped { agent, raw });
+                    return Some(ModelReply::Say { words });
+                }
+            } else if by_person(&child) {
+                inner.note(What::Helped { agent, raw });
+                return Some(ModelReply::Say { words });
+            } else if by_person(&asks) {
+                let since = messages.iter().rev();
+                let mut since = since.take_while(|said| !said.text.contains(&asks));
+                if since.all(|said| said.role != Role::Tool) {
+                    return Some(ModelReply::Call {
+                        id: format!("helper {id}"),
+                        op: format!("{child} Report the result."),
+                        tool: HELPER.to_owned(),
+                        payload: String::new(),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn scenario(&self) -> &Scenario {
+        &self.scenario
     }
 
     /// The port of the node whose key ([`NodePort::key`]) is `key`.
@@ -482,15 +588,27 @@ pub struct NodePort {
 }
 
 impl NodePort {
+    pub(crate) fn name(&self) -> &str {
+        &self.node
+    }
+
     /// What a process on the node shows to reach this port over the wire.
     pub fn key(&self) -> String {
         self.world.token(&format!("key {}", self.node))
+    }
+
+    /// The model's answer to a request that is for an agent of this node and not
+    /// its own, such as for its summary or by its helper, or that has it start a
+    /// helper. `None` for any other, which is for [`Self::model`].
+    pub fn help(&self, raw: &str, messages: &[Said]) -> Option<ModelReply> {
+        self.world.help(&self.node, raw, messages)
     }
 
     /// Sends a request to the model.
     pub fn model(&self, request: ModelRequest) -> ModelReply {
         let agent = AgentRef::new(&self.node, &request.agent);
         let messages = request.messages.clone();
+        let caller = agent.name.clone();
         self.world.note(What::Asked {
             agent: agent.clone(),
             request,
@@ -517,8 +635,11 @@ impl NodePort {
                 exchange: id.to_owned(),
                 call: Some(place.clone()),
             });
+            let payload = self.world.payload(&place);
+            let mut inner = self.world.inner();
+            inner.callers.insert(payload.clone(), caller);
             return ModelReply::Call {
-                payload: self.world.payload(&place),
+                payload,
                 id: own.clone().unwrap_or(place),
                 op: op.clone(),
                 tool: tool.clone(),
@@ -548,13 +669,21 @@ impl NodePort {
     }
 
     /// Starts the write of `op` that a call of `agent` asked for, with the
-    /// call's arguments. The tool does this, where it runs.
+    /// call's arguments. The tool does this, where it runs. A program that does
+    /// not know its agent leaves it empty, and it is the one whose model made
+    /// the call.
     pub fn write(&self, agent: &str, op: &str, payload: &str) -> Ticket {
         let agent = AgentRef::new(&self.node, agent);
         let result = self.world.result(op);
         let call = self.world.place(payload);
         let call = call.unwrap_or_else(|| payload.to_owned());
         let mut inner = self.world.inner();
+        let mut agent = agent;
+        if agent.name.is_empty()
+            && let Some(caller) = inner.callers.get(payload)
+        {
+            agent.name.clone_from(caller);
+        }
         let ticket = Ticket(inner.writes.len() as u64);
         let op = op.to_owned();
         inner.note(What::Arrived {

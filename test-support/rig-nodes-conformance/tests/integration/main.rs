@@ -4,5 +4,6 @@ mod baseline;
 mod calibration;
 mod controls;
 mod history;
+mod text;
 mod unasked;
 mod wire;

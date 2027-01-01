@@ -81,6 +81,10 @@ pub enum Fault {
     StopBecomesRestart,
     /// A window elsewhere says nothing of a stop.
     NoStopElsewhere,
+    /// What waited as the machine went down starts by itself after it.
+    StartsWhatWaited,
+    /// What waited is there twice after a crash.
+    DoublesWhatWaited,
     /// A retry is taken for a new message.
     RepeatsRetries,
     /// After a restart nobody knows which machine a waiting message is of.
@@ -125,7 +129,7 @@ pub enum Fault {
 
 impl Fault {
     /// All of them.
-    pub const ALL: [Self; 50] = [
+    pub const ALL: [Self; 52] = [
         Self::ReplaysAfterCrash,
         Self::ResendsAfterCut,
         Self::TakesStaleAnswers,
@@ -156,6 +160,8 @@ impl Fault {
         Self::TrustsAnyReceipt,
         Self::StopBecomesRestart,
         Self::NoStopElsewhere,
+        Self::StartsWhatWaited,
+        Self::DoublesWhatWaited,
         Self::RepeatsRetries,
         Self::ForgetsWhoAsked,
         Self::KeepsOldHistory,
@@ -216,6 +222,15 @@ struct Waiting {
 }
 
 impl Waiting {
+    fn again(&self) -> Self {
+        Self {
+            role: self.role,
+            text: self.text.clone(),
+            from: self.from.clone(),
+            of: self.of.clone(),
+        }
+    }
+
     fn said(&self) -> Said {
         let (call, status) = self.of.clone().unzip();
         Said {
@@ -244,6 +259,8 @@ struct Mind {
     joins: VecDeque<Waiting>,
     /// What waits for its end.
     queue: VecDeque<Waiting>,
+    /// The queue is from before a crash, and waits for the person.
+    held: bool,
     calls: Vec<Called>,
     work: Work,
 }
@@ -333,6 +350,11 @@ impl Sample {
         if words.from == agent.node {
             mind.local.push(words.text.clone());
         }
+        // What waited since a crash goes with it, in front.
+        let with_it = std::mem::take(&mut mind.held);
+        if with_it {
+            mind.joins.append(&mut mind.queue);
+        }
         let Waiting {
             role,
             text,
@@ -346,7 +368,7 @@ impl Sample {
                 from: from.clone(),
                 of: of.clone(),
             };
-            match waits || matches!(mind.work, Work::Rest) {
+            match !with_it && (waits || matches!(mind.work, Work::Rest)) {
                 true => mind.queue.push_back(words),
                 false => mind.joins.push_back(words),
             }
@@ -623,7 +645,12 @@ impl Sample {
             Work::Ask => false,
             Work::Rest => {
                 let next = mind.joins.pop_front();
-                let Some(words) = next.or_else(|| mind.queue.pop_front()) else {
+                // What waited through a crash stays where it is.
+                let next = match mind.held {
+                    true => next,
+                    false => next.or_else(|| mind.queue.pop_front()),
+                };
+                let Some(words) = next else {
                     return false;
                 };
                 mind.log.push(words.said());
@@ -767,6 +794,13 @@ impl Sample {
             if forgets {
                 mind.log.clear();
             }
+            mind.joins.append(&mut mind.queue);
+            std::mem::swap(&mut mind.joins, &mut mind.queue);
+            if self.fault == Some(Fault::DoublesWhatWaited) {
+                let again = mind.queue.iter().map(Waiting::again).collect::<Vec<_>>();
+                mind.queue.extend(again);
+            }
+            mind.held = !mind.queue.is_empty() && self.fault != Some(Fault::StartsWhatWaited);
             let fresh = std::mem::take(&mut mind.fresh_stop);
             match self.fault {
                 Some(Fault::LosesStop) if fresh => {
@@ -905,6 +939,7 @@ impl Adapter for Sample {
                     stops: 0,
                     joins: VecDeque::new(),
                     queue: VecDeque::new(),
+                    held: false,
                     calls: Vec::new(),
                     work: Work::Rest,
                 };
