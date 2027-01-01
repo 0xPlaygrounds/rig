@@ -209,7 +209,18 @@ impl Tui {
         execute!(backend, EndSynchronizedUpdate)
     }
 
-    /// A resize may be the first event from a newly attached terminal.
+    /// Repaint even when a newly attached terminal is the same size.
+    #[cfg(unix)]
+    pub(super) fn refresh_view(&mut self) {
+        self.refresh_input();
+        // Terminal::clear asks for the cursor position, competing with the input thread.
+        if let Err(failure) = queue!(self.terminal.backend_mut(), Clear(ClearType::All)) {
+            error!("could not clear terminal: {failure}");
+        }
+        self.terminal.swap_buffers();
+        self.terminal.swap_buffers();
+    }
+
     /// Set the current keyboard flags without pushing on every resize.
     #[cfg(unix)]
     pub(super) fn refresh_input(&mut self) {

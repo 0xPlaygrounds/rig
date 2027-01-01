@@ -76,7 +76,29 @@ def views():
     time.sleep(2)
     check('abandoned paste recovered', bool(requests) and requests[-1][-1] == 'HalfPasteNext')
     close(q)
-    stop()
+    slow, wire = view('slow')
+    until('slow view', lambda: b'qwen3' in wire.read_bytes())
+    os.kill(slow.pid, signal.SIGSTOP)
+    try:
+        with open(f'/proc/{child(holder())}/fd/1', 'wb', buffering=0) as out:
+            for _ in range(256):
+                out.write(b'X' * 8192)
+        time.sleep(.3)
+    finally:
+        os.kill(slow.pid, signal.SIGCONT)
+    until('slow view disconnected', lambda: slow.poll() is not None)
+    check('slow view explains', b'disconnected, your agents go on' in wire.read_bytes(), wire.read_bytes()[-120:])
+    gate = lab/'reset-gate'
+    wire = lab/'reset-wire'
+    pane = window(f"sh -c 'while ! test -f {gate}; do sleep .1; done; exec rig node attach'")
+    tmux('pipe-pane', '-t', pane, f'cat > {wire}')
+    gate.touch()
+    expect(pane, 'qwen3')
+    os.kill(child(holder()), signal.SIGKILL)
+    until('forced view exit', lambda: exited(pane))
+    until('forced stop', lambda: status() == 'none')
+    data = wire.read_bytes()
+    check('forced exit resets modes', all(code in data for code in [b'[=0;1u', b'[?2004l', b'[?1049l', b'[?1002l']))
 
 
 def blocked():

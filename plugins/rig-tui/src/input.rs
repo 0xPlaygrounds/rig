@@ -292,11 +292,7 @@ pub(crate) fn receive_events(
             if matches!(event, Event::Resize(..))
                 && let Some(tui) = tui.as_deref_mut()
             {
-                tui.refresh_input();
-                // A resize also announces a new view with no previous frame.
-                if let Err(failure) = tui.terminal.clear() {
-                    error!("could not clear terminal: {failure}");
-                }
+                tui.refresh_view();
                 redraw.write(super::panel::RequestRedraw);
             }
         });
