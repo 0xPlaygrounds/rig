@@ -216,10 +216,12 @@ fn a_message_from_a_page_stays_with_its_sender_when_the_model_fails() {
     );
     running.take(submit("1", LAPTOP));
     let failed = |rows: &[Row]| {
-        rows.iter()
-            .filter(|row| row.text.starts_with("The turn failed"))
+        let failed = rows
+            .iter()
+            .filter(|row| row.text.starts_with("The turn failed"));
+        failed.count()
     };
-    let rows = running.until("failure", |rows| failed(rows).count() == 1);
+    let rows = running.until("failure", |rows| failed(rows) == 1);
     assert_eq!(count(&rows, LAPTOP), 1, "{rows:#?}");
     assert_eq!(
         running.app.world().resource::<Back>().0,
@@ -229,7 +231,7 @@ fn a_message_from_a_page_stays_with_its_sender_when_the_model_fails() {
     let agent = running.entity();
     let typed = Deliver::new(agent, "typed here", DeliveryMode::Steer);
     running.app.world_mut().trigger(typed);
-    let rows = running.until("second failure", |rows| failed(rows).count() == 2);
+    let rows = running.until("second failure", |rows| failed(rows) == 2);
     running.app.update();
     assert_eq!(running.app.world().resource::<Back>().0, ["typed here"]);
     assert_eq!(

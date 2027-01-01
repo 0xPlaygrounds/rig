@@ -2,11 +2,11 @@
 name: Nodes repairs
 on:
   push:
-    branches: [nodes/repairs-check]
+    branches: [nodes/repairs-check, nodes/repairs-before]
 permissions:
   contents: read
 concurrency:
-  group: nodes-repairs
+  group: nodes-repairs-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   faults:
