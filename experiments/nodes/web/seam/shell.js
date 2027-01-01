@@ -17,9 +17,12 @@ const cursor = value => {
   return value
 }
 
+/** What an approval is for. Its `text` is JSON that a plugin had a part in. */
+const title = text => { try { return String(JSON.parse(text).title) } catch { return 'something' } }
+
 const item = ({ kind, text }) => kind === 'prompt' ? { k: 'user', text }
   : kind === 'answer' ? { k: 'text', text }
-  : { k: 'thought', text: kind === 'approval' ? 'Waits for an approval, which this page cannot give.' : `${kind}: ${text}` }
+  : { k: 'thought', text: kind === 'approval' ? `asked for approval: ${title(text)}` : kind === 'approved' ? 'approved' : `${kind}: ${text}` }
 
 export function openShell({ grants, call, tell, newId }) {
   const views = new Map(grants.map((grant, i) => [`k${i + 1}`, { ...grant, at: 0, known: false, epoch: 0, events: [], draft: '', pending: [], why: null }]))
@@ -33,10 +36,17 @@ export function openShell({ grants, call, tell, newId }) {
     const last = events.findLast(({ kind }) => kind === 'prompt' || ENDS.includes(kind))
     return last?.kind === 'prompt' ? last : undefined
   }
+  /** Only the agent shown is read, so of the others this says when it was so. */
+  const status = (key, view) => {
+    if (!view.known) return 'not read yet'
+    const asked = view.events.findLast(({ kind }) => ['approval', 'approved', 'prompt', ...ENDS].includes(kind))
+    const now = asked?.kind === 'approval' ? 'waits for approval' : turn(view) ? 'working' : 'idle'
+    return key === shown && view.why === null ? now : `${now} when last read`
+  }
   const world = () => {
     const nodes = new Map()
     for (const { node, why } of views.values()) nodes.set(node, nodes.get(node) ?? why)
-    const agents = [...views].map(([target, view]) => ({ target, node: view.node, name: view.name, status: turn(view) ? 'working' : 'idle', busy: turn(view) !== undefined }))
+    const agents = [...views].map(([target, view]) => ({ target, node: view.node, name: view.name, status: status(target, view), busy: turn(view) !== undefined }))
     return { t: 'world', nodes: [...nodes].map(([name, why]) => ({ name, why })), agents, companion }
   }
   const pending = view => view.pending.map(({ text, state, why }) => ({ text, state, why }))
@@ -116,6 +126,8 @@ export function openShell({ grants, call, tell, newId }) {
 
   return {
     show, read,
+    /** Everything a new page is told. */
+    all: () => [world(), chat()],
     greet() { tell([world(), chat()]) },
     follow(key) { companion = key; tell([world()]) },
     async resume() {

@@ -4,7 +4,7 @@ export async function open() {
   let agents = [], nodes = [], target = null, items = [], pending = [], live = '', input = ''
   const said = []
   const rows = () => [
-    ...agents.map(({ node, name }) => `${node} ${name}`), ...nodes.map(({ why }) => why ?? ''),
+    ...agents.map(({ node, name, status }) => `${node} ${name} ${status}`), ...nodes.map(({ why }) => why ?? ''),
     ...items.map(item => item.text ?? `${item.name} ${item.output}`), live, ...pending.map(({ text, why }) => `${text} ${why ?? ''}`),
   ]
   const hear = {
@@ -39,6 +39,7 @@ export async function open() {
       input = ''
     },
     box: async () => input,
+    screen: async () => ({ readable: rows().filter(Boolean), laid: rows().filter(Boolean) }),
     async close() {},
   }
 }

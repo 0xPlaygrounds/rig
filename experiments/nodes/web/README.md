@@ -54,6 +54,12 @@ cursor JavaScript would round, and repeats a lost submission under its first
 ID. `control.js` runs a client, this half and two made-up nodes together, and
 plants one fault for each case to show that the case can fail.
 
+`client.js` is a whole client: that half, the page in use, and how a version
+takes its place. `screen()` reads from the page what a person can see, with the
+digest of the version in use. `evidence` has every version tried, why it
+failed, and whether it was ever shown. A test adapter uses these and not what
+the page was told.
+
 `seam/play.js` states what an engine has to offer as a driver.
 `drivers/plain.js` is a client with no engine, written apart from `ui/`. It
 shows that the traces ask for nothing only a browser has.

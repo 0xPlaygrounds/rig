@@ -33,7 +33,7 @@ const hear = {
     agents = now
     $('agents').replaceChildren(...agents.map(agent => {
       const fox = agent.target === companion ? ' (fox)' : ''
-      const button = Object.assign(document.createElement('button'), { type: 'button', textContent: `${agent.node} / ${agent.name}${fox}`, title: agent.status })
+      const button = Object.assign(document.createElement('button'), { type: 'button', textContent: `${agent.node} / ${agent.name}${fox}${agent.status === 'idle' ? '' : `, ${agent.status}`}` })
       button.onclick = () => rig.send({ t: 'show', target: agent.target })
       return button
     }))

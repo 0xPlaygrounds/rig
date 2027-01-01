@@ -42,6 +42,29 @@ function count(word) {
   return { there, seen }
 }
 
+/** Runs in the page: its text by element, what is laid out at all and what can be read now. */
+function screen() {
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+  const [laid, readable] = [[], []]
+  while (walker.nextNode()) {
+    const node = walker.currentNode
+    const text = node.data.trim()
+    const range = document.createRange()
+    range.selectNodeContents(node)
+    const boxes = [...range.getClientRects()].filter(({ width, height }) => width && height)
+    if (!text || !boxes.length) continue
+    laid.push(text)
+    let opacity = 1
+    for (let at = node.parentElement; at; at = at.parentElement) opacity *= Number(getComputedStyle(at).opacity)
+    const seen = boxes.some(({ x, y, width, height }) => {
+      const top = document.elementFromPoint(x + width / 2, y + height / 2)
+      return top && node.parentElement.contains(top)
+    })
+    if (seen && opacity > .2) readable.push(text)
+  }
+  return { laid, readable }
+}
+
 /** Runs in the page: the middle of the smallest control labelled with all of `words`. */
 function control(words) {
   const found = [...document.querySelectorAll('button, a, summary, [role=button], [role=tab], [role=option], [role=menuitem]')]
@@ -99,6 +122,7 @@ export const openIn = name => async files => {
       said, fault, close,
       tell: messages => ask(messages => window.__take(messages), JSON.stringify(messages)),
       count: word => ask(count, word),
+      screen: () => ask(screen),
       async press(words) {
         const at = await ask(control, words)
         if (!at) throw new Error(`Nothing is labelled ${words.join(' ')}`)

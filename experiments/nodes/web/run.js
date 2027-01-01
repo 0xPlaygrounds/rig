@@ -3,6 +3,9 @@
 // and fails if any verdict is not the one traces/edits.js gives.
 import { appendFile, readFile, writeFile } from 'node:fs/promises'
 import { play, within } from './seam/play.js'
+import { rehearse } from './seam/rehearse.js'
+import { openClient } from './client.js'
+import { fakeNodes } from './seam/nodes.js'
 import { before, traces } from './traces/traces.js'
 import { broken, escapes, good } from './traces/edits.js'
 import { control } from './control.js'
@@ -13,20 +16,7 @@ const files = Object.fromEntries(await Promise.all(['index.html', 'style.css', '
   .map(async name => [name, await readFile(new URL(`ui/${name}`, import.meta.url), 'utf8')])))
 const open = engine === 'plain' ? (await import('./drivers/plain.js')).open : (await import('./drivers/browser.js')).openIn(engine)
 
-/** What is wrong with a client, or null. Each trace meets a fresh one. */
-async function verdict(files, set) {
-  const from = performance.now()
-  let why = null
-  for (const [name, steps] of Object.entries(set)) {
-    let page
-    try {
-      page = await open(files)
-      await play(steps, page, seed)
-    } catch (error) { why = `${name}, ${error.message.split('\n')[0]}` } finally { await page?.close() }
-    if (why) break
-  }
-  return { why, ms: Math.round(performance.now() - from) }
-}
+const verdict = (files, set) => rehearse(open, files, set, seed)
 
 const results = []
 function record(edit, wanted, { why, ms }, old) {
@@ -61,6 +51,39 @@ if (engine !== 'plain') {
   }
   await play([{ write: 'kept' }, { enter: true }, { sent: [{ t: 'prompt', target: 'k1', text: 'kept' }] }], live, seed)
   await live.close()
+
+  // The same through a whole client, as a person meets it: only what passed is ever in use.
+  {
+    const start = performance.now()
+    const target = { node: 'burrow', session: 's', agent: 'main' }
+    const nodes = fakeNodes([target])
+    let ids = 0
+    let why = null
+    let client
+    const expect = (right, problem) => { if (!right) throw new Error(problem) }
+    try {
+      client = await openClient({ grants: [{ target, node: 'burrow', name: 'main', write: true }], call: nodes.call, newId: () => `id${++ids}`, open, files, rehearse: files => verdict(files, traces) })
+      await client.shell.show('k1')
+      nodes.add(target, 'approval', JSON.stringify({ pending: 'p', title: 'write a file', body: '' }))
+      await client.step()
+      const first = await client.screen()
+      expect(first.readable.some(text => text.includes('asked for approval: write a file')) && first.readable.some(text => text.includes('waits for approval')), 'an open approval is not shown')
+      nodes.add(target, 'approved', 'p'); nodes.add(target, 'answer', 'found')
+      await client.step()
+      expect(!(await client.screen()).laid.some(text => text.includes('waits for approval')), 'a settled approval still waits')
+
+      await client.page().write('half')
+      expect(await client.offer(broken['sends twice'](files)) !== null, 'a broken version went live')
+      expect((await client.screen()).digest === first.digest && !client.evidence.at(-1).shown, 'a broken version is in use')
+      expect(await client.offer(good['a new panel'](files)) === null, `a good version was refused: ${client.evidence.at(-1).why}`)
+      const second = await client.screen()
+      expect(second.digest !== first.digest && second.readable.includes('found') && second.readable.some(text => text.includes('letters')), 'the new version does not show what was there')
+      expect(await client.page().box() === 'half', 'the unsent text is gone')
+      await client.goBack()
+      expect((await client.screen()).digest === first.digest, 'it did not go back')
+    } catch (error) { why = error.message } finally { await client?.close() }
+    record('a whole client', 'passes', { why, ms: Math.round(performance.now() - start) })
+  }
 
   // One that passed hangs later. Whoever holds it notices and puts the last good one back.
   const from = performance.now()
