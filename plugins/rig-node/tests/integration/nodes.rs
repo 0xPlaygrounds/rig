@@ -8,7 +8,12 @@ use rig_node::{Client, Node as Session, NodePlugin};
 use rig_nodes::{Grant, Grants, Link, Node, Op, Reader, Reply, Request, Target};
 use rig_nodes_conformance::{AgentRef, World};
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::poll_fn;
+use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
+use std::task::Poll;
 use std::thread;
 use std::time::Duration;
 use tokio::{runtime::Runtime, task::JoinHandle};
@@ -40,6 +45,8 @@ struct Owner {
     /// What the other machines may reach. It changes while it serves.
     grants: Grants,
     writes: Writes,
+    /// How many requests came over a link and were put in the queue.
+    queued: Arc<AtomicUsize>,
     store: DirStore,
     serve: JoinHandle<()>,
     task: thread::JoinHandle<()>,
@@ -48,7 +55,7 @@ struct Owner {
 pub(super) struct Network {
     hosts: BTreeMap<String, Host>,
     /// The links, by the machine that made each and the one it is to.
-    links: BTreeMap<(String, String), Link>,
+    links: BTreeMap<(String, String), Arc<Link>>,
     /// The machines the network does not reach.
     cut: BTreeSet<String>,
     /// The machines the person took out.
@@ -123,6 +130,46 @@ impl Network {
         Ok(wait.recv_timeout(Duration::from_secs(20))?)
     }
 
+    /// Holds the session of `node` between two frames, until what it returns is
+    /// dropped.
+    pub(super) fn hold(&self, node: &str) -> Result<Sender<()>> {
+        let owner = self.owner(node).context("no session")?;
+        let (held, wait) = channel();
+        let (release, released) = channel::<()>();
+        let order: Order = Box::new(move |_| {
+            let _ = held.send(());
+            let _ = released.recv();
+        });
+        ensure!(owner.orders.send(order).is_ok(), "the session ended");
+        owner.wake.wake();
+        wait.recv_timeout(Duration::from_secs(20))?;
+        Ok(release)
+    }
+
+    /// The writes of the session of `node`, and how many requests reached its
+    /// queue.
+    pub(super) fn watch(&self, node: &str) -> Option<(Writes, Arc<AtomicUsize>)> {
+        let owner = self.owner(node)?;
+        Some((owner.writes.clone(), owner.queued.clone()))
+    }
+
+    /// Sends by the link of the machine `from`, and waits for nothing.
+    pub(super) fn send_off(
+        &self,
+        (from, to): (&str, &str),
+        request: Request,
+    ) -> Option<JoinHandle<Option<Reply>>> {
+        let link = self.links.get(&(from.to_owned(), to.to_owned()))?.clone();
+        let asked = async move { link.request(request).await.ok() };
+        Some(self.runtime.spawn(asked))
+    }
+
+    /// What came of it, if anything does in a while.
+    pub(super) fn came(&self, sent: JoinHandle<Option<Reply>>) -> Option<Reply> {
+        let wait = async { tokio::time::timeout(Duration::from_secs(15), sent).await };
+        self.runtime.block_on(wait).ok()?.ok()?
+    }
+
     fn owner(&self, node: &str) -> Option<&Owner> {
         self.hosts.get(node)?.owner.as_ref()
     }
@@ -157,12 +204,9 @@ impl Network {
         let peer = self.hosts.get(node).context("unknown host")?.endpoint.id();
         self.unpaired.insert(node.to_owned());
         self.grant();
-        for (name, host) in &self.hosts {
-            if host.owner.is_some() {
-                let peer = peer.clone();
-                self.order(name, move |app| {
-                    app.world_mut().resource_mut::<Session>().remove(peer);
-                })?;
+        for host in self.hosts.values() {
+            if let Some(owner) = &host.owner {
+                owner.client.remove(peer.clone());
             }
         }
         self.unlink(node);
@@ -248,13 +292,25 @@ impl Network {
         let (client, wake): (Client, Wake) = started.recv_timeout(Duration::from_secs(20))??;
         let (grants, endpoint) = (Grants::default(), host.endpoint.clone());
         let (served, session) = (grants.clone(), client.clone());
+        let queued = Arc::new(AtomicUsize::new(0));
+        let count = queued.clone();
         let serve = self.runtime.spawn(async move {
             endpoint
                 .serve(served, move |pending| {
-                    let session = session.clone();
-                    let read = matches!(pending.request().op, Op::Read { .. });
+                    let (session, count) = (session.clone(), count.clone());
+                    let read = matches!(pending.request().op, Op::Read { .. } | Op::Older { .. });
                     // Its right is looked at as the session takes it.
-                    async move { session.ask(read, Box::new(|| pending.accept())).await }
+                    async move {
+                        let admit = Box::new(|| pending.accept());
+                        let mut asked = pin!(session.ask(read, admit));
+                        // It is in the queue once it was polled.
+                        let first = poll_fn(|cx| Poll::Ready(asked.as_mut().poll(cx))).await;
+                        count.fetch_add(1, Ordering::SeqCst);
+                        match first {
+                            Poll::Ready(reply) => reply,
+                            Poll::Pending => asked.await,
+                        }
+                    }
                 })
                 .await;
         });
@@ -264,6 +320,7 @@ impl Network {
             wake,
             grants,
             writes,
+            queued,
             store,
             serve,
             task,
@@ -301,7 +358,7 @@ impl Network {
             };
             let link = from.endpoint.connect(to.endpoint.address());
             match self.runtime.block_on(link) {
-                Ok(link) => drop(self.links.insert(ends, link)),
+                Ok(link) => drop(self.links.insert(ends, Arc::new(link))),
                 Err(error) => eprintln!("No link for {ends:?}: {error}"),
             }
         }
@@ -315,11 +372,11 @@ impl Network {
             let Some(target) = self.target(agent) else {
                 return false;
             };
-            let mut reader = Reader::default();
-            let op = reader.next();
-            let reply = self.send(node, Request { target, op });
+            let mut reader = Reader::new(target);
+            let asked = reader.next();
+            let reply = self.send(node, asked.clone());
             // One that cannot be read is never taken to be at rest.
-            let read = reply.is_some_and(|reply| reader.take(reply));
+            let read = reply.is_some_and(|reply| reader.take(&asked, reply));
             let waits = self
                 .owner(node)
                 .is_some_and(|it| it.writes.wait(&agent.name));

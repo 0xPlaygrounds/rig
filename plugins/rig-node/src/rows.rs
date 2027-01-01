@@ -17,6 +17,25 @@ use rig_nodes::{Call, CallStatus, Row, RowKind};
 /// What a result says when nobody knows what came of its call.
 pub(crate) const UNCERTAIN: &str = "The effect is uncertain.";
 
+/// The most of one text that is sent. Escaped six times as long, two of them
+/// fit in a reply still.
+const LONGEST: usize = 32 * 1024;
+/// How much of the end of a longer one is kept.
+const TAIL: usize = 8 * 1024;
+
+/// `text`, or its beginning and end with a line between them that says what is
+/// missing. Whether something is.
+fn fit(text: &str) -> (String, bool) {
+    if text.len() <= LONGEST {
+        return (text.to_owned(), false);
+    }
+    let (head, rest) = text.split_at(text.floor_char_boundary(LONGEST - TAIL));
+    let (gone, tail) = rest.split_at(rest.ceil_char_boundary(rest.len() - TAIL));
+    let gone = gone.chars().count();
+    let text = format!("{head}\n[{gone} characters are left out here]\n{tail}");
+    (text, true)
+}
+
 /// What is not in the conversation yet.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Live {
@@ -58,12 +77,14 @@ struct Rows<'a> {
 impl Rows<'_> {
     fn push(&mut self, id: String, kind: RowKind, text: &str, by: Option<String>) {
         if !text.trim().is_empty() {
+            let (text, cut) = fit(text.trim());
             self.rows.push(Row {
                 id,
                 kind,
-                text: text.trim().to_owned(),
+                text,
                 by,
                 call: None,
+                cut,
             });
         }
     }
@@ -180,6 +201,8 @@ impl Rows<'_> {
             (None, None) => (CallStatus::Uncertain, String::new()),
         };
         let arguments = serde_json::to_string(&call.function.arguments).unwrap_or_default();
+        let (arguments, short) = fit(&arguments);
+        let (text, cut) = fit(&text);
         self.rows.push(Row {
             id,
             kind: RowKind::Tool,
@@ -190,6 +213,7 @@ impl Rows<'_> {
                 arguments,
                 status,
             }),
+            cut: cut || short,
         });
     }
 }
@@ -242,6 +266,23 @@ pub(crate) fn rows(
         all.push(format!("waiting {id}"), RowKind::Waiting, text, by);
     }
     all.rows
+}
+
+/// The most that the rows of one reply take as JSON. The link ends a reply of
+/// more than 512 KiB. The newest row goes in any case, and is never as long.
+const ROOM: usize = 384 * 1024;
+
+/// Where the newest of `rows` begin that fit in a reply.
+pub(crate) fn newest(rows: &[Row]) -> usize {
+    let mut room = ROOM;
+    let fits = rows.iter().rev().take_while(|row| {
+        let size = serde_json::to_string(row).map_or(ROOM, |row| row.len() + 1);
+        let first = room == ROOM;
+        let fits = first || size <= room;
+        room = room.saturating_sub(size);
+        fits
+    });
+    rows.len() - fits.count()
 }
 
 /// The first row that differs, or `None` when none does.

@@ -1,16 +1,13 @@
 //! A session process that is killed, and a power cut, while a tool writes.
 
 use super::*;
-use rig_harness::rig_ecs::session_log::SessionStore;
 use std::process::{Command, Stdio};
 
 /// The directory of the session, in the process that is to be killed.
 const HOME: &str = "NODES_KILLED_SESSION";
 
 fn open(dir: &Path, model: &Scripted, runs: &Runs) -> (Running, DirStore) {
-    let Ok(store) = DirStore::open(dir.join("session")) else {
-        panic!("no store")
-    };
+    let store = need(DirStore::open(dir.join("session")).ok(), "no store");
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(SessionStore::new(store.clone()))
         .insert_resource(Ledger(dir.join("ledger")));
@@ -58,17 +55,14 @@ fn child() {
     reason = "a test kills this process itself, which no session owns"
 )]
 fn a_killed_process_leaves_an_uncertain_write_and_repeats_nothing() {
-    let (Ok(dir), Ok(program)) = (tempfile::tempdir(), std::env::current_exe()) else {
-        panic!("no directory or program")
-    };
+    let dir = need(tempfile::tempdir().ok(), "no directory");
+    let program = need(std::env::current_exe().ok(), "no program");
     let child = Command::new(program)
         .args(["--exact", "tests::killed::child", "--nocapture"])
         .env(HOME, dir.path())
         .stdout(Stdio::null())
         .spawn();
-    let Ok(mut child) = child else {
-        panic!("the session did not start")
-    };
+    let mut child = need(child.ok(), "the session did not start");
     let began = Instant::now();
     while ledger(dir.path()).is_empty() && began.elapsed() < Duration::from_secs(60) {
         std::thread::sleep(Duration::from_millis(2));
@@ -86,12 +80,9 @@ fn a_killed_process_leaves_an_uncertain_write_and_repeats_nothing() {
     goes_on(dir.path());
 }
 
-/// Only what the store says is synced is left on the disk.
 #[test]
 fn a_power_cut_loses_neither_the_command_nor_the_start_of_the_write() {
-    let Ok(dir) = tempfile::tempdir() else {
-        panic!("no directory")
-    };
+    let dir = need(tempfile::tempdir().ok(), "no directory");
     let (mut running, store) = open(dir.path(), &calling("write"), &Runs::default());
     running.take(submit("1", "go"));
     let began = Instant::now();
@@ -99,6 +90,51 @@ fn a_power_cut_loses_neither_the_command_nor_the_start_of_the_write() {
         running.app.update();
     }
     drop(running);
+    cut_power(&store);
+    goes_on(dir.path());
+}
+
+/// A stop that was accepted is there after the power was cut, and so is not
+/// done to a later turn.
+#[test]
+fn a_power_cut_loses_no_accepted_stop() {
+    let dir = need(tempfile::tempdir().ok(), "no directory");
+    let (mut running, store) = open(dir.path(), &calling("hang"), &Runs::default());
+    running.take(submit("1", "go"));
+    running.until("running call", |rows| {
+        statuses(rows) == [CallStatus::Running]
+    });
+    let mut reader = running.reader();
+    running.follow(&mut reader);
+    let stop = Op::Cancel {
+        id: "2".into(),
+        turn: reader.turn().unwrap_or(u64::MAX),
+    };
+    running.take(stop.clone());
+    drop(running);
+    cut_power(&store);
+
+    let model = calling("hang");
+    let (mut running, _) = open(dir.path(), &model, &Runs::default());
+    let rows = running.rows();
+    assert!(
+        rows.iter().any(|row| row.text.contains("the user stopped")),
+        "{rows:#?}"
+    );
+    running.take(submit("3", "again"));
+    running.until("another call", |rows| {
+        statuses(rows) == [CallStatus::Uncertain, CallStatus::Running]
+    });
+    running.take(stop);
+    running.app.update();
+    assert_eq!(
+        statuses(&running.rows()),
+        [CallStatus::Uncertain, CallStatus::Running]
+    );
+}
+
+/// Leaves on the disk only what the store says is synced.
+fn cut_power(store: &DirStore) {
     for (path, kept) in store.unsynced() {
         let cut = match kept {
             0 => std::fs::remove_file(&path),
@@ -109,5 +145,4 @@ fn a_power_cut_loses_neither_the_command_nor_the_start_of_the_write() {
         };
         println!("cut {} to {kept}: {cut:?}", path.display());
     }
-    goes_on(dir.path());
 }

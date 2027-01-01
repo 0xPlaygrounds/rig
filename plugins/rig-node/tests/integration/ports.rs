@@ -25,6 +25,7 @@ use rig_nodes_conformance::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -42,11 +43,23 @@ struct Port {
 
 /// How many writes of each agent wait for the outside.
 #[derive(Clone, Default)]
-pub(super) struct Writes(Arc<Mutex<BTreeMap<String, usize>>>);
+pub(super) struct Writes(
+    Arc<Mutex<BTreeMap<String, usize>>>,
+    /// Whether the session does not see how they end, and how many it made.
+    Arc<(AtomicBool, AtomicUsize)>,
+);
 
 impl Writes {
     fn of(&self) -> MutexGuard<'_, BTreeMap<String, usize>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn hold(&self, hold: bool) {
+        self.1.0.store(hold, Ordering::SeqCst);
+    }
+
+    pub(super) fn made(&self) -> usize {
+        self.1.1.load(Ordering::SeqCst)
     }
 
     pub(super) fn any(&self) -> bool {
@@ -262,13 +275,14 @@ fn write(called: On<ToolCalled<WriteArgs>>, port: Res<Port>, mut commands: Comma
     commands
         .entity(called.call)
         .insert(Writing(ticket, called.agent_id.0.clone()));
+    port.writes.1.1.fetch_add(1, Ordering::SeqCst);
     let mut writes = port.writes.of();
     *writes.entry(called.agent_id.0.clone()).or_default() += 1;
 }
 
 fn written(mut calls: Query<(&Writing, &mut Decision), Without<Outcome>>, port: Res<Port>) {
     for (writing, mut decision) in &mut calls {
-        if decision.is_decided() {
+        if decision.is_decided() || port.writes.1.0.load(Ordering::SeqCst) {
             continue;
         }
         let result = match port.node.poll(writing.0) {

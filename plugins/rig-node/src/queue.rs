@@ -1,8 +1,8 @@
 //! The bounded queue from the links to the session's loop.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rig_harness::prelude::*;
@@ -74,9 +74,27 @@ pub struct Client {
     queue: SyncSender<Asked>,
     reads: Arc<Semaphore>,
     beat: Arc<Beat>,
+    /// The machines whose waiting messages are to be dropped.
+    removed: Arc<Mutex<Vec<String>>>,
 }
 
 impl Client {
+    /// Has the session drop what the machine `peer` sent and no agent has begun,
+    /// before it takes anything more. First take its right to ask, which is the
+    /// transport's. At the start of a session do so for each machine that is no
+    /// longer known: what waits outlives a restart.
+    pub fn remove(&self, peer: impl Into<String>) {
+        let mut removed = self.removed.lock().unwrap_or_else(PoisonError::into_inner);
+        removed.push(peer.into());
+        drop(removed);
+        self.beat.wake.wake();
+    }
+
+    pub(crate) fn removed(&self) -> Vec<String> {
+        let mut removed = self.removed.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *removed)
+    }
+
     /// Has the session answer what `admit` lets through. `read` says what kind
     /// of place it waits in. Needs a Tokio runtime with its clock.
     pub async fn ask(&self, read: bool, admit: Admit) -> Reply {
@@ -102,7 +120,7 @@ impl Client {
 
     /// Asks for `peer`, which the caller knows and lets do this.
     pub async fn request(&self, peer: String, request: Request) -> Reply {
-        let read = matches!(request.op, Op::Read { .. });
+        let read = matches!(request.op, Op::Read { .. } | Op::Older { .. });
         self.ask(read, Box::new(move || Ok((peer, request)))).await
     }
 }
@@ -118,6 +136,7 @@ pub(crate) fn queue(wake: Wake) -> (Client, Receiver<Asked>) {
             last: AtomicU64::new(0),
             wake,
         }),
+        removed: Arc::default(),
     };
     (client, asked)
 }

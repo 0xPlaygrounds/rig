@@ -25,20 +25,25 @@ struct Trial<'a> {
     screens: BTreeMap<String, Screen>,
 }
 
-/// Reads on in the agent of `screen`, over the way it has to it.
+/// Reads on in the agent of `screen`, over the way it has to it, and back to the
+/// beginning.
 fn refresh(network: &Network, screen: &mut Screen) -> bool {
-    let Some(target) = screen.of.clone() else {
+    let Some(reader) = &mut screen.reader else {
         return false;
     };
-    let op = screen.reader.next();
-    let reply = network.send(&screen.from, Request { target, op });
-    let live = reply.is_some_and(|reply| screen.reader.take(reply));
+    let mut asked = Some(reader.next());
+    let mut live = true;
+    while let Some(request) = asked.filter(|_| live) {
+        let reply = network.send(&screen.from, request.clone());
+        live = reply.is_some_and(|reply| reader.take(&request, reply));
+        asked = reader.older();
+    }
     screen.paint(live);
     live
 }
 
 fn say(network: &Network, screen: &Screen, text: &str, queue: bool) -> Outcome {
-    let (Some(target), true, true) = (&screen.of, screen.active, screen.view.connected) else {
+    let (Some(reader), true, true) = (&screen.reader, screen.active, screen.view.connected) else {
         return Outcome::Refused;
     };
     let op = Op::Submit {
@@ -47,7 +52,7 @@ fn say(network: &Network, screen: &Screen, text: &str, queue: bool) -> Outcome {
         from: Origin::Person,
         queue,
     };
-    let target = target.clone();
+    let target = reader.target().clone();
     match network.send(&screen.from, Request { target, op }) {
         Some(Reply::Accepted { .. }) => Outcome::Done,
         Some(Reply::Rejected(reject)) if reject != Reject::Uncertain => Outcome::Refused,

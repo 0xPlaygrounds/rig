@@ -27,6 +27,12 @@ struct Args {
     how: String,
 }
 
+/// What is there. Without it the test fails.
+fn need<T>(value: Option<T>, what: &str) -> T {
+    assert!(value.is_some(), "{what}");
+    value.unwrap_or_else(|| std::process::abort())
+}
+
 /// How often the tool ran, and whether what hangs may end.
 #[derive(Resource, Clone, Default)]
 struct Runs(Arc<AtomicUsize>, Arc<AtomicBool>);
@@ -146,18 +152,15 @@ impl Running {
         app.finish();
         app.cleanup();
         app.update();
-        let (Some(agent), Some(model)) = (first_agent(app.world_mut()), connect(model)) else {
-            panic!("no agent or model")
-        };
+        let agent = need(first_agent(app.world_mut()), "no agent");
+        let model = need(connect(model), "no model");
         app.world_mut().entity_mut(agent).insert(model);
         let id = app.world().get::<AgentId>(agent).map(|id| id.0.clone());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build();
-        let (Ok(runtime), Some(agent)) = (runtime, id) else {
-            panic!("no runtime or id")
-        };
+        let (runtime, agent) = (need(runtime.ok(), "no runtime"), need(id, "no id"));
         Self {
             app,
             _wakes: wakes,
@@ -197,10 +200,21 @@ impl Running {
         assert!(matches!(taken, Reply::Accepted { .. }), "{op:?}: {taken:?}");
     }
 
+    fn reader(&self) -> Reader {
+        Reader::new(target(&self.agent))
+    }
+
+    /// Reads on. What came back, which the reader took.
+    fn follow(&mut self, reader: &mut Reader) -> Reply {
+        let asked = reader.next();
+        let reply = self.ask(asked.op.clone());
+        assert!(reader.take(&asked, reply.clone()), "{reply:?}");
+        reply
+    }
+
     fn rows(&mut self) -> Vec<Row> {
-        let mut reader = Reader::default();
-        let reply = self.ask(reader.next());
-        assert!(reader.take(reply));
+        let mut reader = self.reader();
+        self.follow(&mut reader);
         reader.rows().to_vec()
     }
 
@@ -366,8 +380,8 @@ fn a_removed_machine_loses_what_it_has_waiting_and_no_more() {
         );
         assert!(matches!(taken, Reply::Accepted { .. }));
     }
-    let mut node = running.app.world_mut().resource_mut::<Node>();
-    node.remove("tablet");
+    let client = running.app.world().resource::<Node>().client();
+    client.remove("tablet");
     running.until("removal", |rows| {
         !rows.iter().any(|row| row.text == "from the tablet")
     });
@@ -404,9 +418,7 @@ fn a_request_is_let_through_only_as_the_session_takes_it() {
 #[test]
 fn only_a_persons_words_are_the_users_and_they_run_and_answer_nothing() {
     let (mut running, model) = Running::of("work");
-    let Ok(dir) = tempfile::tempdir() else {
-        panic!("no directory")
-    };
+    let dir = need(tempfile::tempdir().ok(), "no directory");
     assert!(std::fs::write(dir.path().join("note"), "what the note says").is_ok());
     let agent = running.entity();
     let world = running.app.world_mut();
@@ -443,12 +455,9 @@ fn a_stop_ends_the_turn_it_names_and_says_so() {
     running.until("running call", |rows| {
         statuses(rows) == [CallStatus::Running]
     });
-    let Reply::Snapshot {
-        turn: Some(turn), ..
-    } = running.ask(Op::Read { after: None })
-    else {
-        panic!("no turn runs")
-    };
+    let mut reader = running.reader();
+    running.follow(&mut reader);
+    let turn = need(reader.turn(), "no turn runs");
     let stop = |id: &str, turn| Op::Cancel {
         id: id.into(),
         turn,
@@ -475,21 +484,20 @@ fn a_reader_follows_a_compaction_and_a_rewind() {
     let (mut running, _) = Running::of("work");
     running.take(submit("1", "go"));
     running.says("finished");
-    let mut reader = Reader::default();
-    let all = running.ask(reader.next());
-    assert!(reader.take(all));
+    let mut reader = running.reader();
+    running.follow(&mut reader);
     let before = reader.rows().to_vec();
 
     let agent = running.entity();
-    let Some(mut conversation) = running.app.world_mut().get_mut::<Conversation>(agent) else {
-        panic!("no conversation")
-    };
+    let mut conversation = need(
+        running.app.world_mut().get_mut::<Conversation>(agent),
+        "no conversation",
+    );
     let all = conversation.messages().to_vec();
     assert!(apply_summary(&mut conversation, &all, "in short").is_some());
     running.app.update();
-    let reply = running.ask(reader.next());
+    let reply = running.follow(&mut reader);
     assert!(matches!(reply, Reply::Delta { .. }), "{reply:?}");
-    assert!(reader.take(reply));
     // What it stands for stays, as in the terminal.
     let mut expected = before.clone();
     let summary = reader.rows().last().cloned();
@@ -506,15 +514,14 @@ fn a_reader_follows_a_compaction_and_a_rewind() {
 
     running.take(submit("2", "go on"));
     running.says("and more");
-    let reply = running.ask(reader.next());
-    assert!(reader.take(reply));
-    let Some(mut conversation) = running.app.world_mut().get_mut::<Conversation>(agent) else {
-        panic!("no conversation")
-    };
+    running.follow(&mut reader);
+    let mut conversation = need(
+        running.app.world_mut().get_mut::<Conversation>(agent),
+        "no conversation",
+    );
     conversation.splice(1.., std::iter::empty::<Entry>(), Author::user());
-    let reply = running.ask(reader.next());
+    let reply = running.follow(&mut reader);
     assert!(matches!(&reply, Reply::Delta { rows, .. } if rows.is_empty()));
-    assert!(reader.take(reply));
     assert_eq!(texts(reader.rows()), texts(&expected));
 }
 
@@ -525,14 +532,140 @@ fn an_old_cursor_gets_all_after_a_restart() {
     let mut running = Running::start(&store, &model, &runs);
     running.take(submit("1", "go"));
     running.says("finished");
-    let mut reader = Reader::default();
-    let all = running.ask(reader.next());
-    assert!(reader.take(all));
+    let mut reader = running.reader();
+    running.follow(&mut reader);
     drop(running);
     let mut running = Running::start(&store, &model, &runs);
-    let reply = running.ask(reader.next());
-    assert!(matches!(reply, Reply::Snapshot { .. }), "{reply:?}");
     let before = reader.rows().to_vec();
-    assert!(reader.take(reply));
+    let reply = running.follow(&mut reader);
+    assert!(matches!(reply, Reply::Snapshot { .. }), "{reply:?}");
     assert_eq!(reader.rows(), before);
+}
+
+/// Two agents each have a message of their own waiting when the session dies.
+/// What is asked about one says nothing of the other.
+#[test]
+fn a_waiting_message_keeps_its_receipt_and_its_sender_over_a_crash() {
+    let store = MemoryStore::default();
+    let (model, runs) = (calling("hang"), Runs::default());
+    let mut running = Running::start(&store, &model, &runs);
+    let agents = [running.agent.clone(), "second".to_owned()];
+    let connection = need(connect(&calling("hang")), "no model");
+    let second = (AgentId("second".into()), connection);
+    spawn_root(running.app.world_mut(), second);
+    let waits = |id: &str, text: &str| Op::Submit {
+        id: id.into(),
+        text: text.into(),
+        from: Origin::Person,
+        queue: true,
+    };
+    for agent in &agents {
+        running.agent.clone_from(agent);
+        running.take(submit("1", "go"));
+        running.until("running call", |rows| {
+            statuses(rows) == [CallStatus::Running]
+        });
+        let text = format!("{agent} from the laptop");
+        running.take(waits("2", &text));
+        let reply = running.ask_as("tablet", waits("2", "from the tablet"));
+        assert!(matches!(reply, Reply::Accepted { .. }));
+    }
+    // The log of the second has lost its message, and has the receipt.
+    let world = running.app.world_mut();
+    let mut lost = world.query::<(Entity, &Incoming)>();
+    let lost = lost
+        .iter(world)
+        .find(|(_, message)| message.text() == "second from the laptop");
+    let lost = lost.map(|(entity, _)| entity);
+    assert!(lost.is_some_and(|lost| world.despawn(lost)));
+    running.app.update();
+    drop(running);
+
+    let model: Scripted = Model::from_stream_turns([reply("here again"), reply("and more")]);
+    let mut running = Running::start(&store, &model, &runs);
+    let [first, second] = agents;
+    let text = format!("{first} from the laptop");
+    running.agent.clone_from(&first);
+    running.take(waits("2", &text));
+    running.agent = second;
+    let uncertain = Reply::Rejected(Reject::Uncertain);
+    assert_eq!(running.ask(waits("2", "second from the laptop")), uncertain);
+
+    // The tablet goes only now.
+    running.agent = first;
+    let client = running.app.world().resource::<Node>().client();
+    client.remove("tablet");
+    let rows = running.rows();
+    let has = |rows: &[Row], text: &str| rows.iter().filter(|row| row.text == text).count();
+    assert_eq!((has(&rows, &text), has(&rows, "from the tablet")), (1, 0));
+    running.take(submit("3", "go on"));
+    let rows = running.says("here again");
+    assert_eq!((has(&rows, &text), has(&rows, "from the tablet")), (1, 0));
+    running.take(waits("2", &text));
+    assert!(!told(&model).contains("from the tablet"));
+    assert_eq!(runs.0.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn nothing_is_taken_by_a_session_that_cannot_save_it() {
+    let model = calling("work");
+    let (mut app, wakes) = app_on(&MemoryStore::default());
+    app.world_mut().remove_resource::<SessionStore>();
+    let mut running = Running::boot(app, wakes, &model, &Runs::default());
+    let unsaved = Reply::Rejected(Reject::Unsaved);
+    assert_eq!(running.ask(submit("1", "go")), unsaved);
+    let stop = Op::Cancel {
+        id: "2".into(),
+        turn: 0,
+    };
+    assert_eq!(running.ask(stop), unsaved);
+    assert!(running.rows().is_empty());
+    assert_eq!(requests(&model), 0);
+}
+
+/// A conversation of 3 MiB and one text of 1 MiB, every character of which is
+/// six in JSON.
+#[test]
+fn a_long_conversation_is_read_from_its_end_and_back() {
+    let (mut running, _) = Running::of("work");
+    let agent = running.entity();
+    let texts = (0..600).map(|at| format!("{at} {}", "x".repeat(5 * 1024)));
+    let texts: Vec<_> = texts.chain(["\u{1}".repeat(1024 * 1024)]).collect();
+    let said = texts.iter().enumerate().map(|(at, text)| match at % 2 {
+        0 => Message::user(text.clone()),
+        _ => Message::assistant(text.clone()),
+    });
+    let said = Conversation(Saved::from_messages(said));
+    running.app.world_mut().entity_mut(agent).insert(said);
+    let size = |reply: &Reply| serde_json::to_string(reply).map_or(0, |reply| reply.len());
+
+    let mut reader = running.reader();
+    let reply = running.follow(&mut reader);
+    assert!(size(&reply) < 512 * 1024);
+    let last = reader.rows().last().cloned();
+    assert!(
+        last.is_some_and(|row| row.cut && row.text.contains("characters are left out here")),
+        "the newest is not there"
+    );
+    let mut pages = 0;
+    while let Some(asked) = reader.older() {
+        let reply = running.ask(asked.op.clone());
+        assert!(size(&reply) < 512 * 1024);
+        assert!(reader.take(&asked, reply));
+        pages += 1;
+    }
+    println!("{pages} pages back");
+    let shown = reader.rows().iter().map(|row| row.text.trim_end());
+    let whole = texts.iter().take(600).map(|text| text.trim_end());
+    assert!(shown.take(600).eq(whole));
+    assert_eq!(reader.rows().len(), texts.len());
+
+    // What is new comes by itself.
+    running.take(submit("1", "go"));
+    let reply = running.follow(&mut reader);
+    assert!(matches!(reply, Reply::Delta { .. }));
+    assert_eq!(
+        reader.rows().first().map(|row| row.text.get(..2)),
+        Some(Some("0 "))
+    );
 }

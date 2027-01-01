@@ -100,7 +100,7 @@ impl Grants {
         let peers = self.peers();
         let access = peers.get(&peer)?.get(&request.target)?;
         let right = match request.op {
-            Op::Read { .. } => &access.read,
+            Op::Read { .. } | Op::Older { .. } => &access.read,
             _ => access.write.as_ref()?,
         };
         Some(Pending {
@@ -236,8 +236,11 @@ impl Node {
                         let pending = grants.pending(peer, request);
                         let (reply, read) = match pending {
                             Some(pending) if pending.request.target.node == owner => {
-                                let read = matches!(pending.request.op, Op::Read { .. })
-                                    .then(|| pending.right.clone());
+                                let read = matches!(
+                                    pending.request.op,
+                                    Op::Read { .. } | Op::Older { .. }
+                                )
+                                .then(|| pending.right.clone());
                                 (handler(pending).await, read)
                             }
                             _ => (Reply::Rejected(Reject::Denied), None),

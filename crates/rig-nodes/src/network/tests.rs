@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Origin, Row, RowKind};
+use crate::{Cursor, Origin, Row, RowKind};
 use iroh::{RelayMap, test_utils::run_relay_server};
 use iroh_relay::tls::CaTlsConfig;
 use std::{
@@ -15,6 +15,14 @@ fn row(text: &str) -> Row {
         text: text.to_owned(),
         by: None,
         call: None,
+        cut: false,
+    }
+}
+
+fn cursor(at: u64) -> Cursor {
+    Cursor {
+        run: "run".to_owned(),
+        at,
     }
 }
 
@@ -56,7 +64,7 @@ impl Ledger {
                         && matches!(&previous.op, Op::Submit { id: old, .. } if old == id)
                     {
                         return if previous == &request {
-                            Reply::Accepted { through: 1 }
+                            Reply::Accepted { through: cursor(1) }
                         } else {
                             Reply::Rejected(Reject::Conflict)
                         };
@@ -65,18 +73,18 @@ impl Ledger {
                 self.admitted.notify_one();
                 self.resume.notified().await;
                 writes.push((peer, request));
-                Reply::Accepted { through: 1 }
+                Reply::Accepted { through: cursor(1) }
             }
-            Op::Read { after: Some(0) } if writes.len() == 1 => Reply::Delta {
-                after: 0,
-                through: 1,
+            Op::Read { after: Some(_) } if writes.len() == 1 => Reply::Delta {
+                through: cursor(1),
                 turn: None,
                 at: 0,
                 rows: vec![row("synthetic result")],
             },
             Op::Read { .. } => Reply::Snapshot {
-                through: writes.len() as u64,
+                through: cursor(writes.len() as u64),
                 turn: None,
+                first: 0,
                 rows: vec![],
             },
             _ => Reply::Rejected(Reject::Stale),
@@ -142,12 +150,16 @@ async fn trial(server: Node, client: Node, relay: bool) -> Result<()> {
     let reconnected = client.connect(address).await?;
     let read = Request {
         target: target.clone(),
-        op: Op::Read { after: Some(0) },
+        op: Op::Read {
+            after: Some(cursor(0)),
+        },
     };
     let result = reconnected.request(read.clone()).await?;
     let elapsed = recovery.elapsed();
-    ensure!(matches!(&result, Reply::Delta { through: 1, rows, .. } if rows.len() == 1));
-    ensure!(reconnected.request(first.clone()).await? == Reply::Accepted { through: 1 });
+    ensure!(
+        matches!(&result, Reply::Delta { through, rows, .. } if *through == cursor(1) && rows.len() == 1)
+    );
+    ensure!(reconnected.request(first.clone()).await? == Reply::Accepted { through: cursor(1) });
     let conflict = Request {
         target: target.clone(),
         op: submit("cmd-1", "changed"),
@@ -252,7 +264,7 @@ async fn admission_precedes_dispatch() -> Result<()> {
     let response = timeout(DEADLINE, recv.read_to_end(MAX_REPLY)).await?;
     ensure!(response.is_err() || response.is_ok_and(|bytes| bytes.is_empty()));
     ensure!(count.load(Ordering::SeqCst) == 0);
-    ensure!(link.request(read).await? == Reply::Accepted { through: 1 });
+    ensure!(link.request(read).await? == Reply::Accepted { through: cursor(1) });
     ensure!(count.load(Ordering::SeqCst) == 1);
     task.abort();
     Ok(())
@@ -260,7 +272,7 @@ async fn admission_precedes_dispatch() -> Result<()> {
 
 fn accept(pending: Pending) -> Reply {
     match pending.accept() {
-        Ok(_) => Reply::Accepted { through: 1 },
+        Ok(_) => Reply::Accepted { through: cursor(1) },
         Err(reason) => Reply::Rejected(reason),
     }
 }
@@ -283,7 +295,7 @@ async fn twenty_live_links_survive_target_changes() -> Result<()> {
             .serve(access, |pending| async move { accept(pending) })
             .await;
     });
-    let accepted = Reply::Accepted { through: 1 };
+    let accepted = Reply::Accepted { through: cursor(1) };
     let denied = Reply::Rejected(Reject::Denied);
     let mut links = Vec::new();
     for i in 0..20 {
@@ -391,7 +403,7 @@ async fn revocation_fences_the_owner_queue_not_accepted_work() -> Result<()> {
         op: submit(id, "run"),
     };
     let denied = Reply::Rejected(Reject::Denied);
-    let issued = Reply::Accepted { through: 1 };
+    let issued = Reply::Accepted { through: cursor(1) };
     for id in ["narrow", "remove"] {
         let response = queued(&link, write(id), &mut queue, |pending| {
             ensure!(pending.request().target == target);
@@ -423,8 +435,7 @@ async fn revocation_fences_the_owner_queue_not_accepted_work() -> Result<()> {
         grants.remove(&client.id(), &target);
         set(true);
         Ok(Reply::Delta {
-            after: 0,
-            through: 0,
+            through: cursor(0),
             turn: None,
             at: 0,
             rows: vec![],
@@ -482,8 +493,9 @@ async fn revoke_while_a_projection_waits_for_flow_control() -> Result<()> {
             .serve(access, |pending| async move {
                 match pending.accept() {
                     Ok(_) => Reply::Snapshot {
-                        through: 0,
+                        through: cursor(0),
                         turn: None,
+                        first: 0,
                         rows: vec![row(&"x".repeat(64 * 1024))],
                     },
                     Err(reason) => Reply::Rejected(reason),

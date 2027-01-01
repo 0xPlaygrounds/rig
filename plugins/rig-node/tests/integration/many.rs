@@ -1,13 +1,22 @@
 //! Several agents in one session, and several machines that reach it.
 
 use super::{run, trial};
-use rig_nodes::{Op, Reply, Request};
+use rig_harness::prelude::Conversation;
+use rig_nodes::{CallStatus, Op, Origin, Reader, Reply, Request, RowKind};
 use rig_nodes_conformance::{
-    Action, AgentRef, Call, CallStatus, Evidence, Exchange, Fault, Gate, Grant, Scenario, Step,
-    Until, What, World,
+    Action, AgentRef, Call, CallStatus as Shown, Evidence, Exchange, Fault, Gate, Grant, Scenario,
+    Step, Until, What, World,
 };
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 const AGENTS: [&str; 4] = ["a", "b", "c", "d"];
+
+/// What is there. Without it the test fails.
+fn need<T>(value: Option<T>, what: &str) -> T {
+    assert!(value.is_some(), "{what}");
+    value.unwrap_or_else(|| std::process::abort())
+}
 
 fn agent(name: &str) -> AgentRef {
     AgentRef::new("server", name)
@@ -122,7 +131,7 @@ fn a_stuck_agent_holds_up_no_other_of_its_session() {
                 let [call] = read.calls.as_slice() else {
                     return false;
                 };
-                call.op == format!("op {name}") && call.status == CallStatus::Done
+                call.op == format!("op {name}") && call.status == Shown::Done
             }),
             "{name}: {read:?}"
         );
@@ -136,9 +145,7 @@ fn a_new_agent_and_a_removed_machine_cost_no_other_link() {
     let story = story();
     let world = World::new(&story, 1);
     let mut trial = trial(&world);
-    let Some(network) = &mut trial.network else {
-        panic!("no network")
-    };
+    let network = need(trial.network.as_mut(), "no network");
     for node in ["laptop", "tablet", "server"] {
         assert!(network.start(node, &[]).is_ok());
     }
@@ -161,4 +168,136 @@ fn a_new_agent_and_a_removed_machine_cost_no_other_link() {
     assert!(network.pair("tablet"));
     network.reconnect();
     assert!(seen(read(network, "tablet", "b")));
+}
+
+/// A machine is taken out while its requests are in the queue of a session, and
+/// taken in again before the session gets to them. None of them may be done,
+/// kept or answered. What it had been promised before is done, once.
+#[test]
+fn what_a_removed_machine_has_in_the_queue_stays_dead() {
+    let story = story();
+    let world = World::new(&story, 1);
+    let mut trial = trial(&world);
+    let network = need(trial.network.as_mut(), "no network");
+    for node in ["laptop", "tablet", "server"] {
+        assert!(network.start(node, &["deploy".into()]).is_ok());
+    }
+    assert!(network.add(&world, &agent("a")).is_ok());
+    let target = need(network.target(&agent("a")), "no agent");
+    let (writes, queued) = need(network.watch("server"), "no session");
+    let request = |op: Op| {
+        let target = target.clone();
+        Request { target, op }
+    };
+    let say = |id: &str, text: String| Op::Submit {
+        id: id.into(),
+        text,
+        from: Origin::Person,
+        queue: false,
+    };
+    let read = |network: &super::Network, from: &str| {
+        let mut reader = Reader::new(target.clone());
+        let asked = reader.next();
+        let reply = need(network.send(from, asked.clone()), "no reply");
+        assert!(reader.take(&asked, reply));
+        reader
+    };
+    let until = |network: &super::Network, what: &str, holds: &dyn Fn(&Reader) -> bool| {
+        let began = Instant::now();
+        loop {
+            let reader = read(network, "laptop");
+            if holds(&reader) {
+                return reader;
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(20),
+                "no {what}: {reader:?}"
+            );
+        }
+    };
+    let status = |reader: &Reader| {
+        let mut calls = reader.rows().iter().filter_map(|row| row.call.as_ref());
+        calls.next_back().map(|call| call.status)
+    };
+
+    // The tablet is promised this one, and its tool is at work.
+    writes.hold(true);
+    let promised = say("promised", world.token("said a"));
+    let taken = network.send("tablet", request(promised.clone()));
+    assert!(matches!(taken, Some(Reply::Accepted { .. })), "{taken:?}");
+    let works = until(network, "running call", &|reader| {
+        status(reader) == Some(CallStatus::Running)
+    });
+
+    // These wait in the queue.
+    let held = need(network.hold("server").ok(), "the session is not held");
+    let before = queued.load(Ordering::SeqCst);
+    let stop = Op::Cancel {
+        id: "late stop".into(),
+        turn: need(works.turn(), "no turn runs"),
+    };
+    let late = say("late words", "from the removed tablet".into());
+    let asked = [late.clone(), stop, Op::Read { after: None }];
+    let asked = asked.map(|op| {
+        let sent = network.send_off(("tablet", "server"), request(op));
+        need(sent, "no link")
+    });
+    let began = Instant::now();
+    while queued.load(Ordering::SeqCst) < before + 3 {
+        assert!(
+            began.elapsed() < Duration::from_secs(20),
+            "they did not arrive"
+        );
+        std::thread::yield_now();
+    }
+    assert!(network.unpair("tablet").is_ok());
+    assert!(network.pair("tablet"));
+    network.reconnect();
+    // A new request of the same machine, behind the old ones.
+    let fresh = request(Op::Read { after: None });
+    let fresh = need(network.send_off(("tablet", "server"), fresh), "no link");
+    while queued.load(Ordering::SeqCst) < before + 4 {
+        assert!(
+            began.elapsed() < Duration::from_secs(20),
+            "it did not arrive"
+        );
+        std::thread::yield_now();
+    }
+    drop(held);
+
+    assert!(matches!(network.came(fresh), Some(Reply::Snapshot { .. })));
+    for asked in asked {
+        assert_eq!(network.came(asked), None);
+    }
+    let after = read(network, "laptop");
+    assert_eq!(after.rows(), works.rows());
+    assert_eq!(after.turn(), works.turn());
+    let (send, kept) = std::sync::mpsc::channel();
+    let looked = network.order("server", move |app| {
+        let world = app.world_mut();
+        let mut conversations = world.query::<&Conversation>();
+        for conversation in conversations.iter(world) {
+            let _ = send.send(serde_json::to_string(&conversation.0).unwrap_or_default());
+        }
+    });
+    assert!(looked.is_ok());
+    let kept: String = kept.iter().collect();
+    assert!(kept.contains("promised"));
+    assert!(
+        !kept.contains("late words") && !kept.contains("late stop"),
+        "{kept}"
+    );
+
+    writes.hold(false);
+    let over = until(network, "answer", &|reader| reader.turn().is_none());
+    assert_eq!(status(&over), Some(CallStatus::Done));
+    assert!(over.rows().iter().all(|row| row.kind != RowKind::Notice));
+    assert_eq!(writes.made(), 1);
+    // Told again, both are what they are: done before, and never heard of.
+    let again = network.send("tablet", request(promised));
+    assert!(matches!(again, Some(Reply::Accepted { .. })), "{again:?}");
+    assert_eq!(read(network, "laptop").rows(), over.rows());
+    let anew = network.send("tablet", request(late));
+    assert!(matches!(anew, Some(Reply::Accepted { .. })), "{anew:?}");
+    assert_eq!(writes.made(), 1);
 }

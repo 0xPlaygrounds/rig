@@ -24,26 +24,24 @@ use bevy_ecs::system::SystemParam;
 use rig_harness::ask::TypedElsewhere;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::conversation::{
-    Aside, AsideId, Change, Conversation as Saved, Entry, MessageId, RequestId,
+    Aside, Change, Conversation as Saved, Entry, MessageId, RequestId,
 };
 use rig_harness::rig_core::tool::feedback::not_finished;
 use rig_harness::rig_core::tool::{ToolErrorKind, ToolOutput, content_hash};
 use rig_harness::rig_ecs::session_log::{SessionLog, SessionStore};
 use rig_harness::rig_ecs::{Persist, WriteLogs};
 use rig_memory::{summarized_in_log, summary_in};
-use rig_nodes::{Op, Origin, Reject, Reply, Request, Row};
+use rig_nodes::{Cursor, Op, Origin, Reject, Reply, Request, Row};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 pub use queue::{Admit, Client};
 use queue::{Asked, PLACES, queue};
-use rows::{Live, UNCERTAIN, first_change, rows};
+use rows::{Live, UNCERTAIN, first_change, newest, rows};
 
 /// The kind of the aside that keeps a command that was taken. An append with
 /// one is on disk before it returns (`rig_memory::SYNCED_KINDS`).
 const TAKEN: &str = "rig.taken";
-/// The same once the agent has the message, or the turn was stopped.
-const DONE: &str = "rig.taken.done";
 /// How many changes back a reader can be and still get only those.
 const KEPT_CHANGES: usize = 256;
 
@@ -100,11 +98,11 @@ struct Taken {
     asked: String,
 }
 
-/// On a message from another machine, until the agent has it.
-#[derive(Component)]
-struct SentBy {
-    peer: String,
-    receipt: AsideId,
+/// Names the command `id` of `peer` on the message it sent. It is saved with the
+/// message, while it waits and in the conversation, so it says whose the message
+/// is and whether it came in, also after a restart.
+fn name(peer: &str, id: &str) -> RequestId {
+    RequestId(format!("node {peer} {id}"))
 }
 
 /// What the readers of an agent were given.
@@ -114,6 +112,7 @@ struct View {
     /// summaries.
     made_of: Option<(u64, Live, usize)>,
     rows: Vec<Row>,
+    turn: Option<u64>,
     through: u64,
     /// Each change: what `through` became, and the first row that changed.
     changes: VecDeque<(u64, usize)>,
@@ -134,22 +133,16 @@ pub struct Node {
     session: String,
     client: Client,
     asked: Mutex<Receiver<Asked>>,
-    /// The last `through` given. It begins above those of every earlier run.
+    /// Another one each time the session starts ([`Cursor::run`]).
+    run: String,
+    /// The last place given to a reader.
     last: u64,
-    /// The machines whose waiting messages are to be dropped.
-    removed: Vec<String>,
 }
 
 impl Node {
     /// What asks this session.
     pub fn client(&self) -> Client {
         self.client.clone()
-    }
-
-    /// Drops what the machine `peer` sent and no agent has begun. Its right to
-    /// ask is the transport's to take, first.
-    pub fn remove(&mut self, peer: impl Into<String>) {
-        self.removed.push(peer.into());
     }
 }
 
@@ -172,10 +165,9 @@ impl NodePlugin {
 impl Plugin for NodePlugin {
     fn build(&self, app: &mut App) {
         app.add_observer(say_uncertain)
-            .add_observer(begun)
             .init_resource::<Waiting>()
             .add_systems(PostStartup, read_replaced)
-            .add_systems(PreUpdate, answer)
+            .add_systems(PreUpdate, (forget, answer).chain())
             .add_systems(Persist, (keep_replaced, confirm).chain().after(WriteLogs));
     }
 
@@ -188,8 +180,8 @@ impl Plugin for NodePlugin {
             session: self.session.clone(),
             client,
             asked: Mutex::new(asked),
-            last: now_ms(),
-            removed: Vec::new(),
+            run: uuid::Uuid::new_v4().to_string(),
+            last: 0,
         });
     }
 }
@@ -231,24 +223,6 @@ fn read_replaced(
     }
 }
 
-/// The agent has the message, so its receipt needs nothing to prove it.
-fn begun(
-    delivered: On<Add<DeliveredAs>>,
-    messages: Query<(&SentBy, &ForAgent)>,
-    mut agents: Query<&mut Conversation>,
-) {
-    if let Ok((from, agent)) = messages.get(delivered.entity)
-        && let Ok(mut conversation) = agents.get_mut(agent.0)
-        && let Some(receipt) = conversation.aside(from.receipt).cloned()
-    {
-        let receipt = Aside {
-            kind: DONE.to_owned(),
-            ..receipt
-        };
-        conversation.replace_aside(from.receipt, receipt);
-    }
-}
-
 #[derive(SystemParam)]
 struct Agents<'w, 's> {
     agents: Query<
@@ -277,6 +251,7 @@ struct Agents<'w, 's> {
         With<ToolRequest>,
     >,
     partials: Query<'w, 's, &'static Partial, With<TurnCall>>,
+    /// The messages no agent has in its conversation yet.
     messages: Query<
         'w,
         's,
@@ -293,13 +268,12 @@ struct Agents<'w, 's> {
 }
 
 impl Agents<'_, '_> {
-    /// Brings the view of `agent` up to date, and gives it to `read` with the
-    /// turn that runs.
+    /// Brings the view of `agent` up to date, and gives it to `read`.
     fn view<T>(
         &mut self,
         agent: Entity,
         last: &mut u64,
-        read: impl FnOnce(&View, Option<u64>) -> T,
+        read: impl FnOnce(&View) -> T,
     ) -> Option<T> {
         let (_, _, conversation, active, view, replaced) = self.agents.get_mut(agent).ok()?;
         let active = active.and_then(|active| self.turns.get(active.turn()).ok());
@@ -336,21 +310,24 @@ impl Agents<'_, '_> {
         let none = BTreeMap::new();
         let replaced = replaced.map_or(&none, |replaced| &replaced.0);
         let made_of = Some((conversation.revision(), live, replaced.len()));
-        if view.made_of != made_of {
+        let turn = active.map(|(turn, _)| turn.index);
+        if view.made_of != made_of || view.turn != turn {
             let live = made_of.as_ref().map(|(_, live, _)| live);
             let now = rows(&conversation, replaced, live.unwrap_or(&Live::default()));
-            if let Some(at) = first_change(&view.rows, &now).or((!known).then_some(0)) {
+            let change = first_change(&view.rows, &now);
+            let change = change.or((!known || view.turn != turn).then_some(now.len()));
+            if let Some(at) = change {
                 *last += 1;
                 view.through = *last;
                 view.changes.push_back((*last, at));
                 if view.changes.len() > KEPT_CHANGES {
                     view.changes.pop_front();
                 }
-                view.rows = now;
+                (view.rows, view.turn) = (now, turn);
             }
             view.made_of = made_of;
         }
-        let answer = read(view, active.map(|(turn, _)| turn.index));
+        let answer = read(view);
         if !known {
             self.commands.entity(agent).try_insert(fresh);
         }
@@ -358,62 +335,103 @@ impl Agents<'_, '_> {
     }
 }
 
+/// The first row that changed since the place `at` of this run, or `None` if it
+/// is not known any more. What came after `at` is all there only if something
+/// before it is.
+fn changed_since(view: &View, at: u64) -> Option<usize> {
+    let known = view.changes.front().is_some_and(|(first, _)| *first <= at);
+    let later = view.changes.iter().filter(|(change, _)| *change > at);
+    let first = later.map(|(_, row)| *row).min().unwrap_or(view.rows.len());
+    (known && at <= view.through).then_some(first.min(view.rows.len()))
+}
+
 /// What a reader that stands at `after` needs.
-fn since(view: &View, turn: Option<u64>, after: Option<u64>) -> Reply {
-    let through = view.through;
-    // All that came after it is known only if the first of it is.
-    let known = after.filter(|after| {
-        *after == through
-            || view
-                .changes
-                .front()
-                .is_some_and(|(first, _)| first <= after)
-    });
-    let Some(after) = known.filter(|after| *after <= through) else {
-        let rows = view.rows.clone();
-        return Reply::Snapshot {
+fn since(view: &View, run: &str, after: Option<Cursor>) -> Reply {
+    let (turn, at) = (view.turn, view.through);
+    let through = Cursor {
+        run: run.to_owned(),
+        at,
+    };
+    let after = after.filter(|after| after.run == run);
+    let at = after.and_then(|after| changed_since(view, after.at));
+    let tail = |at: usize| view.rows.get(at..).unwrap_or_default();
+    match at.filter(|at| newest(tail(*at)) == 0) {
+        Some(at) => Reply::Delta {
             through,
             turn,
-            rows,
-        };
-    };
-    let later = view.changes.iter().filter(|(change, _)| *change > after);
-    let at = later.map(|(_, at)| *at).min().unwrap_or(view.rows.len());
-    Reply::Delta {
-        after,
-        through,
-        turn,
-        at,
-        rows: view.rows.get(at..).unwrap_or_default().to_vec(),
-    }
-}
-
-/// The receipt of `id` from `peer`, and whether the message it is for is known
-/// to have come in.
-fn receipt(conversation: &Saved, peer: &str, id: &str) -> Option<(AsideId, Taken, bool)> {
-    conversation.asides().rev().find_map(|(at, aside)| {
-        let done = aside.kind == DONE;
-        let taken: Taken = aside.read(if done { DONE } else { TAKEN })?;
-        (taken.peer == peer && taken.id == id).then_some((at, taken, done))
-    })
-}
-
-/// Answers what was asked since the last frame, at most as much as can wait.
-fn answer(
-    mut node: ResMut<Node>,
-    mut agents: Agents,
-    mut waiting: ResMut<Waiting>,
-    messages: Query<(Entity, &SentBy, Has<DeliveredAs>)>,
-) {
-    let node = &mut *node;
-    for peer in node.removed.drain(..) {
-        for (message, from, begun) in &messages {
-            if from.peer == peer && !begun {
-                // The copy kept for a restart goes with it.
-                agents.commands.entity(message).try_despawn();
+            at,
+            rows: tail(at).to_vec(),
+        },
+        None => {
+            let first = newest(&view.rows);
+            Reply::Snapshot {
+                through,
+                turn,
+                first,
+                rows: tail(first).to_vec(),
             }
         }
     }
+}
+
+/// The rows above `before`, for a reader for whom they have not changed.
+fn older(view: &View, run: &str, at: &Cursor, before: usize) -> Reply {
+    let same = changed_since(view, at.at).is_some_and(|first| first >= before);
+    match view.rows.get(..before).filter(|_| same && at.run == run) {
+        Some(above) => {
+            let first = newest(above);
+            let rows = above.get(first..).unwrap_or_default().to_vec();
+            Reply::Older { first, rows }
+        }
+        None => Reply::Rejected(Reject::Stale),
+    }
+}
+
+/// What was asked when the command `id` of `peer` was taken, if it was.
+fn taken(conversation: &Saved, peer: &str, id: &str) -> Option<String> {
+    conversation.asides().rev().find_map(|(_, aside)| {
+        let taken: Taken = aside.read(TAKEN)?;
+        (taken.peer == peer && taken.id == id).then_some(taken.asked)
+    })
+}
+
+/// Whether what is taken now is saved: the session has a store, was read from
+/// it, and its log goes on.
+#[derive(SystemParam)]
+struct Log<'w> {
+    store: Option<Res<'w, SessionStore>>,
+    restored: Option<Res<'w, SessionRestored>>,
+    log: Option<Res<'w, SessionLog>>,
+}
+
+impl Log<'_> {
+    fn saves(&self) -> bool {
+        let log = self.log.as_ref().is_some_and(|log| log.failure().is_none());
+        self.store.is_some() && self.restored.is_some() && log
+    }
+}
+
+/// Drops what removed machines have waiting. The copy of a message that is kept
+/// for a restart goes with it.
+fn forget(
+    node: Res<Node>,
+    messages: Query<(Entity, &Incoming), (Without<Outcome>, Without<Settled>)>,
+    mut commands: Commands,
+) {
+    for peer in node.client.removed() {
+        let of = name(&peer, "").0;
+        for (message, sent) in &messages {
+            let request = sent.author.request.as_ref();
+            if request.is_some_and(|request| request.0.starts_with(&of)) {
+                commands.entity(message).try_despawn();
+            }
+        }
+    }
+}
+
+/// Answers what was asked since the last frame, at most as much as can wait.
+fn answer(mut node: ResMut<Node>, mut agents: Agents, mut waiting: ResMut<Waiting>, log: Log) {
+    let node = &mut *node;
     for _ in 0..PLACES {
         let asked = match node.asked.get_mut() {
             Ok(asked) => asked.try_recv(),
@@ -437,46 +455,56 @@ fn answer(
             let _ = reply.send(Reply::Rejected(Reject::Missing));
             continue;
         };
-        if let Op::Read { after } = op {
-            let read = agents.view(agent, &mut node.last, |view, turn| since(view, turn, after));
-            let _ = reply.send(read.unwrap_or(Reply::Rejected(Reject::Missing)));
-            continue;
-        }
-        match agents.command(agent, peer, op, &messages) {
-            Ok(()) => waiting.0.push((agent, reply)),
-            Err(why) => {
-                let _ = reply.send(Reply::Rejected(why));
+        let run = &node.run;
+        let read = match op {
+            Op::Read { after } => agents.view(agent, &mut node.last, |it| since(it, run, after)),
+            Op::Older { at, before } => {
+                agents.view(agent, &mut node.last, |it| older(it, run, &at, before))
             }
-        }
+            _ if !log.saves() => Some(Reply::Rejected(Reject::Unsaved)),
+            op => {
+                match agents.command(agent, peer, op) {
+                    Ok(()) => waiting.0.push((agent, reply)),
+                    Err(why) => {
+                        let _ = reply.send(Reply::Rejected(why));
+                    }
+                }
+                continue;
+            }
+        };
+        let _ = reply.send(read.unwrap_or(Reply::Rejected(Reject::Missing)));
     }
 }
 
 impl Agents<'_, '_> {
     /// Does `op` for `peer`, or finds that it did. Answered once it is saved.
-    fn command(
-        &mut self,
-        agent: Entity,
-        peer: String,
-        op: Op,
-        messages: &Query<(Entity, &SentBy, Has<DeliveredAs>)>,
-    ) -> Result<(), Reject> {
-        let asked = serde_json::to_vec(&op).map_err(|_| Reject::Invalid)?;
-        let asked = content_hash(&asked).0;
+    fn command(&mut self, agent: Entity, peer: String, op: Op) -> Result<(), Reject> {
+        let bytes = serde_json::to_vec(&op).map_err(|_| Reject::Invalid)?;
+        let asked = content_hash(&bytes).0;
         let (Op::Submit { id, .. } | Op::Cancel { id, .. }) = &op else {
             return Err(Reject::Invalid);
         };
         if id.trim().is_empty() {
             return Err(Reject::Invalid);
         }
-        let (_, _, mut conversation, active, ..) =
+        let (_, _, mut conversation, active, _, replaced) =
             self.agents.get_mut(agent).map_err(|_| Reject::Missing)?;
-        if let Some((at, taken, done)) = receipt(&conversation, &peer, id) {
-            if taken.asked != asked {
+        if let Some(before) = taken(&conversation, &peer, id) {
+            if before != asked {
                 return Err(Reject::Conflict);
             }
-            // After a crash the receipt can be there without its message.
-            let held = messages.iter().any(|(_, from, _)| from.receipt == at);
-            return (done || held).then_some(()).ok_or(Reject::Uncertain);
+            // A crash can have kept the receipt and lost the message.
+            let name = name(&peer, id);
+            let sent = |author: Option<&Author>| {
+                author.is_some_and(|author| author.request.as_ref() == Some(&name))
+            };
+            let mut replaced = replaced.iter().flat_map(|it| it.0.values().flatten());
+            let here = matches!(op, Op::Cancel { .. })
+                || conversation.entries().any(|entry| sent(entry.author))
+                || replaced.any(|entry| sent(entry.author.as_ref()))
+                || (self.messages.iter())
+                    .any(|(_, message, of, ..)| of.0 == agent && sent(Some(&message.author)));
+            return here.then_some(()).ok_or(Reject::Uncertain);
         }
         let taken = Taken {
             peer: peer.clone(),
@@ -484,10 +512,10 @@ impl Agents<'_, '_> {
             asked,
         };
         let value = serde_json::to_value(taken).map_err(|_| Reject::Invalid)?;
-        let keep = |conversation: &mut Saved, kind: &str| {
+        let keep = |conversation: &mut Saved| {
             let last = conversation.entries().next_back().map(|entry| entry.id);
-            let receipt = Aside::new(kind, Author::plugin("rig-node"), value);
-            conversation.add_aside(receipt.after(last))
+            let receipt = Aside::new(TAKEN, Author::plugin("rig-node"), value);
+            conversation.add_aside(receipt.after(last));
         };
         match op {
             Op::Submit {
@@ -499,9 +527,9 @@ impl Agents<'_, '_> {
                 if text.trim().is_empty() {
                     return Err(Reject::Invalid);
                 }
-                let receipt = keep(&mut conversation, TAKEN);
+                keep(&mut conversation);
                 let author = Author {
-                    request: Some(RequestId(format!("{peer} {id}"))),
+                    request: Some(name(&peer, &id)),
                     ..match from {
                         Origin::Person => Author::user(),
                         Origin::Program { name } => Author::plugin(name),
@@ -513,39 +541,37 @@ impl Agents<'_, '_> {
                 };
                 // Literal, so that a `/` at its start runs nothing.
                 let message = Incoming::new(text, mode).with_author(author).literal();
-                let from = SentBy { peer, receipt };
                 self.commands
-                    .spawn((message, ForAgent(agent), from, TypedElsewhere));
+                    .spawn((message, ForAgent(agent), TypedElsewhere));
             }
             Op::Cancel { turn, .. } => {
                 let runs = active.and_then(|active| self.turns.get(active.turn()).ok());
                 if runs.is_none_or(|(runs, _)| runs.index != turn) {
                     return Err(Reject::Stale);
                 }
-                keep(&mut conversation, DONE);
+                keep(&mut conversation);
                 self.commands.trigger(StopTurn::new(agent));
             }
-            Op::Read { .. } => return Err(Reject::Invalid),
+            Op::Read { .. } | Op::Older { .. } => return Err(Reject::Invalid),
         }
         Ok(())
     }
 }
 
 /// Answers the commands of the frame, now that the log has them.
-fn confirm(
-    mut waiting: ResMut<Waiting>,
-    mut node: ResMut<Node>,
-    log: Option<Res<SessionLog>>,
-    mut agents: Agents,
-) {
+fn confirm(mut waiting: ResMut<Waiting>, mut node: ResMut<Node>, log: Log, mut agents: Agents) {
     if waiting.0.is_empty() {
         return;
     }
-    let saved = log.is_some_and(|log| log.failure().is_none());
     for (agent, reply) in waiting.0.drain(..) {
-        let through = agents.view(agent, &mut node.last, |view, _| view.through);
-        let answer = match through.filter(|_| saved) {
-            Some(through) => Reply::Accepted { through },
+        let through = agents.view(agent, &mut node.last, |view| view.through);
+        let answer = match through.filter(|_| log.saves()) {
+            Some(at) => Reply::Accepted {
+                through: Cursor {
+                    run: node.run.clone(),
+                    at,
+                },
+            },
             None => Reply::Rejected(Reject::Uncertain),
         };
         let _ = reply.send(answer);

@@ -17,9 +17,7 @@ fn name(at: usize) -> String {
 fn with_agents(how: &str, history: usize) -> Running {
     let (mut running, _) = Running::of("hang");
     for at in 0..WINDOWS {
-        let Some(model) = connect(&calling(how)) else {
-            panic!("no model")
-        };
+        let model = need(connect(&calling(how)), "no model");
         let history = (0..history).map(|at| match at % 2 {
             0 => Message::user("x".repeat(256)),
             _ => Message::assistant("y".repeat(256)),
@@ -53,10 +51,8 @@ fn drive<T: Send + 'static>(
         while running._wakes.try_recv().is_ok() {}
     }
     println!("{frames} frames");
-    match running.runtime.block_on(work) {
-        Ok(done) => done,
-        Err(error) => panic!("{error}"),
-    }
+    let done = running.runtime.block_on(work);
+    need(done.ok(), "the work failed")
 }
 
 #[test]
@@ -97,14 +93,15 @@ fn readers(client: &Client, lanes: usize, busy: &Arc<AtomicUsize>) -> Vec<JoinHa
         tokio::spawn(async move {
             let mut ticks = interval(every);
             ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            let mut reader = Reader::default();
+            let mut reader = Reader::new(target(&name(at % WINDOWS)));
             loop {
                 ticks.tick().await;
-                let reply = send(&client, &name(at % WINDOWS), reader.next()).await;
+                let asked = reader.next();
+                let reply = client.request("laptop".into(), asked.clone()).await;
                 if reply == Reply::Rejected(Reject::Busy) {
                     busy.fetch_add(1, Ordering::SeqCst);
                 } else {
-                    reader.take(reply);
+                    reader.take(&asked, reply);
                 }
             }
         })

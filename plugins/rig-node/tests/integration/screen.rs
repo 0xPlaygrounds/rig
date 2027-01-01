@@ -10,9 +10,7 @@ pub(super) struct Screen {
     /// Whether the person lets it take input.
     pub active: bool,
     pub view: Surface,
-    /// Whose rows it has.
-    pub of: Option<Target>,
-    pub reader: Reader,
+    pub reader: Option<Reader>,
 }
 
 impl Screen {
@@ -31,15 +29,13 @@ impl Screen {
                 rehearsed: Vec::new(),
                 visible: Vec::new(),
             },
-            of: None,
-            reader: Reader::default(),
+            reader: None,
         }
     }
 
     pub fn select(&mut self, agent: &AgentRef, target: Target) {
         self.view.showing = Some(agent.clone());
-        self.of = Some(target);
-        self.reader = Reader::default();
+        self.reader = Some(Reader::new(target));
         self.paint(false);
     }
 
@@ -49,7 +45,7 @@ impl Screen {
         self.view.entries.clear();
         self.view.calls.clear();
         self.view.visible.clear();
-        for row in self.reader.rows() {
+        for row in self.reader.iter().flat_map(Reader::rows) {
             self.view.visible.extend(row.by.clone());
             if let Some(call) = &row.call {
                 let status = format!("{:?}", call.status);

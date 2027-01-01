@@ -32,13 +32,25 @@ pub struct Request {
     pub op: Op,
 }
 
+/// Where a reader of a conversation stands. Only the session that gave it knows
+/// what it means, and only while it runs: `run` is another one after a restart.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cursor {
+    pub run: String,
+    pub at: u64,
+}
+
 /// Retry a command with the same ID and identical arguments. It is done once
 /// for each peer and target.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Op {
-    /// What changed since the `through` of an earlier reply, or all of it.
-    Read { after: Option<u64> },
+    /// What changed since the `through` of an earlier reply, or the newest of
+    /// it all.
+    Read { after: Option<Cursor> },
+    /// The rows above the row `before`, for a reader that stands at `at`.
+    Older { at: Cursor, before: usize },
     /// A message to the agent. A busy agent takes it into its turn, or after
     /// it with `queue`, as in the terminal at the machine.
     Submit {
@@ -79,6 +91,10 @@ pub struct Row {
     pub by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<Call>,
+    /// Whether something was too long to send. A line in its place says how
+    /// much.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,7 +119,8 @@ pub enum RowKind {
 #[serde(deny_unknown_fields)]
 pub struct Call {
     pub tool: String,
-    /// One JSON object, in the exact text of the arguments it runs with.
+    /// One JSON object, in the exact text of the arguments it runs with,
+    /// unless the row is [`cut`](Row::cut).
     pub arguments: String,
     pub status: CallStatus,
 }
@@ -127,26 +144,33 @@ pub enum CallStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Reply {
-    /// The whole conversation. It replaces what the reader has.
+    /// The newest rows of the conversation, as many as fit. They replace what
+    /// the reader has. `first` is the place of the first of them, and so how
+    /// many older ones there are for [`Op::Older`].
     Snapshot {
-        through: u64,
+        through: Cursor,
         /// The turn that runs, for [`Op::Cancel`].
         turn: Option<u64>,
+        first: usize,
         rows: Vec<Row>,
     },
-    /// For a reader that stands at `after`, and for no other: `rows` replace
-    /// all its rows from the one at `at` on. There can be fewer than before.
+    /// For the reader that asked: `rows` replace every row from the place `at`
+    /// on. There can be fewer than before.
     Delta {
-        after: u64,
-        through: u64,
+        through: Cursor,
         turn: Option<u64>,
         at: usize,
         rows: Vec<Row>,
     },
-    /// The command is taken, and on disk. A reader at `through` or later has
-    /// what it changed. It does not move a reader.
+    /// Rows that go above those the reader has. The place of the first of them
+    /// is `first`.
+    Older {
+        first: usize,
+        rows: Vec<Row>,
+    },
+    /// The command is taken, and on disk. It does not move a reader.
     Accepted {
-        through: u64,
+        through: Cursor,
     },
     Rejected(Reject),
 }
@@ -161,4 +185,6 @@ pub enum Reject {
     Missing,
     Invalid,
     Uncertain,
+    /// The session cannot save anything now, so nothing was done.
+    Unsaved,
 }

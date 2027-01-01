@@ -32,7 +32,7 @@ const LOCK: &str = ".rig-memory.lock";
 
 /// The kinds of the asides that say something is about to happen outside the
 /// session: a tool call starts (`rig.call`), or a command another program sent
-/// is taken (`rig.taken`). [`DirStore`] has such a record on disk, with all it
+/// is taken, a stop too (`rig.taken`). [`DirStore`] has such a record on disk, with all it
 /// wrote before, when the append that holds it returns. So nothing that
 /// happened is missing from the session after a power cut.
 pub const SYNCED_KINDS: [&str; 2] = ["rig.call", "rig.taken"];
