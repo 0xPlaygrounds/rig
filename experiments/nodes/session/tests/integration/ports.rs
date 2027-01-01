@@ -64,6 +64,44 @@ struct Writing(Ticket, String);
 struct Provider {
     agent: String,
     port: NodePort,
+    issued: Issued,
+}
+
+/// The payload and id of each call the models made, by agent, in order. The
+/// provider knows them still when a node starts again.
+#[derive(Clone, Default)]
+pub(super) struct Issued(Arc<Mutex<BTreeMap<String, Vec<(String, String)>>>>);
+
+impl Issued {
+    fn of(&self) -> MutexGuard<'_, BTreeMap<String, Vec<(String, String)>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn note(&self, agent: &str, reply: &ModelReply) {
+        if let ModelReply::Call { id, payload, .. } = reply {
+            let call = (payload.clone(), id.clone());
+            self.of().entry(agent.to_owned()).or_default().push(call);
+        }
+    }
+
+    /// The id the model gave each call of a request, by the id it has there.
+    /// Rig sends a repeated id under another one, for the call and its result
+    /// alike. The calls of a request are in the order the model made them.
+    fn own(&self, agent: &str, messages: &[Value]) -> BTreeMap<String, String> {
+        let issued = self.of().get(agent).cloned().unwrap_or_default();
+        let mut issued = issued.into_iter();
+        let calls = messages
+            .iter()
+            .filter_map(|message| message.get("tool_calls"));
+        let calls = calls.filter_map(Value::as_array).flatten();
+        let own = calls.filter_map(|call| {
+            let sent = call.get("id")?.as_str()?;
+            let arguments = call.get("function")?.get("arguments")?.as_str()?;
+            let (_, id) = issued.find(|(payload, _)| arguments.contains(payload))?;
+            Some((sent.to_owned(), id))
+        });
+        own.collect()
+    }
 }
 
 /// The text of a message as it was sent, or its JSON when it holds more.
@@ -95,10 +133,11 @@ fn told(text: &str) -> CallStatus {
     }
 }
 
-fn read(agent: &str, raw: String) -> Option<ModelRequest> {
+fn read(agent: &str, issued: &Issued, raw: String) -> Option<ModelRequest> {
     let body: Value = serde_json::from_str(&raw).ok()?;
-    let messages = body.get("messages")?.as_array()?.iter();
-    let messages = messages.map(|message| {
+    let messages = body.get("messages")?.as_array()?;
+    let own = issued.own(agent, messages);
+    let messages = messages.iter().map(|message| {
         let role = match message.get("role")?.as_str()? {
             "system" | "developer" => Role::System,
             "user" => Role::User,
@@ -107,6 +146,7 @@ fn read(agent: &str, raw: String) -> Option<ModelRequest> {
             _ => return None,
         };
         let call = message.get("tool_call_id").and_then(Value::as_str);
+        let call = call.map(|sent| own.get(sent).map_or(sent, String::as_str));
         let text = text(message);
         Some(Said {
             role,
@@ -164,9 +204,13 @@ impl HttpClientExt for Provider {
             RequestBody::Bytes(bytes) => String::from_utf8(bytes.to_vec()).ok(),
             RequestBody::Multipart(_) => None,
         };
-        let asked = raw.and_then(|raw| read(&self.agent, raw));
+        let asked = raw.and_then(|raw| read(&self.agent, &self.issued, raw));
         let (status, body) = match asked {
-            Some(asked) => (StatusCode::OK, stream(self.port.model(asked))),
+            Some(asked) => {
+                let reply = self.port.model(asked);
+                self.issued.note(&self.agent, &reply);
+                (StatusCode::OK, stream(reply))
+            }
             None => (StatusCode::BAD_REQUEST, "unreadable request".to_owned()),
         };
         let response = Response::builder()
@@ -233,10 +277,11 @@ fn written(mut calls: Query<(&Writing, &mut Decision), Without<Outcome>>, port: 
 /// What an agent is started with: its name, instructions and model.
 pub(super) type Mind = (AgentId, SystemPrompt, Connection);
 
-pub(super) fn mind(outside: &Outside, agent: &AgentRef) -> anyhow::Result<Mind> {
+pub(super) fn mind(outside: &Outside, agent: &AgentRef, issued: &Issued) -> anyhow::Result<Mind> {
     let provider = Provider {
         agent: agent.name.clone(),
         port: outside.node(&agent.node),
+        issued: issued.clone(),
     };
     let spec = Catalog::builtin()
         .resolve("deepseek/deepseek-flash")?
@@ -272,14 +317,14 @@ pub(super) fn app(
     node: &str,
     plugins: &[String],
     agents: &[AgentRef],
-    (store, writes): (MemoryStore, Writes),
+    (store, writes, issued): (MemoryStore, Writes, Issued),
 ) -> anyhow::Result<App> {
     ensure!(
         agents.iter().all(|agent| agent.node == node),
         "an agent belongs to another node"
     );
     let port = outside.node(node);
-    let minds = agents.iter().map(|agent| mind(outside, agent));
+    let minds = agents.iter().map(|agent| mind(outside, agent, &issued));
     let minds = minds.collect::<anyhow::Result<Vec<_>>>()?;
     // After the session log opened, before the kernel supplies a default agent.
     let root = move |world: &mut World| {

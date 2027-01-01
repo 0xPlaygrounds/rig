@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::thread;
 use tokio::{runtime::Runtime, task::JoinHandle};
 
-use super::ports::{self, Writes};
+use super::ports::{self, Issued, Writes};
 
 const RIGHTS: Rights = Rights {
     submit: true,
@@ -23,6 +23,7 @@ struct Home {
     agents: Vec<AgentRef>,
     session: String,
     store: MemoryStore,
+    issued: Issued,
     dir: tempfile::TempDir,
 }
 
@@ -106,6 +107,7 @@ impl Network {
                 agents: Vec::new(),
                 session: uuid::Uuid::new_v4().to_string(),
                 store: MemoryStore::default(),
+                issued: Issued::default(),
                 dir: tempfile::tempdir()?,
             });
         }
@@ -115,7 +117,7 @@ impl Network {
         let readers = [self.workstation.id(), host.endpoint.id()];
         if let Some(owner) = &mut host.owner {
             // The others go on meanwhile.
-            let mind = ports::mind(outside, agent)?;
+            let mind = ports::mind(outside, agent, &home.issued)?;
             let name = agent.name.clone();
             let order: Order = Box::new(move |session| {
                 ports::enter(session.world_mut(), mind);
@@ -196,7 +198,7 @@ impl Network {
         let (name, started) = (node.to_owned(), agents.clone());
         let (session_id, path) = (home.session.clone(), home.dir.path().join("receipts"));
         let writes = Writes::default();
-        let kept = (home.store.clone(), writes.clone());
+        let kept = (home.store.clone(), writes.clone(), home.issued.clone());
         let (send, ready) = std::sync::mpsc::sync_channel(1);
         let task = thread::spawn(move || {
             let app = ports::app(&world, &name, &plugins, &started, kept)?;
