@@ -187,6 +187,24 @@ exec cat > "$HOME/paste"
         stop_result = node('stop', '--yes')
         (lab/'release').touch()
         wait((lab/'early').exists)
+        if case == 'status-input':
+            run = next(home.glob('run/*/screen')).parent
+            launcher = int(run.name)
+            os.kill(launcher, signal.SIGSTOP)
+            try:
+                wait(lambda: 'State:\tT' in Path(f'/proc/{launcher}/status').read_text())
+                (lab/'go').touch()
+                wait((run/'ready').exists)
+                before = node('status').stdout.strip()
+            finally:
+                os.kill(launcher, signal.SIGCONT)
+            wait(lambda: node('status').stdout.strip() == b'running')
+            result = node('attach', input=b'fast\x1c\x1c')
+            time.sleep(.2)
+            got = (lab/'emoji').read_bytes()
+            demand(before == b'starting' and result.returncode == 0 and got == b'fast',
+                   ('status before input, first attached bytes', before, result.returncode, got))
+            return
         time.sleep(.2)
         os.write(master, b'\x1b[A')
         time.sleep(.15)
@@ -356,7 +374,7 @@ def replay():
 
 
 problems = []
-for case in ['workspace', 'default-home', 'parent-home', 'named', 'unknown', 'other-ready', 'losing-start', 'absent', 'graphical', 'replay', 'replacement', 'empty-confirm', 'ordinary-stop', 'both-stop', 'alias', 'linked-sockets', 'shell-tail', 'generic-tail', 'prefix', 'fallback', 'history', 'presence']:
+for case in ['workspace', 'default-home', 'parent-home', 'named', 'unknown', 'other-ready', 'losing-start', 'absent', 'graphical', 'replay', 'replacement', 'empty-confirm', 'ordinary-stop', 'both-stop', 'alias', 'linked-sockets', 'shell-tail', 'generic-tail', 'prefix', 'fallback', 'history', 'presence', 'status-input']:
     with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
         lab = Path(tmp)
         home = lab / 'custom' / 'nested'
@@ -386,7 +404,7 @@ for case in ['workspace', 'default-home', 'parent-home', 'named', 'unknown', 'ot
                             pass
                         demand(not select.select([events], [], [], .1)[0], 'no false detach on takeover')
                 demand(events.recv(1) == b'-', 'lost last view')
-        elif case == 'history':
+        elif case in ('history', 'status-input'):
             readiness_history()
         elif case == 'replacement':
             late_input()

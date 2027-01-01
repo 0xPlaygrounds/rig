@@ -90,7 +90,7 @@ jobs:
           cp target/debug/rig trial/
           cat >"$RIG_HOME/settings.toml" <<EOF
           [model]
-          default = "ollama/qwen3"
+          default = "ollama/window-trial-60s"
           [voice]
           provider = "pipeline"
           [voice.stt]
@@ -130,6 +130,7 @@ jobs:
             *) echo 'Frozen window trial: no Cargo changes supported' >&2; exit 1 ;;
           esac
           EOF
+          cp scripts/window-trial.py trial/
           cat >trial/run <<'EOF'
           #!/bin/sh
           set -eu
@@ -144,13 +145,16 @@ jobs:
             ln "$here/rig-harness-agent" "$RIG_HOME/target/debug/rig-harness-agent"
           fi
           cd "$here/work"
-          exec "$here/rig" "$@"
+          exec python3 -I "$here/window-trial.py" "$@"
           EOF
           chmod +x trial/run trial/prebuilt/cargo
           echo "$GITHUB_SHA" >trial/commit
           tar czf window-aarch64.tar.gz -C trial .
           sha256sum window-aarch64.tar.gz > SHA256SUMS
           trial/run build
+          timeout 100 trial/run -p 'Start the window trial' </dev/null | tee trial-response
+          grep -F 'Still working, 12 of 60.' trial-response
+          grep -F 'Finished, 60 of 60.' trial-response
           trial/run node start </dev/null
           trial/run node status | grep -Fx running
           trial/run node stop --yes

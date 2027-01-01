@@ -99,7 +99,7 @@ try:
     check('safe close default', json.loads((root/'report').read_text())['question'] == [
         'Keep Rig running after you close this window? Your agents go on.',
         'Change later with /window', 0, ['Keep running', 'Quit Rig']])
-    send('keep')
+    send('enter')
     until('closed', lambda s: s['removed'] and not s['primary'])
     assert (home/'window-close').read_text() == 'keep'
     time.sleep(.5)
@@ -152,7 +152,7 @@ exit 2
     until('ask again', lambda s: (home/'window-close').read_text() == 'ask')
     send('close')
     until('question restored', lambda s: s['asking'])
-    send('cancel')
+    send('esc')
     time.sleep(1)
     check('cancel stays open', run('node', 'status') == 'running' and
           not json.loads((root/'report').read_text())['asking'] and (home/'window-close').read_text() == 'ask')
@@ -167,6 +167,7 @@ exit 2
     if run('node', 'status') == 'running':
         send('quit')
         until('quit chosen', lambda s: not list((home/'held').glob('*.ctl')))
+        assert (home/'window-close').read_text() == 'quit'
     run('--window')
     send('/window keep')
     until('keep again', lambda s: (home/'window-close').read_text() == 'keep')

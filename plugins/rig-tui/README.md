@@ -31,7 +31,7 @@ with the arrows, Enter, Backspace and Delete.
 sequences only to a terminal. A window started without a terminal cannot
 supply one to an interactive `RunInTerminal` program.
 
-With `rig --window` alone, **Keep Rig running** closes the main window
+With `rig --window` alone, **Keep running** closes the main window
 and microphone while the agents continue. Run `rig --window` to return.
 Use `/window keep`, `/window quit` or `/window ask` to change what closing
 does. `/quit` and Cmd+Q still exit.

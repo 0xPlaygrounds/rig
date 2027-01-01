@@ -106,7 +106,7 @@ fn main() -> AppExit {
         }
         let Some(agent) = worker else { return };
         let picker = world.query::<(Entity, &Picker)>().iter(world)
-            .find(|(_, p)| p.title.starts_with("When closing") || p.title.starts_with("Keep Rig running"))
+            .find(|(_, p)| p.title.starts_with("Keep Rig running"))
             .map(|(e,_)|e);
         let question = picker.and_then(|e| world.get::<Picker>(e)).map(|p| {
             serde_json::json!([p.title,p.body,p.selected,p.items.iter().map(|i|&i.label).collect::<Vec<_>>()])
@@ -184,18 +184,18 @@ fn main() -> AppExit {
                     }
                 }
             }
-            "keep" | "quit" | "cancel" => {
-                if let Some(entity) = picker {
-                    let choice = world.get::<Picker>(entity).and_then(|p| {
-                        let index = match action.as_str() {
-                            "keep" => p.items.iter().position(|item| item.label.starts_with("Keep")),
-                            "quit" => p.items.iter().position(|item| item.label.starts_with("Quit")),
-                            _ => None,
-                        };
-                        index.map(Chosen::item)
-                    });
-                    world.trigger(Pick::person(entity,choice));
+            "enter" | "quit" | "esc" => {
+                use rig_tui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+                let keys: &[KeyCode] = match action.as_str() {
+                    "enter" => &[KeyCode::Enter],
+                    "quit" => &[KeyCode::Down, KeyCode::Enter],
+                    _ => &[KeyCode::Esc],
+                };
+                for &key in keys {
+                    let event = Event::Key(KeyEvent::new(key, KeyModifiers::NONE));
+                    world.resource_mut::<rig_tui::PendingInput>().0.push(rig_tui::KeyInput::Event(event));
                 }
+                world.resource::<Wake>().wake();
             }
             "exit" => {
                 world.write_message(AppExit::Success);

@@ -17,7 +17,7 @@ pub(super) struct Resident {
     channel: UnixStream,
     window: Window,
     show: Arc<AtomicBool>,
-    asking: Option<Entity>,
+    asking: bool,
 }
 
 pub(super) fn install(app: &mut App, window: Window) -> io::Result<Option<Window>> {
@@ -32,7 +32,7 @@ pub(super) fn install(app: &mut App, window: Window) -> io::Result<Option<Window
         channel,
         window: window.clone(),
         show,
-        asking: None,
+        asking: false,
     })
     .add_command("window", "On close: keep, quit or ask", preference)
     .add_systems(Startup, listen)
@@ -104,49 +104,42 @@ fn preference(In(args): In<CommandArgs>, home: Res<RigHome>, mut notices: Messag
 
 impl Resident {
     pub(super) fn close(&mut self, entity: Entity, home: &RigHome, commands: &mut Commands) {
+        if self.asking {
+            return;
+        }
         let path = home.0.root().join("window-close");
         match std::fs::read_to_string(&path).as_deref() {
             Ok("keep") => self.hide(entity, commands),
             Ok("quit") => commands.trigger(Exit(ExitReason::Quit)),
             _ => {
-                if let Some(question) = self.asking {
-                    commands.queue(move |world: &mut World| {
-                        let shown = &world.resource::<crate::view::TuiView>().surfaces.0;
-                        if shown.iter().any(|(id, area)| {
-                            *id == crate::selection::SurfaceId::Choice(question) && !area.is_empty()
-                        }) {
-                            world.trigger(Exit(ExitReason::Quit));
-                        }
-                    });
-                    return;
-                }
                 let question = commands
                     .spawn(
-                        Picker::new("When closing this window? Change later with /window")
-                            .item("Quit", "")
-                            .item("Keep Rig running", ""),
+                        Picker::new(
+                            "Keep Rig running after you close this window? Your agents go on.",
+                        )
+                        .body("Change later with /window")
+                        .item("Keep running", "")
+                        .item("Quit Rig", ""),
                     )
                     .observe(
                         move |picked: On<Picked>,
                               mut resident: ResMut<Resident>,
                               mut commands: Commands| {
-                            resident.asking = None;
-                            let choice = picked
-                                .chosen
-                                .as_ref()
-                                .and_then(|c| c.items.first())
-                                .copied();
-                            if let Some(index) = choice {
-                                let value = if index == 1 { "keep" } else { "quit" };
-                                if let Err(error) = fs::replace(&path, value.as_bytes()) {
-                                    commands.write_message(Notice::error(
-                                        None,
-                                        format!("Could not save the close choice: {error}"),
-                                    ));
-                                    return;
-                                }
+                            resident.asking = false;
+                            let choice = picked.chosen.as_ref().map(|c| c.items.as_slice());
+                            let value = match choice {
+                                Some([0]) => "keep",
+                                Some([1]) => "quit",
+                                _ => return,
+                            };
+                            if let Err(error) = fs::replace(&path, value.as_bytes()) {
+                                commands.write_message(Notice::error(
+                                    None,
+                                    format!("Could not save the close choice: {error}"),
+                                ));
+                                return;
                             }
-                            if choice == Some(1) {
+                            if value == "keep" {
                                 resident.hide(entity, &mut commands);
                             } else {
                                 commands.trigger(Exit(ExitReason::Quit));
@@ -154,7 +147,7 @@ impl Resident {
                         },
                     )
                     .id();
-                self.asking = Some(question);
+                self.asking = true;
                 commands.queue(move |world: &mut World| {
                     world
                         .resource_mut::<crate::view::TuiView>()

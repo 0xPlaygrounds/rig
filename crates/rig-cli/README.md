@@ -40,8 +40,9 @@ A different desktop is told where the window runs instead of opening another.
 Give `--yes` after `stop` to skip confirmation. A command, a prompt or a
 named session always goes through the ordinary launcher, not to that window.
 
-The first close asks whether to **Quit** or **Keep Rig running**. Quit is the
-default. `/window keep`, `/window quit` and `/window ask` change the choice
+The first close offers **Keep running** (selected) and **Quit Rig**. Esc leaves
+the window open. Another close request leaves the question open.
+`/window keep`, `/window quit` and `/window ask` change the choice
 for this home. Keeping Rig running closes the microphone, not the session.
 Reopening does not start recording. `/quit` and Cmd+Q still quit. The
 window can stay closed across a reload, including after a launcher update.
