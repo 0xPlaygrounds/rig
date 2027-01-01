@@ -35,7 +35,7 @@ fn goes_on(app: (App, Wakes<()>), node: &Path, meanwhile: impl FnOnce()) -> Opti
     let message = Deliver::new(agent, "go on", DeliveryMode::Steer);
     running.app.world_mut().trigger(message);
     if let Some(Refused(why)) = running.app.world().get_resource() {
-        for part in ["self/peers", "nothing is lost", "Repair", "move"] {
+        for part in ["self/peers", "Nothing is lost", "Repair", "move"] {
             assert!(why.contains(part), "{part}: {why}");
         }
         for _ in 0..50 {
@@ -201,6 +201,21 @@ fn a_session_opens_only_if_who_is_paired_can_be_read() {
         let told = goes_on(app(), &paired.home(), || {});
         assert_eq!(told, Some(wanted), "repaired: {repaired}");
     }
+}
+
+/// A session that cannot be read now is not taken for one without messages.
+#[test]
+fn a_session_that_cannot_be_read_is_not_an_empty_one() {
+    let dir = need(tempfile::tempdir().ok(), "no directory");
+    let store = need(DirStore::open(dir.path()).ok(), "no store");
+    let mut world = World::new();
+    assert!(matches!(has_others(&world), Ok(false)), "nothing is saved");
+    world.insert_resource(SessionStore::new(store));
+    assert!(matches!(has_others(&world), Ok(false)), "it is new");
+    let logs = dir.path().join("logs");
+    assert!(std::fs::create_dir_all(&logs).is_ok());
+    assert!(std::fs::write(logs.join("one.jsonl"), "broken\n").is_ok());
+    assert!(has_others(&world).is_err());
 }
 
 /// What was read as it started stays valid: a file that breaks is no removal.

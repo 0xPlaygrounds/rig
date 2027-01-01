@@ -34,7 +34,7 @@ use rig_harness::rig_core::tool::{ToolContext, ToolErrorKind, ToolOutput, conten
 use rig_harness::rig_ecs::fork::AgentForked;
 use rig_harness::rig_ecs::session_log::{SessionLog, SessionStore};
 use rig_harness::rig_ecs::{Persist, WriteLogs};
-use rig_memory::{Session, summarized_in_log, summary_in};
+use rig_memory::{Session, SessionError, summarized_in_log, summary_in};
 use rig_nodes::{Cursor, Op, Origin, PairedNode, Reject, Reply, Request, Row};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -561,31 +561,39 @@ struct Apart(PathBuf);
 /// the node. It does not open if that cannot be read and it has something of
 /// another machine, as nobody knows whether that may still go to a model.
 fn go_on_apart(app: &mut App, dir: PathBuf) {
-    match PairedNode::known(&dir) {
+    let why = match PairedNode::known(&dir) {
         Ok(known) => {
             app.insert_resource(Known(known.unwrap_or_default()))
                 .insert_resource(Apart(dir));
+            return;
         }
-        Err(why) if has_others(app.world()) => {
-            app.refuse_run(format!(
-                "this session has messages of your other machines that wait, and which \
-                 machines are paired cannot be read: {why:#}. Nothing was changed, and nothing \
-                 is lost. Repair that file, or move the folder it is in away: then no machine \
-                 is paired any more, and what still waits from them is dropped"
-            ));
-            // What its end would write stays out of the session too.
-            app.insert_resource(SessionLog::default());
-        }
-        Err(_) => {}
-    }
+        Err(why) => why,
+    };
+    let refused = match has_others(app.world()) {
+        Ok(false) => return,
+        Ok(true) => format!(
+            "this session has messages of your other machines that wait, and which machines \
+             are paired cannot be read: {why:#}. Nothing is lost. Repair that file, or move \
+             the folder it is in away: then no machine is paired any more, and what still \
+             waits from them, or from your page in a browser, is dropped"
+        ),
+        Err(unread) => format!(
+            "which machines are paired cannot be read: {why:#}, and neither can what waits in \
+             this session: {unread}. Nothing is lost. Try it again, or repair the first"
+        ),
+    };
+    app.refuse_run(refused);
+    // What its end would write stays out of the session too.
+    app.insert_resource(SessionLog::default());
 }
 
 /// Whether the saved session has something of another machine that waits.
-fn has_others(world: &World) -> bool {
-    let store = world.get_resource::<SessionStore>();
-    let session = store.and_then(|store| Session::read(&*store.0).ok());
-    let mut agents = session.iter().flat_map(|session| &session.agents);
-    agents.any(|agent| {
+fn has_others(world: &World) -> Result<bool, SessionError> {
+    let Some(store) = world.get_resource::<SessionStore>() else {
+        return Ok(false);
+    };
+    let session = Session::read(&*store.0)?;
+    Ok(session.agents.iter().any(|agent| {
         let conversation = &agent.conversation;
         let mut inbox = conversation.asides().filter_map(|(_, aside)| {
             let waits = aside.kind.starts_with("rig.inbox");
@@ -594,7 +602,7 @@ fn has_others(world: &World) -> bool {
         !agent.retired
             && (inbox.any(|message| sender(Some(&message.author)).is_some())
                 || unasked(conversation).any(|at| sender(conversation.author(at)).is_some()))
-    })
+    }))
 }
 
 /// A command was taken before the first answer, so there is something to come
