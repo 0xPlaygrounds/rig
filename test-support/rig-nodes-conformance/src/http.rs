@@ -77,7 +77,8 @@ impl Service {
     }
 
     /// `LLAMACPP_API_BASE_URL` for Rig on `node`. The model is
-    /// `llamacpp/` and [`MODEL`].
+    /// `llamacpp/` and [`MODEL`], or `ollama/` with `OLLAMA_API_BASE_URL` and no
+    /// `/v1` at the end.
     pub fn model_url(&self, node: &str) -> String {
         base_url(self.model, &self.world.node(node).key())
     }

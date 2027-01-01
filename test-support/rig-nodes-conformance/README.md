@@ -100,6 +100,13 @@ scenario was used. What is asked about is judged as before.
 
 ## Errors of the judge
 
+- 2027-01-01 (local date), found by 41: `waiting at two` counted the person's new
+  message from its receipt. The model can be asked before that comes back, and then
+  what waited was said to have started by itself. Now it may be in a request that has
+  the new message too, and in no other. The revision `60268dd77` has the error.
+- 2027-01-01 (local date), found by 45 on real programs: a run did not rest while the
+  harness itself held a call, and a result that was sent in parts was not found in the
+  request.
 - 2026-12-31 (local date), found by 41: `joined` had the typed message go to the
   model with the result of the running call. Rig asks at once and lets the call
   go on (`DeliveryMode::Steer`), so its result wakes the model later. The model
