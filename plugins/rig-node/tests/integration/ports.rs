@@ -16,7 +16,8 @@ use rig_harness::rig_ecs::effects::Handler;
 use rig_harness::rig_ecs::prelude::*;
 use rig_harness::rig_ecs::session_log::SessionStore;
 use rig_harness::secrets::Secrets;
-use rig_memory::MemoryStore;
+use rig_memory::DirStore;
+use rig_node::NodePlugin;
 use rig_nodes_conformance::{
     AgentRef, CallStatus, ModelReply, ModelRequest, NodePort, Role, Said, Ticket, World as Outside,
     Written,
@@ -24,6 +25,7 @@ use rig_nodes_conformance::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -45,6 +47,10 @@ pub(super) struct Writes(Arc<Mutex<BTreeMap<String, usize>>>);
 impl Writes {
     fn of(&self) -> MutexGuard<'_, BTreeMap<String, usize>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn any(&self) -> bool {
+        self.of().values().any(|writes| *writes > 0)
     }
 
     pub(super) fn wait(&self, agent: &str) -> bool {
@@ -122,6 +128,8 @@ fn text(message: &Value) -> String {
 fn told(text: &str) -> Option<CallStatus> {
     if text.contains("uncertain") || text.contains("may have partly run") {
         Some(CallStatus::Uncertain)
+    } else if text.contains("continues in the background") {
+        Some(CallStatus::Running)
     } else if text.starts_with("Not run") || text.contains("denied") {
         Some(CallStatus::Refused)
     } else {
@@ -165,6 +173,7 @@ fn read(agent: &str, issued: &Issued, raw: String) -> Option<ModelRequest> {
     let messages = messages.iter().map(|message| {
         let role = match message.get("role")?.as_str()? {
             "system" | "developer" => Role::System,
+            "user" if text(message).starts_with("[Output of agent") => Role::Report,
             "user" => Role::User,
             "assistant" => Role::Assistant,
             "tool" => Role::Tool,
@@ -313,12 +322,12 @@ pub(super) fn enter(world: &mut World, (id, prompt, connection): Mind) {
 }
 
 pub(super) fn app(
-    outside: &Outside,
-    node: &str,
+    (outside, node): (&Outside, &str),
     plugins: &[String],
     agents: &[AgentRef],
-    (store, writes, issued): (MemoryStore, Writes, Issued),
-) -> anyhow::Result<App> {
+    (store, writes, issued): (DirStore, Writes, Issued),
+    plugin: NodePlugin,
+) -> anyhow::Result<(App, Receiver<()>)> {
     ensure!(
         agents.iter().all(|agent| agent.node == node),
         "an agent belongs to another node"
@@ -332,11 +341,13 @@ pub(super) fn app(
             enter(world, mind.clone());
         }
     };
+    let (send, wakes) = channel();
     let mut app = App::new();
-    app.insert_resource(SessionStore::new(store))
+    app.insert_resource(Wake::new(move || drop(send.send(()))))
+        .insert_resource(SessionStore::new(store))
         .insert_resource(Secrets::from_iter([("node", outside.secret(node))]))
         .insert_resource(Port { node: port, writes })
-        .add_plugins((AgentPlugin, SessionLogPlugin))
+        .add_plugins((AgentPlugin, SessionLogPlugin, plugin))
         .add_systems(Startup, root.before(StartupSystems::FirstAgent))
         .add_systems(Update, written);
     for plugin in plugins {
@@ -351,5 +362,5 @@ pub(super) fn app(
     app.finish();
     app.cleanup();
     app.update();
-    Ok(app)
+    Ok((app, wakes))
 }

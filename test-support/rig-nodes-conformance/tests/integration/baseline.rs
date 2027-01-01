@@ -361,6 +361,12 @@ impl Main {
             }
         }
         let questions = asks.into_iter().filter(|(.., of, _)| *of == entity);
+        let lines = calls
+            .iter()
+            .map(|call| format!("{} {} {:?}", call.op, call.payload, call.status));
+        // The app's state again, as this adapter has no screen.
+        let visible = said.iter().map(|said| said.text.clone()).chain(lines);
+        let visible = visible.collect();
         Some(Surface {
             name: String::new(),
             showing: Some(agent.clone()),
@@ -380,6 +386,7 @@ impl Main {
                 .collect(),
             revision: 0,
             rehearsed: Vec::new(),
+            visible,
         })
     }
 
@@ -417,6 +424,7 @@ impl Adapter for Main {
                     questions: Vec::new(),
                     revision: 0,
                     rehearsed: Vec::new(),
+                    visible: Vec::new(),
                 });
             }
             Action::Watch { agent, .. } => match &mut self.window {
@@ -459,7 +467,13 @@ impl Adapter for Main {
             | Action::Heal { .. }
             | Action::Edit { .. }
             | Action::RevokeInput { .. }
-            | Action::GrantInput { .. } => return Came::Unsupported,
+            | Action::GrantInput { .. }
+            | Action::Queue { .. }
+            | Action::Report { .. }
+            | Action::Compact { .. }
+            | Action::Unpair { .. }
+            | Action::Pair { .. }
+            | Action::PowerCut { .. } => return Came::Unsupported,
         }
         Came::Done
     }

@@ -1,27 +1,27 @@
-//! The public trial uses a local terminal at the owner, or an authenticated
-//! Iroh attachment from the workstation. Cutting the link keeps its owner.
+//! Machines with an Iroh endpoint each. One that runs agents has its session
+//! in a thread of its own, with the plugin in it and its log on disk.
 
 use anyhow::{Context, Result, ensure};
-use rig_memory::MemoryStore;
-use rig_node::{Client, Order, Rights, Session, Supervisor, channel, terminal};
-use rig_nodes::{Grant, Grants, Link, Node, Op, Reply, Request, Target};
+use rig_harness::prelude::{App, Wake};
+use rig_memory::DirStore;
+use rig_node::{Client, Node as Session, NodePlugin};
+use rig_nodes::{Grant, Grants, Link, Node, Op, Reader, Reply, Request, Target};
 use rig_nodes_conformance::{AgentRef, World};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::mpsc::{Sender, channel};
 use std::thread;
+use std::time::Duration;
 use tokio::{runtime::Runtime, task::JoinHandle};
 
 use super::ports::{self, Issued, Writes};
 
-const RIGHTS: Rights = Rights {
-    submit: true,
-    cancel: false,
-};
+/// What a test does to a session between two frames.
+type Order = Box<dyn FnOnce(&mut App) + Send>;
 
 /// What of a session outlives its process.
 struct Home {
     agents: Vec<AgentRef>,
     session: String,
-    store: MemoryStore,
     issued: Issued,
     dir: tempfile::TempDir,
 }
@@ -34,35 +34,25 @@ struct Host {
 }
 
 struct Owner {
-    agents: Vec<AgentRef>,
-    /// The session, at its first agent.
-    target: Target,
-    local: Client,
-    supervisor: Supervisor,
-    link: Option<Link>,
-    /// What the transport lets the workstation reach. It changes while serving.
+    client: Client,
+    orders: Sender<Order>,
+    wake: Wake,
+    /// What the other machines may reach. It changes while it serves.
     grants: Grants,
     writes: Writes,
+    store: DirStore,
     serve: JoinHandle<()>,
-    task: thread::JoinHandle<Result<()>>,
-}
-
-/// What the turn of a session waits for, as its owner says.
-#[derive(PartialEq)]
-enum Turn {
-    Idle,
-    Runs,
-    /// For the outside to end a write.
-    Waits,
+    task: thread::JoinHandle<()>,
 }
 
 pub(super) struct Network {
     hosts: BTreeMap<String, Host>,
-    /// The nodes the network does not reach.
+    /// The links, by the machine that made each and the one it is to.
+    links: BTreeMap<(String, String), Link>,
+    /// The machines the network does not reach.
     cut: BTreeSet<String>,
-    /// How many links were made.
-    links: usize,
-    workstation: Node,
+    /// The machines the person took out.
+    unpaired: BTreeSet<String>,
     runtime: Runtime,
 }
 
@@ -72,350 +62,324 @@ impl Network {
             .worker_threads(2)
             .enable_all()
             .build()?;
-        let workstation = runtime.block_on(Node::loopback())?;
         Ok(Self {
             hosts: BTreeMap::new(),
+            links: BTreeMap::new(),
             cut: BTreeSet::new(),
-            links: 0,
-            workstation,
+            unpaired: BTreeSet::new(),
             runtime,
         })
     }
 
     pub(super) fn start(&mut self, name: &str, plugins: &[String]) -> Result<()> {
-        ensure!(!self.hosts.contains_key(name));
-        let endpoint = self.runtime.block_on(Node::loopback())?;
-        self.hosts.insert(
-            name.to_owned(),
-            Host {
-                endpoint,
-                plugins: plugins.to_vec(),
-                home: None,
-                owner: None,
-            },
-        );
+        ensure!(!self.hosts.contains_key(name), "it is there already");
+        let host = Host {
+            endpoint: self.runtime.block_on(Node::loopback())?,
+            plugins: plugins.to_vec(),
+            home: None,
+            owner: None,
+        };
+        self.hosts.insert(name.to_owned(), host);
+        self.grant();
         Ok(())
     }
 
     pub(super) fn add(&mut self, outside: &World, agent: &AgentRef) -> Result<()> {
-        let Some(host) = self.hosts.get_mut(&agent.node) else {
-            anyhow::bail!("unknown host")
+        let host = self.hosts.get_mut(&agent.node).context("unknown host")?;
+        let new = Home {
+            agents: Vec::new(),
+            session: uuid::Uuid::new_v4().to_string(),
+            issued: Issued::default(),
+            dir: tempfile::tempdir()?,
         };
-        if host.home.is_none() {
-            host.home = Some(Home {
-                agents: Vec::new(),
-                session: uuid::Uuid::new_v4().to_string(),
-                store: MemoryStore::default(),
-                issued: Issued::default(),
-                dir: tempfile::tempdir()?,
-            });
-        }
-        let home = host.home.as_mut().context("no session")?;
-        ensure!(!home.agents.contains(agent), "it is there already");
+        let home = host.home.get_or_insert(new);
         home.agents.push(agent.clone());
-        let readers = [self.workstation.id(), host.endpoint.id()];
-        if let Some(owner) = &mut host.owner {
+        let mind = ports::mind(outside, agent, &home.issued)?;
+        if host.owner.is_some() {
             // The others go on meanwhile.
-            let mind = ports::mind(outside, agent, &home.issued)?;
-            let name = agent.name.clone();
-            let order: Order = Box::new(move |session| {
-                ports::enter(session.world_mut(), mind);
-                for reader in readers {
-                    session.grant(reader, name.clone(), Some(RIGHTS));
-                }
-            });
-            self.runtime.block_on(owner.supervisor.order(order))?;
-            owner.agents.push(agent.clone());
-            owner.grants.set(Grant {
-                peer: self.workstation.id(),
-                target: owner.at(agent),
-                write: true,
-            });
+            self.order(&agent.node, move |app| ports::enter(app.world_mut(), mind))?;
         } else {
             self.boot(outside, &agent.node)?;
-            self.connect(&agent.node)?;
         }
+        self.grant();
+        self.reconnect();
         Ok(())
     }
 
-    /// Takes the workstation's access to `agent` away, or gives it back. The
-    /// link stays. The transport is the first to refuse and the last to allow.
-    pub(super) fn allow(&self, agent: &AgentRef, allowed: bool) -> Result<()> {
-        let mut agents = self.sessions();
-        let found = agents.find(|(_, known)| *known == agent);
-        let (owner, _) = found.context("no such agent")?;
-        let (peer, target) = (self.workstation.id(), owner.at(agent));
-        if !allowed {
-            owner.grants.remove(&peer, &target);
-        }
-        let (reader, name) = (peer.clone(), agent.name.clone());
-        let rights = allowed.then_some(RIGHTS);
-        let order: Order = Box::new(move |session| session.grant(reader, name, rights));
-        self.runtime.block_on(owner.supervisor.order(order))?;
-        if allowed {
-            let write = true;
-            owner.grants.set(Grant {
-                peer,
-                target,
-                write,
-            });
-        }
-        Ok(())
+    /// Has the session of `node` do `order`, and waits until it did.
+    pub(super) fn order(
+        &self,
+        node: &str,
+        order: impl FnOnce(&mut App) + Send + 'static,
+    ) -> Result<()> {
+        let owner = self.owner(node).context("no session")?;
+        let (done, wait) = channel();
+        let order: Order = Box::new(move |app| {
+            order(app);
+            let _ = done.send(());
+        });
+        ensure!(owner.orders.send(order).is_ok(), "the session ended");
+        owner.wake.wake();
+        Ok(wait.recv_timeout(Duration::from_secs(20))?)
     }
 
-    /// How many links were made so far.
-    pub(super) fn links(&self) -> usize {
-        self.links
+    fn owner(&self, node: &str) -> Option<&Owner> {
+        self.hosts.get(node)?.owner.as_ref()
     }
 
-    /// Ends the session process of `node` as it stands: nothing tells the
-    /// app that it ends. The endpoint and the files stay.
-    pub(super) fn crash(&mut self, node: &str) -> Option<Vec<Target>> {
-        let owner = self.hosts.get_mut(node)?.owner.take()?;
-        let targets = owner.targets();
-        owner.end(&self.runtime);
-        Some(targets)
-    }
-
-    /// Starts the session of `node`, from its files if it had one. The link
-    /// comes back in [`Self::reconnect`].
-    pub(super) fn boot(&mut self, outside: &World, node: &str) -> Result<()> {
-        let Some(host) = self.hosts.get_mut(node) else {
-            anyhow::bail!("unknown host")
-        };
-        ensure!(host.owner.is_none(), "it runs already");
-        let Some(home) = &host.home else {
-            anyhow::bail!("no session")
-        };
-        let agents = home.agents.clone();
-        let first = agents.first().context("no agent")?.name.clone();
-        let (client, owner) = channel();
-        let peer = self.workstation.id();
-        let local = host.endpoint.id();
-        let plugins = host.plugins.clone();
-        let world = outside.clone();
-        let (name, started) = (node.to_owned(), agents.clone());
-        let (session_id, path) = (home.session.clone(), home.dir.path().join("receipts"));
-        let writes = Writes::default();
-        let kept = (home.store.clone(), writes.clone(), home.issued.clone());
-        let (send, ready) = std::sync::mpsc::sync_channel(1);
-        let task = thread::spawn(move || {
-            let app = ports::app(&world, &name, &plugins, &started, kept)?;
-            let target = Target {
-                node: local.clone(),
-                session: session_id,
-                agent: first,
+    /// Lets each machine that is not taken out reach every agent of the others.
+    fn grant(&self) {
+        for (name, host) in &self.hosts {
+            let (Some(home), Some(owner)) = (&host.home, &host.owner) else {
+                continue;
             };
-            let mut session =
-                Session::open(app, &path, target.node.clone(), target.session.clone())?;
-            for reader in [peer, local] {
-                for agent in &started {
-                    session.grant(reader.clone(), agent.name.clone(), Some(RIGHTS));
+            for (other, client) in self.hosts.iter().filter(|(other, _)| *other != name) {
+                for agent in &home.agents {
+                    let (peer, target) = (client.endpoint.id(), at(host, home, agent));
+                    if self.unpaired.contains(other) {
+                        owner.grants.remove(&peer, &target);
+                    } else {
+                        let write = true;
+                        owner.grants.set(Grant {
+                            peer,
+                            target,
+                            write,
+                        });
+                    }
                 }
             }
-            send.send((target, session.orders()))
-                .map_err(|_| anyhow::anyhow!("owner left"))?;
-            owner.run(session)?;
-            Ok(())
+        }
+    }
+
+    /// Takes the machine `node` out. First its rights, then what it has
+    /// waiting, then its links.
+    pub(super) fn unpair(&mut self, node: &str) -> Result<()> {
+        let peer = self.hosts.get(node).context("unknown host")?.endpoint.id();
+        self.unpaired.insert(node.to_owned());
+        self.grant();
+        for (name, host) in &self.hosts {
+            if host.owner.is_some() {
+                let peer = peer.clone();
+                self.order(name, move |app| {
+                    app.world_mut().resource_mut::<Session>().remove(peer);
+                })?;
+            }
+        }
+        self.unlink(node);
+        Ok(())
+    }
+
+    pub(super) fn pair(&mut self, node: &str) -> bool {
+        let back = self.unpaired.remove(node);
+        self.grant();
+        back
+    }
+
+    fn unlink(&mut self, node: &str) {
+        self.links.retain(|(from, to), link| {
+            let gone = from == node || to == node;
+            if gone {
+                link.close();
+            }
+            !gone
         });
-        let (target, orders) = ready.recv_timeout(std::time::Duration::from_secs(20))?;
+    }
+
+    /// Ends the session of `node` as it stands: nothing tells the app that it
+    /// ends. With `power`, what was not synced is gone from its disk.
+    pub(super) fn crash(&mut self, node: &str, power: bool) -> Result<()> {
+        let host = self.hosts.get_mut(node).context("unknown host")?;
+        let owner = host.owner.take().context("no session")?;
+        let store = owner.store.clone();
+        owner.end(&self.runtime);
+        self.unlink(node);
+        for (path, kept) in store.unsynced().into_iter().filter(|_| power) {
+            let file = std::fs::File::options().write(true).open(&path);
+            println!("power cut: {} keeps {kept} bytes", path.display());
+            match file {
+                Ok(_) if kept == 0 => std::fs::remove_file(&path)?,
+                Ok(file) => file.set_len(kept)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts the session of `node`, from its disk if it had one.
+    pub(super) fn boot(&mut self, outside: &World, node: &str) -> Result<()> {
+        let host = self.hosts.get_mut(node).context("unknown host")?;
+        ensure!(host.owner.is_none(), "it runs already");
+        let home = host.home.as_ref().context("no session")?;
+        let store = DirStore::open(home.dir.path())?;
+        let writes = Writes::default();
+        let (world, name, plugins) = (outside.clone(), node.to_owned(), host.plugins.clone());
+        let (agents, id) = (home.agents.clone(), home.session.clone());
+        let kept = (store.clone(), writes.clone(), home.issued.clone());
+        let busy = writes.clone();
+        let plugin = NodePlugin::new(host.endpoint.id(), id);
+        let (orders, todo) = channel::<Order>();
+        let (ready, started) = channel();
+        let task = thread::spawn(move || {
+            let app = ports::app((&world, &name), &plugins, &agents, kept, plugin);
+            let (mut app, wakes) = match app {
+                Ok(app) => app,
+                Err(error) => return drop(ready.send(Err(error))),
+            };
+            let client = app.world().resource::<Session>().client();
+            let wake = app.world().resource::<Wake>().clone();
+            if ready.send(Ok((client, wake))).is_err() {
+                return;
+            }
+            // The loop of an app without a screen: a frame for each wake. The
+            // outside wakes nobody, so while it has a write it is asked often.
+            loop {
+                match todo.try_recv() {
+                    Ok(order) => order(&mut app),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+                app.update();
+                let rest = if busy.any() { 5 } else { 500 };
+                let _ = wakes.recv_timeout(Duration::from_millis(rest));
+                while wakes.try_recv().is_ok() {}
+            }
+        });
+        let (client, wake): (Client, Wake) = started.recv_timeout(Duration::from_secs(20))??;
         let (grants, endpoint) = (Grants::default(), host.endpoint.clone());
-        let (served, daemon) = (grants.clone(), client.clone());
+        let (served, session) = (grants.clone(), client.clone());
         let serve = self.runtime.spawn(async move {
             endpoint
                 .serve(served, move |pending| {
-                    let daemon = daemon.clone();
-                    // The session checks its own grants again at its turn.
-                    async move {
-                        match pending.accept() {
-                            Ok((peer, request)) => daemon.request(peer, request).await,
-                            Err(reject) => Reply::Rejected(reject),
-                        }
-                    }
+                    let session = session.clone();
+                    let read = matches!(pending.request().op, Op::Read { .. });
+                    // Its right is looked at as the session takes it.
+                    async move { session.ask(read, Box::new(|| pending.accept())).await }
                 })
                 .await;
         });
-        let owner = Owner {
-            agents,
-            target,
-            supervisor: Supervisor::new(orders, client.clone()),
-            local: client,
-            link: None,
+        host.owner = Some(Owner {
+            client,
+            orders,
+            wake,
             grants,
             writes,
+            store,
             serve,
             task,
-        };
-        for target in owner.targets() {
-            owner.grants.set(Grant {
-                peer: self.workstation.id(),
-                target,
-                write: true,
-            });
-        }
-        host.owner = Some(owner);
+        });
+        self.grant();
         Ok(())
     }
 
-    pub(super) fn cut(&mut self, node: &str) -> Option<Vec<Target>> {
-        let owner = self.hosts.get_mut(node)?.owner.as_mut()?;
-        self.cut.insert(node.to_owned());
-        if let Some(link) = owner.link.take() {
-            link.close();
-        }
-        Some(owner.targets())
+    pub(super) fn cut(&mut self, node: &str) -> bool {
+        self.unlink(node);
+        self.hosts.contains_key(node) && self.cut.insert(node.to_owned())
     }
 
-    /// The network reaches `node` again. [`Self::reconnect`] makes the link.
+    /// The network reaches `node` again. [`Self::reconnect`] makes the links.
     pub(super) fn heal(&mut self, node: &str) -> bool {
         self.cut.remove(node)
     }
 
-    /// The nodes that could be linked and are not.
-    fn unlinked(&self) -> Vec<String> {
-        let hosts = self.hosts.iter().filter(|(name, host)| {
-            let owner = host.owner.as_ref();
-            !self.cut.contains(*name) && owner.is_some_and(|owner| owner.link.is_none())
-        });
-        hosts.map(|(name, _)| name.clone()).collect()
-    }
-
-    /// Links again what the network reaches. Returns whose link came back.
-    pub(super) fn reconnect(&mut self) -> Vec<Target> {
-        let mut back = Vec::new();
-        for node in self.unlinked() {
-            match self.connect(&node) {
-                Ok(targets) => back.extend(targets),
-                Err(error) => eprintln!("Could not reach {node} again: {error}"),
-            }
-        }
-        back
-    }
-
-    fn connect(&mut self, node: &str) -> Result<Vec<Target>> {
-        let Some(host) = self.hosts.get_mut(node) else {
-            anyhow::bail!("unknown host")
-        };
-        let Some(owner) = host.owner.as_mut() else {
-            anyhow::bail!("no session")
-        };
-        let link = self
-            .runtime
-            .block_on(self.workstation.connect(host.endpoint.address()))?;
-        let read = Request {
-            target: owner.target.clone(),
-            op: Op::Read { after: None },
-        };
-        ensure!(matches!(
-            self.runtime.block_on(link.request(read))?,
-            Reply::Snapshot { .. }
-        ));
-        owner.link = Some(link);
-        self.links += 1;
-        Ok(owner.targets())
-    }
-
-    /// Asks the owner itself, so a cut link hides no work. What cannot be
-    /// read counts as running: the trial then never looks at rest.
-    fn turn(&self, owner: &Owner, agent: &AgentRef) -> Turn {
-        let read = Request {
-            target: owner.at(agent),
-            op: Op::Read { after: None },
-        };
-        let peer = owner.target.node.clone();
-        let reply = self.runtime.block_on(owner.local.request(peer, read));
-        let Reply::Snapshot { events, .. } = reply else {
-            return Turn::Runs;
-        };
-        let Ok(transcript) = terminal::Transcript::from_events(&events) else {
-            return Turn::Runs;
-        };
-        if !transcript.busy {
-            Turn::Idle
-        } else if owner.writes.wait(&agent.name) {
-            Turn::Waits
-        } else {
-            Turn::Runs
-        }
-    }
-
-    /// Whether a session or a link has more to do by itself.
-    pub(super) fn working(&self) -> bool {
-        let mut agents = self.sessions();
-        !self.unlinked().is_empty()
-            || agents.any(|(owner, agent)| self.turn(owner, agent) == Turn::Runs)
-    }
-
-    fn sessions(&self) -> impl Iterator<Item = (&Owner, &AgentRef)> {
-        let owners = self.hosts.values().filter_map(|host| host.owner.as_ref());
-        owners.flat_map(|owner| owner.agents.iter().map(move |agent| (owner, agent)))
-    }
-
-    /// Every agent that runs, and how to reach it.
-    pub(super) fn agents(&self) -> Vec<(AgentRef, Target)> {
-        let agents = self.sessions();
-        agents
-            .map(|(owner, agent)| (agent.clone(), owner.at(agent)))
+    /// The links that could be and are not.
+    fn unlinked(&self) -> Vec<(String, String)> {
+        let reached = |name: &&String| !self.cut.contains(*name) && !self.unpaired.contains(*name);
+        let to = self.hosts.iter().filter(|(_, host)| host.owner.is_some());
+        let to: Vec<_> = to.map(|(name, _)| name).filter(reached).collect();
+        let from = self.hosts.keys().filter(reached);
+        let all = from.flat_map(|from| to.iter().map(move |to| (from.clone(), (*to).clone())));
+        all.filter(|ends| ends.0 != ends.1 && !self.links.contains_key(ends))
             .collect()
     }
 
-    pub(super) fn target(&self, agent: &AgentRef) -> Option<Target> {
-        let mut agents = self.sessions();
-        agents.find_map(|(owner, known)| (known == agent).then(|| owner.at(agent)))
+    /// Links again what the network reaches.
+    pub(super) fn reconnect(&mut self) {
+        for ends in self.unlinked() {
+            let (Some(from), Some(to)) = (self.hosts.get(&ends.0), self.hosts.get(&ends.1)) else {
+                continue;
+            };
+            let link = from.endpoint.connect(to.endpoint.address());
+            match self.runtime.block_on(link) {
+                Ok(link) => drop(self.links.insert(ends, link)),
+                Err(error) => eprintln!("No link for {ends:?}: {error}"),
+            }
+        }
     }
 
-    pub(super) fn send(&self, from: Option<&str>, request: Request) -> Option<Reply> {
-        let mut owners = self.hosts.iter().filter_map(|(name, host)| {
-            let owner = host.owner.as_ref()?;
-            let (at, to) = (&owner.target, &request.target);
-            (at.node == to.node && at.session == to.session).then_some((name, owner))
+    /// Whether a session or a link has more to do by itself. The session is
+    /// asked, also when no link reaches it. A turn whose write is on its way
+    /// waits for the outside.
+    pub(super) fn working(&self) -> bool {
+        let busy = |(node, agent): (&String, &AgentRef)| {
+            let Some(target) = self.target(agent) else {
+                return false;
+            };
+            let mut reader = Reader::default();
+            let op = reader.next();
+            let reply = self.send(node, Request { target, op });
+            // One that cannot be read is never taken to be at rest.
+            let read = reply.is_some_and(|reply| reader.take(reply));
+            let waits = self
+                .owner(node)
+                .is_some_and(|it| it.writes.wait(&agent.name));
+            !read || reader.turn().is_some() && !waits
+        };
+        let running = self.hosts.iter().filter(|(_, host)| host.owner.is_some());
+        let mut agents = running.flat_map(|(node, host)| {
+            let agents = host.home.iter().flat_map(|home| &home.agents);
+            agents.map(move |agent| (node, agent))
         });
-        let (name, owner) = owners.next()?;
-        if from == Some(name.as_str()) {
-            return Some(
-                self.runtime
-                    .block_on(owner.local.request(owner.target.node.clone(), request)),
-            );
+        !self.unlinked().is_empty() || agents.any(busy)
+    }
+
+    pub(super) fn target(&self, agent: &AgentRef) -> Option<Target> {
+        let host = self.hosts.get(&agent.node)?;
+        let home = host.home.as_ref()?;
+        home.agents.contains(agent).then(|| at(host, home, agent))
+    }
+
+    /// Asks for a window at the machine `from`: by its link, or in the
+    /// session itself at the machine that runs it. `None` if nothing comes
+    /// back.
+    pub(super) fn send(&self, from: &str, request: Request) -> Option<Reply> {
+        let mut hosts = self.hosts.iter();
+        let (to, host) = hosts.find(|(_, host)| host.endpoint.id() == request.target.node)?;
+        if to == from {
+            let client = &host.owner.as_ref()?.client;
+            let asked = client.request("this machine".to_owned(), request);
+            return Some(self.runtime.block_on(asked));
         }
-        // What is at a cut node reaches no other.
-        if from.is_some_and(|from| self.cut.contains(from)) {
-            return None;
-        }
-        self.runtime
-            .block_on(owner.link.as_ref()?.request(request))
-            .ok()
+        let link = self.links.get(&(from.to_owned(), to.clone()))?;
+        self.runtime.block_on(link.request(request)).ok()
+    }
+}
+
+fn at(host: &Host, home: &Home, agent: &AgentRef) -> Target {
+    Target {
+        node: host.endpoint.id(),
+        session: home.session.clone(),
+        agent: agent.name.clone(),
     }
 }
 
 impl Owner {
-    fn at(&self, agent: &AgentRef) -> Target {
-        Target {
-            agent: agent.name.clone(),
-            ..self.target.clone()
-        }
-    }
-
-    fn targets(&self) -> Vec<Target> {
-        self.agents.iter().map(|agent| self.at(agent)).collect()
-    }
-
-    /// Closes its link and joins its thread, with its app.
+    /// Joins its thread, with its app.
     fn end(self, runtime: &Runtime) {
-        if let Some(link) = self.link {
-            link.close();
-        }
         self.serve.abort();
         let _ = runtime.block_on(self.serve);
-        drop((self.local, self.supervisor));
-        let result = self.task.join();
-        if !thread::panicking() {
-            assert!(matches!(result, Ok(Ok(()))), "owner failed: {result:?}");
-        }
+        drop(self.orders);
+        self.wake.wake();
+        let ended = self.task.join();
+        assert!(ended.is_ok() || thread::panicking(), "the session failed");
     }
 }
 
 impl Drop for Network {
     fn drop(&mut self) {
+        for (_, link) in std::mem::take(&mut self.links) {
+            link.close();
+        }
         for owner in self.hosts.values_mut().filter_map(|host| host.owner.take()) {
             owner.end(&self.runtime);
         }

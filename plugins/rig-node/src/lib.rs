@@ -1,539 +1,554 @@
-//! A single owner for an already configured Rig app. Call `tick` on wakes even
-//! when no client is attached. Only dispatch requests authorized by the node.
+//! The agents of a session, read and written to from the user's other
+//! machines. The plugin answers requests inside the app that runs the session,
+//! with a terminal view or without one. All it shows and keeps is in the
+//! session's own log.
 //!
 //! ```no_run
-//! # fn run(mut owner: rig_node::Session) -> std::io::Result<()> {
-//! owner.tick()?;
-//! # Ok(()) }
+//! use rig_harness::prelude::*;
+//! use rig_node::{Node, NodePlugin};
+//!
+//! let mut app = App::new();
+//! app.add_plugins(NodePlugin::new("this node", "this session"));
+//! app.finish();
+//! let client = app.world().resource::<Node>().client();
 //! ```
 
-mod journal;
-mod owner;
-pub mod terminal;
-pub use owner::{Client, Owner, channel};
+mod queue;
+mod rows;
 
-use std::collections::HashMap;
-use std::io;
-use std::path::Path;
-use std::sync::mpsc::{Receiver, Sender};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Mutex;
+use std::sync::mpsc::Receiver;
 
-use journal::Journal;
+use bevy_ecs::system::SystemParam;
+use rig_harness::ask::TypedElsewhere;
 use rig_harness::prelude::*;
+use rig_harness::rig_core::conversation::{
+    Aside, AsideId, Change, Conversation as Saved, Entry, MessageId, RequestId,
+};
 use rig_harness::rig_core::tool::feedback::not_finished;
-use rig_harness::rig_core::tool::{ToolErrorKind, ToolOutput};
-use rig_nodes::{Op, Reject, Reply, Request, Target};
-use uuid::Uuid;
+use rig_harness::rig_core::tool::{ToolErrorKind, ToolOutput, content_hash};
+use rig_harness::rig_ecs::session_log::{SessionLog, SessionStore};
+use rig_harness::rig_ecs::{Persist, WriteLogs};
+use rig_memory::{summarized_in_log, summary_in};
+use rig_nodes::{Op, Origin, Reject, Reply, Request, Row};
+use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
 
-/// The code of a result nobody knows the truth of ([`lost`]).
-const UNCERTAIN: &str = "uncertain";
+pub use queue::{Admit, Client};
+use queue::{Asked, PLACES, queue};
+use rows::{Live, UNCERTAIN, first_change, rows};
 
-/// How a tool call ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CallEnd {
-    Done,
-    /// The tool says that it failed.
-    Failed,
-    /// It never ran.
-    Refused,
-    /// It started, and nobody knows what came of it.
-    Uncertain,
-}
+/// The kind of the aside that keeps a command that was taken. An append with
+/// one is on disk before it returns (`rig_memory::SYNCED_KINDS`).
+const TAKEN: &str = "rig.taken";
+/// The same once the agent has the message, or the turn was stopped.
+const DONE: &str = "rig.taken.done";
+/// How many changes back a reader can be and still get only those.
+const KEPT_CHANGES: usize = 256;
 
-impl CallEnd {
-    /// The end of a call that `started` or not, by its `result`. A call that
-    /// was cut off while it ran is uncertain too.
-    pub fn of(started: bool, result: &ToolResult) -> Self {
-        let code = result.error().and_then(|error| error.code());
-        let cut = [
-            ToolErrorKind::Cancelled,
-            ToolErrorKind::Timeout,
-            ToolErrorKind::Network,
-        ];
-        if !started {
-            Self::Refused
-        } else if result.is_success() {
-            Self::Done
-        } else if code == Some(UNCERTAIN) || cut.iter().any(|kind| result.is_error_kind(*kind)) {
-            Self::Uncertain
-        } else {
-            Self::Failed
-        }
-    }
-}
-
-/// The result of a write whose answer was lost: [`CallEnd::Uncertain`], in
-/// words that tell the model so.
+/// The result of a call whose answer was lost, in words that tell the model
+/// and the person that its effect is uncertain.
 ///
 /// ```
-/// use rig_node::{CallEnd, lost};
-/// assert_eq!(CallEnd::of(true, &lost()), CallEnd::Uncertain);
+/// assert!(rig_node::lost().is_error());
 /// ```
 pub fn lost() -> ToolResult {
-    let why = "the result was lost, so the effect is uncertain";
-    let text = not_finished(why, true, &Touches::Independent);
+    let text = not_finished("the result was lost", true, &Touches::Independent);
+    let text = format!("{text} {UNCERTAIN}");
     ToolResult::failed(
         ToolExecutionError::new(ToolErrorKind::Other, text.clone())
-            .with_code(UNCERTAIN)
             .with_model_output(ToolOutput::text(text)),
     )
 }
 
-/// Has the model read that the effect of a call is uncertain when it is, also
-/// when the kernel or the tool only says that the call was cut off.
+/// Adds the word to the result of a call that was cut off while it ran: by a
+/// stop, a restart, a timeout or a lost network. Rig and the tools only say
+/// that it may have partly run.
 fn say_uncertain(
     answered: On<Add<Outcome>>,
-    mut calls: Query<(&mut Outcome, Has<Started>), (With<ToolRequest>, With<Run>)>,
+    mut calls: Query<(&mut Outcome, Has<Started>, Has<Interrupted>), With<ToolRequest>>,
 ) {
-    let Ok((mut outcome, started)) = calls.get_mut(answered.entity) else {
+    let Ok((mut outcome, started, interrupted)) = calls.get_mut(answered.entity) else {
         return;
     };
     let result = outcome.tool_result();
+    let cut = [
+        ToolErrorKind::Cancelled,
+        ToolErrorKind::Timeout,
+        ToolErrorKind::Network,
+    ];
     let text = result.output().render();
-    if CallEnd::of(started, &result) != CallEnd::Uncertain || text.contains(UNCERTAIN) {
+    if !(started || interrupted)
+        || !cut.iter().any(|kind| result.is_error_kind(*kind))
+        || text.contains(UNCERTAIN)
+    {
         return;
     }
     if let Some(answer) = outcome.review() {
-        let text = format!("{text} The effect is uncertain; check before running it again.");
+        let text = format!("{text} {UNCERTAIN}");
         *answer = result.with_output(ToolOutput::text(text)).into();
     }
 }
 
-/// The id the journal names a call by. Provider ids can repeat.
-#[derive(Component, Clone)]
-struct Run(String);
-
-/// On a call whose start is in the journal.
-#[derive(Component)]
-struct Recorded;
-
-/// The hold on a call until its start is in the journal.
-#[derive(Component)]
-struct Recording;
-
-/// Holds each call of a journaled turn that every gate let through.
-fn hold_unrecorded(
-    calls: Query<(Entity, &CallOf, &Decision), (ReadyToStart, ToolCalls, Without<Recorded>)>,
-    turns: Query<(), With<Prompt>>,
-    mut commands: Commands,
-) {
-    for (call, of, decision) in &calls {
-        if !decision.is_decided() && turns.contains(of.0) {
-            commands.spawn((Recording, HoldOf(call)));
-        }
-    }
+/// A command that was taken, as an aside of the agent's conversation.
+#[derive(Serialize, Deserialize)]
+struct Taken {
+    peer: String,
+    id: String,
+    /// The hash of all it asked.
+    asked: String,
 }
 
-/// Puts the start of `call` in the journal. Whether its hold can go.
-fn record_start(world: &mut World, log: &mut Journal, call: Entity) -> io::Result<bool> {
-    let over = world.get::<Outcome>(call).is_some()
-        || world.get::<Settled>(call).is_some()
-        || world.get::<Decision>(call).is_none_or(|d| d.is_decided());
-    if over {
-        return Ok(true);
-    }
-    let turn = world.get::<CallOf>(call).map(|of| of.0);
-    let prompt = turn.and_then(|turn| world.get::<Prompt>(turn)).copied();
-    let Some(prompt) = prompt else {
-        return Ok(false);
-    };
-    if world
-        .get::<ForAgent>(call)
-        .is_none_or(|agent| agent.0 != prompt.agent)
-    {
-        if let Some(mut decision) = world.get_mut::<Decision>(call) {
-            let why = "The call is not its turn's agent's any more.";
-            decision.decide(Decider::plugin("nodes"), Resolution::refused(why));
-        }
-        return Ok(true);
-    }
-    let (Some(id), Some(request)) = (
-        world.get::<AgentId>(prompt.agent),
-        world.get::<ToolRequest>(call),
-    ) else {
-        return Ok(false);
-    };
-    if log.active(&id.0) != Some(prompt.seq) {
-        return Ok(false);
-    }
-    let run = world.get::<Run>(call).cloned();
-    let run = run.unwrap_or_else(|| Run(Uuid::new_v4().to_string()));
-    let text = serde_json::json!({
-        "run": run.0, "call": request.call.id.wire(),
-        "tool": request.call.function.name.as_str(),
-        "arguments_json": serde_json::to_string(&request.call.function.arguments)?,
-    });
-    log.append(&id.0, None, "started", text.to_string())?;
-    world.entity_mut(call).insert((run, Recorded));
-    Ok(true)
+/// On a message from another machine, until the agent has it.
+#[derive(Component)]
+struct From {
+    peer: String,
+    receipt: AsideId,
 }
 
+/// What the readers of an agent were given.
+#[derive(Component, Default)]
+struct View {
+    /// What the rows were made of: the conversation, the rest, and how many
+    /// summaries.
+    made_of: Option<(u64, Live, usize)>,
+    rows: Vec<Row>,
+    through: u64,
+    /// Each change: what `through` became, and the first row that changed.
+    changes: VecDeque<(u64, usize)>,
+}
+
+/// What the summaries of an agent's conversation replaced.
+#[derive(Component, Default)]
+struct Replaced(BTreeMap<MessageId, Vec<Entry>>);
+
+/// The commands of this frame, answered once it is saved.
 #[derive(Resource, Default)]
-struct Finished(Vec<(String, u64, &'static str, String)>);
+struct Waiting(Vec<(Entity, oneshot::Sender<Reply>)>);
 
-#[derive(Component, Clone, Copy)]
-struct Prompt {
-    agent: Entity,
-    seq: u64,
+/// This session, as other machines name it.
+#[derive(Resource)]
+pub struct Node {
+    node: String,
+    session: String,
+    client: Client,
+    asked: Mutex<Receiver<Asked>>,
+    /// The last `through` given. It begins above those of every earlier run.
+    last: u64,
+    /// The machines whose waiting messages are to be dropped.
+    removed: Vec<String>,
 }
 
-fn delivered(
-    event: On<Add<DeliveredIn>>,
-    messages: Query<(&Prompt, &ForAgent, &DeliveredIn)>,
+impl Node {
+    /// What asks this session.
+    pub fn client(&self) -> Client {
+        self.client.clone()
+    }
+
+    /// Drops what the machine `peer` sent and no agent has begun. Its right to
+    /// ask is the transport's to take, first.
+    pub fn remove(&mut self, peer: impl Into<String>) {
+        self.removed.push(peer.into());
+    }
+}
+
+/// Answers other machines. It needs the kernel's `AgentPlugin` and
+/// `SessionLogPlugin`.
+pub struct NodePlugin {
+    node: String,
+    session: String,
+}
+
+impl NodePlugin {
+    /// For the session `session` of the machine `node`, by the names the
+    /// targets of requests give them.
+    pub fn new(node: impl Into<String>, session: impl Into<String>) -> Self {
+        let (node, session) = (node.into(), session.into());
+        Self { node, session }
+    }
+}
+
+impl Plugin for NodePlugin {
+    fn build(&self, app: &mut App) {
+        app.add_observer(say_uncertain)
+            .add_observer(begun)
+            .init_resource::<Waiting>()
+            .add_systems(PostStartup, read_replaced)
+            .add_systems(PreUpdate, answer)
+            .add_systems(Persist, (keep_replaced, confirm).chain().after(WriteLogs));
+    }
+
+    /// Once the app has the wake of its loop.
+    fn finish(&self, app: &mut App) {
+        let wake = app.world_mut().get_resource_or_init::<Wake>().clone();
+        let (client, asked) = queue(wake);
+        app.insert_resource(Node {
+            node: self.node.clone(),
+            session: self.session.clone(),
+            client,
+            asked: Mutex::new(asked),
+            last: now_ms(),
+            removed: Vec::new(),
+        });
+    }
+}
+
+/// Keeps what a compaction takes out of a conversation, for the readers.
+fn keep_replaced(
+    mut changed: MessageReader<ConversationChanged>,
+    store: Option<Res<SessionStore>>,
+    agents: Query<&AgentId>,
     mut commands: Commands,
 ) {
-    if let Ok((prompt, agent, delivered)) = messages.get(event.entity)
-        && prompt.agent == agent.0
-    {
-        commands.entity(delivered.0).try_insert(*prompt);
-    }
-}
-
-fn undelivered(
-    event: On<Add<Settled>>,
-    messages: Query<&Prompt, (With<Incoming>, Without<DeliveredIn>)>,
-    agents: Query<&AgentId>,
-    mut out: ResMut<Finished>,
-) {
-    if let Ok(prompt) = messages.get(event.entity)
-        && let Ok(id) = agents.get(prompt.agent)
-    {
-        out.0.push((
-            id.0.clone(),
-            prompt.seq,
-            "failed",
-            "Message did not reach a turn".into(),
-        ));
-    }
-}
-
-fn finished(
-    settled: On<Add<Settled>>,
-    turns: Query<(&ForAgent, &TurnOutcome, &Prompt)>,
-    agents: Query<&AgentId>,
-    mut out: ResMut<Finished>,
-) {
-    let Ok((agent, result, prompt)) = turns.get(settled.entity) else {
-        return;
-    };
-    let Ok(id) = agents.get(agent.0) else { return };
-    if prompt.agent != agent.0 {
-        return;
-    }
-    let (kind, text) = match result {
-        TurnOutcome::Answered(message) => ("answer", message.final_answer().unwrap_or_default()),
-        TurnOutcome::Failed(_) => ("failed", String::new()),
-        TurnOutcome::Stopped(_) => ("cancelled", String::new()),
-    };
-    out.0.push((id.0.clone(), prompt.seq, kind, text));
-}
-
-fn tool_finished(
-    settled: On<Add<Settled>>,
-    calls: Query<(
-        &ForAgent,
-        &ToolRequest,
-        &Outcome,
-        &CallOf,
-        Has<Started>,
-        Option<&Run>,
-    )>,
-    turns: Query<&Prompt>,
-    agents: Query<&AgentId>,
-    mut out: ResMut<Finished>,
-) {
-    let Ok((agent, request, outcome, of, started, run)) = calls.get(settled.entity) else {
-        return;
-    };
-    let Ok(id) = agents.get(agent.0) else { return };
-    let Ok(prompt) = turns.get(of.0) else { return };
-    if prompt.agent != agent.0 {
-        return;
-    }
-    let result = outcome.tool_result();
-    let text = serde_json::json!({
-        "call": request.call.id.wire(), "tool": request.call.function.name.as_str(),
-        "arguments_json": serde_json::Value::Object(request.call.function.arguments.clone()).to_string(),
-        "run": run.map(|run| &run.0),
-        "status": CallEnd::of(started, &result),
-        "output": result.output().render(),
-    });
-    out.0
-        .push((id.0.clone(), prompt.seq, "tool_result", text.to_string()));
-}
-
-/// Rights are set by the session owner, never by the requesting client.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Rights {
-    pub submit: bool,
-    pub cancel: bool,
-}
-
-/// The frames the kernel gets to stop a restored turn.
-const RESTORE_FRAMES: usize = 64;
-
-/// Tells the model of agent `id`, with its next input, that its turn was cut
-/// short. It starts nothing.
-fn tell_interrupted(world: &mut World, id: &str, tools: &[String]) {
-    let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
-    let agent = agents.iter(world).find(|(_, agent)| agent.0 == id);
-    let Some((agent, _)) = agent else { return };
-    let ran = match tools {
-        [] => "No tool call was running.".to_owned(),
-        tools => format!(
-            "Of these tool calls the effect is uncertain: {}. Each may have partly run; check \
-             before running it again.",
-            tools.join(", ")
-        ),
-    };
-    let text = format!("The session restarted and your last turn ended there. {ran}");
-    world.spawn((
-        Incoming::new(text, DeliveryMode::Inform)
-            .literal()
-            .with_author(Author::plugin("remote-chat")),
-        ForAgent(agent),
-    ));
-}
-
-/// What the supervisor has the session do, between two frames.
-pub type Order = Box<dyn FnOnce(&mut Session) + Send>;
-
-/// Gives a running session orders. Reads may be answered without the session,
-/// so an order alone would wait for the next message to take effect.
-#[derive(Clone)]
-pub struct Supervisor {
-    orders: Sender<Order>,
-    client: Client,
-}
-
-impl Supervisor {
-    /// Of the session that `client` reaches, by its [`Session::orders`]. It
-    /// keeps the session running, as the client does.
-    pub fn new(orders: Sender<Order>, client: Client) -> Self {
-        Self { orders, client }
-    }
-
-    /// Has the session do `order`. Once this returns, every read sees what it
-    /// changed. Needs a Tokio runtime with its clock.
-    ///
-    /// # Errors
-    ///
-    /// When the session ended. The order may have been done.
-    pub async fn order(&self, order: Order) -> io::Result<()> {
-        let ended = || io::Error::other("the session ended");
-        self.orders.send(order).map_err(|_| ended())?;
-        loop {
-            // Of nobody, so it is refused, by the session itself.
-            let nobody = Target {
-                node: String::new(),
-                session: String::new(),
-                agent: String::new(),
-            };
-            let op = Op::Submit {
-                id: String::new(),
-                text: String::new(),
-            };
-            let wake = Request { target: nobody, op };
-            match self.client.request(String::new(), wake).await {
-                Reply::Rejected(Reject::Denied) => return Ok(()),
-                Reply::Rejected(Reject::Busy) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                }
-                _ => return Err(ended()),
-            }
+    for ConversationChanged { agent, change } in changed.read() {
+        let compacts = summary_in(&change.change).is_some();
+        if !compacts && !matches!(change.change, Change::Reset { .. }) {
+            continue;
         }
-    }
-}
-
-/// Owns one session. Receipts are independent of the connection that sent them.
-pub struct Session {
-    app: App,
-    log: Journal,
-    grants: HashMap<(String, String), (Entity, Rights)>,
-    orders: (Sender<Order>, Receiver<Order>),
-}
-
-impl Session {
-    /// Where a [`Supervisor`] puts its orders.
-    pub fn orders(&self) -> Sender<Order> {
-        self.orders.0.clone()
-    }
-
-    /// The app's world, such as to start another agent.
-    pub fn world_mut(&mut self) -> &mut World {
-        self.app.world_mut()
-    }
-
-    fn take_orders(&mut self) {
-        while let Ok(order) = self.orders.1.try_recv() {
-            order(self);
-        }
-    }
-
-    /// Attach to a started app, using a private journal path in its session directory.
-    /// An exclusive lock prevents two owners. A journal cut off in its last
-    /// record is repaired, and each conversation says so. Any other damage
-    /// fails closed.
-    pub fn open(mut app: App, path: &Path, node: String, session: String) -> io::Result<Self> {
-        let mut log = Journal::open(path, node, session)?;
-        app.init_resource::<Finished>()
-            .add_observer(delivered)
-            .add_observer(undelivered)
-            .add_observer(finished)
-            .add_observer(say_uncertain)
-            .add_observer(tool_finished)
-            .add_systems(
-                AgentPass,
-                hold_unrecorded
-                    .after(GateSystems::Fallback)
-                    .before(Stage::Start),
-            );
-        // The kernel stops the turns a crash left, without running anything.
-        for _ in 0..RESTORE_FRAMES {
-            let mut turns = app.world_mut().query::<&ActiveTurn>();
-            if turns.iter(app.world()).next().is_none() {
-                break;
-            }
-            app.update();
-        }
-        if log.dropped {
-            let mut agents = app.world_mut().query_filtered::<&AgentId, With<Agent>>();
-            for id in agents.iter(app.world()) {
-                log.append(&id.0, None, "repaired", String::new())?;
-            }
-        }
-        for (id, tools) in std::mem::take(&mut log.interrupted) {
-            tell_interrupted(app.world_mut(), &id, &tools);
-        }
-        Ok(Self {
-            app,
-            log,
-            grants: HashMap::new(),
-            orders: std::sync::mpsc::channel(),
-        })
-    }
-
-    /// Set access to an agent, or revoke it. Rights are not restored from disk.
-    pub fn grant(&mut self, peer: String, agent: String, rights: Option<Rights>) {
-        let key = (peer, agent);
-        self.grants.remove(&key);
-        let Some(rights) = rights else { return };
-        let world = self.app.world_mut();
-        let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
-        let mut matching = agents.iter(world).filter(|(_, id)| id.0 == key.1);
-        if let Some((entity, _)) = matching.next()
-            && matching.next().is_none()
+        // The log has it, as this frame is written.
+        if let (Some(store), Ok(id)) = (&store, agents.get(*agent))
+            && let Ok(replaced) = summarized_in_log(&*store.0, &id.0)
         {
-            self.grants.insert(key, (entity, rights));
+            commands.entity(*agent).try_insert(Replaced(replaced));
         }
     }
+}
 
-    /// Advance the app without requiring a connected client. Stop on storage failure.
-    pub fn tick(&mut self) -> io::Result<()> {
-        self.app.update();
-        let world = self.app.world_mut();
-        for (agent, seq, kind, text) in std::mem::take(&mut world.resource_mut::<Finished>().0) {
-            if self.log.active(&agent) == Some(seq) {
-                self.log.append(&agent, None, kind, text)?;
+/// The same of a session that was opened again.
+fn read_replaced(
+    store: Option<Res<SessionStore>>,
+    agents: Query<(Entity, &AgentId)>,
+    mut commands: Commands,
+) {
+    let Some(store) = store else { return };
+    for (agent, id) in &agents {
+        if let Ok(replaced) = summarized_in_log(&*store.0, &id.0)
+            && !replaced.is_empty()
+        {
+            commands.entity(agent).try_insert(Replaced(replaced));
+        }
+    }
+}
+
+/// The agent has the message, so its receipt needs nothing to prove it.
+fn begun(
+    delivered: On<Add<DeliveredAs>>,
+    messages: Query<(&From, &ForAgent)>,
+    mut agents: Query<&mut Conversation>,
+) {
+    if let Ok((from, agent)) = messages.get(delivered.entity)
+        && let Ok(mut conversation) = agents.get_mut(agent.0)
+        && let Some(receipt) = conversation.aside(from.receipt).cloned()
+    {
+        let receipt = Aside {
+            kind: DONE.to_owned(),
+            ..receipt
+        };
+        conversation.replace_aside(from.receipt, receipt);
+    }
+}
+
+#[derive(SystemParam)]
+struct Agents<'w, 's> {
+    agents: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static AgentId,
+            &'static mut Conversation,
+            Option<&'static ActiveTurn>,
+            Option<&'static mut View>,
+            Option<&'static Replaced>,
+        ),
+        With<Agent>,
+    >,
+    turns: Query<'w, 's, (&'static Turn, Option<&'static Calls>)>,
+    tools: Query<
+        'w,
+        's,
+        (
+            &'static ForAgent,
+            &'static InReply,
+            Has<Started>,
+            Option<&'static Outcome>,
+        ),
+        With<ToolRequest>,
+    >,
+    partials: Query<'w, 's, &'static Partial, With<TurnCall>>,
+    messages: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static Incoming,
+            &'static ForAgent,
+            &'static Effect,
+            &'static Decision,
+        ),
+        (Without<Outcome>, Without<Settled>),
+    >,
+    commands: Commands<'w, 's>,
+}
+
+impl Agents<'_, '_> {
+    /// Brings the view of `agent` up to date, and gives it to `read` with the
+    /// turn that runs.
+    fn view<T>(
+        &mut self,
+        agent: Entity,
+        last: &mut u64,
+        read: impl FnOnce(&View, Option<u64>) -> T,
+    ) -> Option<T> {
+        let (_, _, conversation, active, view, replaced) = self.agents.get_mut(agent).ok()?;
+        let active = active.and_then(|active| self.turns.get(active.turn()).ok());
+        let calls = active.and_then(|(_, calls)| calls);
+        let partials = calls.into_iter().flat_map(Calls::iter);
+        let partials = partials.filter_map(|call| self.partials.get(call).ok());
+        let mut live = Live {
+            partial: partials.map(|partial| partial.text.as_str()).collect(),
+            ..Live::default()
+        };
+        for (_, at, started, outcome) in self.tools.iter().filter(|(of, ..)| of.0 == agent) {
+            let outcome = outcome.map(|outcome| {
+                let result = outcome.tool_result();
+                (!result.is_success(), result.output().render())
+            });
+            live.calls.push((at.at(), started, outcome));
+        }
+        for (_, message, _, effect, decision) in
+            (self.messages.iter()).filter(|(_, _, of, ..)| of.0 == agent)
+        {
+            if !decision.is_decided() {
+                let text = message.joined_text();
+                let (id, author) = (effect.id().get(), message.author.clone());
+                live.waiting.push((id, author, text));
             }
         }
-        let mut holds = world.query_filtered::<(Entity, &HoldOf), With<Recording>>();
-        let holds: Vec<_> = holds.iter(world).map(|(hold, of)| (hold, of.0)).collect();
-        for (hold, call) in holds {
-            if record_start(world, &mut self.log, call)? {
-                world.despawn(hold);
+        live.waiting.sort_by_key(|(id, ..)| *id);
+        let mut fresh = View::default();
+        let (mut kept, known) = match view {
+            Some(view) => (Some(view), true),
+            None => (None, false),
+        };
+        let view = kept.as_deref_mut().unwrap_or(&mut fresh);
+        let none = BTreeMap::new();
+        let replaced = replaced.map_or(&none, |replaced| &replaced.0);
+        let made_of = Some((conversation.revision(), live, replaced.len()));
+        if view.made_of != made_of {
+            let live = made_of.as_ref().map(|(_, live, _)| live);
+            let now = rows(&conversation, replaced, live.unwrap_or(&Live::default()));
+            if let Some(at) = first_change(&view.rows, &now).or((!known).then_some(0)) {
+                *last += 1;
+                view.through = *last;
+                view.changes.push_back((*last, at));
+                if view.changes.len() > KEPT_CHANGES {
+                    view.changes.pop_front();
+                }
+                view.rows = now;
             }
+            view.made_of = made_of;
+        }
+        let answer = read(view, active.map(|(turn, _)| turn.index));
+        if !known {
+            self.commands.entity(agent).try_insert(fresh);
+        }
+        Some(answer)
+    }
+}
+
+/// What a reader that stands at `after` needs.
+fn since(view: &View, turn: Option<u64>, after: Option<u64>) -> Reply {
+    let through = view.through;
+    // All that came after it is known only if the first of it is.
+    let known = after.filter(|after| {
+        *after == through
+            || view
+                .changes
+                .front()
+                .is_some_and(|(first, _)| first <= after)
+    });
+    let Some(after) = known.filter(|after| *after <= through) else {
+        let rows = view.rows.clone();
+        return Reply::Snapshot {
+            through,
+            turn,
+            rows,
+        };
+    };
+    let later = view.changes.iter().filter(|(change, _)| *change > after);
+    let at = later.map(|(_, at)| *at).min().unwrap_or(view.rows.len());
+    Reply::Delta {
+        after,
+        through,
+        turn,
+        at,
+        rows: view.rows.get(at..).unwrap_or_default().to_vec(),
+    }
+}
+
+/// The receipt of `id` from `peer`, and whether the message it is for is known
+/// to have come in.
+fn receipt(conversation: &Saved, peer: &str, id: &str) -> Option<(AsideId, Taken, bool)> {
+    conversation.asides().rev().find_map(|(at, aside)| {
+        let done = aside.kind == DONE;
+        let taken: Taken = aside.read(if done { DONE } else { TAKEN })?;
+        (taken.peer == peer && taken.id == id).then_some((at, taken, done))
+    })
+}
+
+/// Answers what was asked since the last frame, at most as much as can wait.
+fn answer(
+    mut node: ResMut<Node>,
+    mut agents: Agents,
+    mut waiting: ResMut<Waiting>,
+    messages: Query<(Entity, &From, Has<DeliveredAs>)>,
+) {
+    let node = &mut *node;
+    for peer in node.removed.drain(..) {
+        for (message, from, begun) in &messages {
+            if from.peer == peer && !begun {
+                // The copy kept for a restart goes with it.
+                agents.commands.entity(message).try_despawn();
+            }
+        }
+    }
+    for _ in 0..PLACES {
+        let asked = match node.asked.get_mut() {
+            Ok(asked) => asked.try_recv(),
+            Err(broken) => broken.into_inner().try_recv(),
+        };
+        let Ok(asked) = asked else { break };
+        let (admitted, reply) = asked.take();
+        let (peer, Request { target, op }) = match admitted {
+            Ok(admitted) => admitted,
+            Err(why) => {
+                let _ = reply.send(Reply::Rejected(why));
+                continue;
+            }
+        };
+        let found = agents
+            .agents
+            .iter()
+            .find(|(_, id, ..)| id.0 == target.agent);
+        let found = found.filter(|_| target.node == node.node && target.session == node.session);
+        let Some(agent) = found.map(|(agent, ..)| agent) else {
+            let _ = reply.send(Reply::Rejected(Reject::Missing));
+            continue;
+        };
+        if let Op::Read { after } = op {
+            let read = agents.view(agent, &mut node.last, |view, turn| since(view, turn, after));
+            let _ = reply.send(read.unwrap_or(Reply::Rejected(Reject::Missing)));
+            continue;
+        }
+        match agents.command(agent, peer, op, &messages) {
+            Ok(()) => waiting.0.push((agent, reply)),
+            Err(why) => {
+                let _ = reply.send(Reply::Rejected(why));
+            }
+        }
+    }
+}
+
+impl Agents<'_, '_> {
+    /// Does `op` for `peer`, or finds that it did. Answered once it is saved.
+    fn command(
+        &mut self,
+        agent: Entity,
+        peer: String,
+        op: Op,
+        messages: &Query<(Entity, &From, Has<DeliveredAs>)>,
+    ) -> Result<(), Reject> {
+        let asked = serde_json::to_vec(&op).map_err(|_| Reject::Invalid)?;
+        let asked = content_hash(&asked).0;
+        let (Op::Submit { id, .. } | Op::Cancel { id, .. }) = &op else {
+            return Err(Reject::Invalid);
+        };
+        if id.trim().is_empty() {
+            return Err(Reject::Invalid);
+        }
+        let (_, _, mut conversation, active, ..) =
+            self.agents.get_mut(agent).map_err(|_| Reject::Missing)?;
+        if let Some((at, taken, done)) = receipt(&conversation, &peer, id) {
+            if taken.asked != asked {
+                return Err(Reject::Conflict);
+            }
+            // After a crash the receipt can be there without its message.
+            let held = messages.iter().any(|(_, from, _)| from.receipt == at);
+            return (done || held).then_some(()).ok_or(Reject::Uncertain);
+        }
+        let taken = Taken {
+            peer: peer.clone(),
+            id: id.clone(),
+            asked,
+        };
+        let value = serde_json::to_value(taken).map_err(|_| Reject::Invalid)?;
+        let keep = |conversation: &mut Saved, kind: &str| {
+            let last = conversation.entries().next_back().map(|entry| entry.id);
+            let receipt = Aside::new(kind, Author::plugin("rig-node"), value);
+            conversation.add_aside(receipt.after(last))
+        };
+        match op {
+            Op::Submit {
+                id,
+                text,
+                from,
+                queue,
+            } => {
+                if text.trim().is_empty() {
+                    return Err(Reject::Invalid);
+                }
+                let receipt = keep(&mut conversation, TAKEN);
+                let author = Author {
+                    request: Some(RequestId(format!("{peer} {id}"))),
+                    ..match from {
+                        Origin::Person => Author::user(),
+                        Origin::Program { name } => Author::plugin(name),
+                    }
+                };
+                let mode = match queue {
+                    true => DeliveryMode::Queue,
+                    false => DeliveryMode::Steer,
+                };
+                // Literal, so that a `/` at its start runs nothing.
+                let message = Incoming::new(text, mode).with_author(author).literal();
+                let from = From { peer, receipt };
+                self.commands
+                    .spawn((message, ForAgent(agent), from, TypedElsewhere));
+            }
+            Op::Cancel { turn, .. } => {
+                let runs = active.and_then(|active| self.turns.get(active.turn()).ok());
+                if runs.is_none_or(|(runs, _)| runs.index != turn) {
+                    return Err(Reject::Stale);
+                }
+                keep(&mut conversation, DONE);
+                self.commands.trigger(StopTurn::new(agent));
+            }
+            Op::Read { .. } => return Err(Reject::Invalid),
         }
         Ok(())
     }
+}
 
-    /// Apply a request from an authenticated and authorized peer. A storage
-    /// failure returns `Uncertain` and prevents further dispatch.
-    pub fn request(&mut self, peer: String, request: Request) -> Reply {
-        self.take_orders();
-        let Request { target, op } = request;
-        let Some(&(agent, rights)) = self.grants.get(&(peer.clone(), target.agent.clone())) else {
-            return Reply::Rejected(Reject::Denied);
+/// Answers the commands of the frame, now that the log has them.
+fn confirm(
+    mut waiting: ResMut<Waiting>,
+    mut node: ResMut<Node>,
+    log: Option<Res<SessionLog>>,
+    mut agents: Agents,
+) {
+    if waiting.0.is_empty() {
+        return;
+    }
+    let saved = log.is_some_and(|log| log.failure().is_none());
+    for (agent, reply) in waiting.0.drain(..) {
+        let through = agents.view(agent, &mut node.last, |view, _| view.through);
+        let answer = match through.filter(|_| saved) {
+            Some(through) => Reply::Accepted { through },
+            None => Reply::Rejected(Reject::Uncertain),
         };
-        let allowed = match &op {
-            Op::Read { .. } => true,
-            Op::Submit { .. } => rights.submit,
-            Op::Cancel { .. } => rights.cancel,
-        };
-        if !allowed {
-            return Reply::Rejected(Reject::Denied);
-        }
-        let world = self.app.world_mut();
-        // Retiring an agent and reusing its name must not transfer an existing grant.
-        let mut tools = world.query::<&ToolDef>();
-        let Some(access) = world.get::<ToolAccess>(agent) else {
-            return Reply::Rejected(Reject::Missing);
-        };
-        if world
-            .get::<AgentId>(agent)
-            .is_none_or(|id| id.0 != target.agent)
-            || world.get::<Agent>(agent).is_none()
-        {
-            return Reply::Rejected(Reject::Missing);
-        }
-        let mut plugins = Vec::new();
-        if matches!(op, Op::Read { after: None }) {
-            plugins.extend(
-                tools
-                    .iter(world)
-                    .map(|t| t.0.name.as_str())
-                    .filter(|name| access.allows(name))
-                    .map(str::to_owned),
-            );
-            plugins.sort();
-        }
-        if let Some(reply) = self.log.check(&peer, &target, &op, plugins) {
-            return reply;
-        }
-        let active = self.log.active(&target.agent);
-        let record = |kind, text| {
-            self.log
-                .append(&target.agent, Some((peer, op.clone())), kind, text)
-        };
-        let accepted = match &op {
-            Op::Read { .. } => return Reply::Rejected(Reject::Invalid),
-            Op::Submit { text, .. } => {
-                if text.trim().is_empty() || text.trim_start().starts_with('/') {
-                    return Reply::Rejected(Reject::Invalid);
-                }
-                if active.is_some() || world.get::<ActiveTurn>(agent).is_some() {
-                    return Reply::Rejected(Reject::Busy);
-                }
-                record("prompt", text.clone()).map(|seq| {
-                    world.spawn((
-                        Incoming::new(text.clone(), DeliveryMode::Steer)
-                            .literal()
-                            .with_author(Author::plugin("remote-chat")),
-                        ForAgent(agent),
-                        Prompt { agent, seq },
-                    ));
-                    seq
-                })
-            }
-            Op::Cancel { turn, .. } => {
-                let current = world
-                    .get::<ActiveTurn>(agent)
-                    .and_then(|live| world.get::<Prompt>(live.turn()));
-                if !current.is_some_and(|p| {
-                    p.agent == agent && Some(p.seq) == active && p.seq.to_string() == *turn
-                }) {
-                    return Reply::Rejected(Reject::Stale);
-                }
-                record("cancelling", turn.clone()).map(|seq| {
-                    world.trigger(StopTurn::new(agent));
-                    seq
-                })
-            }
-        };
-        match accepted {
-            Ok(through) => Reply::Accepted { through },
-            Err(_) => Reply::Rejected(Reject::Uncertain),
-        }
+        let _ = reply.send(answer);
     }
 }
 

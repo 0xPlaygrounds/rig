@@ -1,20 +1,40 @@
-//! A session process killed while its tool writes, and opened again from disk.
+//! A session process that is killed, and a power cut, while a tool writes.
 
-use super::unasked::{Ledger, Runs, Scripted, boot, calling, statuses, told};
 use super::*;
 use rig_harness::rig_ecs::session_log::SessionStore;
-use rig_memory::DirStore;
 use std::process::{Command, Stdio};
 
 /// The directory of the session, in the process that is to be killed.
 const HOME: &str = "NODES_KILLED_SESSION";
 
-fn open(dir: &Path, model: &Scripted, runs: &Runs) -> Option<(Session, String)> {
-    let store = DirStore::open(dir.join("session")).ok()?;
-    let (mut app, _wakes) = app_on(&MemoryStore::default());
-    app.insert_resource(SessionStore::new(store))
+fn open(dir: &Path, model: &Scripted, runs: &Runs) -> (Running, DirStore) {
+    let Ok(store) = DirStore::open(dir.join("session")) else {
+        panic!("no store")
+    };
+    let (mut app, wakes) = app_on(&MemoryStore::default());
+    app.insert_resource(SessionStore::new(store.clone()))
         .insert_resource(Ledger(dir.join("ledger")));
-    boot(app, dir, model, runs)
+    (Running::boot(app, wakes, model, runs), store)
+}
+
+fn ledger(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("ledger")).unwrap_or_default()
+}
+
+/// Opens it again: the write is uncertain to all, is not done again, and the
+/// agent goes on.
+fn goes_on(dir: &Path) {
+    let model: Scripted = Model::from_stream_turns([reply("here again")]);
+    let (mut running, _) = open(dir, &model, &Runs::default());
+    let rows = running.rows();
+    assert_eq!(statuses(&rows), [CallStatus::Uncertain], "{rows:#?}");
+    assert_eq!(requests(&model), 0, "the restart asked the model");
+    running.take(submit("1", "go"));
+    running.take(submit("2", "are you there"));
+    running.says("here again");
+    assert!(told(&model).contains(UNCERTAIN), "{}", told(&model));
+    assert_eq!(ledger(dir), "X");
+    assert_eq!(requests(&model), 1);
 }
 
 /// Does nothing but in the child of the test below, which never ends.
@@ -23,20 +43,20 @@ fn child() {
     let Some(dir) = std::env::var_os(HOME) else {
         return;
     };
-    let (model, runs) = (calling("write"), Runs::default());
-    let Some((mut session, id)) = open(Path::new(&dir), &model, &runs) else {
-        panic!("no session")
-    };
-    let taken = ask(&mut session, &id, submit("go"));
-    assert_eq!(taken, Reply::Accepted { through: 1 });
+    let (mut running, _) = open(Path::new(&dir), &calling("write"), &Runs::default());
+    running.take(submit("1", "go"));
     let began = Instant::now();
     while began.elapsed() < Duration::from_secs(120) {
-        assert!(session.tick().is_ok());
+        running.app.update();
         std::thread::sleep(Duration::from_millis(1));
     }
 }
 
 #[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a test kills this process itself, which no session owns"
+)]
 fn a_killed_process_leaves_an_uncertain_write_and_repeats_nothing() {
     let (Ok(dir), Ok(program)) = (tempfile::tempdir(), std::env::current_exe()) else {
         panic!("no directory or program")
@@ -49,38 +69,45 @@ fn a_killed_process_leaves_an_uncertain_write_and_repeats_nothing() {
     let Ok(mut child) = child else {
         panic!("the session did not start")
     };
-    let ledger = || std::fs::read_to_string(dir.path().join("ledger")).unwrap_or_default();
     let began = Instant::now();
-    while ledger().is_empty() && began.elapsed() < Duration::from_secs(60) {
+    while ledger(dir.path()).is_empty() && began.elapsed() < Duration::from_secs(60) {
         std::thread::sleep(Duration::from_millis(2));
     }
     // SIGKILL: nothing in it runs again.
     let killed = child.kill();
     let status = child.wait();
-    assert_eq!(ledger(), "X", "it did not write");
+    assert_eq!(ledger(dir.path()), "X", "it did not write");
     assert!(killed.is_ok());
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(status.ok().and_then(|status| status.signal()), Some(9));
     }
+    goes_on(dir.path());
+}
 
-    let model: Scripted = Model::from_stream_turns([reply("here again")]);
-    let runs = Runs::default();
-    let Some((mut session, id)) = open(dir.path(), &model, &runs) else {
-        panic!("the session did not come back")
+/// Only what the store says is synced is left on the disk.
+#[test]
+fn a_power_cut_loses_neither_the_command_nor_the_start_of_the_write() {
+    let Ok(dir) = tempfile::tempdir() else {
+        panic!("no directory")
     };
-    assert_eq!(statuses(&mut session, &id), [terminal::Status::Uncertain]);
-    let old = ask(&mut session, &id, submit("go"));
-    assert_eq!(old, Reply::Rejected(Reject::Uncertain));
-    let next = Op::Submit {
-        id: "p2".into(),
-        text: "are you there".into(),
-    };
-    let taken = ask(&mut session, &id, next);
-    assert!(matches!(taken, Reply::Accepted { .. }), "{taken:?}");
-    let answer = until(&mut session, &id, "answer");
-    assert_eq!(answer.as_deref(), Some("here again"));
-    assert!(told(&model).contains("the effect is uncertain: act"));
-    assert_eq!((ledger().as_str(), runs.count()), ("X", 0));
+    let (mut running, store) = open(dir.path(), &calling("write"), &Runs::default());
+    running.take(submit("1", "go"));
+    let began = Instant::now();
+    while ledger(dir.path()).is_empty() && began.elapsed() < Duration::from_secs(20) {
+        running.app.update();
+    }
+    drop(running);
+    for (path, kept) in store.unsynced() {
+        let cut = match kept {
+            0 => std::fs::remove_file(&path),
+            kept => std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_len(kept)),
+        };
+        println!("cut {} to {kept}: {cut:?}", path.display());
+    }
+    goes_on(dir.path());
 }

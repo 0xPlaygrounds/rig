@@ -1,13 +1,11 @@
-//! Several agents in one session of a remote node, and a window whose look is
-//! changed while it works.
+//! Several agents in one session, and several machines that reach it.
 
 use super::{run, trial};
-use rig_nodes::{Op, Reject, Reply, Request};
+use rig_nodes::{Op, Reply, Request};
 use rig_nodes_conformance::{
-    Action, Adapter, AgentRef, Call, CallStatus, Evidence, Exchange, Fault, Gate, Grant, Outcome,
-    Role, Scenario, Step, Until, What, World,
+    Action, AgentRef, Call, CallStatus, Evidence, Exchange, Fault, Gate, Grant, Scenario, Step,
+    Until, What, World,
 };
-use std::time::{Duration, Instant};
 
 const AGENTS: [&str; 4] = ["a", "b", "c", "d"];
 
@@ -131,40 +129,36 @@ fn a_stuck_agent_holds_up_no_other_of_its_session() {
     }
 }
 
-/// Another agent starts, and the first one is taken from the workstation and
-/// given back, over the one link the workstation made.
+/// Another agent starts, and one machine is taken out and in again, while the
+/// links of the others stay and go on.
 #[test]
-fn grants_change_over_a_link_that_stays() {
+fn a_new_agent_and_a_removed_machine_cost_no_other_link() {
     let story = story();
     let world = World::new(&story, 1);
     let mut trial = trial(&world);
     let Some(network) = &mut trial.network else {
         panic!("no network")
     };
-    let made = network
-        .start("server", &["deploy".into()])
-        .and_then(|()| network.add(&world, &agent("a")));
-    assert!(made.is_ok(), "{made:?}");
-    assert_eq!(network.links(), 1);
-    let read = |network: &super::Network, name: &str| {
+    for node in ["laptop", "tablet", "server"] {
+        assert!(network.start(node, &[]).is_ok());
+    }
+    assert!(network.add(&world, &agent("a")).is_ok());
+    assert!(network.add(&world, &agent("b")).is_ok());
+    let read = |network: &super::Network, from: &str, name: &str| {
         let target = network.target(&agent(name))?;
         let op = Op::Read { after: None };
-        network.send(Some("laptop"), Request { target, op })
+        network.send(from, Request { target, op })
     };
-    let seen = |reply: &Option<Reply>| matches!(reply, Some(Reply::Snapshot { .. }));
-    let denied = Some(Reply::Rejected(Reject::Denied));
-
-    assert!(seen(&read(network, "a")));
-    assert!(network.add(&world, &agent("b")).is_ok());
-    assert!(seen(&read(network, "a")) && seen(&read(network, "b")));
-
-    // The session is idle, and nothing but reads arrives.
-    assert!(network.allow(&agent("a"), false).is_ok());
-    for _ in 0..3 {
-        assert_eq!(read(network, "a"), denied);
+    let seen = |reply: Option<Reply>| matches!(reply, Some(Reply::Snapshot { .. }));
+    for from in ["laptop", "tablet"] {
+        assert!(seen(read(network, from, "a")) && seen(read(network, from, "b")));
     }
-    assert!(seen(&read(network, "b")), "the other agent went too");
-    assert!(network.allow(&agent("a"), true).is_ok());
-    assert!(seen(&read(network, "a")));
-    assert_eq!(network.links(), 1, "a grant cost a link");
+    assert!(network.unpair("tablet").is_ok());
+    assert!(read(network, "tablet", "a").is_none());
+    network.reconnect();
+    assert!(read(network, "tablet", "a").is_none(), "it came back");
+    assert!(seen(read(network, "laptop", "a")));
+    assert!(network.pair("tablet"));
+    network.reconnect();
+    assert!(seen(read(network, "tablet", "b")));
 }

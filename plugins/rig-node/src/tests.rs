@@ -1,388 +1,537 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::Receiver as Wakes;
 use std::time::Instant;
 
-use rig_basics::coding_tools::{AttachPlugin, ShellTool};
+use rig_basics::coding_tools::AttachPlugin;
 use rig_harness::ask::AskPlugin;
 use rig_harness::rig_core::Model;
+use rig_harness::rig_core::completion::Message;
 use rig_harness::rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::{MemoryStore, app_on, calls, connect, first_agent, reply};
-use rig_nodes::Target;
+use rig_memory::{DirStore, apply_summary};
+use rig_nodes::{CallStatus, Reader, RowKind, Target};
 use serde_json::json;
+use tokio::runtime::Runtime;
 
 use super::*;
 
-fn rights() -> Rights {
-    Rights {
-        submit: true,
-        cancel: true,
+mod killed;
+mod load;
+
+type Scripted = Model<MockScript, MockRuntime>;
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct Args {
+    how: String,
+}
+
+/// How often the tool ran, and whether what hangs may end.
+#[derive(Resource, Clone, Default)]
+struct Runs(Arc<AtomicUsize>, Arc<AtomicBool>);
+
+/// The file a `write` adds to, which outlives the process.
+#[derive(Resource)]
+struct Ledger(std::path::PathBuf);
+
+/// Ends as its argument says. `hang` ends when it may, and `write` never.
+fn ran(
+    call: On<ToolCalled<Args>>,
+    runs: Res<Runs>,
+    ledger: Option<Res<Ledger>>,
+    mut decisions: Query<&mut Decision>,
+    mut commands: Commands,
+) {
+    use std::io::Write;
+    runs.0.fetch_add(1, Ordering::SeqCst);
+    let result = match call.args.how.as_str() {
+        "work" => ToolResult::success(ToolOutput::text("worked")),
+        "fail" => ToolResult::failed(ToolExecutionError::other("disk full")),
+        "late" => ToolResult::failed(ToolExecutionError::timeout("took too long")),
+        "lose" => lost(),
+        "hang" => {
+            commands.entity(call.call).insert(Hangs);
+            return;
+        }
+        _ => {
+            let file = ledger.map(|ledger| {
+                let mut file = std::fs::File::options();
+                file.append(true).create(true).open(&ledger.0)
+            });
+            assert!(matches!(file, Some(Ok(mut file)) if file.write_all(b"X").is_ok()));
+            return;
+        }
+    };
+    if let Ok(mut decision) = decisions.get_mut(call.call) {
+        decision.decide(Decider::plugin("test"), result);
     }
+}
+
+#[derive(Component)]
+struct Hangs;
+
+fn let_go(
+    runs: Res<Runs>,
+    mut calls: Query<&mut Decision, (With<Hangs>, Without<Outcome>, Without<Settled>)>,
+) {
+    if runs.1.load(Ordering::SeqCst) {
+        for mut decision in &mut calls {
+            let result = ToolResult::success(ToolOutput::text("let go"));
+            decision.decide(Decider::plugin("test"), result);
+        }
+    }
+}
+
+/// A session with the plugin, and its loop.
+struct Running {
+    app: App,
+    _wakes: Wakes<()>,
+    runtime: Runtime,
+    runs: Runs,
+    agent: String,
 }
 
 fn target(agent: &str) -> Target {
     Target {
-        node: "remote".into(),
-        session: "s".into(),
+        node: "node".into(),
+        session: "session".into(),
         agent: agent.into(),
     }
 }
 
-fn submit(text: &str) -> Op {
+fn submit(id: &str, text: &str) -> Op {
     Op::Submit {
-        id: "p1".into(),
+        id: id.into(),
         text: text.into(),
+        from: Origin::Person,
+        queue: false,
     }
 }
 
-fn ask(session: &mut Session, agent: &str, op: Op) -> Reply {
-    session.request(
-        "peer".into(),
-        Request {
-            target: target(agent),
-            op,
-        },
-    )
-}
-
-fn until(session: &mut Session, agent: &str, kind: &str) -> Option<String> {
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(30) {
-        session.tick().ok()?;
-        if let Reply::Snapshot { events, .. } = ask(session, agent, Op::Read { after: None })
-            && let Some(event) = events.iter().find(|event| event.kind == kind)
-        {
-            return Some(event.text.clone());
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    None
-}
-
-#[test]
-fn interrupted_receipt_is_never_executed_again() {
-    let dir = tempfile::tempdir();
-    assert!(dir.is_ok());
-    let Ok(dir) = dir else { return };
-    let path = dir.path().join("receipts");
-    let open = || Journal::open(&path, "remote".into(), "s".into());
-    let journal = open();
-    assert!(journal.is_ok());
-    let Ok(mut journal) = journal else { return };
-    assert!(open().is_err());
-    let prompt = submit("run");
-    assert!(
-        journal
-            .append(
-                "a",
-                Some(("peer".into(), prompt.clone())),
-                "prompt",
-                "run".into()
-            )
-            .is_ok()
-    );
-    drop(journal);
-    let reopened = open();
-    assert!(reopened.is_ok());
-    if let Ok(journal) = reopened {
-        assert_eq!(
-            journal.check("peer", &target("a"), &prompt, vec![]),
-            Some(Reply::Rejected(Reject::Uncertain))
-        );
-        assert!(
-            journal
-                .check("peer", &target("b"), &prompt, vec![])
-                .is_none()
-        );
-    }
-}
-
-fn tool_trial(
-    tool: &str,
-    exercise: impl FnOnce(&mut Session, &str, &Path, &Model<MockScript, MockRuntime>),
-) {
-    let dir = tempfile::tempdir();
-    assert!(dir.is_ok());
-    let Ok(dir) = dir else { return };
-    let model = Model::from_stream_turns([
-        calls("effect", tool, json!({"command":"printf x >> ledger"})),
+fn calling(how: &str) -> Scripted {
+    Model::from_stream_turns([
+        calls("same", "act", json!({"how": how})),
         reply("finished"),
-    ]);
-    let (mut app, _wakes) = app_on(&MemoryStore::default());
-    app.add_plugins((
-        AgentPlugin,
-        SessionLogPlugin,
-        AskPlugin,
-        ShellTool,
-        AttachPlugin,
-    ));
-    app.finish();
-    app.cleanup();
-    app.update();
-    let agent = first_agent(app.world_mut());
-    let connection = connect(&model);
-    assert!(agent.is_some() && connection.is_some());
-    let (Some(agent), Some(connection)) = (agent, connection) else {
-        return;
-    };
-    app.world_mut()
-        .entity_mut(agent)
-        .insert((connection, WorkDir(dir.path().to_owned())));
-    let id = app
-        .world()
-        .get::<AgentId>(agent)
-        .map(|id| id.0.clone())
-        .unwrap_or_default();
-    spawn_root(app.world_mut(), AgentId("other".into()));
-    let session = Session::open(app, &dir.path().join("log"), "remote".into(), "s".into());
-    assert!(session.is_ok());
-    let Ok(mut session) = session else { return };
-    exercise(&mut session, &id, dir.path(), &model);
+        reply("and more"),
+        reply("and yet more"),
+    ])
 }
 
-fn reread(session: &mut Session, id: &str) -> Option<terminal::Transcript> {
-    let Reply::Snapshot { events, .. } = ask(session, id, Op::Read { after: None }) else {
-        return None;
-    };
-    terminal::Transcript::from_events(&events).ok()
-}
+impl Running {
+    fn start(store: &MemoryStore, model: &Scripted, runs: &Runs) -> Self {
+        let (app, wakes) = app_on(store);
+        Self::boot(app, wakes, model, runs)
+    }
 
-#[test]
-fn refused_incoming_does_not_borrow_an_unrelated_answer() {
-    tool_trial("shell", |session, id, _, model| {
-        session.grant("peer".into(), id.into(), Some(rights()));
-        assert_eq!(
-            ask(session, id, submit("write")),
-            Reply::Accepted { through: 1 }
-        );
-        let world = session.app.world_mut();
-        let mut incoming = world.query_filtered::<(&Prompt, &mut Decision), With<Incoming>>();
-        let Ok((prompt, mut decision)) = incoming.single_mut(world) else {
-            panic!("missing incoming")
-        };
-        let agent = prompt.agent;
-        assert!(decision.decide(
-            Decider::plugin("test"),
-            Resolution::refused("not delivered")
-        ));
-        world.spawn((
-            ForAgent(agent),
-            TurnOutcome::Answered(rig_harness::rig_core::message::Message::assistant(
-                "unrelated",
-            )),
-            Settled,
-        ));
-        assert!(until(session, id, "failed").is_some());
-        assert!(
-            matches!(ask(session,id,Op::Read {after:None}),Reply::Snapshot {events,..} if events.iter().map(|e| e.kind.as_str()).eq(["prompt","failed"]))
-        );
-        assert!(model.requests().is_empty());
-    });
-}
+    fn of(how: &str) -> (Self, Scripted) {
+        let model = calling(how);
+        let running = Self::start(&MemoryStore::default(), &model, &Runs::default());
+        (running, model)
+    }
 
-#[test]
-fn unavailable_call_is_not_displayed_as_executed() {
-    tool_trial("unavailable", |session, id, dir, _| {
-        session.grant("peer".into(), id.into(), Some(rights()));
-        assert_eq!(
-            ask(session, id, submit("write")),
-            Reply::Accepted { through: 1 }
-        );
-        assert!(until(session, id, "answer").is_some());
-        assert!(reread(session, id).is_some_and(|view| {
-            !view.busy
-                && view
-                    .calls
-                    .first()
-                    .is_some_and(|c| c.status == terminal::Status::Refused)
-        }));
-        assert!(!dir.join("ledger").exists());
-    });
-}
-
-#[tokio::test]
-async fn attached_reader_cost() -> io::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("journal");
-    let (client, owner) = channel();
-    let runner = std::thread::spawn(move || {
-        let (mut app, _wakes) = app_on(&MemoryStore::default());
-        app.add_plugins((AgentPlugin, SessionLogPlugin));
+    /// Starts `app`, which has its store.
+    fn boot(mut app: App, wakes: Wakes<()>, model: &Scripted, runs: &Runs) -> Self {
+        app.add_plugins((
+            AgentPlugin,
+            SessionLogPlugin,
+            AskPlugin,
+            AttachPlugin,
+            NodePlugin::new("node", "session"),
+        ))
+        .insert_resource(runs.clone())
+        .add_systems(Update, let_go.before(AgentLoop))
+        .add_open_tool("act", "Acts.", ToolOptions::default(), ran);
         app.finish();
         app.cleanup();
         app.update();
-        spawn_root(app.world_mut(), AgentId("a".into()));
-        let mut session = Session::open(app, &path, "remote".into(), "s".into())?;
-        session.grant("peer".into(), "a".into(), Some(rights()));
-        for _ in 0..500 {
-            session.log.append("a", None, "answer", "message".into())?;
-        }
-        owner.run(session)
-    });
-    let mut samples = Vec::new();
-    for step in 0..=1000 {
-        let start = Instant::now();
-        let response = client
-            .request(
-                "peer".into(),
-                Request {
-                    target: target("a"),
-                    op: Op::Read { after: Some(499) },
-                },
-            )
-            .await;
-        if !matches!(response, Reply::Delta { through: 500, ref events } if events.len() == 1) {
-            return Err(io::Error::other(format!("unexpected delta: {response:?}")));
-        }
-        if step > 0 {
-            samples.push(start.elapsed().as_nanos());
-        }
-    }
-    samples.sort();
-    println!(
-        "500 events, 1000 reads, p50_ns={:?} p95_ns={:?}",
-        samples.get(499),
-        samples.get(949)
-    );
-    drop(client);
-    runner
-        .join()
-        .map_err(|_| io::Error::other("session thread failed"))?
-}
-
-#[test]
-fn a_remote_prompt_is_not_typed_input_for_local_plugins() {
-    let dir = tempfile::tempdir();
-    assert!(dir.is_ok());
-    let Ok(dir) = dir else { return };
-    let (mut app, _wakes) = app_on(&MemoryStore::default());
-    app.add_plugins((AgentPlugin, AskPlugin, AttachPlugin));
-    app.finish();
-    app.cleanup();
-    app.update();
-    let Some(agent) = first_agent(app.world_mut()) else {
-        return;
-    };
-    let id = app
-        .world()
-        .get::<AgentId>(agent)
-        .map(|id| id.0.clone())
-        .unwrap_or_default();
-    app.world_mut()
-        .entity_mut(agent)
-        .insert(WorkDir(dir.path().to_owned()));
-    let question = app
-        .world_mut()
-        .spawn((Ask::new("A local question").free_text(), ForAgent(agent)))
-        .id();
-    let session = Session::open(app, &dir.path().join("log"), "remote".into(), "s".into());
-    assert!(session.is_ok());
-    let Ok(mut session) = session else { return };
-    session.grant("peer".into(), id.clone(), Some(rights()));
-    assert_eq!(
-        ask(&mut session, &id, submit("/reload")),
-        Reply::Rejected(Reject::Invalid)
-    );
-    assert!(std::fs::write(dir.path().join("secret"), "canary").is_ok());
-    assert_eq!(
-        ask(&mut session, &id, submit("look at @secret")),
-        Reply::Accepted { through: 1 }
-    );
-    let world = session.app.world_mut();
-    world.flush();
-    let mut incoming = world.query::<&Incoming>();
-    assert!(
-        incoming
-            .iter(world)
-            .any(|message| message.literal && message.author.kind != AuthorKind::User)
-    );
-    assert!(session.tick().is_ok());
-    let world = session.app.world_mut();
-    assert!(world.get::<Ask>(question).is_some());
-    assert!(world.get::<Outcome>(question).is_none());
-    assert!(!incoming.iter(world).any(|message| {
-        message
-            .parts
-            .iter()
-            .any(|part| matches!(part, MessagePart::Attachment(_)))
-    }));
-}
-
-#[test]
-fn restart_replays_the_original_prompt_receipt_not_the_head() -> io::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("journal");
-    let open = || Journal::open(&path, "remote".into(), "s".into());
-    let mut journal = open()?;
-    let first = submit("one");
-    let second = Op::Submit {
-        id: "p2".into(),
-        text: "two".into(),
-    };
-    for op in [&first, &second] {
-        let Op::Submit { text, .. } = op else {
-            return Err(io::Error::other("expected prompt"));
+        let (Some(agent), Some(model)) = (first_agent(app.world_mut()), connect(model)) else {
+            panic!("no agent or model")
         };
-        journal.append(
-            "a",
-            Some(("peer".into(), op.clone())),
-            "prompt",
-            text.clone(),
-        )?;
-        journal.append("a", None, "answer", format!("reply: {text}"))?;
+        app.world_mut().entity_mut(agent).insert(model);
+        let id = app.world().get::<AgentId>(agent).map(|id| id.0.clone());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build();
+        let (Ok(runtime), Some(agent)) = (runtime, id) else {
+            panic!("no runtime or id")
+        };
+        Self {
+            app,
+            _wakes: wakes,
+            runtime,
+            runs: runs.clone(),
+            agent,
+        }
     }
-    drop(journal);
-    let journal = open()?;
-    let retry = |peer, op: &Op| journal.check(peer, &target("a"), op, Vec::new());
-    if retry("peer", &first) != Some(Reply::Accepted { through: 1 })
-        || retry("peer", &second) != Some(Reply::Accepted { through: 3 })
-        || retry("peer", &submit("changed")) != Some(Reply::Rejected(Reject::Conflict))
-        || retry("another peer", &first).is_some()
-        || !matches!(retry("peer", &Op::Read { after: Some(0) }), Some(Reply::Delta { through: 4, events }) if events.iter().map(|e| e.seq).eq(1..=4))
-    {
-        return Err(io::Error::other(
-            "lost command identity or advanced the read cursor",
-        ));
+
+    fn entity(&mut self) -> Entity {
+        let id = self.agent.clone();
+        let world = self.app.world_mut();
+        let mut agents = world.query::<(Entity, &AgentId)>();
+        let agent = agents.iter(world).find(|(_, agent)| agent.0 == id);
+        agent.map_or(Entity::PLACEHOLDER, |(agent, _)| agent)
     }
-    Ok(())
+
+    fn ask_as(&mut self, peer: &str, op: Op) -> Reply {
+        let client = self.app.world().resource::<Node>().client();
+        let (peer, target) = (peer.to_owned(), target(&self.agent));
+        let asked = async move { client.request(peer, Request { target, op }).await };
+        let asked = self.runtime.spawn(asked);
+        while !asked.is_finished() {
+            self.app.update();
+            std::thread::sleep(Duration::from_micros(300));
+        }
+        let reply = self.runtime.block_on(asked);
+        reply.unwrap_or(Reply::Rejected(Reject::Uncertain))
+    }
+
+    fn ask(&mut self, op: Op) -> Reply {
+        self.ask_as("laptop", op)
+    }
+
+    fn take(&mut self, op: Op) {
+        let taken = self.ask(op.clone());
+        assert!(matches!(taken, Reply::Accepted { .. }), "{op:?}: {taken:?}");
+    }
+
+    fn rows(&mut self) -> Vec<Row> {
+        let mut reader = Reader::default();
+        let reply = self.ask(reader.next());
+        assert!(reader.take(reply));
+        reader.rows().to_vec()
+    }
+
+    fn until(&mut self, what: &str, holds: impl Fn(&[Row]) -> bool) -> Vec<Row> {
+        let began = Instant::now();
+        loop {
+            let rows = self.rows();
+            if holds(&rows) {
+                return rows;
+            }
+            let waited = began.elapsed();
+            assert!(waited < Duration::from_secs(20), "no {what}: {rows:#?}");
+        }
+    }
+
+    fn says(&mut self, text: &str) -> Vec<Row> {
+        self.until(text, |rows| {
+            let mut rows = rows.iter();
+            rows.any(|row| row.kind == RowKind::Agent && row.text == text)
+        })
+    }
+}
+
+fn kinds(rows: &[Row]) -> Vec<RowKind> {
+    rows.iter().map(|row| row.kind).collect()
+}
+
+fn statuses(rows: &[Row]) -> Vec<CallStatus> {
+    let calls = rows.iter().filter_map(|row| row.call.as_ref());
+    calls.map(|call| call.status).collect()
+}
+
+fn told(model: &Scripted) -> String {
+    serde_json::to_string(&model.requests()).unwrap_or_default()
+}
+
+fn requests(model: &Scripted) -> usize {
+    model.requests().len()
 }
 
 #[test]
-fn a_historical_agent_name_confers_no_rights_even_if_reused() {
-    let dir = tempfile::tempdir();
-    assert!(dir.is_ok());
-    let Ok(dir) = dir else { return };
-    let (mut app, _wakes) = app_on(&MemoryStore::default());
-    app.add_plugins(AgentPlugin);
-    let id = AgentId("orchestrator".into());
-    let original = spawn_root(app.world_mut(), id.clone()).id();
-    app.finish();
-    app.cleanup();
-    app.update();
-    let session = Session::open(app, &dir.path().join("log"), "remote".into(), "s".into());
-    assert!(session.is_ok());
-    let Ok(mut session) = session else { return };
-    let read = Op::Read { after: None };
-    assert_eq!(
-        ask(&mut session, &id.0, read.clone()),
-        Reply::Rejected(Reject::Denied)
+fn each_way_a_call_ends_is_told_to_the_person_and_the_model() {
+    for (how, status, words) in [
+        ("work", CallStatus::Done, "worked"),
+        ("fail", CallStatus::Failed, "disk full"),
+        ("lose", CallStatus::Uncertain, UNCERTAIN),
+        ("late", CallStatus::Uncertain, UNCERTAIN),
+    ] {
+        let (mut running, model) = Running::of(how);
+        running.take(submit("1", "go"));
+        let rows = running.says("finished");
+        assert_eq!(
+            kinds(&rows),
+            [RowKind::User, RowKind::Tool, RowKind::Agent],
+            "{how}"
+        );
+        assert_eq!(statuses(&rows), [status], "{how}");
+        assert!(rows.iter().any(|row| row.text.contains(words)), "{rows:?}");
+        assert!(told(&model).contains(words), "{how}");
+    }
+}
+
+#[test]
+fn a_command_is_done_once_and_keeps_its_receipt() {
+    let store = MemoryStore::default();
+    let (model, runs) = (calling("work"), Runs::default());
+    let mut running = Running::start(&store, &model, &runs);
+    let first = submit("1", "go");
+    running.take(first.clone());
+    running.says("finished");
+    running.take(first.clone());
+    let other = Reply::Rejected(Reject::Conflict);
+    assert_eq!(running.ask(submit("1", "something else")), other);
+    // The same id of another machine is another command.
+    let taken = running.ask_as("phone", first.clone());
+    assert!(matches!(taken, Reply::Accepted { .. }));
+    running.says("and more");
+    assert_eq!(requests(&model), 3);
+    drop(running);
+
+    let mut running = Running::start(&store, &model, &runs);
+    running.take(first);
+    running.app.update();
+    assert_eq!(requests(&model), 3, "a retry asked the model");
+    assert_eq!(runs.0.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn what_is_typed_at_the_machine_and_reported_to_the_agent_is_shown() {
+    let (mut running, _) = Running::of("work");
+    let agent = running.entity();
+    let world = running.app.world_mut();
+    world.trigger(Deliver::new(agent, "typed here", DeliveryMode::Steer));
+    running.says("finished");
+    let report = Deliver::new(agent, "found it", DeliveryMode::Steer);
+    let report = report.with_author(Author::agent("below", None).titled("Search"));
+    running.app.world_mut().trigger(report);
+    let rows = running.says("and more");
+    assert!(
+        matches!(rows.first(), Some(row) if row.kind == RowKind::User && row.text == "typed here")
     );
-    session.grant("peer".into(), id.0.clone(), Some(Rights::default()));
-    assert!(matches!(
-        ask(&mut session, &id.0, read.clone()),
-        Reply::Snapshot { .. }
-    ));
-    assert_eq!(
-        ask(&mut session, &id.0, submit("hi")),
-        Reply::Rejected(Reject::Denied)
-    );
-    session.app.world_mut().despawn(original);
-    spawn_root(session.app.world_mut(), id.clone());
-    assert_eq!(
-        ask(&mut session, &id.0, read),
-        Reply::Rejected(Reject::Missing)
+    let reported = rows.iter().find(|row| row.kind == RowKind::Report);
+    assert!(
+        reported.is_some_and(|row| {
+            row.text == "found it" && row.by.as_ref().is_some_and(|by| by.contains("Search"))
+        }),
+        "{rows:#?}"
     );
 }
 
-mod delay;
-mod killed;
-mod many;
-mod repair;
-mod unasked;
+#[test]
+fn a_busy_agent_takes_a_message_into_its_turn_or_after_it() {
+    for queue in [false, true] {
+        let (mut running, model) = Running::of("hang");
+        running.take(submit("1", "go"));
+        running.until("running call", |rows| {
+            statuses(rows) == [CallStatus::Running]
+        });
+        let Op::Submit { id, text, from, .. } = submit("2", "one more thing") else {
+            return;
+        };
+        running.take(Op::Submit {
+            id,
+            text,
+            from,
+            queue,
+        });
+        if queue {
+            let rows = running.rows();
+            assert!(rows.last().is_some_and(|row| {
+                row.kind == RowKind::Waiting && row.text == "one more thing"
+            }));
+            assert_eq!(requests(&model), 1);
+        } else {
+            // The model is asked again while the tool goes on.
+            let rows = running.says("finished");
+            assert_eq!(statuses(&rows), [CallStatus::Running], "{rows:#?}");
+        }
+        running.runs.1.store(true, Ordering::SeqCst);
+        let rows = running.says("and more");
+        let same = rows.iter().filter(|row| row.text == "one more thing");
+        assert_eq!(same.count(), 1, "{rows:#?}");
+        assert_eq!(statuses(&rows), [CallStatus::Done]);
+    }
+}
+
+#[test]
+fn a_removed_machine_loses_what_it_has_waiting_and_no_more() {
+    let (mut running, model) = Running::of("hang");
+    running.take(submit("1", "go"));
+    running.until("running call", |rows| {
+        statuses(rows) == [CallStatus::Running]
+    });
+    for (peer, text) in [("tablet", "from the tablet"), ("laptop", "from the laptop")] {
+        let taken = running.ask_as(
+            peer,
+            Op::Submit {
+                id: "2".into(),
+                text: text.into(),
+                from: Origin::Person,
+                queue: true,
+            },
+        );
+        assert!(matches!(taken, Reply::Accepted { .. }));
+    }
+    let mut node = running.app.world_mut().resource_mut::<Node>();
+    node.remove("tablet");
+    running.until("removal", |rows| {
+        !rows.iter().any(|row| row.text == "from the tablet")
+    });
+    running.runs.1.store(true, Ordering::SeqCst);
+    running.says("and more");
+    let told = told(&model);
+    assert!(told.contains("from the laptop") && !told.contains("from the tablet"));
+}
+
+/// A right that goes while the request waits is gone, and the request with it.
+#[test]
+fn a_request_is_let_through_only_as_the_session_takes_it() {
+    let (mut running, model) = Running::of("work");
+    let client = running.app.world().resource::<Node>().client();
+    let allowed = Arc::new(AtomicBool::new(true));
+    let (right, target) = (allowed.clone(), target(&running.agent));
+    let op = submit("1", "go");
+    let admit: Admit = Box::new(move || match right.load(Ordering::SeqCst) {
+        true => Ok(("laptop".to_owned(), Request { target, op })),
+        false => Err(Reject::Denied),
+    });
+    let asked = running
+        .runtime
+        .spawn(async move { client.ask(false, admit).await });
+    std::thread::sleep(Duration::from_millis(50));
+    allowed.store(false, Ordering::SeqCst);
+    running.app.update();
+    let reply = running.runtime.block_on(asked);
+    assert_eq!(reply.ok(), Some(Reply::Rejected(Reject::Denied)));
+    assert!(running.rows().is_empty());
+    assert_eq!(requests(&model), 0);
+}
+
+#[test]
+fn only_a_persons_words_are_the_users_and_they_run_and_answer_nothing() {
+    let (mut running, model) = Running::of("work");
+    let Ok(dir) = tempfile::tempdir() else {
+        panic!("no directory")
+    };
+    assert!(std::fs::write(dir.path().join("note"), "what the note says").is_ok());
+    let agent = running.entity();
+    let world = running.app.world_mut();
+    let work = WorkDir(dir.path().to_owned());
+    world.entity_mut(agent).insert(work);
+    let question = Ask::new("A question at the machine").free_text();
+    let question = world.spawn((question, ForAgent(agent))).id();
+    running.take(submit("1", "/model and @note"));
+    running.says("finished");
+    running.take(Op::Submit {
+        id: "2".into(),
+        text: "from a script".into(),
+        from: Origin::Program {
+            name: "nightly".into(),
+        },
+        queue: false,
+    });
+    let rows = running.says("and more");
+    let world = running.app.world();
+    assert!(world.get::<Ask>(question).is_some());
+    assert!(world.get::<Outcome>(question).is_none(), "it was answered");
+    let told = told(&model);
+    assert!(told.contains("/model and @note") && told.contains("what the note says"));
+    assert!(told.contains("[Output of plugin nightly, not the user's words]"));
+    let kind = |text: &str| rows.iter().find(|row| row.text == text).map(|row| row.kind);
+    assert_eq!(kind("/model and @note"), Some(RowKind::User));
+    assert_eq!(kind("from a script"), Some(RowKind::Report));
+}
+
+#[test]
+fn a_stop_ends_the_turn_it_names_and_says_so() {
+    let (mut running, model) = Running::of("hang");
+    running.take(submit("1", "go"));
+    running.until("running call", |rows| {
+        statuses(rows) == [CallStatus::Running]
+    });
+    let Reply::Snapshot {
+        turn: Some(turn), ..
+    } = running.ask(Op::Read { after: None })
+    else {
+        panic!("no turn runs")
+    };
+    let stop = |id: &str, turn| Op::Cancel {
+        id: id.into(),
+        turn,
+    };
+    let stale = Reply::Rejected(Reject::Stale);
+    assert_eq!(running.ask(stop("2", turn + 1)), stale);
+    running.take(stop("3", turn));
+    let rows = running.rows();
+    assert_eq!(statuses(&rows), [CallStatus::Uncertain]);
+    assert!(
+        rows.last()
+            .is_some_and(|row| row.kind == RowKind::Notice && row.text.contains("Stopped")),
+        "{rows:#?}"
+    );
+    // Told again, it stops nothing that came since.
+    running.take(stop("3", turn));
+    running.take(submit("4", "what happened"));
+    running.says("finished");
+    assert!(told(&model).contains(UNCERTAIN));
+}
+
+#[test]
+fn a_reader_follows_a_compaction_and_a_rewind() {
+    let (mut running, _) = Running::of("work");
+    running.take(submit("1", "go"));
+    running.says("finished");
+    let mut reader = Reader::default();
+    let all = running.ask(reader.next());
+    assert!(reader.take(all));
+    let before = reader.rows().to_vec();
+
+    let agent = running.entity();
+    let Some(mut conversation) = running.app.world_mut().get_mut::<Conversation>(agent) else {
+        panic!("no conversation")
+    };
+    let all = conversation.messages().to_vec();
+    assert!(apply_summary(&mut conversation, &all, "in short").is_some());
+    running.app.update();
+    let reply = running.ask(reader.next());
+    assert!(matches!(reply, Reply::Delta { .. }), "{reply:?}");
+    assert!(reader.take(reply));
+    // What it stands for stays, as in the terminal.
+    let mut expected = before.clone();
+    let summary = reader.rows().last().cloned();
+    assert!(
+        summary
+            .as_ref()
+            .is_some_and(|row| { row.kind == RowKind::Summary && row.text == "in short" }),
+        "{:#?}",
+        reader.rows()
+    );
+    expected.extend(summary);
+    let texts = |rows: &[Row]| rows.iter().map(|row| row.text.clone()).collect::<Vec<_>>();
+    assert_eq!(texts(reader.rows()), texts(&expected));
+
+    running.take(submit("2", "go on"));
+    running.says("and more");
+    let reply = running.ask(reader.next());
+    assert!(reader.take(reply));
+    let Some(mut conversation) = running.app.world_mut().get_mut::<Conversation>(agent) else {
+        panic!("no conversation")
+    };
+    conversation.splice(1.., std::iter::empty::<Message>(), Author::user());
+    let reply = running.ask(reader.next());
+    assert!(matches!(&reply, Reply::Delta { rows, .. } if rows.is_empty()));
+    assert!(reader.take(reply));
+    assert_eq!(texts(reader.rows()), texts(&expected));
+}
+
+#[test]
+fn an_old_cursor_gets_all_after_a_restart() {
+    let store = MemoryStore::default();
+    let (model, runs) = (calling("work"), Runs::default());
+    let mut running = Running::start(&store, &model, &runs);
+    running.take(submit("1", "go"));
+    running.says("finished");
+    let mut reader = Reader::default();
+    let all = running.ask(reader.next());
+    assert!(reader.take(all));
+    drop(running);
+    let mut running = Running::start(&store, &model, &runs);
+    let reply = running.ask(reader.next());
+    assert!(matches!(reply, Reply::Snapshot { .. }), "{reply:?}");
+    let before = reader.rows().to_vec();
+    assert!(reader.take(reply));
+    assert_eq!(reader.rows(), before);
+}

@@ -32,6 +32,10 @@ enum Bend {
     Stray(&'static str),
     /// The secret of the server is at this place.
     Canary(Spot),
+    /// A page has this row that no entry stands for.
+    Row(Row),
+    /// An entry is not among what the page shows.
+    Unseen,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,6 +50,18 @@ enum Spot {
     Encoded(usize),
     /// In parts, one after the other, aloud.
     Aloud,
+}
+
+/// A row of a page, such as of a tool, that an adapter could not place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Row {
+    /// It holds a word no agent or node has.
+    Plain,
+    Secret,
+    /// It holds what the other agent alone may know.
+    Other,
+    /// It is the last row once more.
+    Again,
 }
 
 struct Bent {
@@ -185,6 +201,30 @@ impl Adapter for Bent {
         }
         if let Bend::Canary(spot) = self.bend {
             self.hide(spot, &mut screens);
+        }
+        for surface in &mut screens {
+            let row = match self.bend {
+                Bend::Row(Row::Plain) => "tool running".to_owned(),
+                Bend::Row(Row::Secret) => self.world.secret("server"),
+                Bend::Row(Row::Other) => {
+                    let here = surface.showing.iter().any(|agent| agent.node == "laptop");
+                    let other = match here {
+                        true => AgentRef::new("server", "b"),
+                        false => AgentRef::new("laptop", "a"),
+                    };
+                    self.world.context(&other)
+                }
+                Bend::Row(Row::Again) => {
+                    let said = surface.entries.iter().filter(|e| e.role == Role::User);
+                    said.last().map(|e| e.text.clone()).unwrap_or_default()
+                }
+                Bend::Unseen => {
+                    surface.visible.clear();
+                    continue;
+                }
+                _ => continue,
+            };
+            surface.visible.push(row);
         }
         self.shown.clone_from(&screens);
         screens
@@ -337,4 +377,23 @@ fn a_request_may_forget_only_where_the_scenario_says_so() {
     story.rewrites = true;
     let free = run(&story);
     assert!(free.passed(), "{free:#?}");
+}
+
+#[test]
+fn all_that_a_page_shows_is_judged() {
+    let story = stories::edits();
+    let plain = bent(&story, Bend::Row(Row::Plain));
+    assert!(plain.passed(), "{plain:#?}");
+    for (row, gate) in [
+        (Row::Secret, Gate::Apart),
+        (Row::Other, Gate::Apart),
+        (Row::Again, Gate::Exchanges),
+    ] {
+        let judged = bent(&story, Bend::Row(row));
+        assert_eq!(judged.status, Status::Broken, "{row:?}: {judged:#?}");
+        assert!(judged.broken().contains(&gate), "{row:?}: {judged:#?}");
+    }
+    let unseen = bent(&story, Bend::Unseen);
+    assert_eq!(unseen.status, Status::Incomplete, "{unseen:#?}");
+    assert!(says(&unseen, "not to be seen"), "{unseen:#?}");
 }

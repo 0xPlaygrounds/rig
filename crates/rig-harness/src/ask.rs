@@ -361,13 +361,23 @@ fn request(mut world: DeferredWorld, context: HookContext) {
         });
 }
 
+/// On a message typed where the agent's open questions are not shown, such as
+/// in a window of another machine. It answers none of them.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct TypedElsewhere;
+
 /// The user's next line to an agent with a question open that takes text
 /// answers the oldest such question that is not inline, and goes no
 /// further.
 fn answer_with_text(
     mut typed: Query<
         (&Incoming, &ForAgent, &mut Decision),
-        (ReadyToStart, IncomingMessages, Without<Restored>),
+        (
+            ReadyToStart,
+            IncomingMessages,
+            Without<Restored>,
+            Without<TypedElsewhere>,
+        ),
     >,
     mut asks: Query<
         (&Ask, &ForAgent, &Effect, &mut Decision),

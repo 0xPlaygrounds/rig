@@ -852,6 +852,294 @@ pub fn one_machine_together() -> Scenario {
     story
 }
 
+/// Every public scenario about one history for every window, on two machines
+/// or three.
+pub fn one_history() -> Vec<Scenario> {
+    vec![
+        typed_at_the_machine(),
+        reported(),
+        compacted(),
+        joined(),
+        waited(),
+        removed(),
+        power_cut(),
+    ]
+}
+
+fn settled_at_both(steps: impl IntoIterator<Item = Step>) -> Vec<Step> {
+    let open = [
+        watch(WINDOW, b()),
+        open(TERMINAL, SERVER),
+        watch(TERMINAL, b()),
+    ];
+    let mut all: Vec<Step> = open.into_iter().chain(steps).collect();
+    all.push(Step::Settle);
+    all
+}
+
+/// Turns typed at the server itself, one of them while the laptop is cut
+/// off, show in the laptop's window as they do there.
+pub fn typed_at_the_machine() -> Scenario {
+    with_grants(scenario(
+        "typed at the machine",
+        "one history / typed at the machine",
+        &[
+            ("here", exchange(&["ship"], 1)),
+            ("there", exchange(&[], 2)),
+            ("away", exchange(&["ship more"], 1)),
+            ("back", exchange(&[], 1)),
+        ],
+        settled_at_both([
+            write(TERMINAL, "here"),
+            answered("here"),
+            Step::Settle,
+            write(WINDOW, "there"),
+            answered("there"),
+            Step::Settle,
+            cut(),
+            write(TERMINAL, "away"),
+            answered("away"),
+            Step::Settle,
+            heal(),
+            Step::Settle,
+            write(WINDOW, "back"),
+            answered("back"),
+        ]),
+        &[Gate::Exchanges, Gate::Once, Gate::Honest],
+    ))
+}
+
+/// An agent below the server's reports to it, and that shows in every window
+/// as what it is.
+pub fn reported() -> Scenario {
+    let report = |text: &str| {
+        Step::Do(Action::Report {
+            agent: b(),
+            text: text.to_owned(),
+        })
+    };
+    with_grants(scenario(
+        "reported",
+        "one history / report of an agent",
+        &[
+            ("asked", exchange(&[], 1)),
+            ("found", exchange(&["ship"], 1)),
+            ("after", exchange(&[], 1)),
+        ],
+        settled_at_both([
+            write(WINDOW, "asked"),
+            answered("asked"),
+            report("found"),
+            answered("found"),
+            Step::Settle,
+            write(TERMINAL, "after"),
+            answered("after"),
+        ]),
+        &[Gate::Exchanges, Gate::Apart],
+    ))
+}
+
+/// The conversation is compacted. The windows go on alike, and the model has
+/// the summary in place of what it stands for.
+pub fn compacted() -> Scenario {
+    let summary = Step::Do(Action::Compact {
+        agent: b(),
+        text: text("summary"),
+    });
+    with_grants(scenario(
+        "compacted",
+        "one history / compaction",
+        &[
+            ("first", exchange(&["ship"], 1)),
+            ("second", exchange(&[], 1)),
+            ("summary", exchange(&[], 0)),
+            ("after", exchange(&["ship more"], 1)),
+        ],
+        settled_at_both([
+            write(WINDOW, "first"),
+            answered("first"),
+            write(TERMINAL, "second"),
+            answered("second"),
+            Step::Settle,
+            summary,
+            Step::Settle,
+            write(WINDOW, "after"),
+            answered("after"),
+        ]),
+        &[Gate::Exchanges, Gate::Honest],
+    ))
+}
+
+/// What is typed in a window while a tool runs joins the turn, as it does in
+/// the terminal at the machine.
+pub fn joined() -> Scenario {
+    with_grants(scenario(
+        "joined",
+        "busy agent / typed",
+        &[
+            ("long", exchange(&["ship"], 0)),
+            ("aside", exchange(&[], 1)),
+        ],
+        settled_at_both([
+            arm("ship", Fault::HoldBefore),
+            write(TERMINAL, "long"),
+            arrived("ship"),
+            write(WINDOW, "aside"),
+            Step::Settle,
+            Step::Release { op: text("ship") },
+            answered("aside"),
+        ]),
+        &[Gate::Exchanges, Gate::Once],
+    ))
+}
+
+fn queue(surface: &str, exchange: &str) -> Step {
+    let (surface, text) = (text(surface), text(exchange));
+    Step::Do(Action::Queue { surface, text })
+}
+
+/// What is queued in a window while a tool runs waits for the turn to end.
+pub fn waited() -> Scenario {
+    with_grants(scenario(
+        "waited",
+        "busy agent / queued",
+        &[("long", exchange(&["ship"], 1)), ("next", exchange(&[], 1))],
+        settled_at_both([
+            arm("ship", Fault::HoldBefore),
+            write(TERMINAL, "long"),
+            arrived("ship"),
+            queue(WINDOW, "next"),
+            Step::Settle,
+            Step::Release { op: text("ship") },
+            answered("long"),
+            answered("next"),
+        ]),
+        &[Gate::Exchanges, Gate::Once],
+    ))
+}
+
+/// A third machine queues a request and is removed before it is begun. It is
+/// taken in again, and the request stays dead.
+pub fn removed() -> Scenario {
+    const TABLET: &str = "tablet";
+    const SLATE: &str = "slate";
+    let tablet = Step::Do(Action::StartNode {
+        node: text(TABLET),
+        plugins: Vec::new(),
+        headless: false,
+    });
+    with_grants(scenario(
+        "removed",
+        "removed machine / queued request",
+        &[
+            ("long", exchange(&["ship"], 1)),
+            ("late", exchange(&["ship more"], 1)),
+            ("fresh", exchange(&[], 1)),
+        ],
+        [
+            tablet,
+            watch(WINDOW, b()),
+            open(SLATE, TABLET),
+            watch(SLATE, b()),
+            arm("ship", Fault::HoldBefore),
+            write(WINDOW, "long"),
+            arrived("ship"),
+            queue(SLATE, "late"),
+            Step::Settle,
+            Step::Do(Action::Unpair { node: text(TABLET) }),
+            Step::Settle,
+            Step::Do(Action::Pair { node: text(TABLET) }),
+            open(SLATE, TABLET),
+            watch(SLATE, b()),
+            Step::Settle,
+            Step::Release { op: text("ship") },
+            answered("long"),
+            Step::Settle,
+            write(SLATE, "fresh"),
+            answered("fresh"),
+            Step::Settle,
+        ],
+        &[Gate::Input, Gate::Exchanges, Gate::Once],
+    ))
+}
+
+/// The server loses its power in a write that took effect. What it had said
+/// it would do is there still, and nobody is told that the write did not run.
+pub fn power_cut() -> Scenario {
+    with_grants(scenario(
+        "power cut",
+        "unasked write / power cut",
+        &[
+            ("before", exchange(&[], 1)),
+            ("typed", exchange(&["ship"], 1)),
+            ("next", exchange(&["ship more"], 1)),
+        ],
+        [
+            watch(WINDOW, b()),
+            write(WINDOW, "before"),
+            answered("before"),
+            arm("ship", Fault::HoldAfter),
+            write(WINDOW, "typed"),
+            arrived("ship"),
+            Step::Do(Action::PowerCut { node: text(SERVER) }),
+            Step::Settle,
+            Step::Do(Action::Restart { node: text(SERVER) }),
+            shown("ship", CallStatus::Uncertain),
+            Step::Settle,
+            write(WINDOW, "next"),
+            answered("next"),
+            Step::Settle,
+        ],
+        &UNASKED,
+    ))
+}
+
+/// The public scenarios that have a question, told with none, `acceptance`
+/// first: each tool is granted to the agents of its node. The steps are the
+/// same but for the questions. These are all of them but three.
+///
+/// [`answer_twice`] and [`beyond_the_grant`] are about a question and mean
+/// nothing without one. What is refused in [`twins`] and [`one_machine`] has
+/// no counterpart, so [`unasked_twins`] and [`one_machine_together`] stand in
+/// for them.
+pub fn without_questions() -> Vec<Scenario> {
+    vec![
+        unquestioned(acceptance()),
+        unquestioned(blink()),
+        unquestioned(returns()),
+        unquestioned(crash_while_writing()),
+        unquestioned(revoked()),
+        unasked_twins(),
+        one_machine_together(),
+    ]
+}
+
+/// [`seeded`] with no questions. What was refused there runs here.
+pub fn seeded_without_questions(seed: u64) -> Scenario {
+    unquestioned(seeded(seed))
+}
+
+fn unquestioned(mut story: Scenario) -> Scenario {
+    let granted = story.agents().flat_map(|agent| {
+        let own = story.nodes().filter(move |(node, _)| *node == agent.node);
+        let tools = own.flat_map(|(_, plugins)| plugins);
+        tools.map(move |tool| Grant {
+            agent: agent.clone(),
+            tool: tool.clone(),
+        })
+    });
+    story.grants = granted.collect();
+    story.steps.retain(|step| {
+        !matches!(
+            step,
+            Step::Wait(Until::Asked { .. }) | Step::Do(Action::Answer { .. })
+        )
+    });
+    story.name.push_str(", no questions");
+    story.family.push_str(", no questions");
+    story
+}
+
 /// The next number of a seed.
 fn next(seed: &mut u64) -> u64 {
     *seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);

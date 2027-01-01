@@ -1,17 +1,19 @@
-//! Drive both reader designs through the same trusted text client and Iroh.
+//! The public stories, played over Iroh links between sessions with the
+//! plugin.
 
 mod many;
 mod nodes;
 mod ports;
 mod screen;
-mod unasked;
 
 use nodes::Network;
-use rig_node::terminal::Transcript;
-use rig_nodes::{Op, Reject, Reply, Request};
+use rig_harness::prelude::{App, Author, Deliver, DeliveryMode, With};
+use rig_harness::rig_ecs::prelude::{Agent, AgentId, Conversation, Entity};
+use rig_memory::apply_summary;
+use rig_nodes::{Op, Origin, Reject, Reply, Request};
 use rig_nodes_conformance::{
-    Action, Adapter, AgentRef, Evidence, Grant, Outcome, Pace, Scenario, Status, Step, Surface,
-    Until, World, judge, play, score, stories,
+    Action, Adapter, AgentRef, Evidence, Outcome, Pace, Scenario, Status, Step, Surface, World,
+    judge, play, score, stories,
 };
 use screen::Screen;
 use std::collections::BTreeMap;
@@ -23,36 +25,50 @@ struct Trial<'a> {
     screens: BTreeMap<String, Screen>,
 }
 
-/// Draws `screen` from a whole snapshot read over the way it has to its agent.
-fn refresh(network: &Network, screen: &mut Screen) -> Option<()> {
-    let target = network.target(screen.view.showing.as_ref()?)?;
-    let request = Request {
-        target: target.clone(),
-        op: Op::Read { after: None },
+/// Reads on in the agent of `screen`, over the way it has to it.
+fn refresh(network: &Network, screen: &mut Screen) -> bool {
+    let Some(target) = screen.of.clone() else {
+        return false;
     };
-    let Reply::Snapshot {
-        events, through, ..
-    } = network.send(Some(&screen.from), request)?
-    else {
-        return None;
-    };
-    if through != events.len() as u64 {
-        return None;
-    }
-    let transcript = Transcript::from_events(&events).ok()?;
-    screen.paint(&target, &transcript)
+    let op = screen.reader.next();
+    let reply = network.send(&screen.from, Request { target, op });
+    let live = reply.is_some_and(|reply| screen.reader.take(reply));
+    screen.paint(live);
+    live
 }
 
-fn send(network: &Network, screen: &Screen, request: Request) -> Outcome {
-    if !screen.active || !screen.view.connected {
+fn say(network: &Network, screen: &Screen, text: &str, queue: bool) -> Outcome {
+    let (Some(target), true, true) = (&screen.of, screen.active, screen.view.connected) else {
         return Outcome::Refused;
-    }
-    match network.send(Some(&screen.from), request) {
+    };
+    let op = Op::Submit {
+        id: uuid::Uuid::new_v4().to_string(),
+        text: text.to_owned(),
+        from: Origin::Person,
+        queue,
+    };
+    let target = target.clone();
+    match network.send(&screen.from, Request { target, op }) {
         Some(Reply::Accepted { .. }) => Outcome::Done,
         Some(Reply::Rejected(reject)) if reject != Reject::Uncertain => Outcome::Refused,
-        _ => {
-            eprintln!("Acceptance unknown. Inspect the original agent before retrying.");
-            Outcome::Unknown
+        _ => Outcome::Unknown,
+    }
+}
+
+/// The entity of the agent `id`.
+fn entity(app: &mut App, id: &str) -> Option<Entity> {
+    let world = app.world_mut();
+    let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
+    let mut agents = agents.iter(world);
+    agents.find_map(|(entity, agent)| (agent.0 == id).then_some(entity))
+}
+
+fn done(result: anyhow::Result<()>) -> Outcome {
+    match result {
+        Ok(()) => Outcome::Done,
+        Err(error) => {
+            eprintln!("It was not done: {error}");
+            Outcome::Refused
         }
     }
 }
@@ -63,88 +79,84 @@ impl Adapter for Trial<'_> {
             return Outcome::Refused;
         };
         match action {
-            Action::StartNode { node, plugins, .. } => {
-                if let Err(error) = network.start(node, plugins) {
-                    eprintln!("Could not create node: {error}");
-                    return Outcome::Unsupported;
-                }
-            }
-            Action::AddAgent { agent } => {
-                if let Err(error) = network.add(self.world, agent) {
-                    eprintln!("Could not start root: {error}");
-                    return Outcome::Unsupported;
-                }
-            }
+            Action::StartNode { node, plugins, .. } => done(network.start(node, plugins)),
+            Action::AddAgent { agent } => done(network.add(self.world, agent)),
             Action::OpenSurface { surface, node } => {
-                self.screens
-                    .insert(surface.clone(), Screen::new(surface, node));
+                let screen = Screen::new(surface, node);
+                self.screens.insert(surface.clone(), screen);
+                Outcome::Done
             }
             Action::CloseSurface { surface } => {
                 self.screens.remove(surface);
+                Outcome::Done
             }
             Action::Watch { surface, agent } => {
-                let Some(screen) = self.screens.get_mut(surface) else {
+                let (Some(screen), Some(target)) =
+                    (self.screens.get_mut(surface), network.target(agent))
+                else {
                     return Outcome::Refused;
                 };
-                if network.target(agent).is_none() {
-                    return Outcome::Refused;
-                }
-                screen.select(agent);
+                screen.select(agent, target);
+                Outcome::Done
             }
-            Action::Type { surface, text } => {
-                let Some(screen) = self.screens.get_mut(surface) else {
-                    return Outcome::Refused;
-                };
-                let Some(agent) = screen.view.showing.as_ref() else {
-                    return Outcome::Refused;
-                };
-                let Some(target) = network.target(agent) else {
-                    return Outcome::Refused;
-                };
-                let op = Op::Submit {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    text: text.clone(),
-                };
-                return send(network, screen, Request { target, op });
-            }
-            Action::Cut { node } => {
-                if network.cut(node).is_none() {
-                    return Outcome::Refused;
+            Action::Type { surface, text } | Action::Queue { surface, text } => {
+                let queue = matches!(action, Action::Queue { .. });
+                match self.screens.get(surface) {
+                    Some(screen) => say(network, screen, text, queue),
+                    None => Outcome::Refused,
                 }
             }
-            Action::Heal { node } => {
-                // The client finds its way back by itself, in `step`.
-                if !network.heal(node) {
-                    return Outcome::Refused;
-                }
+            Action::Report { agent, text } => {
+                let (id, text) = (agent.name.clone(), text.clone());
+                done(network.order(&agent.node, move |app| {
+                    let Some(agent) = entity(app, &id) else {
+                        return;
+                    };
+                    let report = Deliver::new(agent, text, DeliveryMode::Steer);
+                    let report = report.with_author(Author::agent("below", None));
+                    app.world_mut().trigger(report);
+                }))
             }
+            Action::Compact { agent, text } => {
+                let (id, text) = (agent.name.clone(), text.clone());
+                done(network.order(&agent.node, move |app| {
+                    let agent = entity(app, &id);
+                    let mut conversations = app.world_mut().query::<&mut Conversation>();
+                    let conversation =
+                        agent.and_then(|it| conversations.get_mut(app.world_mut(), it).ok());
+                    if let Some(mut conversation) = conversation {
+                        let all = conversation.messages().to_vec();
+                        let did = apply_summary(&mut conversation, &all, &text);
+                        assert!(did.is_some(), "it was not compacted");
+                    }
+                }))
+            }
+            Action::Unpair { node } => {
+                self.screens.retain(|_, screen| screen.from != *node);
+                done(network.unpair(node))
+            }
+            Action::Cut { node } => done(network.cut(node).then_some(()).ok_or(missing())),
+            // The client finds its way back by itself, in `step`.
+            Action::Heal { node } => done(network.heal(node).then_some(()).ok_or(missing())),
+            Action::Pair { node } => done(network.pair(node).then_some(()).ok_or(missing())),
             Action::RevokeInput { surface } | Action::GrantInput { surface } => {
-                let enabled = matches!(action, Action::GrantInput { .. });
-                if let Some(screen) = self.screens.get_mut(surface) {
-                    screen.active = enabled;
-                } else {
-                    return Outcome::Refused;
-                }
+                let Some(screen) = self.screens.get_mut(surface) else {
+                    return Outcome::Unsupported;
+                };
+                screen.active = matches!(action, Action::GrantInput { .. });
+                Outcome::Done
             }
-            Action::Crash { node } => {
-                if network.crash(node).is_none() {
-                    return Outcome::Refused;
-                }
+            Action::Crash { node } | Action::PowerCut { node } => {
                 // Its own windows end with it.
                 self.screens.retain(|_, screen| screen.from != *node);
+                done(network.crash(node, matches!(action, Action::PowerCut { .. })))
             }
-            Action::Restart { node } => {
-                if let Err(error) = network.boot(self.world, node) {
-                    eprintln!("Could not restart {node}: {error}");
-                    return Outcome::Refused;
-                }
-            }
+            Action::Restart { node } => done(network.boot(self.world, node)),
             Action::Companion { .. }
             | Action::Say { .. }
             | Action::Answer { .. }
-            | Action::Edit { .. } => return Outcome::Unsupported,
+            | Action::Edit { .. } => Outcome::Unsupported,
         }
-        Outcome::Done
     }
 
     fn step(&mut self) -> bool {
@@ -158,36 +170,38 @@ impl Adapter for Trial<'_> {
 
     fn screens(&mut self) -> Vec<Surface> {
         for screen in self.screens.values_mut() {
-            let drawn = self.network.as_ref().and_then(|it| refresh(it, screen));
-            if drawn.is_none() {
-                screen.disconnected();
+            if let Some(network) = &self.network {
+                refresh(network, screen);
             }
         }
-        self.screens.values().map(|s| s.view.clone()).collect()
+        self.screens.values().map(|it| it.view.clone()).collect()
     }
 
-    /// Opens the agent from the workstation, or at its own node when no link
-    /// reaches it.
+    /// Opens the agent at another machine that reaches it, or at its own.
     fn read(&mut self, agent: &AgentRef) -> Option<Surface> {
         let network = self.network.as_ref()?;
-        ["", agent.node.as_str()].into_iter().find_map(|from| {
-            let mut screen = Screen::new("terminal", from);
-            screen.select(agent);
-            refresh(network, &mut screen)?;
-            Some(screen.view)
+        let target = network.target(agent)?;
+        ["laptop", agent.node.as_str()].iter().find_map(|from| {
+            let mut screen = Screen::new("read", from);
+            screen.select(agent, target.clone());
+            refresh(network, &mut screen).then_some(screen.view)
         })
     }
 
-    /// Closes every link and joins every owner thread, with its app.
+    /// Closes every link and joins every session, with its app.
     fn stop(&mut self) {
         self.network = None;
         self.screens.clear();
     }
 }
 
+fn missing() -> anyhow::Error {
+    anyhow::anyhow!("there is no such machine, or it is so already")
+}
+
 fn trial(world: &World) -> Trial<'_> {
     let network = Network::new();
-    assert!(network.is_ok(), "could not start loopback");
+    assert!(network.is_ok(), "no endpoint on loopback");
     Trial {
         world,
         network: network.ok(),
@@ -199,67 +213,32 @@ fn run(scenario: &Scenario, world: &World) -> Evidence {
     play(scenario, world, &mut trial(world), Pace::FULL)
 }
 
-/// `story` with its tools granted and nobody asked, as no peer can answer a
-/// question. `None` when that, or something a node does not do yet, is what
-/// it is about.
-fn without_questions(mut story: Scenario) -> Option<Scenario> {
-    let lacks = |step: &Step| {
+/// Whether the story is of the voice companion or of an editable page, which
+/// are not joined to the plugin yet.
+fn comes_later(story: &Scenario) -> bool {
+    story.steps.iter().any(|step| {
+        let Step::Do(action) = step else { return false };
         matches!(
-            step,
-            Step::Do(
-                Action::Companion { .. }
-                    | Action::Say { .. }
-                    | Action::Edit { .. }
-                    | Action::Answer { allow: false, .. }
-            )
+            action,
+            Action::Companion { .. } | Action::Say { .. } | Action::Edit { .. }
         )
-    };
-    let about_answers = ["answer twice", "beyond the grant"];
-    if story.steps.iter().any(lacks) || about_answers.contains(&story.name.as_str()) {
-        return None;
-    }
-    let asks = |step: &Step| {
-        matches!(
-            step,
-            Step::Wait(Until::Asked { .. }) | Step::Do(Action::Answer { .. })
-        )
-    };
-    if story.steps.iter().any(asks) {
-        story.steps.retain(|step| !asks(step));
-        let plugins: Vec<_> = (story.nodes())
-            .map(|(node, plugins)| (node.to_owned(), plugins.to_vec()))
-            .collect();
-        story.grants = (story.agents())
-            .flat_map(|agent| {
-                let own = plugins.iter().filter(|(node, _)| *node == agent.node);
-                own.flat_map(|(_, tools)| tools).map(|tool| Grant {
-                    agent: agent.clone(),
-                    tool: tool.clone(),
-                })
-            })
-            .collect();
-        story.name.push_str(", nobody asked");
-    }
-    Some(story)
+    })
 }
 
 #[test]
 fn public_scenarios() {
-    let one = [
-        stories::one_machine(),
-        stories::one_machine_unasked(),
-        stories::one_machine_together(),
-    ];
-    let all = (stories::all().into_iter())
+    let all = (stories::without_questions().into_iter())
         .chain(stories::unasked())
-        .chain(one);
+        .chain(stories::one_history())
+        .chain([stories::one_machine_unasked()]);
     let (mut runs, mut wrong) = (Vec::new(), Vec::new());
     for story in all {
-        let name = story.name.clone();
-        let Some(story) = without_questions(story) else {
-            println!("public {name:?} is not played");
+        // Nobody can answer a question from another machine.
+        let asks = |step: &Step| matches!(step, Step::Do(Action::Answer { .. }));
+        if comes_later(&story) || story.steps.iter().any(asks) {
+            println!("public {:?} is not played", story.name);
             continue;
-        };
+        }
         let world = World::new(&story, 1);
         let evidence = run(&story, &world);
         let result = judge(&story, &world, &evidence);
@@ -272,9 +251,6 @@ fn public_scenarios() {
         }
         runs.push((result, evidence));
     }
-    println!(
-        "{:#?}",
-        score(runs.iter().map(|(result, evidence)| (result, evidence)))
-    );
+    println!("{:#?}", score(runs.iter().map(|(it, seen)| (it, seen))));
     assert!(wrong.is_empty() && !runs.is_empty(), "{wrong:?}");
 }
