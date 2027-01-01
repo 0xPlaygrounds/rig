@@ -118,18 +118,45 @@ fn text(message: &Value) -> String {
     }
 }
 
-/// What the text of a tool's result tells the model of the call. A write that
-/// is done answers with one bare token.
-fn told(text: &str) -> CallStatus {
-    let bare = text.strip_prefix('<').and_then(|it| it.strip_suffix('>'));
+/// What the text of a tool's result tells the model of the call, in words the
+/// session or Rig has for it. `None` for any other text. The judge finds a
+/// finished result by itself.
+fn told(text: &str) -> Option<CallStatus> {
     if text.contains("uncertain") || text.contains("may have partly run") {
-        CallStatus::Uncertain
+        Some(CallStatus::Uncertain)
     } else if text.starts_with("Not run") || text.contains("denied") {
-        CallStatus::Refused
-    } else if bare.is_some_and(|it| it.bytes().all(|byte| byte.is_ascii_hexdigit())) {
-        CallStatus::Done
+        Some(CallStatus::Refused)
     } else {
-        CallStatus::Failed
+        None
+    }
+}
+
+#[test]
+fn an_uncertain_result_is_told_as_uncertain() {
+    let lost = rig_nodes_session::lost().output().render();
+    let cut =
+        "Stopped: the session restarted. It may have partly run; check before running it again.";
+    assert_eq!(told(&lost), Some(CallStatus::Uncertain));
+    assert_eq!(told(cut), Some(CallStatus::Uncertain));
+}
+
+#[test]
+fn a_call_that_never_ran_is_told_as_refused() {
+    for text in ["Not run: the session restarted.", "The user denied this."] {
+        assert_eq!(told(text), Some(CallStatus::Refused), "{text}");
+    }
+}
+
+#[test]
+fn a_finished_result_is_left_to_the_judge() {
+    let world = Outside::new(&rig_nodes_conformance::stories::blink(), 1);
+    assert_eq!(told(&world.token("result ship")), None);
+}
+
+#[test]
+fn an_unknown_text_says_nothing_of_the_call() {
+    for text in ["disk full", "", "<0123456789abcdef>"] {
+        assert_eq!(told(text), None, "{text}");
     }
 }
 
@@ -151,7 +178,7 @@ fn read(agent: &str, issued: &Issued, raw: String) -> Option<ModelRequest> {
         Some(Said {
             role,
             call: call.map(str::to_owned),
-            status: (role == Role::Tool).then(|| told(&text)),
+            status: told(&text).filter(|_| role == Role::Tool),
             text,
         })
     });
