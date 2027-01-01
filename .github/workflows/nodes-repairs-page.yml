@@ -32,7 +32,7 @@ jobs:
           node plugins/rig-node/web/run.js || result=1
           cargo test --locked --no-fail-fast -p rig-nodes --lib page:: || result=1
           cargo test --locked --no-fail-fast -p rig-node --lib || result=1
-          cargo test --locked -p rig-node --test integration web:: || result=1
+          cargo test --locked -p rig-node --test integration web:: -- --include-ignored || result=1
           exit "$result"
       - name: Lints
         if: ${{ !cancelled() && steps.compiles.outcome == 'success' }}

@@ -643,7 +643,9 @@ fn a_machine_that_was_taken_out_gets_nothing_once_it_is_back() {
         assert!(again.act(Action::Dismiss { target, id }, String::new()));
     }
     assert_eq!(pending(&mut again), []);
-    assert_eq!(again.words().get(&a), None);
+    // None of them was the draft, so that one is there still.
+    let words = again.words().remove(&a).unwrap_or_default();
+    assert_eq!((words.draft.as_str(), words.kept), ("half", Vec::new()));
 }
 
 /// A message goes to an agent that ended while Rig was down. The tab has sent it
