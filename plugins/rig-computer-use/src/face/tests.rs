@@ -169,3 +169,88 @@ fn she_shows_that_she_listens_whatever_else_goes_on() {
     assert_eq!((look.mood, look.hears), (Mood::Listening, false));
     drop(worn);
 }
+
+fn partner(name: &str) -> Option<Partner> {
+    let name = name.to_owned();
+    Some(Partner {
+        agent: name.clone(),
+        name,
+        ..Partner::default()
+    })
+}
+
+/// Her systems for what is said, with nothing drawn.
+fn told(partner: Option<Partner>) -> App {
+    let mut app = App::new();
+    let (face, _) = hers();
+    app.insert_resource(face)
+        .insert_resource(Companion(partner))
+        .add_systems(Update, (turn, hand_on, say_partner, say_questions).chain());
+    app.update();
+    app
+}
+
+#[test]
+fn she_says_whom_the_words_are_for_while_the_person_speaks_or_writes() {
+    let (mut face, fox) = hers();
+    face.partner = partner("main on server");
+    assert_eq!(face.look().said, None);
+    face.listening = true;
+    assert_eq!(face.look().said.as_deref(), Some("To main on server"));
+    // Also while an agent has the computer.
+    let worn = fox.take(&|| false).ok();
+    assert_eq!(face.look().said.as_deref(), Some("To main on server"));
+    drop(worn);
+    face.listening = false;
+    face.open(None, None);
+    // The line stays with whom it was opened for.
+    face.partner = partner("other");
+    assert_eq!(face.look().said.as_deref(), Some("To main on server"));
+    face.said = Some("done".to_owned());
+    let said = face.look().said;
+    assert_eq!(said.as_deref(), Some("To main on server\n\ndone"));
+}
+
+#[test]
+fn what_is_written_goes_to_whom_the_line_was_opened_for() {
+    let mut app = told(partner("a"));
+    let mut face = app.world_mut().resource_mut::<Face>();
+    face.open(Some(window("News")), None);
+    let wrote = face.close(Some("/clear".to_owned()));
+    face.sending = wrote.map(|wrote| (wrote, Instant::now()));
+    app.insert_resource(Companion(partner("b")));
+    app.update();
+    let world = app.world_mut();
+    let sent: Vec<_> = world.query::<&Words>().iter(world).cloned().collect();
+    let expected = Words {
+        to: partner("a").unwrap_or_default(),
+        text: "/clear".to_owned(),
+    };
+    assert_eq!(sent, [expected]);
+    assert_eq!(world.query::<&Incoming>().iter(world).count(), 0);
+}
+
+#[test]
+fn she_shows_the_answer_of_the_picked_agent_and_any_words_that_failed() {
+    let mut app = told(partner("a"));
+    let said = |app: &App| app.world().resource::<Face>().said.clone();
+    let say = |app: &mut App, name: &str, reply: Reply| {
+        let words = Words {
+            to: partner(name).unwrap_or_default(),
+            text: "do it".to_owned(),
+        };
+        app.world_mut().spawn((words, reply));
+        app.update();
+    };
+    say(&mut app, "a", Reply::Saying("so far".to_owned()));
+    assert_eq!(said(&app), None);
+    say(&mut app, "a", Reply::Said("done".to_owned()));
+    assert_eq!(said(&app).as_deref(), Some("done"));
+    app.insert_resource(Companion(partner("b")));
+    app.update();
+    assert_eq!(said(&app), None);
+    say(&mut app, "a", Reply::Said("late".to_owned()));
+    assert_eq!(said(&app), None);
+    say(&mut app, "a", Reply::Failed("not sent".to_owned()));
+    assert_eq!(said(&app).as_deref(), Some("a: not sent.\n\n> do it"));
+}

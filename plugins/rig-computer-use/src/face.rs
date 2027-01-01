@@ -4,6 +4,9 @@
 //! She is there as long as agent 33 is, in a Rig that draws windows. These systems decide what there
 //! is to see of her, and do what the person did to her. While an agent has the computer she is its
 //! fox: [`Fox`] is what its thread and these systems share.
+//!
+//! The person can pick another agent for her, on any of their machines. She then says whose words
+//! these are going to be, and shows its answers in place of those of agent 33.
 
 use std::fs::File;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -17,6 +20,7 @@ use bevy::window::{
 use bevy_tasks::futures::check_ready;
 use bevy_tasks::{IoTaskPool, Task};
 use rig_basics::orchestrator::{Listening, Spoken};
+use rig_harness::companion::{Companion, Partner, Reply, Words};
 use rig_harness::prelude::*;
 use rig_harness::roster::{ORCHESTRATOR_ID, ORCHESTRATOR_SEAT, Seats};
 
@@ -169,6 +173,10 @@ pub struct Face {
     listening: bool,
     /// The last the user said to agent 33 was said here, so its answers are too.
     here: bool,
+    /// The agent the person picked in place of agent 33.
+    partner: Option<Partner>,
+    /// Whom the line is for: who was picked as it opened.
+    to: Option<Partner>,
 }
 
 impl Face {
@@ -189,6 +197,8 @@ impl Face {
             busy: false,
             listening: false,
             here: false,
+            partner: None,
+            to: None,
         }
     }
 
@@ -207,6 +217,7 @@ impl Face {
         if hears(asked.mood) {
             asked.writing = true;
             self.line = Some((window, only));
+            self.to = self.partner.clone();
             self.read = self.said.is_some();
         }
     }
@@ -235,6 +246,15 @@ impl Face {
             .as_ref()
             .filter(|(ask, _)| Some(*ask) != self.left);
         let said = asks.map(|(_, asks)| asks).or(self.said.as_ref());
+        // Whoever changed who is picked, the person sees it before they speak.
+        let to = if line { &self.to } else { &self.partner };
+        let to = to.as_ref().filter(|_| line || self.listening);
+        let to = to.map(|to| format!("To {}", one_line(&to.name)));
+        let names = to.is_some();
+        let said = match (to, said) {
+            (Some(to), Some(said)) => Some(format!("{to}\n\n{said}")),
+            (to, said) => to.or(said.cloned()),
+        };
         let own = match self.busy && !line {
             true => Mood::Thinking,
             false => Mood::Resting,
@@ -248,7 +268,7 @@ impl Face {
             number: self.number.filter(|_| worn.is_some()),
             line,
             // Nothing in the way of an agent that has the computer.
-            said: said.cloned().filter(|_| line || mood.is_none()),
+            said: said.filter(|_| line || mood.is_none() || names),
         }
     }
 }
@@ -313,6 +333,7 @@ pub fn add(app: &mut App, host: Host) {
     };
     app.insert_resource(Face::new(host))
         .insert_resource(Shown(resting))
+        .init_resource::<Companion>()
         .add_message::<Did>()
         .configure_sets(Update, ToySystems::Face)
         .configure_sets(PostUpdate, ToySystems::Body)
@@ -322,7 +343,16 @@ pub fn add(app: &mut App, host: Host) {
         .add_systems(First, let_through)
         .add_systems(
             Update,
-            (come_and_go, be_told, hand_on, say_questions, say_who, show)
+            (
+                come_and_go,
+                turn,
+                be_told,
+                hand_on,
+                say_partner,
+                say_questions,
+                say_who,
+                show,
+            )
                 .chain()
                 .in_set(ToySystems::Face),
         );
@@ -421,6 +451,27 @@ fn surface() -> Surface {
     }
 }
 
+/// Turns to the agent the person picked. What the one before says is not shown any more.
+fn turn(companion: Res<Companion>, mut face: ResMut<Face>) {
+    if face.partner != companion.0 {
+        face.partner = companion.0.clone();
+        (face.said, face.read, face.here) = (None, false, false);
+    }
+}
+
+/// Shows what came of the words to a picked agent.
+fn say_partner(replies: Query<(&Words, &Reply), Changed<Reply>>, mut face: ResMut<Face>) {
+    for (Words { to, text }, reply) in &replies {
+        let said = match reply {
+            Reply::Said(answer) if face.partner.as_ref() == Some(to) => answer.clone(),
+            // Also of one the person turned away from: it is about their own words.
+            Reply::Failed(why) => format!("{}: {why}.\n\n> {}", one_line(&to.name), one_line(text)),
+            _ => continue,
+        };
+        (face.said, face.read) = (Some(said), false);
+    }
+}
+
 /// Does what the person did to her, and opens the line once it is known what was in front of it.
 fn be_told(mut told: MessageReader<Did>, wake: Res<Wake>, mut face: ResMut<Face>) {
     for did in told.read() {
@@ -463,10 +514,14 @@ fn hand_on(
     let Some((Wrote { text, window }, _)) = face.sending.take_if(ready) else {
         return;
     };
+    if let Some(to) = face.to.take() {
+        commands.spawn(Words { to, text });
+        return;
+    }
     let Some(agent) = orchestrator(&agents) else {
         return;
     };
-    face.here = true;
+    face.here = face.partner.is_none();
     let message = Incoming::new(text, DeliveryMode::Steer);
     if message.command().is_none() {
         let about = Incoming::new(about(window.as_ref()), DeliveryMode::Inform)
@@ -485,6 +540,7 @@ fn said_elsewhere(
 ) {
     if let Ok((message, to, spoken)) = messages.get(delivered.entity)
         && message.author.kind == AuthorKind::User
+        && face.partner.is_none()
         && orchestrator(&agents) == Some(to.0)
     {
         face.here = spoken;
@@ -516,13 +572,14 @@ fn say_answer(
     }
 }
 
-/// Shows what agent 33 asks the user, wherever they last wrote to it, until it is answered.
+/// Shows what agent 33 asks the user, wherever they last wrote to it, until it is answered. Not while
+/// another agent is picked, which would get what the person writes below it.
 fn say_questions(
     asks: Query<(Entity, &Ask, &ForAgent, &Decision), Without<Outcome>>,
     agents: Query<(Entity, &AgentId), With<Agent>>,
     mut face: ResMut<Face>,
 ) {
-    let me = orchestrator(&agents);
+    let me = orchestrator(&agents).filter(|_| face.partner.is_none());
     let mut open = asks.iter().filter(|(_, _, of, _)| Some(of.0) == me);
     let open = open.find(|(.., decision)| !decision.is_decided());
     face.asks = open.map(|(id, ask, ..)| (id, format!("{}\n\n{}", ask.title, ask.body)));
@@ -550,13 +607,19 @@ fn say_who(
 fn show(
     agents: Query<(&AgentId, &Activity), With<Agent>>,
     listening: Res<Listening>,
+    words: Query<(&Words, &Reply)>,
     mut face: ResMut<Face>,
     mut shown: ResMut<Shown>,
 ) {
     face.listening = listening.0;
     let works =
         |(id, activity): (&AgentId, &Activity)| *id == *ORCHESTRATOR_ID && activity.status.works();
-    face.busy = face.sending.is_some() || agents.iter().any(works);
+    let waits = |partner: &Partner| {
+        let mut words = words.iter();
+        words.any(|(words, reply)| words.to == *partner && !reply.is_over())
+    };
+    let busy = face.partner.as_ref().map(waits);
+    face.busy = face.sending.is_some() || busy.unwrap_or_else(|| agents.iter().any(works));
     let look = face.look();
     if shown.0 != look {
         shown.0 = look;
