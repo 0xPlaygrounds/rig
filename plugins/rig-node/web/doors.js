@@ -177,7 +177,29 @@ async function smallest(step) {
   console.log('SMALLEST: no text of it alone does')
 }
 async function tells() {
-  if (process.env.HUNG) { await oneCase(Number(process.env.HUNG)).catch(() => {}); return smallest(hung) }
+  if (process.env.HUNG) {
+    // The same case alone, and after more and more others in the same Firefox.
+    const hung = Number(process.env.HUNG)
+    for (const before of [0, 20, 60, hung - Number(first)]) {
+      const other = await firefox(await rig('more'))
+      Object.assign(tab, other.tab)
+      await until('the agents are there', () => tab.inner(() => document.querySelectorAll('#agents button').length >= 3), 30_000)
+      let seed = hung - before
+      try {
+        for (; seed <= hung; seed++) await oneCase(seed)
+        console.log(`FREEZE: none, ${before} before it. ${JSON.stringify(other.busy().filter(({ memory }) => memory > 300))}`)
+      } catch (error) {
+        const from = other.busy()
+        await sleep(5000)
+        const now = other.busy().map(one => ({ ...one, now: +(one.worked - (from.find(({ pid }) => pid === one.pid)?.worked ?? 0)).toFixed(1) })).filter(({ now, memory }) => now > 1 || memory > 300)
+        const lives = await Promise.race([tab.outer(() => 'answers').catch(error => error.message), sleep(5000).then(() => 'silent')])
+        console.log(`FREEZE: at ${seed}, ${seed - hung + before} after the start, ${error.message}. The tab ${lives}. In 5 s: ${JSON.stringify(now)}`)
+      }
+      other.kill()
+      await sleep(2000)
+    }
+    return
+  }
   const found = new Map()
   let [seed, slowest] = [Number(first), 0]
   for (; Date.now() < end; seed++) {

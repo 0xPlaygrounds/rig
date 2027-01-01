@@ -21,11 +21,24 @@ jobs:
           - name: The freeze
             test: -p rig-node --lib firefox_takes
             plants: ''
-            seed: 1
+            seed: 49000
             count: 0
             minutes: 45
             mode: tells
             hung: 49116
+          - name: Requests, the rest
+            test: -p rig-node --lib no_request_gets
+            plants: ''
+            seed: 46268
+            count: 0
+            minutes: 16
+          - name: The frame, the rest
+            test: -p rig-node --lib firefox_takes
+            plants: ''
+            seed: 50054
+            count: 0
+            minutes: 16
+            mode: frame
     env:
       MODE: ${{ matrix.mode }}
       HUNG: ${{ matrix.hung }}

@@ -131,6 +131,11 @@ export async function firefox(address) {
       await sleep(ms)
       for (const pid of all.reverse()) process.kill(pid, 'SIGCONT')
     },
+    /** Each of its processes: what it is, how long it has worked in all, in seconds, and its memory in MB. */
+    busy: () => family().flatMap(pid => { try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); const rest = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
+      return [{ pid, name: readFileSync(`/proc/${pid}/comm`, 'utf8').trim(), worked: (Number(rest[11]) + Number(rest[12])) / 100, memory: Math.round(Number(rest[21]) * 4096 / 1e6) }]
+    } catch { return [] } }),
     /** At once, with all it started, also if it hangs. */
     kill() { for (const pid of family().reverse()) try { process.kill(pid, 'SIGKILL') } catch { /* it ended meanwhile */ } helper.kill() },
     async close() {
