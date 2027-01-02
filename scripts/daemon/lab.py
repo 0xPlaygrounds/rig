@@ -44,7 +44,8 @@ class Machine:
                         CARGO_INCREMENTAL='0', CARGO_NET_OFFLINE='true', RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0',
                         CROSS_WORK=str(self.work), CROSS_LOOKUP=str(LAB/'lookup'), CROSS_NAME=name,
                         CROSS_PORT=str(42101 if name=="alpha" else 42102),
-                        CROSS_RIG=str(LAB/'rig'), GITHUB_ACTIONS='true', OLLAMA_API_BASE_URL='http://127.0.0.1:11434')
+                        CROSS_RIG=str(LAB/'rig'), GITHUB_ACTIONS='true', OLLAMA_API_BASE_URL='http://127.0.0.1:11434',
+                        **{k: os.environ[k] for k in ('WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR') if k in os.environ})
 
     def ask(self, obj):
         return terminal.ask(self.home, obj)
