@@ -7,6 +7,7 @@ requests=[]
 models=[]
 offers={}
 writes={}
+desktops={}
 COMMAND='pwd >> began; while ! test -f release; do sleep .1; done; echo done >> effects; echo finished'
 
 
@@ -44,6 +45,8 @@ class Model(BaseHTTPRequestHandler):
         tool = None
         if 'PleaseRun' in turns[-1]:
             tool = ('shell', {'command':COMMAND})
+        elif turns[-1] in desktops:
+            tool = ('virtual_desktop',desktops[turns[-1]])
         elif turns[-1] in writes:
             tool = ('write',writes[turns[-1]])
         if tool and messages[-1]['role']=='user':

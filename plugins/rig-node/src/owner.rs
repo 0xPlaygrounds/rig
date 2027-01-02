@@ -180,6 +180,7 @@ pub(super) fn install(app: &mut App) {
                     name: None,
                     first: None,
                     folder: folder.clone(),
+                    fox: None,
                 };
                 writeln!(
                     reader.get_mut(),

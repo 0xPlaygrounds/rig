@@ -1,5 +1,6 @@
 //! One identity and page per private Rig home. Owners connect back after a restart.
-use super::tab::Tab;
+mod desktop;
+use super::{foxes::Foxes, tab::Tab};
 use anyhow::{Context, Result, ensure};
 use rig_harness_protocol::{
     SessionDir,
@@ -56,6 +57,8 @@ struct Show {
 pub(super) struct Desk {
     launcher: Launch,
     pick: std::sync::Mutex<Pick>,
+    /// The fox of each session.
+    pub(super) foxes: Foxes,
     /// For how many rounds the session of an automatic pick seemed to have ended.
     gone: AtomicU8,
     show: Mutex<Show>,
@@ -111,6 +114,7 @@ impl Desk {
         Ok(Arc::new(Self {
             launcher,
             pick: std::sync::Mutex::new(pick),
+            foxes: Foxes::open(dir.join("foxes")),
             gone: AtomicU8::new(0),
             show: Mutex::default(),
             news: tokio::sync::watch::channel(0).0,
@@ -178,6 +182,7 @@ impl Desk {
             let session = self.launcher.home().session(&id);
             row.name = session.name().ok().flatten();
             row.first = meta(&session).title;
+            row.fox = self.foxes.of(&row.id);
         }
         row
     }
@@ -337,6 +342,9 @@ impl Desk {
             return Ok(Reply::Rejected(Reject::Invalid));
         }
         match &req.op {
+            Op::Desktop { incarnation, after } => {
+                return Ok(self.picture(&req.target, incarnation, *after).await);
+            }
             Op::Version => return Ok(Reply::Version(crate::LONG_VERSION.into())),
             Op::Sessions => return Ok(Reply::Sessions(self.sessions(&peer).await)),
             Op::Start { .. } => return self.launch(&peer, &req.op).await,
@@ -388,8 +396,19 @@ impl Desk {
             *name = format!("rig node json from {source}");
         }
         let (tx, rx) = oneshot::channel();
+        let spoke = matches!(
+            req.op,
+            Op::Submit {
+                from: rig_nodes::Origin::Person,
+                ..
+            }
+        );
+        let session = req.target.session.clone();
         if queue.try_send((peer, req, tx)).is_err() {
             return Ok(Reply::Rejected(Reject::Busy));
+        }
+        if spoke {
+            self.foxes.like(&session, 1);
         }
         Ok(timeout(Duration::from_secs(8), rx).await??)
     }
@@ -738,6 +757,8 @@ impl Desk {
             let revision = set.get("revision").and_then(Value::as_u64);
             let target = serde_json::from_value(set.get("target").context("target")?.clone())?;
             self.turn(revision.context("revision")?, target, false)?
+        } else if let Some(said) = self.foxes.answer(&v) {
+            said?
         } else if let Some(call) = v.get("call") {
             self.call(call.clone()).await?
         } else if let Some(open) = v.get("open") {

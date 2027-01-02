@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 use rig_harness_test_support::MemoryStore;
 
 use super::*;
+mod desktop;
 mod session;
 use session::Running;
 fn need<T>(value: Option<T>, what: &str) -> T {
@@ -75,8 +76,9 @@ impl Seat {
                 .is_ok()
         );
         assert!(stream.write_all(text.as_bytes()).is_ok());
-        let mut answer = String::new();
-        let _ = stream.read_to_string(&mut answer);
+        let mut bytes = Vec::new();
+        let _ = stream.read_to_end(&mut bytes);
+        let answer = String::from_utf8_lossy(&bytes);
         let status = answer.split(' ').nth(1).and_then(|it| it.parse().ok());
         let body = answer
             .split_once("\r\n\r\n")

@@ -119,10 +119,11 @@ impl Running {
             let row = SessionRow {
                 first: None,
                 folder: None,
+                fox: None,
                 name: None,
                 id: session,
                 agents,
-                pid: 1,
+                pid: std::process::id(),
                 incarnation: "first".into(),
                 start: "first".into(),
             };

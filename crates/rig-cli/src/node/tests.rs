@@ -35,6 +35,7 @@ fn attachment_prefers_an_id_and_never_guesses_between_matching_names() {
     let named = |id: &str, name: &str| rig_nodes::SessionRow {
         first: None,
         folder: None,
+        fox: None,
         id: id.into(),
         name: Some(name.into()),
         start: id.into(),

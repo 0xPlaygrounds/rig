@@ -951,6 +951,7 @@ fn a_second_session_with_the_same_agent_id_does_not_replace_the_first() {
     let session = |name: &str| crate::SessionRow {
         first: None,
         folder: None,
+        fox: None,
         name: None,
         id: name.into(),
         start: name.into(),
@@ -988,6 +989,7 @@ fn a_session_goes_by_its_name_or_its_folder_and_first_words() {
             name: name.map(str::to_owned),
             first: first.map(str::to_owned),
             folder: folder.map(str::to_owned),
+            fox: None,
         }
     };
     let rows = vec![

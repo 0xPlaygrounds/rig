@@ -45,6 +45,8 @@ mod person;
 mod screen;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod sense;
+#[cfg(target_os = "linux")]
+mod stream;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
 #[cfg(target_os = "linux")]
@@ -76,6 +78,7 @@ impl Plugin for VirtualDesktopPlugin {
         {
             tool::add(app);
             view::add(app);
+            stream::add(app);
         }
         #[cfg(not(target_os = "linux"))]
         let _ = app;
