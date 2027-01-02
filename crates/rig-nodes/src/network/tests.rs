@@ -463,7 +463,7 @@ async fn revocation_fences_the_owner_queue_not_accepted_work() -> Result<()> {
 
 #[tokio::test]
 async fn revoke_while_a_projection_waits_for_flow_control() -> Result<()> {
-    use iroh::endpoint::{ReadError, ReadToEndError};
+    use iroh::endpoint::{QuicTransportConfig, ReadError, ReadToEndError};
 
     let server = Node::loopback().await?;
     let address = server.address();
