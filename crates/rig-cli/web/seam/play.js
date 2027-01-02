@@ -8,7 +8,7 @@
 //   page.write(text)        types into the message box
 //   page.enter()            presses Enter there
 //   page.box()              what the message box holds
-//   page.key(chord)         presses keys such as Alt+ArrowDown
+//   page.key(chord)         presses keys such as Alt+PageDown
 //   page.settle()           resolves once all it asked for so far is in `said`
 //   page.said               the actions it asked for, oldest first
 //   page.fault()            throws if it reported an error

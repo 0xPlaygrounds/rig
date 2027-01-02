@@ -207,6 +207,31 @@ def touches(browser, url):
     context.close()
 
 
+def late_branch(browser, url):
+    page = browser.new_page()
+    page.add_init_script(RIG + """
+        const call = rig.call
+        rig.call = async (target, request) => {
+          if (request.op === 'writing') return { rewind: true }
+          if (request.op === 'rewind') return { show: 'branch', draft: 'from the past' }
+          return call(target, request)
+        }
+    """)
+    page.goto(url)
+    page.wait_for_function('() => !!globalThis.hear')
+    page.evaluate('messages => hear(messages)', ALONE)
+    page.evaluate("hear([{t:'rows', target:'a', at:0, rows:[{kind:'user', id:'m1.0', text:'from the past'}]}])")
+    line = page.locator('#line textarea:visible')
+    line.press('Alt+ArrowUp')
+    line.press('Enter')
+    line.press_sequentially('still here')
+    world(page, agent('a', 'main', 1), agent('branch', 'other', 2))
+    check('the late branch leaves the keys and the draft here', line.input_value() == 'still here' and line.evaluate('node => node === document.activeElement'))
+    page.get_by_text('Show it', exact=True).click(timeout=3000)
+    check('the offered branch has its own draft and sent nothing', line.input_value() == 'from the past' and not page.evaluate(PROMPTS))
+    page.close()
+
+
 def oldest(browser, url):
     """A session of an older Rig: what somebody types for a form that it has not is for no model."""
     page = browser.new_page()
@@ -339,6 +364,31 @@ with sync_playwright() as play:
         page.keyboard.press('Alt+Shift+x')
         check('the configured key closes just the agent in sight', closes() == ['a'] and names.nth(1).get_attribute('aria-current') == 'true', closes())
         names.first.click()
+        line.press('Alt+PageUp')
+        check('Alt+PageUp switches to the previous agent including helpers', page.evaluate("sent.findLast(it => it.t === 'show')?.target") == 'a2')
+        line.press('Alt+PageDown')
+        check('Alt+PageDown switches back', page.evaluate("sent.findLast(it => it.t === 'show')?.target") == 'a')
+        line.press('Alt+ArrowUp')
+        selected = page.locator('.chat:visible [aria-current=true]')
+        check('Alt+Up selects a row without changing agents or recalling it', selected.all_inner_texts() == ['oldest'] and not value())
+        line.press('Alt+ArrowDown')
+        check('Alt+Down past the newest clears the selection', not selected.count())
+        line.press('Alt+ArrowUp')
+        line.press('Enter')
+        check('an older owner gets no rewind or prompt', selected.count() == 1 and not page.evaluate("asked.some(([, request]) => request.op === 'rewind') || sent.some(it => it.t === 'prompt')"))
+        line.press('x')
+        check('editing the draft leaves transcript selection', not selected.count() and value() == 'x')
+        line.press('Backspace')
+
+        reply = [{'kind': 'agent', 'id': f'm2.{i}', 'text': text} for i, text in enumerate(('one', 'two'))]
+        page.evaluate("rows => hear([{t:'rows', target:'a', at:2, rows}])", reply)
+        line.press('Alt+ArrowUp')
+        blocks = selected.all_text_contents()
+        check('a reply with two blocks has one mark', blocks == ['one', 'two'], blocks)
+        line.press('Alt+ArrowUp')
+        check('the preceding mark is the question', selected.all_inner_texts() == ['oldest'])
+        line.press('Escape')
+        page.evaluate("hear([{t:'rows', target:'a', at:2, rows:[]}])")
 
         line.press_sequentially('see @in')
         page.wait_for_selector('#paths > div')
@@ -522,6 +572,7 @@ with sync_playwright() as play:
         many.close()
         touches(open_, page.url)
         oldest(open_, page.url)
+        late_branch(open_, page.url)
         quick = open_.new_page()
         quick.add_init_script(RIG + 'globalThis.slowly = 700')
         quick.goto(page.url)

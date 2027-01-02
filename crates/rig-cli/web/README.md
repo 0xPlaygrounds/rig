@@ -318,6 +318,13 @@ under `[multiplexer]` on the session machine to disable this. Linux needs
 
 ## Agent and workspace keys
 
+Alt+Up selects the newest item in the conversation and steps back. Alt+Down
+steps forward. Escape clears the selection. With Forks and rewind enabled,
+Enter branches at a selected message. A person's message becomes the draft
+on a branch just before it. Without that plugin, Enter still sends the draft.
+Plain Up walks the input history. Alt+PageUp and Alt+PageDown switch agents,
+including helpers.
+
 After Ctrl+B, `T` lists agents and active helpers. `A` includes idle helpers.
 Filter by machine, name, number or status. `s` picks a destination for a
 literal message without leaving the current agent or changing its draft.

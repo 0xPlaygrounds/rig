@@ -152,7 +152,7 @@ pub(super) fn writing(world: &mut World) -> Value {
         }
     }
     before.reverse();
-    json!({ "keys": keys.unwrap_or_default(), "before": before })
+    json!({ "keys": keys.unwrap_or_default(), "before": before, "rewind": rig_basics::sessions::forks::can_rewind(world) })
 }
 
 /// Puts `text` in the history of the project, as the terminal does with a draft that was thrown away.

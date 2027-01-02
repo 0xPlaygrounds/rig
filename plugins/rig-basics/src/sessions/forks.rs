@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::sync::Arc;
 
 use rig_core::conversation::{Entry, Lineage};
 use rig_core::serde_json;
@@ -236,6 +237,7 @@ struct Plan {
     action: Selection,
     versions: ((Lineage, u64), (Lineage, u64)),
     abandoned: Vec<Entry>,
+    window: Option<Rewound>,
 }
 
 fn picked(pick: On<Picked>, browsers: Query<&Browsing>, mut commands: Commands) {
@@ -272,12 +274,32 @@ fn picked(pick: On<Picked>, browsers: Query<&Browsing>, mut commands: Commands) 
         action,
         versions: (old, source),
         abandoned,
+        window: None,
     };
     commands.queue(move |world: &mut World| offer(world, plan));
 }
 
-#[cfg(feature = "tui")]
-fn rewind_at(world: &mut World, agent: Entity, id: MessageId) {
+/// Reports a branch and its draft to the requesting view, or why it failed.
+pub type Rewound = Arc<dyn Fn(Result<(AgentId, Option<String>), Notice>) + Send + Sync>;
+
+/// Whether this session offers the transcript rewind binding.
+pub fn can_rewind(world: &World) -> bool {
+    world
+        .get_resource::<BranchGrouping>()
+        .is_some_and(|group| group.0)
+}
+
+/// Rewinds `agent` at `id` using the same cut as the branch picker. A window
+/// receives the result directly instead of changing the terminal's focus.
+pub fn rewind_at(world: &mut World, agent: Entity, id: MessageId, window: Option<Rewound>) {
+    if !can_rewind(world) {
+        refused(
+            world,
+            &window,
+            Notice::error(agent, "Forks and rewind is not enabled."),
+        );
+        return;
+    }
     let action = snapshots(world, agent)
         .ok()
         .map(|family| project_tree(&family, agent))
@@ -291,10 +313,15 @@ fn rewind_at(world: &mut World, agent: Entity, id: MessageId) {
                 action,
                 versions: (version, version),
                 abandoned: Vec::new(),
+                window,
             },
         );
     } else {
-        world.write_message(Notice::error(agent, "That message cannot be rewound."));
+        refused(
+            world,
+            &window,
+            Notice::error(agent, "That message cannot be rewound."),
+        );
     }
 }
 
@@ -305,11 +332,15 @@ fn version(world: &World, agent: Entity) -> Option<(Lineage, u64)> {
 
 fn background_pending(world: &mut World, agent: Entity, source: Entity) -> bool {
     let owns = |agent| super::BackgroundWork::owned_by(world, agent);
-    if !owns(agent) && !owns(source) {
-        return false;
+    owns(agent) || owns(source)
+}
+
+fn refused(world: &mut World, window: &Option<Rewound>, notice: Notice) {
+    if let Some(reply) = window {
+        reply(Err(notice));
+    } else {
+        world.write_message(notice);
     }
-    world.write_message(Notice::error(agent, super::BACKGROUND_PENDING));
-    true
 }
 
 fn allowed(world: &mut World, plan: &Plan) -> bool {
@@ -318,20 +349,27 @@ fn allowed(world: &mut World, plan: &Plan) -> bool {
         .into_iter()
         .any(|agent| world.get::<ActiveTurn>(agent).is_some())
     {
-        world.write_message(Notice::turn_running(plan.old));
+        refused(world, &plan.window, Notice::turn_running(plan.old));
         return false;
     }
     if background_pending(world, plan.old, source) {
+        refused(
+            world,
+            &plan.window,
+            Notice::error(plan.old, super::BACKGROUND_PENDING),
+        );
         return false;
     }
-    if world.get_resource::<ShownAgent>().and_then(|shown| shown.0) != Some(plan.old)
+    if (plan.window.is_none()
+        && world.get_resource::<ShownAgent>().and_then(|shown| shown.0) != Some(plan.old))
         || (version(world, plan.old), version(world, source))
             != (Some(plan.versions.0), Some(plan.versions.1))
     {
-        world.write_message(Notice::error(
-            plan.old,
-            "Branch history changed; reopen /tree.",
-        ));
+        refused(
+            world,
+            &plan.window,
+            Notice::error(plan.old, "Branch history changed; reopen /tree."),
+        );
         return false;
     }
     true
@@ -414,7 +452,10 @@ fn execute(world: &mut World, plan: Plan) {
                     }
                     Err(error) => {
                         let (agent, text) = (plan.old, format!("Could not branch: {error}"));
-                        commands.write_message(Notice::error(agent, text));
+                        let reply = plan.window.clone();
+                        commands.queue(move |world: &mut World| {
+                            refused(world, &reply, Notice::error(agent, text))
+                        });
                     }
                 }
             },
@@ -424,6 +465,20 @@ fn execute(world: &mut World, plan: Plan) {
 fn switched(world: &mut World, target: Entity, plan: Plan) {
     let old = plan.old;
     if target == old {
+        return;
+    }
+    if let Some(reply) = plan.window {
+        let draft = match plan.action {
+            Selection::Branch { draft, .. } => draft,
+            _ => None,
+        };
+        reply(
+            world
+                .get::<AgentId>(target)
+                .cloned()
+                .map(|id| (id, draft))
+                .ok_or_else(|| Notice::error(old, "The branch is gone.")),
+        );
         return;
     }
     show(target, &mut world.commands());
@@ -507,6 +562,7 @@ fn fork(In(args): In<CommandArgs>, mut commands: Commands) {
             return;
         }
         if background_pending(world, agent, agent) {
+            world.write_message(Notice::error(agent, super::BACKGROUND_PENDING));
             return;
         }
         let result = extract(world, agent, through);

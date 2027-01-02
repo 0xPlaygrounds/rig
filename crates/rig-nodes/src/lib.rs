@@ -115,6 +115,10 @@ pub enum SessionCommand {
     Keep {
         text: String,
     },
+    /// Branch at a transcript message. Returns the new agent and its recalled draft.
+    Rewind {
+        message: String,
+    },
     /// Gives back words of a person that no model got, and that none gets then: all that
     /// wait for the agent or that a stopped turn left over, or the `newest` alone.
     Unsent {
@@ -169,6 +173,7 @@ impl SessionCommand {
             | Self::TerminalPaste { .. }
             | Self::TerminalSize { .. } => 32,
             Self::Tree | Self::Complete { .. } | Self::Writing => 2,
+            Self::Rewind { .. } => 65536,
             Self::Unsent { .. } => 2048,
             Self::Keep { .. } => 32768,
             Self::Work => 64,
