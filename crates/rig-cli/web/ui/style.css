@@ -25,7 +25,7 @@ a:any-link { color: var(--text); text-decoration-color: var(--warm); text-underl
 #agents button { position: relative; min-height: 48px; padding: 2px 50px 2px 30px; text-align: left; font-size: 13px; line-height: 18px; background: var(--back); border: 1px solid var(--line); }
 #agents .name, #agents .status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #agents .status { color: var(--grey); font-size: 12px; line-height: 16px; }
-#agents [aria-current=true] { border-color: var(--warm); background: var(--tint); }
+#agents [aria-current=true] { border-color: var(--text); background: var(--tint); }
 #agents [aria-current=true] .name { font-weight: 700; }
 /* A mark and a word for what each does. A color is never all there is. */
 #agents button::before { content: "·"; position: absolute; left: 9px; top: 50%; transform: translateY(-50%); font-size: 15px; color: var(--grey); }

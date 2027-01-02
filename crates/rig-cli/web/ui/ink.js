@@ -97,7 +97,7 @@ function drawInk(out, b, G) {
 }
 
 // --- Evolution ----------------------------------------------------------------
-const still = { t: 0, look: [0, 0], eyes: "open", wag: 0, lift: 0, twitch: 0, blush: 0, energy: 0, mood: "idle", tones: [["#e8e2d2", "#b8b0a0"]], s: { cpu: 0, mem: 0, hot: 0, low: 0 } };
+const still = { t: 0, look: [0, 0], eyes: "open", wag: 0, lift: 0, twitch: 0, blush: 0, energy: 0, mood: "idle", tones: [["#ffffff", "#7d818c"]], s: { cpu: 0, mem: 0, hot: 0, low: 0 } };
 function portrait(g) { const p = new Pix(...BOX); drawInk(p, still, read(g)); return p.a.map(c => c && c !== "#000" ? 1 : 0); }
 // A kit must fit her box, have eyes apart and inside her head, and stay mostly dark.
 function viable(g) {
