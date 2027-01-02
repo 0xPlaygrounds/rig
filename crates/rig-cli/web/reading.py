@@ -61,6 +61,40 @@ Name | Value
     assert answer.locator('input:checked').count() == 1
 
 
+def selection(page):
+    first = 'alpha-beta https://example.org/read?x=1 ' + 'wrapped ' * 12 + 'end'
+    text = first + '\nlast'
+    chat(page, dict(kind='user', text=text))
+    user = page.locator('.user')
+    user.evaluate('n => n.scrollIntoView()')
+
+    def point(index):
+        return user.evaluate("""(n, i) => {
+            const r = document.createRange()
+            r.setStart(n.firstChild, i)
+            r.setEnd(n.firstChild, i + 1)
+            const {x, y, height} = r.getBoundingClientRect()
+            return [x + 1, y + height / 2]
+        }""", index)
+
+    def copied(expected, count):
+        assert page.locator('#copied').all_text_contents() == [f'Copied {count} line' + ('s' if count > 1 else '')], expected
+        box = page.locator('textarea:visible')
+        box.fill('')
+        box.press('Control+v')
+        assert box.input_value() == expected, (expected, box.input_value())
+
+    for n, i, expected in [(2, 3, 'alpha-beta'), (2, 20, 'https://example.org/read?x=1'),
+                           (3, 3, first), (4, 3, text)]:
+        page.page.mouse.click(*point(i), click_count=n)
+        copied(expected, 2 if n == 4 else 1)
+    page.page.mouse.move(*point(1))
+    page.page.mouse.down()
+    page.page.mouse.move(*point(len(text) - 1), steps=12)
+    page.page.mouse.up()
+    copied(text[1:-1], 2)
+
+
 with sync_playwright() as pw:
     failures = []
     for engine in [pw.firefox, pw.chromium]:
@@ -68,13 +102,15 @@ with sync_playwright() as pw:
         page = browser.new_page(viewport=dict(width=780, height=620))
         page.set_default_timeout(3000)
         page.on('pageerror', lambda error: failures.append(str(error)))
-        page.route('http://rig.test/**', lambda route: route.fulfill(path=WEB / route.request.url.split('rig.test/')[1]))
-        page.route("**/*.woff2", lambda route: route.fulfill(path=WEB / "fonts" / route.request.url.split("/")[-1]))
+        page.route('http://rig.test/**', lambda route: route.fulfill(headers={'Access-Control-Allow-Origin': '*'}, path=WEB / route.request.url.split('rig.test/')[1]))
+        page.route("**/*.woff2", lambda route: route.fulfill(headers={'Access-Control-Allow-Origin': '*'}, path=WEB / "fonts" / route.request.url.split("/")[-1]))
         page.add_init_script('window.rig = {listen: f => window.tell = f, send() {}}')
-        page.goto('http://rig.test/ui/index.html')
-        for check in [changes, markdown]:
+        page.set_content('<iframe sandbox="allow-scripts" style="position:fixed;inset:0;border:0;width:100%;height:100%" src="http://rig.test/ui/index.html"></iframe>')
+        frame = page.frames[1]
+        frame.wait_for_function('typeof tell === "function"')
+        for check in [changes, markdown, selection]:
             try:
-                check(page)
+                check(frame)
                 print(engine.name, check.__name__, 'ok')
             except Exception as error:
                 failures.append((engine.name, check.__name__, repr(error)))
