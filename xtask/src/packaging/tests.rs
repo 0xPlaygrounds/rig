@@ -201,3 +201,22 @@ fn the_holder_must_not_require_viewer_dependencies() {
         ])
     );
 }
+
+#[test]
+fn pairing_extends_the_network_without_making_its_dependencies_part_of_the_protocol() {
+    let manifest = crate::workspace_root().join("crates/rig-nodes/Cargo.toml");
+    let metadata = json!({"packages": [{
+        "name": "rig-nodes", "manifest_path": manifest,
+        "features": {"pairing": ["network", "dep:bip39", "dep:rig-tui"], "test-utils": ["network"]},
+        "dependencies": [{"name": "serde", "optional": false}, {"name": "bip39", "optional": false}]
+    }]});
+    let failures = super::packages(&metadata)
+        .and_then(|packages| super::features_name_their_own_dependencies(&packages));
+    assert_eq!(
+        failures,
+        Ok(vec![
+            "rig-nodes: `bip39` must be optional".into(),
+            "rig-nodes/pairing: module does not use `dep:rig-tui`".into(),
+        ])
+    );
+}

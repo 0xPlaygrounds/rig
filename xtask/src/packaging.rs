@@ -268,6 +268,7 @@ fn features_name_their_own_dependencies(
         let shared: &[&str] = match name {
             "rig-mcp-client" => &["mcp", "approval", "config"],
             "rig-workspaces" => &["hold"],
+            "rig-nodes" => &["lib", "page", "reader"],
             _ => &[],
         };
         let mut baseline = Vec::new();
@@ -280,15 +281,20 @@ fn features_name_their_own_dependencies(
             }
         }
         for (feature, edges) in &package.features {
-            let sources = package.module_sources(feature)?;
+            let module = match (name, feature.as_str()) {
+                ("rig-nodes", "pairing") => "network/pairing",
+                _ => feature,
+            };
+            let sources = package.module_sources(module)?;
             for edge in edges {
-                // Weak TLS forwarding doesn't activate a driver. Only the
-                // TLS policy and the workspace viewer are on by default.
+                // Weak TLS forwarding doesn't activate a driver. The other
+                // edges select defaults or extend the node's network.
                 if edge.contains("?/")
                     || matches!(
                         (name, feature.as_str(), edge.as_str()),
                         ("rig-vector-stores", "default", "rustls")
                             | ("rig-workspaces", "default", "plugin")
+                            | ("rig-nodes", "pairing" | "test-utils", "network")
                     )
                 {
                     continue;
