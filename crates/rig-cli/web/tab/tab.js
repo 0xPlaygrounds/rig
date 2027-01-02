@@ -97,7 +97,6 @@ async function greet() {
   const let_in = await post('prove', { word, other: theirs.other, proof: await proof(key, 'tab', word, theirs.other) })
   if (!let_in) return 'lost'
   token = let_in.token
-  document.querySelector('#machine').replaceChildren(new Option('This machine', 'local'), ...let_in.peers.map(([id, name]) => new Option(name, id)))
   // Rig was updated.
   if (build !== null && build !== let_in.build && await delivered()) { location.reload(); await new Promise(() => {}) }
   build = let_in.build
@@ -105,6 +104,13 @@ async function greet() {
 }
 
 const hear = {
+  machines({ peers }) {
+    const select = document.querySelector('#machine')
+    const before = select.options.length ? select.value : 'local'
+    select.replaceChildren(new Option('This machine', 'local'), ...peers.map(([id, name]) => new Option(name, id)))
+    // Removing the selected peer must never turn a remote start into a local one.
+    select.value = before
+  },
   tell({ messages }) { tell(withHeld(messages)) },
   all({ messages }) {
     if (live) tell(withHeld(messages))

@@ -42,7 +42,7 @@ fn the_tab_works_under_the_hands_of_a_person() {
         dir,
     };
     let page = home.join("page");
-    assert!(fs::create_dir(&page).is_ok());
+    assert!(fs::create_dir(&DirBuilder::new(), &page).is_ok());
     let (_, file) = seat.code();
 
     let child = Command::new("node")

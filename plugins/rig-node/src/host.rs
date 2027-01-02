@@ -19,10 +19,9 @@ impl Plugin for RigNodePlugin {
             return;
         }
         if app.runs_front("node-owner")
-            || app
-                .world()
-                .get_resource::<Invoked>()
-                .is_some_and(Invoked::interactive)
+            || app.world().get_resource::<Invoked>().is_some_and(|run| {
+                run.interactive() && run.args.command.is_none() && !run.args.has_flag("json")
+            })
         {
             crate::owner::install(app);
         } else {

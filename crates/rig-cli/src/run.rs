@@ -236,8 +236,13 @@ pub fn run(
             || !terminal
             || command.is_some_and(|command| !command.terminal));
     #[cfg(unix)]
-    if !headless && !safe && invocation.command.is_none() && crate::node::enabled(home)? {
-        crate::node::ensure(home)?;
+    if !headless
+        && !safe
+        && invocation.command.is_none()
+        && !invocation.has_flag("json")
+        && crate::node::enabled(home)?
+    {
+        crate::node::ensure(&launch)?;
     }
     let mut ended = run_agent(launch, run.dir(), invocation, headless, claimed, running)?;
     ended.screen.close(ended.said);

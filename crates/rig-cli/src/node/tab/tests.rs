@@ -351,7 +351,7 @@ fn an_edit_is_offered_once_it_rests_and_not_again_once_it_failed() {
     let (send, mut lines) = mpsc::unbounded_channel();
     inner.news = Some(send);
     let folder = inner.home.join("page");
-    assert!(fs::create_dir(&folder).is_ok());
+    assert!(fs::create_dir(&DirBuilder::new(), &folder).is_ok());
     let edit = |text: &str| assert!(fs::write(folder.join("app.js"), text).is_ok());
     let mut offers = |inner: &mut Inner| {
         assert!(inner.offer().is_ok());
@@ -390,7 +390,7 @@ fn a_verdict_is_of_the_offer_that_was_tried_and_a_change_says_if_it_failed() {
     let (digest, src) = {
         let mut inner = seat.tab.lock();
         let folder = inner.home.join("page");
-        assert!(fs::create_dir(&folder).is_ok());
+        assert!(fs::create_dir(&DirBuilder::new(), &folder).is_ok());
         assert!(fs::write(folder.join("app.js"), "edited").is_ok());
         assert!(inner.offer().is_ok() && inner.offer().is_ok());
         let (digest, host) = need(inner.offered.clone(), "nothing is offered");

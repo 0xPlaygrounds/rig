@@ -5,7 +5,10 @@ mod tab;
 mod tests;
 
 use crate::run::{ask_secret, refused};
-use rig_harness_protocol::{DescribedSecret, Home, config, launch::Launch};
+use rig_harness_protocol::{
+    DescribedSecret, Home, config,
+    launch::{Launch, Purpose},
+};
 use rig_nodes::{PAIRING_DEFAULT, PairedNode};
 use serde_json::{Value, json};
 use std::{
@@ -82,7 +85,8 @@ fn absent(e: &io::Error) -> bool {
     )
 }
 
-pub(super) fn ensure(home: &Home) -> io::Result<()> {
+pub(super) fn ensure(launch: &Launch) -> io::Result<()> {
+    let home = &launch.home();
     let mut child = None;
     let began = Instant::now();
     loop {
@@ -93,7 +97,7 @@ pub(super) fn ensure(home: &Home) -> io::Result<()> {
             Err(e) => return Err(e),
         }
         if child.is_none() {
-            let mut cmd = Command::new(std::env::current_exe()?);
+            let mut cmd = launch.build_child(Purpose::Node);
             detach(&mut cmd);
             child = Some(cmd.args(["node", "serve"]).spawn()?);
         }
@@ -109,7 +113,7 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
                 .worker_threads(2)
                 .enable_all()
                 .build()?
-                .block_on(daemon::serve(&home))
+                .block_on(daemon::serve(launch))
                 .map_err(|why| format!("{why:#}"))?;
         }
         ["status"] => match request(&home, json!({"status":true})) {
@@ -165,18 +169,14 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
             Err(e) => return Err(e.into()),
         },
         ["open"] | ["open", "--built-in"] => {
-            ensure(&home)?;
+            ensure(launch)?;
             let (_, v) = request(
                 &home,
                 json!({"open":if words.len()==2 {"built-in"}else{"current"}}),
             )?;
             let file = v.as_str().ok_or("missing page file")?;
-            let opener = if cfg!(target_os = "macos") {
-                "open"
-            } else {
-                "xdg-open"
-            };
-            if !Command::new(opener)
+            if !launch
+                .build_child(Purpose::Browser)
                 .arg(file)
                 .spawn()
                 .and_then(|mut p| p.wait())
@@ -187,7 +187,7 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
         }
         ["invite" | "pair"] if !launch.terminal => return Ok(refused("pair at a terminal")),
         ["invite"] => {
-            ensure(&home)?;
+            ensure(launch)?;
             println!("{PAIRING_DEFAULT}");
             let (mut w, code) = request(&home, json!({"invite":true}))?;
             println!(
@@ -208,7 +208,7 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
             read(&mut w)?;
         }
         ["pair"] => {
-            ensure(&home)?;
+            ensure(launch)?;
             println!("{PAIRING_DEFAULT}");
             let secret = DescribedSecret {
                 name: "not shown as you type".into(),

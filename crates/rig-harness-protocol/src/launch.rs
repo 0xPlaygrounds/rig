@@ -219,6 +219,10 @@ pub enum Purpose<'a> {
     /// it there, building the agent: it gets the home, the source and the
     /// session, so a `/update`'s build stages for that session.
     Rebuild,
+    /// A fresh node or session launcher, with home and source but no session.
+    Node,
+    /// The system browser opener, without launch state.
+    Browser,
     /// `stty`, on the launcher's terminal.
     Stty,
 }
@@ -468,6 +472,16 @@ impl Launch {
                 }
                 command
             }
+            Purpose::Node => {
+                let mut command = self.bare(&self.launcher);
+                self.paths(&mut command);
+                command
+            }
+            Purpose::Browser => self.bare(if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            }),
             Purpose::Stty => self.bare("stty"),
         }
     }

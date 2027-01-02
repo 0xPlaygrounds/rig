@@ -32,10 +32,19 @@ jobs:
       - uses: ./.github/actions/rust-setup
         with:
           nextest: "true"
+          components: clippy
       - run: |
           export RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
-          cargo nextest run --locked --no-fail-fast --retries 0 -p rig-cli -p rig-nodes -p rig-node --lib --features rig-nodes/test-utils
+          cargo nextest run --locked --no-fail-fast --retries 0 -p rig-cli -p rig-nodes -p rig-node -p rig-harness-protocol --lib --features rig-nodes/test-utils
+      - if: ${{ !cancelled() }}
+        run: node crates/rig-cli/web/run.js
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --locked --no-deps --all-targets -p rig-cli -p rig-node -p rig-nodes -p rig-harness-protocol -- -D warnings
   rejection:
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [ownership-start, ownership-submit, ownership-update, removal, removal-dies]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -60,13 +69,9 @@ jobs:
           RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0' cargo build --locked -p rig-nodes-conformance --bins
           mkdir "$LAB/port"
           cp target/debug/nodes-port "$LAB/port/"
-          base=$LAB
-          code=0
-          for test in ownership-start ownership-submit ownership-update removal removal-dies; do
-            export LAB=$(mktemp -d /tmp/c.XXXXXXXX)
-            mkdir "$LAB/lookup"
-            ln -s "$base"/{seed,cargo,port} "$LAB/"
-            cp "$base/rig" "$LAB/rig"
-            timeout 360 target/debug/rejection "$test" || code=1
-          done
-          exit "$code"
+          timeout 480 target/debug/rejection '${{ matrix.case }}' || {
+            find "$LAB/bravo" -name '*.log' -exec tail -15 {} \;
+            find "$LAB/bravo/rig/node" -name 'start-*' -print
+            ps -eo pid,ppid,sid,stat,comm | grep -E 'rig|cargo|rustc' || true
+            exit 1
+          }

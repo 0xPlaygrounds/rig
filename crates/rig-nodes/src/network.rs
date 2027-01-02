@@ -1,13 +1,19 @@
 use crate::{MAX_REQUEST, Op, Reject, Reply, Request, Target};
 use anyhow::{Context, Result, ensure};
 use iroh::{
-    Endpoint, EndpointAddr, RelayMode,
-    endpoint::{Builder, Connection, QuicTransportConfig, RecvStream, SendStream, presets},
+    Endpoint,
+    endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream},
 };
+#[cfg(any(test, feature = "test-utils"))]
+use iroh::{
+    EndpointAddr, RelayMode,
+    endpoint::{Builder, presets},
+};
+#[cfg(any(test, feature = "test-utils"))]
+use std::net::Ipv4Addr;
 use std::{
     collections::HashMap,
     future::poll_fn,
-    net::Ipv4Addr,
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     task::Poll,
@@ -23,6 +29,7 @@ pub(crate) mod pairing;
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(test, feature = "test-utils"))]
 const ALPN: &[u8] = b"rig/nodes/1";
 const DEADLINE: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 20;
@@ -39,6 +46,7 @@ fn transport() -> QuicTransportConfig {
         .build()
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 fn endpoint() -> Builder {
     Endpoint::builder(presets::Minimal)
         .transport_config(transport())

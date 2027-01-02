@@ -1,12 +1,20 @@
 //! One identity and page per private Rig home. Owners connect back after a restart.
 use super::tab::Tab;
 use anyhow::{Context, Result, ensure};
-use rig_harness_protocol::Home;
+use rig_harness_protocol::{
+    fs,
+    launch::{Launch, Purpose},
+};
 use rig_nodes::{Op, PairedNode, Reject, Reply, Request, SessionRow, Target};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap, env, fs, io::Write, os::unix::fs::PermissionsExt, path::PathBuf,
-    process::Command, sync::Arc, time::Duration,
+    collections::BTreeMap,
+    fs::{OpenOptions, Permissions},
+    io::Write,
+    os::unix::fs::{FileTypeExt, PermissionsExt},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -37,6 +45,7 @@ struct Show {
     bare: bool,
 }
 pub(super) struct Desk {
+    launcher: Launch,
     pick: std::sync::Mutex<Pick>,
     show: Mutex<Show>,
     news: tokio::sync::watch::Sender<u64>,
@@ -62,13 +71,14 @@ fn safe(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 impl Desk {
-    pub(super) fn open(node: PairedNode, dir: PathBuf) -> Result<Arc<Self>> {
+    pub(super) fn open(node: PairedNode, dir: PathBuf, launcher: Launch) -> Result<Arc<Self>> {
         let pick = match fs::read(dir.join("pick")) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Pick::default(),
             Err(e) => return Err(e.into()),
         };
         Ok(Arc::new(Self {
+            launcher,
             pick: std::sync::Mutex::new(pick),
             show: Mutex::default(),
             news: tokio::sync::watch::channel(0).0,
@@ -109,14 +119,20 @@ impl Desk {
             });
         }
         ensure!(
-            super::enabled(&Home::from_env()).map_err(|why| anyhow::anyhow!(why.to_string()))?,
+            super::enabled(&self.launcher.home())
+                .map_err(|why| anyhow::anyhow!(why.to_string()))?,
             "enable rig_node::RigNodePlugin before starting sessions"
         );
-        let work = env::current_dir()?.join(folder);
+        let work = self
+            .launcher
+            .here
+            .as_deref()
+            .context("no working directory")?
+            .join(folder);
         fs::create_dir_all(&work)?;
-        ensure!(work.symlink_metadata()?.is_dir(), "not directory");
+        ensure!(fs::symlink_metadata(&work)?.is_dir(), "not directory");
         let run = Uuid::new_v4().to_string();
-        let mut cmd = Command::new(env::current_exe()?);
+        let mut cmd = self.launcher.build_child(Purpose::Node);
         super::detach(&mut cmd);
         cmd.current_dir(work)
             .env("RIG_NODE_START", id)
@@ -129,7 +145,7 @@ impl Desk {
         writeln!(tmp, "{}", json!({"op":op,"run":run}))?;
         tmp.as_file().sync_all()?;
         tmp.persist_noclobber(key)?;
-        fs::File::open(&self.dir)?.sync_all()?;
+        fs::open(OpenOptions::new().read(true), &self.dir)?.sync_all()?;
         let mut child = cmd.spawn()?;
         std::thread::spawn(move || {
             eprintln!("launcher {} exit {:?}", child.id(), child.wait());
@@ -274,13 +290,9 @@ impl Desk {
             revision: revision.checked_add(1).context("revision exhausted")?,
             target,
         };
-        let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
-        write!(tmp, "{}", json!(next))?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(self.dir.join("pick"))?;
+        fs::replace(&self.dir.join("pick"), &serde_json::to_vec(&next)?)?;
         *pick = next;
         self.news.send_modify(|at| *at += 1);
-        fs::File::open(&self.dir)?.sync_all()?;
         Ok(json!({"revision":pick.revision}))
     }
     /// The companion, for as long as it is connected: each line is all it has to know.
@@ -500,7 +512,6 @@ impl Desk {
         write(w, response).await
     }
 }
-#[cfg(not(feature = "isolated-node"))]
 fn machine() -> String {
     let name = rustix::system::uname();
     let name = name.nodename().to_string_lossy();
@@ -514,6 +525,7 @@ fn machine() -> String {
 #[cfg(feature = "isolated-node")]
 async fn isolated(dir: &std::path::Path) -> Result<PairedNode> {
     use iroh::address_lookup::memory::MemoryLookup;
+    use std::env;
     ensure!(
         env::var("GITHUB_ACTIONS").as_deref() == Ok("true"),
         "CI only"
@@ -521,7 +533,7 @@ async fn isolated(dir: &std::path::Path) -> Result<PairedNode> {
     let name = env::var("CROSS_NAME")?;
     let lookup = MemoryLookup::new();
     let port = env::var("CROSS_PORT")?.parse()?;
-    let (node, address) = PairedNode::isolated(&dir, &name, port, lookup.clone()).await?;
+    let (node, address) = PairedNode::isolated(dir, &name, port, lookup.clone()).await?;
     eprintln!("{name}: {address:?}");
     let discovery = PathBuf::from(env::var_os("CROSS_LOOKUP").context("lookup")?);
     let publish = env::var_os("CROSS_PRIVATE")
@@ -543,19 +555,30 @@ async fn isolated(dir: &std::path::Path) -> Result<PairedNode> {
     Ok(node)
 }
 
-pub(super) async fn serve(home: &Home) -> Result<()> {
-    let dir = home.node();
-    #[cfg(not(feature = "isolated-node"))]
-    let node = PairedNode::open(&dir, &machine()).await?;
+async fn open_node(dir: &std::path::Path) -> Result<PairedNode> {
     #[cfg(feature = "isolated-node")]
-    let node = isolated(&dir).await?;
+    if std::env::var_os("CROSS_LOOKUP").is_some() {
+        return isolated(dir).await;
+    }
+    PairedNode::open(dir, &machine()).await
+}
+
+pub(super) async fn serve(launch: &Launch) -> Result<()> {
+    let home = launch.home();
+    let dir = home.node();
+    let node = open_node(&dir).await?;
     let socket = dir.join("control.sock");
     if socket.try_exists()? {
+        ensure!(
+            fs::symlink_metadata(&socket)?.file_type().is_socket(),
+            "not a node socket: {}",
+            socket.display()
+        );
         fs::remove_file(&socket)?;
     }
     let listener = UnixListener::bind(&socket)?;
-    fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
-    let desk = Desk::open(node.clone(), dir)?;
+    fs::set_permissions(socket, Permissions::from_mode(0o600))?;
+    let desk = Desk::open(node.clone(), dir, launch.clone())?;
     desk.publish("", "")?;
     let service = desk.clone();
     tokio::spawn(async move {
@@ -588,6 +611,12 @@ pub(super) async fn serve(home: &Home) -> Result<()> {
                 return Ok(());
             }
         };
+        if !stream
+            .peer_cred()
+            .is_ok_and(|cred| cred.uid() == rustix::process::geteuid().as_raw())
+        {
+            continue;
+        }
         let d = desk.clone();
         let tab = tab.clone();
         tokio::spawn(async move {

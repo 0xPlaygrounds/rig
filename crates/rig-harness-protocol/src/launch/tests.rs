@@ -102,6 +102,8 @@ fn children(launch: &Launch) -> Vec<Command> {
         Purpose::Install(Path::new("/opt/rig")),
         Purpose::Git(Path::new("/src/rig")),
         Purpose::Rebuild,
+        Purpose::Node,
+        Purpose::Browser,
         Purpose::Stty,
     ];
     // A new purpose fails to compile here until it is listed above.
@@ -111,6 +113,8 @@ fn children(launch: &Launch) -> Vec<Command> {
             | Purpose::Install(_)
             | Purpose::Git(_)
             | Purpose::Rebuild
+            | Purpose::Node
+            | Purpose::Browser
             | Purpose::Stty => {}
         }
     }
@@ -210,6 +214,10 @@ fn each_process_gets_only_the_variables_it_is_told() {
     .map(|(name, value)| (name.to_owned(), value.to_owned()))
     .into();
     assert_eq!(set(&rebuild), expected);
+    let mut node = expected;
+    node.remove(env::SESSION);
+    assert_eq!(set(&launch.build_child(Purpose::Node)), node);
+    assert!(set(&launch.build_child(Purpose::Browser)).is_empty());
     assert!(set(&launch.build_child(Purpose::Cargo)).is_empty());
 
     // An ACP session's agent, started by the router with a launch of its

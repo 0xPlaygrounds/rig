@@ -88,8 +88,13 @@ impl Running {
         self.app.world().resource::<rig_node::Node>().client()
     }
     pub(super) fn route(&self, node: &PairedNode, home: &Path) -> Arc<Router> {
+        let root = rig_harness_protocol::Home::at(need(home.parent(), "no parent"));
+        let launch = need(
+            crate::test_launch(&root, &home.join("rig")).ok(),
+            "no launch",
+        );
         let desk = need(
-            Router::open(node.clone(), home.to_owned()).ok(),
+            Router::open(node.clone(), home.to_owned(), launch).ok(),
             "no router",
         );
         let _guard = self.runtime.enter();

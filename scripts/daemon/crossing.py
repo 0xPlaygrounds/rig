@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess as sp
 import sys
 import threading
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 from lab import Machine, pair, wait
 
 requests=[]
@@ -77,8 +77,8 @@ def select(session):
 
 
 def crossing():
-    pair(a,b)
     open_page()
+    pair(a,b)
     peer=a.ask({'status':True})['peers'][0][0]
     nodes=[('local',a), (peer,b)]
     for node,m in nodes:
@@ -90,7 +90,7 @@ def crossing():
         page.fill('#folder','page')
         print('page start',m.name)
         page.click('#launch button')
-        page.wait_for_function('document.querySelector("#result").value === "Starting"')
+        expect(page.locator('#result')).to_have_text('Starting',timeout=15000)
         page.click('#start summary')
         assert cli({'Start':dict(id='terminal',folder='terminal',resume=None)},node)=='Starting'
     owners=[]
@@ -201,6 +201,10 @@ def crossing():
         wait(lambda:cli('Sessions',node)=={'Sessions':[]})
     assert a.ask({'pick':True})==dict(revision=2,target=chosen)
     print('PASS stopped all four, no fallback from a missing pick')
+    from wake import wake
+    wake(a,b,lambda:cli('Sessions',peer)=={'Sessions':[]})
+    sp.run([a.env['CROSS_RIG'],'node','shutdown'],env=a.env,check=True)
+    assert a.proc.wait(15)==0
     # Give each plain invocation a real terminal, no front flags or node command.
     terminals=[]
     for name in ('plain1','plain2'):
@@ -209,6 +213,14 @@ def crossing():
         log=a.home/(name+'.log')
         terminals.append(sp.Popen(['script','-qec',a.env['CROSS_RIG'],log],
             env={**a.env,'TERM':'xterm-256color'},cwd=work,stdin=sp.PIPE,stdout=sp.DEVNULL))
+    def autostarted():
+        assert all(p.poll() is None for p in terminals), 'plain rig exited'
+        try:
+            return a.ask({'status':True})['pid'] != a.proc.pid
+        except (FileNotFoundError, ConnectionRefusedError):
+            return False
+    wait(autostarted,90)
+    open_page()
     wait(lambda:len(roster('local'))==2,90)
     plain=roster('local')
     assert len({s['id'] for s in plain})==2
@@ -220,8 +232,7 @@ def crossing():
     for p in terminals:
         assert p.wait(15)==0
 
-    from wake import wake
-    wake(a,b,lambda:cli('Sessions',peer)=={'Sessions':[]})
+    sp.run([a.env['CROSS_RIG'],'node','shutdown'],env=a.env,check=True)
 
 
 model=ThreadingHTTPServer(('127.0.0.1',11434),Model)

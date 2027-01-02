@@ -12,7 +12,7 @@
 //! agent as the person.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::DirBuilder;
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures::stream;
 use hmac::{Hmac, KeyInit, Mac};
-use rig_harness_protocol::fs::replace;
+use rig_harness_protocol::fs::{self, replace};
 use rig_nodes::{Action, Desk, Lost, Op, Page, PairedNode, Reply, Tell};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -138,6 +138,7 @@ struct Inner {
     seen: Option<String>,
     /// One that did not pass, or failed in use. It is not offered again.
     refused: Option<String>,
+    peers: Option<Vec<(String, String)>>,
     page: Page,
     choice: Arc<Router>,
     /// What the person is told of this start, each time a page is loaded.
@@ -351,7 +352,12 @@ impl Inner {
         let now = now.map_or(0, |now| now.as_millis());
         self.page.at(u64::try_from(now).unwrap_or(u64::MAX));
         let mut machines = vec![(self.node.id(), self.node.name())];
-        machines.extend(self.node.peers());
+        let peers = self.node.peers();
+        if self.news.is_some() && self.peers.as_ref() != Some(&peers) {
+            self.say(json!({"t":"machines", "peers":peers}).to_string());
+            self.peers = Some(peers.clone());
+        }
+        machines.extend(peers);
         self.page.machines(machines);
     }
 }
@@ -389,7 +395,7 @@ fn read(dir: &Path) -> Option<BTreeMap<String, Vec<u8>>> {
 fn prepare(dir: &Path, files: &BTreeMap<String, Vec<u8>>) -> std::io::Result<PathBuf> {
     let beside = dir.with_extension("new");
     let _ = fs::remove_dir_all(&beside);
-    fs::DirBuilder::new().mode(0o700).create(&beside)?;
+    fs::create_dir(DirBuilder::new().mode(0o700), &beside)?;
     for (name, bytes) in files {
         fs::write(beside.join(name), bytes)?;
     }
@@ -403,10 +409,7 @@ fn runtime(home: &Path) -> std::io::Result<PathBuf> {
     let mac = || cfg!(target_os = "macos").then(std::env::temp_dir);
     let dir = dir.filter(|dir| dir.is_absolute()).or_else(mac);
     let dir = dir.map_or_else(|| home.join("open"), |dir| dir.join("rig"));
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
+    fs::create_dir(DirBuilder::new().recursive(true).mode(0o700), &dir)?;
     let mode = fs::symlink_metadata(&dir)?;
     if !mode.is_dir() || mode.permissions().mode() & 0o077 != 0 {
         let why = format!("{} is not private", dir.display());
@@ -463,6 +466,7 @@ impl Tab {
             offered: None,
             seen: None,
             refused: None,
+            peers: None,
             page,
             choice: reach.clone(),
             notice,
@@ -835,7 +839,7 @@ fn prove(tab: &Tab, body: &[u8]) -> Option<Value> {
     for (.., text) in OURS {
         build.update(Sha256::digest(text));
     }
-    Some(json!({"token": token, "build": hex(&build.finalize()), "peers":inner.node.peers()}))
+    Some(json!({"token": token, "build": hex(&build.finalize())}))
 }
 
 /// What is new, a line of JSON each, until the tab is gone or another is in use.
@@ -846,6 +850,7 @@ fn news(tab: &Tab, headers: &HeaderMap) -> Response {
         return no(StatusCode::FORBIDDEN, "Not allowed");
     }
     inner.news = Some(send);
+    inner.peers = None;
     let _ = inner.pages();
     // A machine can have been taken out while no tab was open.
     inner.now();
