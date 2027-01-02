@@ -36,6 +36,9 @@
     post({ command: key })
   }, true)
 
+  // A click into the page says that the person wants to write here, also beside an open form.
+  addEventListener('pointerdown', event => { if (event.isTrusted) post({ touched: true }) }, true)
+
   /** Where `word` is laid out, and where it can be read now. */
   function count(word) {
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
@@ -129,7 +132,11 @@
   const typed = () => [...document.querySelectorAll('textarea, input:not([type]), input[type=text]')].find(node => node.getClientRects().length)
   const cursor = () => { const at = typed(); return at && { from: at.selectionStart, to: at.selectionEnd, has: document.activeElement === at } }
   const point = ({ from, to, has }) => { const at = typed(); if (has) at?.focus(); at?.setSelectionRange(from, to) }
-  const asks = { count, control, textBox, drawn, cursor, point, alive: () => true, size: now => { document.documentElement.style.fontSize = `${now}px` }, ...trial ? act : {} }
+  /** What had the keys last in the page. It forgets that itself when the tab takes them. */
+  let had = null
+  addEventListener('focusin', ({ target }) => { had = target }, true)
+  const keys = () => { const to = had?.isConnected && had.getClientRects().length ? had : typed(); to?.focus(); return !!to }
+  const asks = { keys, count, control, textBox, drawn, cursor, point, alive: () => true, size: now => { document.documentElement.style.fontSize = `${now}px` }, ...trial ? act : {} }
 
   const take = {
     tell({ messages }) { if (typeof hear !== 'function') throw new Error('The page did not call rig.listen'); hear(messages) },

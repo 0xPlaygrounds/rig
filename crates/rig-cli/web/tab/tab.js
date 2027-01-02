@@ -217,10 +217,26 @@ let live = null
 let pages = []
 let trying = Promise.resolve()
 /** What the page in use can do here. One that is not yet, or no more, can do nothing. */
-const inUse = { asked: (action, page) => { if (page === live) asked(action) }, command: (key, page) => { if (page === live) command(key) }, then: (key, page) => { if (page === live && !menu.hidden) pressed({ key }) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
+const inUse = { touched: page => { if (page === live) { aside = true; keys() } }, asked: (action, page) => { if (page === live) asked(action) }, command: (key, page) => { if (page === live) command(key) }, then: (key, page) => { if (page === live && !menu.hidden) pressed({ key }) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
 
-/** Gives the page the keys, unless the person is in the list of commands or the form. */
-function toPage() { if (menu.hidden && launch.hidden) live?.frame.focus() }
+// Who has the keys: the list of commands while it is open, else the form, else the page.
+// This is the only place that gives them. Whatever opens, closes or takes them calls `keys`.
+/** Whether the person went from the open form into the page, and writes there. */
+let aside = false
+function keys() {
+  const has = document.activeElement
+  const over = !menu.hidden ? menu : !launch.hidden && !aside ? launch : null
+  // What Rig says has buttons, and one that was reached with Tab keeps them.
+  if (over ? over.contains(has) : has === live?.frame || !bar.hidden && bar.contains(has)) return
+  if (over) return (over === folder.form ? folder : finds ? find : menu).focus()
+  if (!live) return
+  // The frame alone is not enough: what had the keys in the page has lost them, and only the
+  // page can give them back. Firefox also forgets a focus that is set while what had it goes.
+  live.frame.focus()
+  live.ask('keys').catch(() => {})
+}
+// A page can take the focus at any time, and no browser keeps it from that, not even with `inert`.
+document.addEventListener('focusout', () => setTimeout(keys))
 
 /** Opens what was in use last, or the next one that works. */
 async function first(messages) {
@@ -242,8 +258,7 @@ async function first(messages) {
     live = opened
     live.digest = page.digest
     live.frame.className = 'shown'
-    live.frame.inert = !menu.hidden
-    toPage()
+    keys()
     if (page !== pages[0]) { say({ use: page.digest }); note(`The last page failed: ${problem.message}`) }
     const cursor = sessionStorage.getItem('cursor')
     sessionStorage.removeItem('cursor')
@@ -345,13 +360,17 @@ function arrivals() {
   note(`${agent.name} is ready.`, ['Show it', () => { note(''); tell(turnTo(agent.target)) }])
   return []
 }
-function turnTo(target) { live?.frame.focus(); return [{ t: 'turn', target }] }
+function turnTo(target) { keys(); return [{ t: 'turn', target }] }
 
-function show(shown) { launch.hidden = !shown; if (!shown) live?.frame.focus() }
+function show(shown) {
+  if (shown && launch.hidden) aside = false
+  launch.hidden = !shown
+  keys()
+}
+launch.addEventListener('focusin', () => { aside = false })
 function opens() {
   show(true)
   choices()
-  folder.focus()
 }
 launch.onkeydown = event => { if (event.key === 'Escape') show(false) }
 /** Fills in the models of the machine, the usual one first and chosen. */
@@ -480,16 +499,13 @@ function commands(named) {
   ;[finds, chosen, find.value, find.hidden] = [named, 0, '', !named]
   menu.hidden = false
   menu.tabIndex = -1
-  // A click beside the list is then the tab's, and closes it.
-  if (live) live.frame.inert = true
   draw()
-  ;(named ? find : menu).focus()
+  keys()
 }
 function shut() {
   if (menu.hidden) return
   menu.hidden = true
-  if (live) live.frame.inert = false
-  toPage()
+  keys()
 }
 function run(one) {
   const why = one[3]?.()
@@ -497,8 +513,6 @@ function run(one) {
   shut()
   one[2]()
 }
-// A page can take the focus at any time, in Firefox and Chromium even while it is inert. The list takes it back.
-menu.addEventListener('focusout', ({ relatedTarget }) => { if (!menu.contains(relatedTarget)) setTimeout(() => { if (!menu.hidden) (finds ? find : menu).focus() }) })
 find.oninput = () => { chosen = 0; draw() }
 menu.onkeydown = event => { if (!event.isComposing && pressed(event)) event.preventDefault() }
 /** Does what `key` means while the list is open. Whether it means anything. */
