@@ -23,8 +23,12 @@ rig-harness's public API. Each plugin is its own name in `[plugins]` of
   `/fork at` (`SessionPickerPlugin`, which the plugins of those commands
   add, so it is not listed on its own);
 - `orchestrator`: `/controls` shows the current agent's tool sets. Enable
-  `rig_basics::orchestrator::OrchestratorPlugin` for this command. Each set
-  starts off. `/controls agents on` allows directing agents and reading their
+  `rig_basics::orchestrator::OrchestratorPlugin` to give the first ordinary
+  agent in each new session all three sets. Under `[orchestrator]`, `model`
+  selects its model, for example `model = "ollama/qwen3-coder"`. `--model`
+  takes precedence. `controls = false` disables both startup choices.
+  Resuming keeps saved grants.
+  `/controls agents on` allows directing agents and reading their
   conversations. The sender hears about questions and results. `/controls rig on`
   allows running slash commands, including reload and settings changes.
   `/controls screen on` allows reading and operating the terminal view when

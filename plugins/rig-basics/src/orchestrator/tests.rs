@@ -338,6 +338,74 @@ fn a_rebuild_is_its_own_whatever_agent_it_names() -> Result<(), String> {
 }
 
 #[test]
+fn startup_controls_belong_to_an_ordinary_agent() {
+    for (table, expected) in [
+        ("", "test/coder"),
+        ("controls = true", "test/coder"),
+        ("model = 'test/boss'", "test/boss"),
+        ("model = 'test/unknown'", "test/coder"),
+        ("model = 'test/boss'\ncontrols = false", "test/coder"),
+    ] {
+        let enabled = !table.contains("false");
+        let settings = if table.is_empty() {
+            String::new()
+        } else {
+            format!("[orchestrator]\n{table}")
+        };
+        let (mut app, _) = app_on(&MemoryStore::default());
+        let model = Model::from_stream_turns(vec![reply("ready")]);
+        app.insert_resource(scripted_models([
+            ("test/coder", &model),
+            ("test/boss", &model),
+        ]))
+        .insert_resource(AppStart(StartReason::New))
+        .insert_resource(rig_harness::settings::Settings::from_toml(&settings))
+        .add_plugins((
+            AgentPlugin,
+            SessionLogPlugin,
+            CurrentAgentPlugin,
+            CommandPlugin,
+            OrchestratorPlugin,
+        ));
+        let root = spawn_root(
+            app.world_mut(),
+            (AgentId("cedar".into()), ModelChoice("test/coder".into())),
+        )
+        .id();
+        app.finish();
+        app.update();
+        let world = app.world_mut();
+        assert_eq!(multiplexer::roots(world), vec![(1, root)]);
+        assert_eq!(
+            world.get::<ModelChoice>(root).map(|m| m.0.as_str()),
+            Some(expected)
+        );
+        let told = |world: &mut World| {
+            world
+                .query::<(&PromptSection, &SectionOf)>()
+                .iter(world)
+                .any(|(s, of)| of.0 == root && s.text.contains("send_prompt"))
+        };
+        assert_eq!(told(world), enabled);
+        assert_eq!(allowed(world, root, "send_prompt"), enabled);
+        assert_eq!(allowed(world, root, "run_command"), enabled);
+        world.insert_resource(Screen);
+        assert_eq!(allowed(world, root, "look"), enabled);
+        controls(
+            In(CommandArgs {
+                agent: root,
+                args: "agents off".into(),
+                mode: DeliveryMode::Steer,
+            }),
+            world,
+        );
+        app.update();
+        assert!(!told(app.world_mut()));
+        assert!(!allowed(app.world(), root, "send_prompt"));
+    }
+}
+
+#[test]
 fn without_it_no_agent_is_told_of_it() {
     let (mut app, _) = app_on(&MemoryStore::default());
     app.add_plugins((
