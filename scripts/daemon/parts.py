@@ -438,7 +438,7 @@ with sync_playwright() as play:
             check('files come as soon as they are', True)
         except Exception as error:
             check('files come as soon as they are', False, str(error)[:120])
-        early.keyboard.press('Escape'); early.keyboard.press('Control+c'); early.keyboard.press('ArrowUp')
+        early.keyboard.press('Escape'); box.fill(''); early.keyboard.press('ArrowUp')
         early.wait_for_timeout(300)
         check('and so does what was written before', box.input_value() == 'older\nof two lines', box.input_value())
         early.close()
