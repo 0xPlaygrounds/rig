@@ -34,7 +34,7 @@ async function picture(page, node, target) {
 }
 
 export function files(page) {
-  const picker = element('input', { id: 'files', type: 'file', multiple: true, hidden: true })
+  const picker = element('input', { type: 'file', multiple: true, hidden: true })
   const choose = element('button', { type: 'button', title: 'Attach files', ariaLabel: 'Attach files', textContent: '+' })
   const tray = page.row('', '')
   tray.id = 'attached'

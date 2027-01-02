@@ -84,6 +84,28 @@ fn every_question_of_the_page_has_an_answer() {
     assert!(!super::super::daemon::is_answered("unheard_of"));
 }
 
+/// A file that was joined and that nothing loads is a view that nobody sees.
+#[test]
+fn every_file_of_the_page_and_the_tab_is_used() {
+    let page: Vec<(&str, &str)> = PAGE.to_vec();
+    let tab = OURS.iter();
+    let tab: Vec<(&str, &str)> = tab
+        .map(|(path, _, text)| (path.trim_start_matches('/'), *text))
+        .collect();
+    for files in [page, tab] {
+        for (name, _) in files
+            .iter()
+            .filter(|(name, _)| !matches!(*name, "" | "index.html"))
+        {
+            let mut others = files.iter().filter(|(other, _)| other != name);
+            let used = others.any(|(_, text)| {
+                text.contains(&format!("'./{name}'")) || text.contains(&format!("\"{name}\""))
+            });
+            assert!(used, "nothing loads {name}");
+        }
+    }
+}
+
 /// A build from before refuses a row with more than it knows, and hangs up on a question
 /// that it does not know. Then its sessions would be in no list.
 #[test]
