@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
+use bevy_ecs::change_detection::Tick;
 use bevy_ecs::system::SystemParam;
 use rig_harness::ask::TypedElsewhere;
 use rig_harness::host::session::{MarkSaved, ResumeWithoutMessages};
@@ -127,14 +128,61 @@ fn name(peer: &str, id: &str) -> RequestId {
 /// What the readers of an agent were given.
 #[derive(Component, Default)]
 struct View {
-    /// What the rows were made of: the conversation, the rest, and how many
-    /// summaries.
-    made_of: Option<(u64, Live, usize)>,
+    /// A reset or a new archive can replace another of the same size and revision.
+    history: Option<(u64, Tick, Option<Tick>)>,
+    live: Live,
+    tail: usize,
     rows: Vec<Row>,
     turn: Option<u64>,
     through: u64,
     /// Each change: what `through` became, and the first row that changed.
     changes: VecDeque<(u64, usize)>,
+}
+
+impl View {
+    fn refresh(
+        &mut self,
+        conversation: &Saved,
+        replaced: &BTreeMap<MessageId, Vec<Entry>>,
+        changed: (Tick, Option<Tick>),
+        live: Live,
+        turn: Option<u64>,
+        last: &mut u64,
+    ) {
+        let history = Some((conversation.revision(), changed.0, changed.1));
+        let same = self.history == history;
+        if same && self.live == live && self.turn == turn {
+            return;
+        }
+        // A notice can sit between old entries, and a result can change an earlier call.
+        let (from, now) =
+            if same && self.live.calls == live.calls && self.live.notices == live.notices {
+                (self.tail, rows::tail(&live))
+            } else {
+                let (now, tail) = rows(conversation, replaced, &live, None);
+                self.tail = tail;
+                (0, now)
+            };
+        let change = first_change(self.rows.get(from..).unwrap_or_default(), &now);
+        if change.is_some() || self.history.is_none() || self.turn != turn {
+            let at = from + change.unwrap_or(now.len());
+            if from == 0 {
+                self.rows = now;
+            } else {
+                self.rows.truncate(from);
+                self.rows.extend(now);
+            }
+            *last += 1;
+            self.through = *last;
+            self.changes.push_back((*last, at));
+            if self.changes.len() > KEPT_CHANGES {
+                self.changes.pop_front();
+            }
+            self.turn = turn;
+        }
+        self.live = live;
+        self.history = history;
+    }
 }
 
 /// What the summaries of an agent's conversation replaced.
@@ -392,7 +440,7 @@ struct Agents<'w, 's> {
             &'static mut Conversation,
             Option<&'static ActiveTurn>,
             Option<&'static mut View>,
-            Option<&'static Replaced>,
+            Option<Ref<'static, Replaced>>,
             (Option<&'static AgentTitle>, Option<&'static Name>),
             &'static Activity,
         ),
@@ -499,31 +547,14 @@ impl Agents<'_, '_> {
             None => (None, false),
         };
         let view = kept.as_deref_mut().unwrap_or(&mut fresh);
+        let changed = (
+            conversation.last_changed(),
+            replaced.as_ref().map(|it| it.last_changed()),
+        );
         let none = BTreeMap::new();
-        let replaced = replaced.map_or(&none, |replaced| &replaced.0);
-        let made_of = Some((conversation.revision(), live, replaced.len()));
+        let replaced = replaced.as_ref().map_or(&none, |replaced| &replaced.0);
         let turn = active.map(|(turn, _)| turn.index);
-        if view.made_of != made_of || view.turn != turn {
-            let live = made_of.as_ref().map(|(_, live, _)| live);
-            let now = rows(
-                &conversation,
-                replaced,
-                live.unwrap_or(&Live::default()),
-                None,
-            );
-            let change = first_change(&view.rows, &now);
-            let change = change.or((!known || view.turn != turn).then_some(now.len()));
-            if let Some(at) = change {
-                *last += 1;
-                view.through = *last;
-                view.changes.push_back((*last, at));
-                if view.changes.len() > KEPT_CHANGES {
-                    view.changes.pop_front();
-                }
-                (view.rows, view.turn) = (now, turn);
-            }
-            view.made_of = made_of;
-        }
+        view.refresh(&conversation, replaced, changed, live, turn, last);
         let answer = read(view);
         if !known {
             self.commands.entity(agent).try_insert(fresh);
@@ -546,15 +577,16 @@ impl Agents<'_, '_> {
             let place = view.rows.iter().position(|row| row.id == id);
             let place = place.ok_or(Reject::Missing)?;
             let same = changed_since(view, at.at).is_some_and(|first| first > place);
-            let live = view.made_of.as_ref().map(|(_, live, _)| live.clone());
-            live.filter(|_| same && at.run == run).ok_or(Reject::Stale)
+            (same && at.run == run)
+                .then(|| view.live.clone())
+                .ok_or(Reject::Stale)
         });
         let live = live.ok_or(Reject::Missing)??;
         let found = self.agents.get(agent).map_err(|_| Reject::Missing)?;
         let (_, _, conversation, _, _, replaced, ..) = found;
         let none = BTreeMap::new();
-        let replaced = replaced.map_or(&none, |replaced| &replaced.0);
-        let rows = rows(conversation, replaced, &live, Some(id));
+        let replaced = replaced.as_ref().map_or(&none, |replaced| &replaced.0);
+        let (rows, _) = rows(conversation, replaced, &live, Some(id));
         let row = rows
             .iter()
             .find(|row| row.id == id)

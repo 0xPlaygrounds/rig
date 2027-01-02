@@ -175,6 +175,7 @@ fn execute(world: &mut World, entity: Entity, command: &SessionCommand) -> Reply
             crate::files::image(world, entity, row, *at).unwrap_or(Reply::Rejected(Reject::Missing))
         }
         SessionCommand::Put { .. } => Reply::Rejected(Reject::Invalid),
+        SessionCommand::Presentation { width } => super::presentation::read(world, entity, *width),
         SessionCommand::Work => Reply::Command(json!({"ok": super::work::read(world, entity)})),
         SessionCommand::Rename { name, session } => profile::rename(world, entity, name, *session),
         SessionCommand::Picker => pick::show(world, entity),
