@@ -62,7 +62,9 @@ export function controls(page, commands, hear, prefix) {
     if (!agent) return
     const { target, group, session: name } = agent
     const still = asked()
-    const answer = await ask(action, { sure }, target)
+    const fields = { sure }
+    if ((action === 'close' || action === 'end') && page.unsent(agent, action === 'end')) fields.unsent = true
+    const answer = await ask(action, fields, target)
     const again = () => act(action, agent, true)
     if (answer.asks) {
       const { agents, work } = answer.asks

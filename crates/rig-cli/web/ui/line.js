@@ -263,7 +263,7 @@ export const line = page => {
       const { target } = page
       close()
       hushed = false
-      if (!text.startsWith('/') || box.uploads?.length) return false
+      if (!text.startsWith('/') || box.uploads?.length && text.trimEnd() !== '/quit') return false
       const one = called(page.commands(), text)
       if (one) { run(one); return true }
       const why = refusal(page.commands(), text)

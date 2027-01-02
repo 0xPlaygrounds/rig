@@ -4,15 +4,15 @@
 
 export function boxes(make, send) {
   const all = new Map()
-  let [drafts, carets] = [{}, {}]
+  let [drafts, carets, answers] = [{}, {}, {}]
   const its = {
     /** Who is in sight. */
     target: null,
-    drafts(told, at = {}) { [drafts, carets] = [told, at] },
+    drafts(told, at = {}, replies = {}) { [drafts, carets, answers] = [told, at, replies] },
     /** The box of `whose`. */
     of(whose) {
       if (!all.has(whose)) {
-        const box = Object.assign(make(whose), { value: drafts[whose] ?? '' })
+        const box = Object.assign(make(whose), { value: drafts[whose] ?? '', answer: answers[whose] })
         box.setSelectionRange?.(carets[whose] ?? box.value.length, carets[whose] ?? box.value.length)
         all.set(whose, box)
       }

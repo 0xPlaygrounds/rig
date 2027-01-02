@@ -31,6 +31,8 @@ pub(super) struct Letters {
     /// The name of the agent, for when it is gone.
     pub name: String,
     pub draft: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer: Option<super::AnswerDraft>,
     /// Where the caret is in it, if it is not at the end.
     pub caret: Option<usize>,
     /// Where the person reads.
@@ -99,7 +101,7 @@ impl Desk {
 
 impl Letters {
     pub fn has_words(&self) -> bool {
-        !self.draft.is_empty() || !self.out.is_empty()
+        !self.draft.is_empty() || self.answer.is_some() || !self.out.is_empty()
     }
 
     /// The agent is not there. Nothing of this goes to anybody by itself any more.
