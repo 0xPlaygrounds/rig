@@ -452,14 +452,17 @@ function press(event, whose) {
   if (!event.isComposing && hooks.some(part => part.key?.(event, box.of(whose)))) return event.preventDefault()
   const plain = !event.isComposing && !event.ctrlKey && !event.altKey && !event.metaKey
   if (plain && event.key === 'Escape') { event.preventDefault(); if (runs !== null) rig.send({ t: 'stop', target, turn: runs }); return }
-  if (plain && event.key === '/' && box.of(whose).value === '') { event.preventDefault(); return page.menu(true) }
   const edge = { ArrowUp: 1, ArrowDown: -1 }[event.key]
   if (plain && edge && !event.shiftKey && recall(edge, whose)) return event.preventDefault()
   // As in the terminal: Enter says it now, and Tab once the turn is over. Without a turn, Tab goes on to the next control.
   const later = event.key === 'Tab' && box.of(whose).value.trim() !== '' && busy
   if (event.key !== 'Enter' && !later || event.shiftKey || event.isComposing) return
   event.preventDefault()
-  if (!box.enter(whose, later ? { queue: true } : {})) return
+  enter(whose, later ? { queue: true } : {})
+}
+/** Says what is in the line, unless a part takes it, such as a command. */
+function enter(whose, more = {}) {
+  if (hooks.some(part => part.takes?.(box.of(whose))) || !box.enter(whose, more)) return
   grow(box.of(whose))
   place = ''
   keep()
@@ -468,8 +471,8 @@ function press(event, whose) {
 $('composer').onsubmit = event => {
   event.preventDefault()
   if (target === null) return
-  if (box.enter(target, {})) { grow(box.of(target)); place = ''; keep(); go() }
   box.of(target).focus()
+  enter(target)
 }
 $('talk').onclick = () => rig.send({ t: 'companion', target })
 /** Chromium lets no frame take the keys before the window gave them to it. Then they are for the message box, unless something else has them. */
@@ -478,7 +481,7 @@ addEventListener('focus', () => { if (target !== null && document.activeElement 
 addEventListener('keydown', event => {
   const { key, ctrlKey, metaKey, altKey, isComposing } = event
   if (target === null || isComposing || altKey || document.activeElement !== document.body) return
-  if (ctrlKey || metaKey ? key.toLowerCase() === 'v' : key.length === 1 && key !== '/') box.of(target).focus()
+  if (ctrlKey || metaKey ? key.toLowerCase() === 'v' : key.length === 1) box.of(target).focus()
 })
 /** The turn that ran as the button went down. By the time it is up another can have begun. */
 let pressed = null
@@ -513,6 +516,8 @@ const page = {
   get line() { return target === null ? null : box.of(target) },
   write(text, from = this.line.selectionStart, to = this.line.selectionEnd) { const { line } = this; line.focus(); line.setRangeText(text, from, to, 'end'); line.dispatchEvent(new InputEvent('input', { bubbles: true })) },
   notice: text => hear.notice({ text }),
+  /** Sends what is in the line, as Enter does. */
+  enter: () => enter(target),
   /** The agents whose sessions run a Rig from before `call`, as their first answer shows. */
   older: new Set(),
   /** Whether the agent in sight is such a one. Then it says so, and what asked opens nothing. */

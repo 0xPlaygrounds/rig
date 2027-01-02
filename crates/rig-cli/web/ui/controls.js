@@ -1,11 +1,11 @@
 // The menu and session controls live beside the message box. Choosing a command
 // opens its field before the browser delivers the next key.
-import { element, finds, form } from './list.js'
+import { element, form } from './list.js'
 
 export function controls(page, commands, hear, prefix) {
   const { $, show } = page
   const launch = $('launch'), folder = $('folder'), machine = $('machine'), model = $('start-model')
-  const menu = $('commands'), find = $('find'), list = $('list'), bar = $('confirmation')
+  const menu = $('commands'), list = $('list'), bar = $('confirmation')
   const current = () => page.agent?.group && page.agent
   const listed = () => page.agents.filter(agent => agent.number)
   let before, acts = 0, made, ending, back
@@ -166,17 +166,17 @@ export function controls(page, commands, hear, prefix) {
     if (!menu.hidden && !menu.contains(event.target)) shut()
     if (menu.hidden) field = launch.contains(event.target) ? folder : null
   }, true)
-  function draw() {
+  const all = () => {
     const extra = commands()
-    const all = extra.some(one => one.key === 't') ? own.filter(one => one.key !== 't') : own
-    const groups = Map.groupBy([...all, ...extra], one => one.group ?? 'This page')
+    return [...extra.some(one => one.key === 't') ? own.filter(one => one.key !== 't') : own, ...extra]
+  }
+  function draw() {
+    const groups = Map.groupBy(all(), one => one.group ?? 'This page')
     rows = []
     list.replaceChildren()
     for (const [group, items] of groups) {
-      const matching = items.filter(one => finds(find.value, one.name, one.key ?? ''))
-      if (!matching.length) continue
       list.append(element('b', { textContent: group }))
-      for (const one of matching) {
+      for (const one of items) {
         const row = element('div', { role: 'option', ariaDisabled: !!one.why?.(), onclick: () => run(one) }, element('kbd', {}, one.key), one.name)
         list.append(row)
         rows.push({ one, row })
@@ -188,14 +188,12 @@ export function controls(page, commands, hear, prefix) {
     chosen = Math.max(0, Math.min(chosen + by, rows.length - 1))
     for (const [index, { row }] of rows.entries()) row.ariaSelected = index === chosen
     rows[chosen]?.row.scrollIntoView({ block: 'nearest' })
-    $('why').textContent = rows.length ? rows[chosen].one.why?.() || '' : 'No command has these words.'
+    $('why').textContent = rows[chosen].one.why?.() || ''
   }
-  function open(search = false) {
-    find.hidden = !search
-    find.value = ''
+  function open() {
     chosen = 0
     returnTo = document.activeElement
-    field = find.hidden ? menu : find
+    field = menu
     form(menu, field, () => run(rows[chosen]?.one), shut)
     draw()
   }
@@ -216,7 +214,7 @@ export function controls(page, commands, hear, prefix) {
     } else if (!menu.hidden) {
       if (key === 'Escape' || key === 'Enter') return false
       if (by) move(by)
-      else if (!find.hidden || ctrlKey || altKey || metaKey) return false
+      else if (ctrlKey || altKey || metaKey) return false
       else if (number) { shut(); show(listed().find(agent => agent.number === Number(key))) }
       else run(rows.find(row => row.one.key === key)?.one)
     } else if (altKey || metaKey) return false
@@ -232,6 +230,5 @@ export function controls(page, commands, hear, prefix) {
     event.stopImmediatePropagation()
   }, true)
   $('menu').onclick = () => open()
-  find.oninput = () => { chosen = 0; draw() }
-  return { send, arrivals, menu: open, end: () => command('E'), commandsChanged() { if (!menu.hidden) draw() } }
+  return { send, arrivals, menu: open, commands: all, end: () => command('E'), commandsChanged() { if (!menu.hidden) draw() } }
 }

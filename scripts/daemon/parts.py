@@ -20,6 +20,8 @@ globalThis.rig = { send: message => sent.push(structuredClone(message)), listen:
     const word = /@"?([^@]*)$/.exec(request.text)[1]
     return { more: false, start: request.text.lastIndexOf('@'), items: all.filter(([path]) => path.includes(word === 'slow' ? '' : word)).map(([path, text, folder]) => ({ path, text, folder })) }
   }
+  if (request.op === 'commands' && globalThis.slowly) await new Promise(resolve => setTimeout(resolve, slowly))
+  if (request.op === 'commands') return { commands: [['/help', 'Shows what there is', false], ['/model', 'Another model', true], ['/models', 'All of them', false], ['/cd', 'Goes to another home', true]].map(([name, help, args]) => ({ name, help, args })) }
   // What other parts ask for is not looked at here.
   return { commands: [], notices: [], work: [], question: null, sections: [] }
 } }
@@ -39,6 +41,69 @@ def agent(target, name, number=0, of=None, state='Done', **more):
 
 def world(page, *agents):
     page.evaluate('message => hear([message])', {'t': 'world', 'nodes': [{'name': 'here', 'why': None}], 'agents': agents, 'companion': None})
+
+
+PROMPTS = "sent.filter(it => it.t === 'prompt').map(it => it.text)"
+RUNS = "asked.filter(([, it]) => it.op === 'run').map(([, it]) => it.line)"
+
+# What begins so comes first, and then what has it in its name, such as the window's own.
+MOD = ['/modelAnother model', '/modelsAll of them', '/choose the modelCtrl+B m']
+
+
+def commands(page, line):
+    """What begins with / stays in the line, and the list only looks at it."""
+    key, rows, value = page.keyboard.press, page.locator('#paths > div'), line.input_value
+    marked = page.locator('#paths > [aria-selected=true]')
+    runs, prompts = (lambda: page.evaluate(RUNS)), (lambda: page.evaluate(PROMPTS))
+    key('Control+c')
+    line.press_sequentially('/mod')
+    check('commands are offered after /, the best first', rows.all_inner_texts() == MOD, rows.all_inner_texts())
+    check('and the words stay in the line', value() == '/mod')
+    key('Enter')
+    check('Enter completes what is not whole, and runs nothing', (value(), runs()) == ('/model ', []), (value(), runs()))
+    page.keyboard.type('big one')
+    key('Enter')
+    check('Enter runs a whole one with its words', (value(), runs()) == ('', ['/model big one']), (value(), runs()))
+    line.press_sequentially('/mod')
+    key('ArrowDown')
+    key('Enter')
+    check('one that was gone to runs', (value(), runs()[1:]) == ('', ['/models']), (value(), runs()))
+    was = prompts()
+    for words in ('/home/gsc', '/hepl', '/help me', '/model/x'):
+        line.press_sequentially(words)
+        check(f'{words}: no list, and all of it in the line', (rows.count(), value()) == (0, words), (rows.all_inner_texts(), value()))
+        key('Enter')
+        was.append(words)
+        check(f'{words} is said as written', (value(), prompts()) == ('', was), (value(), prompts()))
+    line.press_sequentially('/home')
+    check('one that is only told of with the word is there and not marked', '/cd' in rows.first.inner_text() and marked.count() == 0, rows.all_inner_texts())
+    key('Enter')
+    was.append('/home')
+    check('so Enter says the word, and the list goes', (prompts(), rows.count()) == (was, 0), prompts())
+    line.press_sequentially('/mo')
+    key('Escape')
+    page.keyboard.type('d')
+    check('Esc closes the list for good and keeps the words', (value(), rows.count()) == ('/mod', 0), value())
+    key('Enter')
+    was.append('/mod')
+    check('and then Enter says them', prompts() == was, prompts())
+    page.evaluate("""() => { const box = document.querySelector('#line textarea:not([hidden])'); box.focus(); document.execCommand('insertText', false, ''); box.value = '/mod'; box.setSelectionRange(4, 4); box.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' })) }""")
+    check('what is pasted opens no list', (value(), rows.count()) == ('/mod', 0), rows.all_inner_texts())
+    page.keyboard.type('e')
+    check('and what is typed after it does', rows.all_inner_texts() == MOD, rows.all_inner_texts())
+    key('Control+c')
+    check('an empty line has no list', rows.count() == 0)
+    page.evaluate('document.activeElement.blur()')
+    page.keyboard.type('/mod')
+    check('with the keys nowhere / is for the line too', value() == '/mod' and rows.all_inner_texts() == MOD, (value(), rows.all_inner_texts()))
+    rows.nth(1).click()
+    check('a click runs', runs()[2:] == ['/models'], runs())
+    line.press_sequentially('/foxes')
+    key('Enter')
+    check("the window's own commands are there as well", value() == '' and prompts() == was, (value(), prompts()))
+    key('Escape')
+    line.click()
+    key('Control+c')
 
 
 serve = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(UI))
@@ -211,7 +276,24 @@ with sync_playwright() as play:
         early.wait_for_timeout(300)
         check('and so does what was written before', box.input_value() == 'older\nof two lines', box.input_value())
         early.close()
+        commands(page, line)
+        quick = open_.new_page()
+        quick.add_init_script(RIG + 'globalThis.slowly = 700')
+        quick.goto(page.url)
+        quick.wait_for_function('() => !!globalThis.hear')
+        quick.evaluate('messages => hear(messages)', [{'t': 'world', 'nodes': [], 'agents': [agent('a', 'main', 1)], 'companion': None}, {'t': 'chat', 'target': 'a', 'rows': [], 'first': 0, 'place': '', 'pending': []}])
+        box = quick.locator('#line textarea:visible')
+        box.press_sequentially('/model x')
+        quick.keyboard.press('Enter')
+        check('a command before Rig told of any is not said', box.input_value() == '/model x' and not quick.evaluate(PROMPTS))
+        quick.wait_for_timeout(1000)
+        check('and runs as soon as they are known', quick.evaluate(RUNS) == ['/model x'] and box.input_value() == '', quick.evaluate(RUNS))
+        quick.close()
         if out := os.environ.get('SHOTS'):
+            line.press_sequentially('/mo')
+            page.wait_for_selector('#paths > div')
+            page.screenshot(path=f'{out}/slash-{browser.name}.png')
+            page.keyboard.press('Control+c')
             line.press_sequentially('look at @')
             page.wait_for_selector('#paths > div')
             page.screenshot(path=f'{out}/line-{browser.name}.png')

@@ -1,6 +1,7 @@
 """One person in Firefox at 1280 wide, with real sessions of one machine: what begins,
 ends and names a session. Each line that passed says so."""
 import json
+import os
 from pathlib import Path
 import re
 import subprocess as sp
@@ -42,8 +43,6 @@ def control(name):
         return here.locator(menu)
     if name == 'New session':
         return form
-    if name == 'Find a command':
-        return here.get_by_label(name, exact=True)
     if name == 'Confirmation':
         return here.locator('div[role="status"]' if here is page else '[role="status"][aria-label="Session"]')
     return form.get_by_label(re.compile(rf"^{name}\b"))
@@ -74,10 +73,10 @@ def command(key):
 
 
 def has_the_keys(who, after):
-    """A bare key lands with `who`: the page, the form, the search of the list, or the list, which takes it and writes nothing."""
+    """A bare key lands with `who`: the page, the form, or the list, which takes it and writes nothing."""
     # Long enough for a hand, and no locator, as that would put the focus where it ought to be.
     page.wait_for_timeout(150)
-    read = lambda: dict(page=box().input_value(), form=control('Folder').input_value(), find=control('Find a command').input_value())
+    read = lambda: dict(page=box().input_value(), form=control('Folder').input_value())
     before = read()
     page.keyboard.press('q')
     page.wait_for_timeout(50)
@@ -86,7 +85,7 @@ def has_the_keys(who, after):
     if got:
         page.keyboard.press('Backspace')
     open_now = [control(it).is_visible() for it in ('Commands', 'New session')]
-    assert open_now[0] == (who in ('list', 'find')), (after, open_now)
+    assert open_now[0] == (who == 'list'), (after, open_now)
 
 
 def takes():
@@ -107,7 +106,6 @@ def every_way():
         # The first one is to go to the session before, and there is only one.
         ('the list, Enter on what cannot be done, then on what can', [(lambda: press('Control+b'), 'list'), (lambda: press('Enter'), 'list'), (lambda: press('0'), 'page')]),
         ('the list, Enter', [(lambda: press('Control+b'), 'list'), (lambda: [press('ArrowDown') for _ in range(5)] + [press('Enter')], 'form'), (lambda: press('Escape'), 'page')]),
-        ('the list with its search, Esc', [(lambda: press('/'), 'find'), (lambda: press('Escape'), 'page')]),
         ('the list, a reload', [(lambda: press('Control+b'), 'list'), (again, 'page')]),
         ('the form, Esc', [(form, 'form'), (lambda: press('Escape'), 'page')]),
         ('the form, a click in the page and back', [(form, 'form'), (beside, 'page'), (lambda: page.mouse.click(*middle(control('Folder'))), 'form'), (lambda: press('Escape'), 'page')]),
@@ -139,8 +137,13 @@ def on_touch(browser):
         for where in (its.locator('html'), inner.locator('html')):
             moved = where.evaluate('it => { const view = it.ownerDocument.defaultView; view.scrollTo(0, 99); it.scrollTop = 99; it.ownerDocument.body.scrollTop = 99; return [view.scrollY, it.scrollTop, it.ownerDocument.body.scrollTop, view.innerWidth - it.clientWidth] }')
             assert moved == [0, 0, 0, 0], (high, moved)
+        words = f'/srv/touched/{high}'
+        inner.locator('textarea:visible').fill(words)
+        inner.locator('#send').tap()
+        expect(inner.locator('textarea:visible')).to_have_value('', timeout=3000)
+        expect(inner.locator('#log')).to_contain_text(words)
         context.close()
-    print('PASS with touch too the page is as high as its window, and never scrolls as a whole')
+    print('PASS with touch too the page is as high as its window, never scrolls as a whole, and its button sends')
 
 
 def another():
@@ -188,7 +191,7 @@ def known(what, does):
 def commands_of_the_session():
     page.keyboard.press('/')
     page.keyboard.type('help')
-    expect(control('Commands')).to_contain_text('help', timeout=15000)
+    expect(frame().locator('#paths')).to_contain_text('/help', timeout=15000)
     page.keyboard.press('Enter')
     reply = frame().locator('.session-command .reply')
     expect(reply).to_contain_text('/model', timeout=15000)
@@ -198,7 +201,7 @@ def commands_of_the_session():
 
 
 def fast():
-    """What comes before the list has the keys is for it too."""
+    """A command is one before its list is there too."""
     reply = frame().locator('.session-command .reply')
     for _ in range(12):
         page.wait_for_timeout(30)
@@ -254,7 +257,7 @@ def quits():
     """/quit in the window is the end of this session, and asks first."""
     page.keyboard.press('/')
     page.keyboard.type('quit')
-    expect(control('Commands')).to_contain_text('/quit', timeout=15000)
+    expect(frame().locator('#paths')).to_contain_text('/quit', timeout=15000)
     page.keyboard.press('Enter')
     expect(control('Confirmation')).to_contain_text('End the session house')
     control('Confirmation').get_by_role('button', name='Keep it', exact=True).click()
@@ -540,7 +543,7 @@ old = a.home/'sessions/1700000000-1'
 a.start()
 try:
     with sync_playwright() as pw:
-        browser = pw.firefox.launch()
+        browser = getattr(pw, os.environ.get('BROWSER', 'firefox')).launch()
         page = browser.new_page(viewport={'width': 1280, 'height': 800})
         page.on('pageerror', lambda why: print('browser error', why))
         try:

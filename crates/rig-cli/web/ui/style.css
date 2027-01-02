@@ -212,6 +212,7 @@ pre, code, .tool { font-variant-ligatures: none; }
 /* line.js: the files after @. */
 #paths { max-height: calc(8 * var(--row)); }
 #paths > div { padding: 0 1ch 0 3ch; line-height: var(--row); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--grey); cursor: pointer; }
+#paths > div > span { margin-left: 2ch; opacity: .7; }
 #paths > [aria-selected=true] { background: var(--band); color: var(--text); }
 @media (any-pointer: coarse) { #paths > div { line-height: calc(1.6 * var(--row)); } #kin button { height: calc(1.4 * var(--row)); } }
 /* Running work */
@@ -281,8 +282,6 @@ pre, code, .tool { font-variant-ligatures: none; }
 #result:empty, #why:empty { display: none; }
 #commands { outline: 0; display: flex; flex-direction: column; width: 42ch; max-height: 100vh; box-sizing: border-box; }
 #list { overflow-y: auto; }
-#find { font: inherit; color: inherit; background: #1b1c21; border: 0; outline: 0; padding: 0 1ch; }
-#corner #find:focus-visible { color: #ffffff; }
 #list b { display: block; padding: 0 1ch; color: #7d818c; font-weight: 400; }
 #list div { display: flex; gap: 1ch; padding: 0 1ch; cursor: pointer; }
 #list kbd { flex: none; width: 11ch; font: inherit; font-weight: 700; }
