@@ -1,0 +1,138 @@
+"""The parts of the page for helpers and for the line to write in, in a browser with real keys. What
+Rig would say is made up here; what the page shows and sends is checked."""
+import functools, http.server, json, os, sys, threading
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+
+UI = Path(__file__).resolve().parents[2] / 'crates/rig-cli/web/ui'
+RIG = '''
+globalThis.sent = []; globalThis.asked = []
+globalThis.rig = { send: message => sent.push(structuredClone(message)), listen: hear => { globalThis.hear = hear }, call: async (target, request) => {
+  asked.push([target, request])
+  if (request.op === 'writing') return { keys: { next: 'f7', sub_next: 'f8' }, before: target === 'a' ? ['oldest', 'older\\nof two lines'] : [] }
+  if (request.op === 'complete') {
+    if (request.text.endsWith('@slow')) { globalThis.slow = (globalThis.slow ?? 0) + 1; if (slow < 3) return { items: [], more: true, start: request.text.length - 5 } }
+    const all = [['src/', '@src/', true], ['src/ink.rs', '@src/ink.rs', false], ['two words.md', '@"two words.md"', false]]
+    const word = /@"?([^@]*)$/.exec(request.text)[1]
+    return { more: false, start: request.text.lastIndexOf('@'), items: all.filter(([path]) => path.includes(word === 'slow' ? '' : word)).map(([path, text, folder]) => ({ path, text, folder })) }
+  }
+  return {}
+} }
+'''
+bad = []
+
+
+def check(what, ok, seen=''):
+    print('ok   ' if ok else 'WRONG', what, '' if ok else seen, flush=True)
+    bad.extend([] if ok else [what])
+
+
+def agent(target, name, number=0, of=None, state='Done', **more):
+    return {'target': target, 'node': 'here', 'group': 'g', 'fox': None, 'session': 's', 'name': name, 'status': state, 'state': state, 'busy': state == 'Working',
+            'turn': None, 'old': False, 'of': of, 'number': number, 'unseen': False, 'about': None, **more}
+
+
+def world(page, *agents):
+    page.evaluate('message => hear([message])', {'t': 'world', 'nodes': [{'name': 'here', 'why': None}], 'agents': agents, 'companion': None})
+
+
+serve = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(UI))
+serve.log_message = lambda *_: None
+http.server.SimpleHTTPRequestHandler.log_message = lambda *_: None
+server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), serve)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+with sync_playwright() as play:
+    for browser in (play.firefox, play.chromium):
+        print(browser.name)
+        open_ = browser.launch()
+        page = open_.new_page(viewport={'width': 1000, 'height': 560})
+        page.on('pageerror', lambda error: check('no error in the page', False, str(error)))
+        page.add_init_script(RIG)
+        page.goto(f'http://127.0.0.1:{server.server_port}/index.html')
+        page.wait_for_function('() => !!globalThis.hear')
+        world(page, agent('a', 'main', 1), agent('b', 'second', 2), agent('a1', 'reads the code', of='a', state='Working'), agent('a2', 'asks', of='a1'))
+        said = [{'kind': 'user', 'id': str(i), 'text': text} for i, text in enumerate(['said here', 'oldest'])]
+        page.evaluate('message => hear([message])', {'t': 'chat', 'target': 'a', 'rows': said, 'first': 0, 'place': '', 'pending': []})
+        line = page.locator('#line textarea:visible')
+        names = page.locator('#agents button:visible')
+        kin = page.locator('#kin button:visible')
+        value = lambda: line.input_value()
+
+        check('only agents that the person made are in the row of names', names.count() == 2, names.all_inner_texts())
+        check('the one with a helper that works says so', names.first.locator('.mark').inner_text() == '●', names.first.inner_text())
+        check('its helpers have a row, with itself first', kin.count() == 3 and 'main' in kin.first.inner_text(), kin.all_inner_texts())
+        drawn = page.evaluate("[...document.querySelectorAll('#kin canvas')].map(it => it.toDataURL())")
+        check('each has a fox of its own', len(set(drawn)) == 3)
+        world(page, agent('a', 'main', 1), agent('b', 'second', 2), agent('a1', 'reads the code', of='a', state='Working'), agent('a2', 'asks', of='a1', state='Waiting'))
+        check('one that asks matters more', names.first.locator('.mark').inner_text() == '?', names.first.inner_text())
+        kin.nth(1).click()
+        check('a click shows the helper', page.evaluate("sent.findLast(it => it.t === 'show')?.target") == 'a1')
+        check('its agent stays marked in the row of names', names.first.get_attribute('aria-current') == 'true')
+        page.keyboard.press('F8')
+        check('his own key goes to the next helper', page.evaluate("sent.findLast(it => it.t === 'show')?.target") == 'a2')
+        page.keyboard.press('F7')
+        check('and his key for the next agent passes over helpers', page.evaluate("sent.findLast(it => it.t === 'show')?.target") == 'b')
+        check('one without helpers has no row of them', kin.count() == 0)
+        page.keyboard.press('F6')
+        check('what settings.toml does not name has its usual key', page.evaluate("sent.findLast(it => it.t === 'show')?.target") == 'a')
+        page.keyboard.press('Shift+F8')
+        check('Shift+F8 goes back to the last one', page.evaluate("sent.findLast(it => it.t === 'show')?.target") == 'b')
+        names.first.click()
+
+        line.press_sequentially('see @in')
+        page.wait_for_selector('#files > div')
+        check('files are offered after @', page.locator('#files > div').all_inner_texts() == ['src/ink.rs'], page.locator('#files > div').all_inner_texts())
+        check('the line keeps the keys', page.evaluate('document.activeElement.tagName') == 'TEXTAREA')
+        sends = page.evaluate('sent.filter(it => it.t === "prompt").length')
+        page.keyboard.press('Enter')
+        check('Enter takes it, and sends nothing', value() == 'see @src/ink.rs ' and page.evaluate('sent.filter(it => it.t === "prompt").length') == sends, value())
+        line.press_sequentially('and @')
+        page.wait_for_selector('#files > div')
+        page.keyboard.press('ArrowDown'); page.keyboard.press('ArrowDown'); page.keyboard.press('Tab')
+        check('the arrows choose, and Tab takes', value() == 'see @src/ink.rs and @"two words.md" ', value())
+        line.press_sequentially('@src')
+        page.wait_for_selector('#files > div')
+        page.keyboard.press('Escape')
+        check('Esc closes it', page.locator('#files').count() == 0 and value().endswith('@src'))
+        page.keyboard.press('Control+c')
+        check('Ctrl+C empties the line', value() == '', value())
+        line.press_sequentially('@sr')
+        page.wait_for_selector('#files > div')
+        page.keyboard.press('Enter')
+        page.wait_for_function("document.querySelectorAll('#files > div').length > 0")
+        check('a folder is gone into', value() == '@src/', value())
+        page.keyboard.press('Escape'); page.keyboard.press('Control+c')
+        line.press_sequentially('me@home.org')
+        page.wait_for_timeout(200)
+        check('an address is no file', page.locator('#files').count() == 0)
+        page.keyboard.press('Control+c')
+        line.press_sequentially('@slow')
+        page.wait_for_selector('#files > div')
+        check('a folder that takes long is asked again', page.evaluate('slow') >= 3)
+        page.keyboard.press('Escape'); page.keyboard.press('Control+c')
+
+        line.press_sequentially('one')
+        page.keyboard.press('Control+j')
+        line.press_sequentially('two')
+        check('Ctrl+J begins a new line', value() == 'one\ntwo', value())
+        page.keyboard.press('Control+p')
+        check('in the last line Ctrl+P is not yet what was before', value() == 'one\ntwo', value())
+        page.keyboard.press('Control+c')
+        line.press_sequentially('mine')
+        seen = []
+        for _ in range(4):
+            page.keyboard.press('Control+p'); seen.append(value())
+        check('Ctrl+P goes back: this conversation, then the project, each once', seen[:3] == ['oldest', 'said here', 'older\nof two lines'] , seen)
+        for _ in range(4):
+            page.keyboard.press('Control+n')
+        check('and Ctrl+N comes back to what was being written', value() == 'mine', value())
+        page.keyboard.press('Control+c')
+        page.keyboard.press('ArrowUp')
+        check('Up does the same in an empty line', value() == 'oldest', value())
+        page.keyboard.press('Control+c')
+        if out := os.environ.get('SHOTS'):
+            line.press_sequentially('look at @')
+            page.wait_for_selector('#files > div')
+            page.screenshot(path=f'{out}/line-{browser.name}.png')
+        open_.close()
+sys.exit(1 if bad else 0)

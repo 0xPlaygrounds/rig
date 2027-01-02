@@ -766,7 +766,7 @@ fn answer(
                 listed(
                     id,
                     names,
-                    activity,
+                    (activity, lines.behind(agent, activity)),
                     (conversation, waits),
                     sources.as_deref(),
                     (op == Op::ListAbout)

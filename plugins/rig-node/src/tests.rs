@@ -269,7 +269,11 @@ impl Running {
         self.app.world_mut().entity_mut(agent).insert(said);
     }
 
-    fn entity(&mut self) -> Entity {
+    pub(crate) fn world(&mut self) -> &mut World {
+        self.app.world_mut()
+    }
+
+    pub(crate) fn entity(&mut self) -> Entity {
         let id = self.agent.clone();
         let world = self.app.world_mut();
         let mut agents = world.query::<(Entity, &AgentId)>();
@@ -1327,7 +1331,7 @@ fn an_open_turn_without_live_work_has_an_unknown_outcome() {
     let row = listed(
         &AgentId::default(),
         (None, None),
-        &Activity::default(),
+        (&Activity::default(), false),
         (&conversation, false),
         None,
         None,

@@ -15309,6 +15309,7 @@ dependencies = [
  "rig-node",
  "rig-nodes",
  "rig-nodes-conformance",
+ "rig-tools",
  "schemars 1.2.1",
  "serde",
  "serde_json",

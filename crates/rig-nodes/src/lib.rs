@@ -5,6 +5,8 @@
 //! let snapshot = Op::Read { after: None };
 //! ```
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "network")]
@@ -53,7 +55,18 @@ pub struct Cursor {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionCommand {
     Commands,
-    Run { line: String },
+    Run {
+        line: String,
+    },
+    /// Which agent each one belongs to, and which have work in the background.
+    Tree,
+    /// The files that `@` and what follows it can mean, at the end of `text`.
+    Complete {
+        text: String,
+    },
+    /// What the line to write in goes by: the person's own keys, and what they
+    /// wrote before in this project, the newest last.
+    Writing,
 }
 
 impl SessionCommand {
@@ -61,11 +74,15 @@ impl SessionCommand {
     pub fn capability(&self) -> u64 {
         match self {
             Self::Commands | Self::Run { .. } => 1,
+            Self::Tree | Self::Complete { .. } | Self::Writing => 2,
         }
     }
 
     pub fn reads(&self) -> bool {
-        matches!(self, Self::Commands)
+        matches!(
+            self,
+            Self::Commands | Self::Tree | Self::Complete { .. } | Self::Writing
+        )
     }
 }
 
@@ -351,6 +368,10 @@ pub struct SessionRow {
     /// The fox that it has for good. A node of an older build tells none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fox: Option<FoxRow>,
+    /// Whose each of its sub-agents is, by their ids. A build that does not know of this
+    /// passes over it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tree: BTreeMap<String, String>,
 }
 
 /// What a fox is called, and its genes as `rig_ink::Genome` reads them.

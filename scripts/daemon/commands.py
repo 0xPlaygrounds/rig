@@ -34,6 +34,18 @@ def scenario():
             assert call('run', line='ordinary words')['error']['why'] == 'invalid'
             assert call('run', line='/missing-command')['error']['why'] == 'invalid'
             print('PASS', machine.name, 'session commands and notices', flush=True)
+            (machine.work/'demo/two words.md').write_text('')
+            (machine.work/'demo/src').mkdir()
+            (machine.work/'demo/src/ink.rs').write_text('')
+            found = wait(lambda: (said := call('complete', text='see @ink')['ok'])['items'] and said)
+            assert [it['text'] for it in found['items']] == ['@src/ink.rs'] and found['start'] == 4, found
+            quoted = call('complete', text='@two')['ok']['items']
+            assert [it['text'] for it in quoted] == ['@"two words.md"'], quoted
+            tree = call('tree')['ok']['agents']
+            assert len(tree) == 1 and tree[0]['of'] is None and tree[0]['background'] is False, tree
+            writing = call('writing')['ok']
+            assert writing['before'] == [] and isinstance(writing['keys'], dict), writing
+            print('PASS', machine.name, 'files, helpers and what the line goes by', flush=True)
         except (AssertionError, sp.CalledProcessError) as error:
             failed.append((machine.name, str(error)))
         finally:

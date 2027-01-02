@@ -3,7 +3,11 @@
 // of both. To add one, write the file and name it here.
 
 import { sessionCommands } from './commands.js'
+import { kin } from './kin.js'
+import { line } from './line.js'
 
 export const parts = [
   sessionCommands,
+  kin,
+  line,
 ]
