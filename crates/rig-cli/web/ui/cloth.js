@@ -297,10 +297,14 @@ function border(canvas, seed, family) {
   // Use a finer border on phones so the outer stitches don't crowd the controls.
   const compact = Math.min(canvas.clientWidth, canvas.clientHeight) < 600;
   const scale = (depth === 7 ? 2 : 1) * (compact ? 1 : 2);
-  const w = Math.ceil(canvas.clientWidth / scale), h = Math.ceil(canvas.clientHeight / scale);
-  canvas.width = w; canvas.height = h;
+  // In pixels of the screen, so that it need not be stretched, which would lose stitches.
+  const stitch = Math.max(1, Math.round(scale * devicePixelRatio));
+  canvas.width = Math.round(canvas.clientWidth * devicePixelRatio);
+  canvas.height = Math.round(canvas.clientHeight * devicePixelRatio);
+  const w = Math.floor(canvas.width / stitch), h = Math.floor(canvas.height / stitch);
   if (Math.min(w, h) < 2 * depth) return;
   const pen = canvas.getContext('2d');
+  pen.setTransform(stitch, 0, 0, stitch, (canvas.width - w * stitch) >> 1, (canvas.height - h * stitch) >> 1);
   const random = stream(seed ^ 0xa73d);
   const pick = list => list[Math.floor(random() * list.length)];
   const [a, b] = random() < .5 ? [GOLD, COPPER] : [COPPER, GOLD];
@@ -387,7 +391,7 @@ export function drawFox(canvas) {
 export function embroider(canvas) {
   let [id, drawn] = [null, '']
   const sew = () => {
-    const now = `${id} ${canvas.clientWidth} ${canvas.clientHeight}`
+    const now = `${id} ${canvas.clientWidth} ${canvas.clientHeight} ${devicePixelRatio}`
     if (id === null || now === drawn || !canvas.clientWidth) return
     drawn = now
     const seed = [...id].reduce((sum, letter) => Math.imul(sum ^ letter.codePointAt(0), 16777619) >>> 0, 2166136261)

@@ -14,7 +14,7 @@ body { display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); }
 /* One on trial lies under the one in use: out of sight, and drawn. */
 iframe { grid-area: 2 / 1; width: 100%; height: 100%; border: 0; z-index: 0; pointer-events: none; }
 iframe.shown { z-index: 1; pointer-events: auto; }
-#bar { position: absolute; z-index: 2; right: 12px; bottom: 110px; max-width: calc(100% - 24px); padding: 10px 14px; background: #0e0d0c; border: 2px solid #dcba67; box-shadow: 0 0 0 6px #050404; }
+#bar { position: absolute; z-index: 2; right: 12px; bottom: 150px; max-width: calc(100% - 24px); padding: 10px 14px; background: #0e0d0c; border: 2px solid #dcba67; box-shadow: 0 0 0 6px #050404; }
 #bar button { margin-left: 10px; }
 #top button:hover, #bar button:hover, #top [aria-expanded=true], #top :focus-visible, #bar :focus-visible { border-color: #dcba67; color: #dcba67; outline: 0; }
 #launch button { color: #dcba67; font-weight: 700; }
