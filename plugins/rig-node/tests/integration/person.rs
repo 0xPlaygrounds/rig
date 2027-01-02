@@ -57,7 +57,10 @@ impl Tabs {
     )]
     fn open() -> Option<Self> {
         let mut child = Command::new("node")
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/web/person.js"))
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../crates/rig-cli/web/person.js"
+            ))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -361,7 +364,7 @@ impl<'a> World<'a> {
         let Some(machine) = machines.find(|it| it.node == asked.target.node && it.on) else {
             return Ok(None);
         };
-        if asked.op == Op::List {
+        if asked.op == Op::ListAbout {
             let agents = machine.agents.iter().map(|agent| AgentRow {
                 agent: agent.id.clone(),
                 title: agent.id.clone(),
