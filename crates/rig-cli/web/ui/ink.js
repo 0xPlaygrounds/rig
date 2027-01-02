@@ -74,7 +74,7 @@ function drawInk(out, b, G) {
     const nx = Math.round(x + (k ? hx * 1.6 : 0)), ny = gy + 3;
     if (b.s.hot > .5 && k) out.row(nx - 1, ny + 2 + Math.round(Math.sin(b.t * 14) * .5), 2, b.tones[0][1]);
     if (G.mouth === "dash") out.row(nx - 1, ny, 2, on); else if (G.mouth === "w") { put(nx - 2, ny, on); put(nx - 1, ny + 1, on); put(nx, ny, on); put(nx + 1, ny + 1, on); put(nx + 2, ny, on); } else if (G.mouth === "smile") { put(nx - 2, ny, on); out.row(nx - 1, ny + 1, 3, on); put(nx + 2, ny, on); }
-    if (G.mark === "star") { const at = y - G.hh + 4; for (let j = -2; j <= 2; j++) out.row(nx - 2 + Math.abs(j), at + j, 5 - 2 * Math.abs(j), sub); }
+    if (G.mark === "star") { const at = y - G.hh + 2; for (let j = 0; j < 3; j++) out.row(nx - 2 + j, at + j, 5 - 2 * j, sub); }
     if (G.mark === "whiskers") for (const s of [-1, 1]) for (const j of [0, 2]) out.row(nx + s * Math.round(G.hw * .78) - (s < 0 ? 2 : 0), ny + j - 1, 3, sub);
   };
   if (asleep) {
@@ -127,7 +127,7 @@ function breed(parents, n, wild, random) {
 function traits(g) {
   const G = read(g), t = [];
   t.push(G.eh > 12 ? "tall ears" : G.eh < 9 ? "small ears" : ""); t.push({ block: "", tall: "tall eyes", anime: "anime eyes", dot: "dot eyes", sleepy: "sleepy eyes", ring: "round eyes", spark: "sparkly eyes" }[G.eye]); t.push({ sit: "", loaf: "loaf", stretch: "slim", float: "floats" }[G.pose]);
-  t.push(G.tn > 1 ? G.tn + " tails" : G.tr > 4.6 ? "fluffy tail" : ""); t.push({ star: "star", scarf: "scarf", whiskers: "whiskers", bell: "bell" }[G.mark] || ""); t.push(G.temper.sleep < 16 ? "naps a lot" : G.temper.bounce > 1.35 ? "bouncy" : G.temper.wag > 1.45 ? "waggy" : "");
+  t.push(G.tn > 1 ? G.tn + " tails" : G.tr > 4.6 ? "fluffy tail" : ""); t.push({ star: "blaze", scarf: "scarf", whiskers: "whiskers", bell: "bell" }[G.mark] || ""); t.push(G.temper.sleep < 16 ? "naps a lot" : G.temper.bounce > 1.35 ? "bouncy" : G.temper.wag > 1.45 ? "waggy" : "");
   return t.filter(Boolean).slice(0, 4).join(", ") || "classic Ink";
 }
 
@@ -193,10 +193,11 @@ export function fox(canvas, g, tones, { touch = false } = {}) {
   return its
 }
 
-/** The kit of `parent` that the session with this seed has, always the same one. */
+/** The kit of `parent` that the session with this seed has, always the same one: of some that could be hers the one that looks least like her, so that one knows them apart. */
 export function kitOf(parent, random) {
-  for (let tries = 0; tries < 60; tries++) { const kit = mutate(parent, .55, random); if (viable(kit)) return kit }
-  return parent
+  const [look, found] = [portrait(parent), []]
+  for (let tries = 0; found.length < 7 && tries < 90; tries++) { const kit = mutate(parent, .95, random); if (viable(kit)) found.push({ kit, far: apart(look, portrait(kit)) }) }
+  return found.sort((a, b) => b.far - a.far)[0]?.kit ?? parent
 }
 
 export { GENES, INK, breed, read, traits, viable }

@@ -27,7 +27,7 @@ a:any-link { color: var(--text); text-decoration-color: var(--copper); text-unde
 /* --- the agents. Each has its place, whatever the others say: a click lands where it was aimed. */
 
 #agents { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 6px; padding: 8px 12px; max-height: 40%; overflow-y: auto; }
-#agents button { position: relative; min-height: 48px; padding: 2px 62px 2px 30px; text-align: left; font-size: 13px; line-height: 18px; background: var(--card); border: 2px solid var(--line); }
+#agents button { position: relative; min-height: 48px; padding: 2px 50px 2px 30px; text-align: left; font-size: 13px; line-height: 18px; background: var(--card); border: 2px solid var(--line); }
 #agents .name, #agents .status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #agents .status { color: var(--grey); font-size: 12px; line-height: 16px; }
 #agents [aria-current=true] { border-color: var(--gold); background: var(--tint); }
@@ -37,7 +37,7 @@ a:any-link { color: var(--text); text-decoration-color: var(--copper); text-unde
 #agents [data-state=Working]::before, #agents [data-state=Starting]::before { content: "▶"; font-size: 12px; color: var(--gold); }
 #agents [data-state=Working] .status { color: var(--gold); }
 #agents [data-state=Done]::before { content: "✓"; color: var(--text); }
-#agents [data-state=Waiting] { border-style: double; border-width: 4px; padding: 0 60px 0 28px; border-color: var(--copper); }
+#agents [data-state=Waiting] { border-style: double; border-width: 4px; padding: 0 48px 0 28px; border-color: var(--copper); }
 #agents [data-state=Waiting]::before { content: "?"; font-weight: 700; color: var(--copper); }
 #agents [data-state=Waiting] .status { color: var(--text); font-weight: 700; }
 #agents [data-state=Stopped]::before { content: "■"; font-size: 11px; }
@@ -49,11 +49,11 @@ a:any-link { color: var(--text); text-decoration-color: var(--copper); text-unde
 
 /* The kit of the session: her head and back are in sight, and a hop goes out of it. */
 #agents button { overflow: hidden; }
-#agents canvas { position: absolute; right: 0; bottom: 0; width: 58px; height: 54px; pointer-events: none; }
+#agents canvas { position: absolute; right: -7px; bottom: 0; width: 58px; height: 54px; pointer-events: none; }
 
 /* --- the foxes, to breed one's own */
 
-#foxes { flex: 1; min-height: 0; max-width: none !important; display: flex; flex-direction: column; padding: 12px 0; }
+#foxes { flex: 1; min-height: 0; max-width: none !important; display: flex; flex-direction: column; padding: 34px 0 44px; }
 .foxes #stage > :not(#trim, #foxes) { display: none; }
 #foxes header, #foxes footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 4px 0; font-size: 13px; }
 #foxes h2 { flex: 1; margin: 0; font-size: 16px; }
@@ -63,7 +63,7 @@ a:any-link { color: var(--text); text-decoration-color: var(--copper); text-unde
 #foxes footer small { flex: 1; min-width: 200px; color: var(--grey); }
 #foxes label { display: flex; align-items: center; gap: 8px; color: var(--grey); }
 #foxes input { accent-color: var(--gold); }
-.arena { flex: 1; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 8px; align-content: start; }
+.arena { flex: 1; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(max(240px, 30%), 1fr)); gap: 8px; align-content: start; }
 #foxes article { display: grid; grid-template-columns: 116px 1fr; grid-template-rows: 1fr auto; gap: 2px 10px; align-items: center; padding: 8px 10px; background: var(--card); border: 2px solid var(--line); }
 #foxes article.kept { border-color: var(--gold); }
 #foxes article canvas { grid-row: 1 / 3; width: 116px; height: 108px; cursor: pointer; touch-action: manipulation; }
