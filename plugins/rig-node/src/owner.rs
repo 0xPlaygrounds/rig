@@ -270,7 +270,7 @@ pub(super) fn install(app: &mut App) {
                 writeln!(
                     reader.get_mut(),
                     "{}",
-                    serde_json::json!({"owner":row,"about":true,"continues":true,"closes":true,"settings":true,"commands":1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 512 | 1024 | 2048,"protocol":1})
+                    serde_json::json!({"owner":row,"about":true,"continues":true,"closes":true,"settings":true,"commands":1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 512 | 1024 | 2048 | rig_nodes::SETTINGS_EDIT,"protocol":1})
                 )?;
                 loop {
                     let mut line = String::new();
@@ -300,6 +300,23 @@ pub(super) fn install(app: &mut App) {
                             Reply::Rejected(Reject::Stale)
                         } else {
                             actions.ask(&wake, peer, request.target.agent, id, command)
+                        }
+                    } else if let Op::EditSettings {
+                        incarnation: expected,
+                        id,
+                        page,
+                        edit,
+                    } = request.op
+                    {
+                        if expected != incarnation
+                            || request.target.session != session
+                            || request.target.node != node
+                        {
+                            Reply::Rejected(Reject::Stale)
+                        } else if !valid() {
+                            Reply::Rejected(Reject::Denied)
+                        } else {
+                            form.edit(peer, id, page, edit, valid)
                         }
                     } else if let Op::Settings {
                         incarnation: expected,

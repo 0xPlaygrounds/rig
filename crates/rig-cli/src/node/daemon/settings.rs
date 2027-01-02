@@ -5,8 +5,15 @@ use rig_nodes::Lost;
 #[derive(serde::Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Call {
-    Settings { revision: Option<String> },
-    CreateAgent { name: String, folder: String },
+    Settings {
+        revision: Option<String>,
+    },
+    CreateAgent {
+        name: String,
+        folder: String,
+    },
+    #[serde(untagged)]
+    Edit(rig_nodes::SettingsEdit),
 }
 
 impl Desk {
@@ -131,8 +138,15 @@ impl Desk {
                 incarnation,
                 revision,
             },
+            Call::Edit(edit) => Op::EditSettings {
+                incarnation,
+                id,
+                page,
+                edit,
+            },
         };
         match self.ask(Request { target, op }).await? {
+            Reply::Command(data) => Ok(data),
             Reply::Settings(data) => Ok(json!({"ok":data})),
             Reply::Rejected(Reject::Stale | Reject::Missing) => {
                 refused("gone", "This session is no longer running.")
