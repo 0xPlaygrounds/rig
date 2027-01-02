@@ -232,6 +232,20 @@ def no_name():
     expect(tabs().first).to_contain_text('house · new', timeout=15000)
 
 
+def quits():
+    """/quit in the window is the end of this session, and asks first."""
+    page.keyboard.press('/')
+    page.keyboard.type('quit')
+    expect(page.locator('#commands')).to_contain_text('/quit', timeout=15000)
+    page.keyboard.press('Enter')
+    expect(page.locator('#bar')).to_contain_text('End the session house')
+    page.click('#bar button:text("Keep it")')
+    expect(page.locator('#bar')).to_be_hidden()
+    assert len(roster()) == 1
+    has_the_keys('page', 'after /quit was taken back')
+    print('PASS /quit asks by name, and ends nothing by itself')
+
+
 def refusals():
     gone = frame().locator('body').evaluate("() => rig.call('k0', { op: 'commands' }).then(() => 'answered', ({ why }) => why)")
     unknown = frame().locator('body').evaluate("() => rig.call(null, { op: 'unheard of' }).then(() => 'answered', ({ why }) => why)")
@@ -306,6 +320,7 @@ def person():
     small('a rename', renames)
     no_name()
     small('refusals', refusals)
+    small('/quit', quits)
 
     first, = roster()
     says('PleaseRun the roof')

@@ -355,6 +355,9 @@ fn close_agent(world: &mut World, agent: Entity) -> Result<(), String> {
     let number = number
         .filter(|_| root(world, agent) == Some(agent))
         .ok_or("A sub-agent is closed with the agent that it works for.")?;
+    if roots(world).len() < 2 {
+        return Err("It is the last agent of its session. Ctrl+B E ends the session.".to_owned());
+    }
     close(world, number)
 }
 

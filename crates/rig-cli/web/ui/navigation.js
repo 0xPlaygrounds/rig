@@ -78,6 +78,8 @@ export function navigation(page) {
   }
   async function reload() {
     const target = page.target
+    if (!target) return page.notice('Choose an agent first.')
+    page.notice('This session reloads once nothing works in it.')
     try {
       const { notices } = await page.call(target, { op: 'run', line: '/reload' })
       if (target === page.target) for (const notice of notices) page.notice(notice)

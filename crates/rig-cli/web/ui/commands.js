@@ -30,6 +30,8 @@ export function sessionCommands(page) {
   function open(target, { name, args, help }) {
     if (page.target !== target) return
     close?.()
+    // In the window it asks, and then ends this session, as Ctrl+B E does.
+    if (name === '/quit') return page.send({ t: 'end' })
     const panel = page.row('session-command', '')
     const line = Object.assign(document.createElement('input'), { value: `${name} `, ariaLabel: 'Command' })
     const run = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Run' })

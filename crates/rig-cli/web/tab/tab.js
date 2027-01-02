@@ -178,6 +178,8 @@ function withHeld(messages) {
 function asked(action) {
   // It opens the commands, and does none of them.
   if (action.t === 'commands') return offers(action.list)
+  // It only has the person asked.
+  if (action.t === 'end') return ends(inSight(), false)
   if (action.t === 'menu') { if (menu.hidden) commands(!!action.find); if (finds && action.text) { find.value += action.text; draw() } if (finds && ['Enter', 'Escape', 'ArrowUp', 'ArrowDown'].includes(action.key)) pressed({ key: action.key }); return }
   if (action.t === 'dismiss' && stream.takesBack(action.id)) return tellPending()
   stream.did(action, Date.now())
@@ -517,7 +519,7 @@ const COMMANDS = [
   ]],
   ['Foxes', [
     ['f', 'foxes', () => tell([{ t: 'foxes' }]), () => !live && 'No page is in use.'],
-    ['v', 'talk to this one', () => asked({ t: 'companion', target }), () => !inSight() && 'No session is in sight.'],
+    ['v', 'talk to this one', () => { asked({ t: 'companion', target }); brief(`What you say, and the fox, go to ${inSight().name} now.`) }, () => !inSight() && 'No session is in sight.'],
   ]],
   ['This window', [
     ['+', 'larger letters', () => sized(size * 1.1)],
