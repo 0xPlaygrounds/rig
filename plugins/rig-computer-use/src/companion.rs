@@ -728,6 +728,10 @@ pub fn run(
         TuiSurfacePlugin,
         CompanionPlugin(home.clone(), Mutex::new(Some(Box::new(opens)))),
     ));
+    // A signal. There is no session here whose calls would have to end first.
+    app.add_observer(|_: On<Exit>, mut exits: MessageWriter<AppExit>| {
+        exits.write(AppExit::Success);
+    });
     Some(rig_harness::run(app))
 }
 
