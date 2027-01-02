@@ -69,21 +69,20 @@ export function controls(page, commands, hear, prefix) {
       leads(still, !current() && page.agents.find(agent => agent.group), `${name} has ended.`, true)
     }
   }
-  async function act(action, agent = current(), sure = false) {
+  async function act(action, agent = current(), sure = false, revision) {
     if (!agent) return
     const { target, group, session: name } = agent
     const still = asked()
-    const fields = { sure }
-    const holds = (action === 'close' || action === 'end') && page.unsent(agent, action === 'end')
-    if (holds) fields.unsent = true
-    const answer = await ask(action, fields, target)
-    const again = () => act(action, agent, true)
+    const answer = await ask(action, { sure, revision }, target)
+    const again = () => act(action, agent, true, answer.asks?.revision)
     if (answer.asks) {
-      const { agents, work } = answer.asks
+      const { agents, work, unsent } = answer.asks
       const busy = work ? `, and ${work === 1 ? 'one still works' : `${work} still work`}` : ''
-      note(`End the session ${name}? ${agents === 1 ? 'Its one agent' : `All ${agents} agents of it`} will stop${busy}. What was said stays saved.`, ['End the session', again], ['Keep it'])
+      const other = page.agents.find(one => one.target === answer.asks.show && one.target !== page.target)
+      const warning = unsent ? ` Unsent: ${unsent}. Words go into project history. Files and choices are discarded.` : ''
+      note(`End the session ${name}? ${agents === 1 ? 'Its one agent' : `All ${agents} agents of it`} will stop${busy}. What was said stays saved.${warning}`, [unsent ? 'End it anyway' : 'End the session', again], ...other ? [['Show it', () => show(other)]] : [], ['Keep it'])
     } else if (action === 'end') {
-      if (answer.failed) return holds ? tell(`${name} was not ended. ${answer.failed} It is with ${holds.name}.`, ...holds.target === page.target ? [] : [['Show it', () => show(holds)]]) : tell(`${name} was not ended. ${answer.failed}`)
+      if (answer.failed) return tell(`${name} was not ended. ${answer.failed}`)
       tell(answer.unknown ? `It is not known whether ${name} ends. If it does, it goes from the list.` : `${name} is ending.`)
       ending.set(group, { name, still })
     } else if (action === 'close') {
@@ -164,7 +163,6 @@ export function controls(page, commands, hear, prefix) {
     ['a', 'next that needs you', () => show(needs()), () => !needs() && 'Nobody needs you now.'],
     ['Backspace', 'last shown', () => show(previous()), () => !previous() && 'There was none before.'],
     ['n', 'new session', () => { start(); choices() }],
-    ['t', 'new agent in this session', () => act('fresh'), absent],
     ['x', 'close this agent', () => act('close'), absent],
     ['E', 'end the whole session', () => act('end'), absent],
     ['f', 'foxes', hear.foxes, null, 'Foxes'],
@@ -188,6 +186,8 @@ export function controls(page, commands, hear, prefix) {
     result.value = ''
     field = folder
     form(launch, folder, () => button.click(), leave)
+    // What is typed takes the place of the last one. End keeps it.
+    folder.select()
   }
   function leave() {
     launch.hidden = true
@@ -208,10 +208,7 @@ export function controls(page, commands, hear, prefix) {
     if (!menu.hidden && !menu.contains(event.target)) shut()
     if (menu.hidden) field = launch.contains(event.target) ? folder : null
   }, true)
-  const all = () => {
-    const extra = commands()
-    return [...extra.some(one => one.key === 't') ? own.filter(one => one.key !== 't') : own, ...extra]
-  }
+  const all = () => [...own, ...commands()]
   function draw() {
     const groups = Map.groupBy(all(), one => one.group ?? 'This page')
     rows = []
@@ -272,5 +269,5 @@ export function controls(page, commands, hear, prefix) {
     event.stopImmediatePropagation()
   }, true)
   $('menu').onclick = () => open()
-  return { send, arrivals, comes, leads, menu: open, commands: all, end: () => command('E'), commandsChanged() { if (!menu.hidden) draw() } }
+  return { send, arrivals, comes, leads, menu: open, commands: all, end: () => command('E'), fresh: () => act('fresh'), commandsChanged() { if (!menu.hidden) draw() } }
 }

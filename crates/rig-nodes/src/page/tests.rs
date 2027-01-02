@@ -156,6 +156,24 @@ fn the_person_picks_whom_they_talk_to_and_the_page_shows_it() {
 }
 
 #[test]
+fn the_offer_after_a_session_ends_is_not_a_change_of_partner() {
+    let mut page = page();
+    let shown = page.in_sight();
+    assert!(shown.is_some());
+    let chosen = Target {
+        session: "gone".into(),
+        ..target("b")
+    };
+    page.companion(Some(chosen.clone()));
+    page.ended(Some("Cedar".into()), shown.clone());
+    let told = page.tells();
+    let suggestion = shown.map(|(target, _)| key(&target));
+    assert!(told.iter().any(|line|matches!(line,Tell::World{companion:Some(it),ended:Some(ended),next:Some(next),..}
+        if *it==key(&chosen) && ended.get("name").and_then(serde_json::Value::as_str)==Some("Cedar") && next.get("target").and_then(serde_json::Value::as_str)==suggestion.as_deref())));
+    assert!(page.picked().is_none());
+}
+
+#[test]
 fn a_change_is_counted_from_the_first_row_the_page_has() {
     let change = |reply| {
         let mut page = page();
@@ -891,6 +909,20 @@ fn a_refused_message_stays_and_holds_up_nobody() {
     assert_eq!(letters(&page), both.get(1..).unwrap_or_default());
 }
 
+/// Words that no model got are the draft of their agent, whoever is in sight.
+#[test]
+fn what_is_taken_back_stands_before_the_draft_and_once() {
+    let mut page = Page::default();
+    let key = Page::key_of(&list("").target);
+    page.takes_back(&key, &[]);
+    assert_eq!(drafts(&mut page), Vec::<String>::new());
+    page.takes_back(&key, &["one", "two"]);
+    page.takes_back(&key, &["one", "two"]);
+    assert_eq!(drafts(&mut page), ["one\n\ntwo"]);
+    page.takes_back(&key, &["zero"]);
+    assert_eq!(drafts(&mut page), ["zero\n\none\n\ntwo"]);
+}
+
 /// A message ends the draft that it was, and no other.
 #[test]
 fn a_message_leaves_a_draft_that_is_something_else() {
@@ -1270,14 +1302,42 @@ fn an_answer_belongs_to_its_question_and_guards_the_whole_session() {
     };
     assert!(page.act(edit(Some(reply.clone())), String::new()));
     show(&mut page, "b");
-    assert!(page.has_draft(&a, false));
-    assert!(!page.has_draft(&b, false));
-    assert!(page.has_draft(&b, true));
+    assert!(!page.unsent(&a, false).is_empty());
+    assert!(page.unsent(&b, false).is_empty());
+    assert!(!page.unsent(&b, true).is_empty());
     let answers = page.all().into_iter().find_map(|tell| match tell {
         Tell::Drafts { answers, .. } => Some(answers),
         _ => None,
     });
     assert_eq!(answers.as_ref().and_then(|all| all.get(&a)), Some(&reply));
     assert!(page.act(edit(None), String::new()));
-    assert!(!page.has_draft(&b, true));
+    assert!(page.unsent(&b, true).is_empty());
+}
+
+#[test]
+fn a_new_page_has_no_file_trays_and_gone_agents_do_not_block_an_end() {
+    let mut page = page();
+    let a = key(&target("a"));
+    let b = key(&target("b"));
+    let files = Action::Files {
+        target: b.clone(),
+        count: 2,
+    };
+    assert!(page.did("one", 1, Some(files)));
+    assert_eq!(page.unsent(&a, true).first().map(|it| it.files), Some(2));
+    assert!(page.did("two", 1, Some(Action::Show { target: a.clone() })));
+    assert!(page.unsent(&a, true).is_empty());
+    let draft = |text: &str| Action::Draft {
+        target: b.clone(),
+        text: text.into(),
+        at: None,
+    };
+    assert!(page.act(draft("first"), String::new()));
+    let before = page.unsent(&a, true);
+    assert!(page.act(draft("later"), String::new()));
+    page.ended(&before);
+    assert_eq!(drafts(&mut page), ["later"]);
+    page.listed("n", Ok(listed(&["a"])));
+    assert_eq!(drafts(&mut page), ["later"]);
+    assert!(page.unsent(&a, true).is_empty());
 }

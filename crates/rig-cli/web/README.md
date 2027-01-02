@@ -37,10 +37,17 @@ The page owns the menu, session form and confirmations. It uses `rig.call` with
 `{ op: 'session', action, ...fields }`. Use a null target for `choices`, `start`
 and `started` with a machine `node`. A start takes `folder`, optional `model`
 and a fresh `id`. Ask `started` with the same `id` to learn what became of it.
-`close`, `fresh` and `end` name an agent by its target. `end` with `sure: false` returns the
-counts for the confirmation. Only `sure: true` ends the session. `fresh` asks
-for confirmation if the agent is busy. The built-in page always asks before
-ending a session. Only install pages you trust to make these calls.
+`close`, `fresh` and `end` name an agent by its target. `fresh` asks for
+confirmation if the agent is busy. Only install pages you trust to make these calls.
+
+Before `close` or `end`, the tab waits for the node to take the numbered
+stream, including `draft`, `answer_draft` and `files` (the count in a tray).
+`close` refuses unsent work. `end` with `sure: false` returns `asks` with the
+session counts. If a listed agent has unsent work, `asks.unsent` describes it
+by agent, kind and amount. Pass `asks.revision` back as `revision` with
+`sure: true` to end anyway. Changed drafts ask again. The node first saves
+unsent words through `keep`, as for Ctrl+C. If that fails, it does not stop
+the session. File contents and selected choices do not enter history.
 
 The outer tab can read the visible agent's virtual desktop with `POST /desktop`
 and the same `x-rig-token` as `/call`. Send `{"target":"opaque key","after":null}`
@@ -158,7 +165,7 @@ export const mine = page => ({
 
 `page` has `target` (the key of the agent in sight), `agent`, `agents`, `rows`, `line` (the
 box to write in), `write(text, from, to)`, `send(message)`, `show(agent)`, `notice(text)`,
-`row(className, text)`, `call(target, request)` (asks the node, and is a Promise that fails with
+`put(target, text)` (before what is in the line of an agent that need not be in sight), `row(className, text)`, `call(target, request)` (asks the node, and is a Promise that fails with
 `{ text, why }`), `commandsChanged()` after a part has other commands, `$` (an element by its id) and `over(node)`, which puts something
 over the line, such as a list to choose from, and gives the function that takes it away.
 Ask it each time, as all of it changes. Its looks go into `style.css` under a name of its own.
@@ -171,10 +178,11 @@ only sent by what the person did. The names of Rig's own commands and keys stay 
 What begins with `/` stays in the line, and a list over it shows the commands
 that match by name or help. Enter and Tab complete the marked name. Enter runs
 a command whose whole name is there, or one chosen with the arrows or a click.
-Escape closes the list and keeps the words. Without a match, as for
-`/home/me`, there is no list and Enter sends the words as written. Pasting opens
-no list. Escape closes a command's reply. Commands run as the person, on the
-selected agent's own machine.
+Escape closes the list and keeps the words. Words such as `/hepl` that only look
+like a command are refused and stay in the line, and the next Enter sends them.
+A first word with another `/`, as `/home/me`, is a path and is sent at once.
+Pasting opens no list. Escape closes a command's reply. Commands run as the
+person, on the selected agent's own machine.
 
 ```js
 const { commands } = await rig.call(target, { op: 'commands' })

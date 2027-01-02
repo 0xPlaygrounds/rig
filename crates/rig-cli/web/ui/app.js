@@ -516,27 +516,16 @@ const page = {
   get agents() { return agents },
   /** The rows of the conversation in sight, as Rig told them. */
   get rows() { return view?.seen.map(told => JSON.parse(told)) ?? [] },
-  unsent(agent, session) {
-    return agents.find(({ target, group }) => {
-      if (session ? group !== agent.group : target !== agent.target) return false
-      const line = box.of(target)
-      return line.value.trim() || line.uploads?.length || line.answer
-    })
-  },
   /** The line to write in, and a way to write there as the person would. */
   get line() { return target === null ? null : box.of(target) },
   write(text, from = this.line.selectionStart, to = this.line.selectionEnd) { const { line } = this; line.focus(); line.setRangeText(text, from, to, 'end'); line.dispatchEvent(new InputEvent('input', { bubbles: true })) },
+  /** Puts `text` before what is in the line of `whose`, who need not be in sight. */
+  put(whose, text) { const line = box.of(whose); line.value = [text, line.value].filter(words => words.trim()).join('\n\n'); box.typed(whose); if (whose === target) grow(line) },
   notice: text => hear.notice({ text }),
   /** Sends what is in the line, as Enter does. */
   submit: () => submit(target),
   /** The agents whose sessions run a Rig from before `call`, as their first answer shows. */
   older: new Set(),
-  /** Whether the agent in sight is such a one. Then it says so, and what asked opens nothing. */
-  tooOld() {
-    if (!page.older.has(target)) return false
-    hear.notice({ text: 'This session runs an older Rig, which cannot do that here. One that you start now can.' })
-    return true
-  },
   /** Puts `node` over the line to write in, until the function that it gives is called. */
   over(node) {
     node.classList.add('over')

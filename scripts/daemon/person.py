@@ -536,7 +536,7 @@ def person():
     box().fill('left behind')
     frame().locator('#agents button').last.click()
     command('E')
-    expect(control('Confirmation')).to_contain_text('It is with house · PleaseRun the roof')
+    expect(control('Confirmation')).to_contain_text('house · PleaseRun the roof / agent: message (11 characters)')
     control('Confirmation').get_by_role('button', name='Show it', exact=True).click()
     expect(box()).to_have_value('left behind')
     box().fill('')
@@ -669,7 +669,8 @@ def picks(first):
     # What was written to it long ago and never sent is in its way.
     expect(box()).to_have_value('half a tho')
     command('E')
-    expect(control('Confirmation')).to_contain_text('It is with house · PleaseRun the roof')
+    expect(control('Confirmation')).to_contain_text('house · PleaseRun the roof: message (10 characters)')
+    control('Confirmation').get_by_text('Keep it', exact=True).click()
     assert len(roster()) == 1
     box().fill('')
     ends(0)

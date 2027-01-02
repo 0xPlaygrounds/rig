@@ -66,6 +66,31 @@ fn every_mood_looks_different_without_its_colour_on_every_fox() {
 }
 
 #[test]
+fn a_choice_that_waits_is_seen_over_her_awake_and_asleep() {
+    let lit = |figure: &Figure| {
+        let stage = figure.stage();
+        let above = |at: &usize| at / STAGE[0] < STAGE[1] / 2;
+        let all = grey(&stage).into_iter().enumerate();
+        all.filter(|(at, lit)| *lit && above(at)).count()
+    };
+    let waits = |waits| Around {
+        waits,
+        reached: false,
+        ..Around::default()
+    };
+    for long in [1.0, 700.0] {
+        let [with, without] = [true, false].map(|is| {
+            let mut figure = Figure::new(Genome::default(), 0.0);
+            lives(&mut figure, &waits(is), long);
+            figure
+        });
+        assert_eq!(with.scene.sign, Sign::Asks);
+        assert_ne!(without.scene.sign, Sign::Asks);
+        assert!(lit(&with) > lit(&without));
+    }
+}
+
+#[test]
 fn at_rest_she_hardly_moves_and_asleep_not_at_all() {
     let mut figure = Figure::new(Genome::default(), 0.0);
     let resting = Around::default();

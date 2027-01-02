@@ -27,7 +27,7 @@ pub fn install(app: &mut App) {
         .add_systems(PostStartup, restore_titles)
         .add_command(
             "agent",
-            "The numbered agents: alone lists them, a number shows one, Ctrl+B lists what else",
+            "List agents, show a number, or put one first with /agent first NUMBER or off",
             change,
         );
 }
@@ -389,6 +389,19 @@ fn change(In(args): In<CommandArgs>, world: &mut World) {
             let arg = |n: usize| rest.get(n).copied().unwrap_or_default();
             create(world, arg(0), arg(1), arg(2))
         }
+        ["first", "off"] => {
+            world.resource_mut::<Seats>().stand_first(None);
+            Ok("Agents in number order.".into())
+        }
+        ["first", number] => match number.parse::<usize>() {
+            Ok(n)
+                if super::resolve(world, n).is_some()
+                    && world.resource_mut::<Seats>().stand_first(Some(n)) =>
+            {
+                Ok(format!("Agent {n} stands first."))
+            }
+            _ => Err(unknown(world, number)),
+        },
         ["close", number] => number
             .parse()
             .map_err(|_| unknown(world, number))

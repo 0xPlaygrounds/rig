@@ -10,45 +10,30 @@ use rig_harness::rig_ecs::commands::{Args, SlashCommand, run_chosen};
 use rig_harness::workspace::{HeldTerminal, TerminalInput};
 use rig_nodes::SessionCommand;
 use serde_json::json;
-use std::sync::mpsc;
 
-struct Job {
-    peer: String,
-    target: String,
-    id: String,
-    command: SessionCommand,
-    tell: mpsc::Sender<Reply>,
-}
-
+type Job = (String, Request, mpsc::Sender<Answer>);
 pub(super) struct Actions(mpsc::Sender<Job>);
 
 impl Actions {
-    pub(super) fn ask(
-        &self,
-        wake: &Wake,
-        peer: String,
-        target: String,
-        id: String,
-        command: SessionCommand,
-    ) -> Reply {
+    pub(super) fn ask(&self, wake: &Wake, peer: String, request: Request) -> Answer {
+        let create = matches!(request.op, Op::NewAgent { .. });
+        let missing = if matches!(request.op, Op::Command { .. }) {
+            Reject::Missing
+        } else {
+            Reject::Denied
+        };
         let (tell, answer) = mpsc::channel();
-        if self
-            .0
-            .send(Job {
-                peer,
-                target,
-                id,
-                command,
-                tell,
-            })
-            .is_err()
-        {
-            return Reply::Rejected(Reject::Missing);
+        if self.0.send((peer, request, tell)).is_err() {
+            return Answer::Said(Reply::Rejected(missing));
         }
         wake.wake();
         answer
             .recv_timeout(Duration::from_secs(6))
-            .unwrap_or(Reply::Rejected(Reject::Uncertain))
+            .unwrap_or(if create {
+                Answer::Made(None)
+            } else {
+                Answer::Said(Reply::Rejected(Reject::Uncertain))
+            })
     }
 }
 
@@ -60,9 +45,30 @@ pub(super) fn install(app: &mut App) -> Actions {
     let mut recent = VecDeque::new();
     app.add_systems(First, move |world: &mut World| {
         let Ok(jobs) = jobs.lock() else { return };
-        while let Ok(job) = jobs.try_recv() {
-            let reply = apply(world, &job, &mut recent).unwrap_or_else(Reply::Rejected);
-            let _ = job.tell.send(reply);
+        while let Ok((peer, Request { target, op }, tell)) = jobs.try_recv() {
+            let dir = RigHome::of(world).node();
+            let allowed = PairedNode::known(&dir)
+                .ok()
+                .flatten()
+                .is_some_and(|ids| ids.contains(&peer));
+            let reply = match op {
+                Op::NewAgent { id, birth } => {
+                    if allowed && let Some(fresh) = make(world, &peer, &id, &target.agent, birth) {
+                        world.resource_mut::<Made>().0.push((fresh, tell));
+                    } else {
+                        let _ = tell.send(Answer::Made(None));
+                    }
+                    continue;
+                }
+                _ if !allowed => Reply::Rejected(Reject::Denied),
+                Op::CloseAgent { .. } => close(world, &target.agent),
+                Op::Command { id, command, .. } => {
+                    apply(world, &peer, &target.agent, &id, &command, &mut recent)
+                        .unwrap_or_else(Reply::Rejected)
+                }
+                _ => Reply::Rejected(Reject::Invalid),
+            };
+            let _ = tell.send(Answer::Said(reply));
         }
     });
     Actions(send)
@@ -74,31 +80,29 @@ struct Receipt {
     reply: Reply,
 }
 
-fn apply(world: &mut World, job: &Job, recent: &mut VecDeque<Receipt>) -> Result<Reply, Reject> {
-    let dir = RigHome::of(world).node();
-    if !PairedNode::known(&dir)
-        .ok()
-        .flatten()
-        .is_some_and(|ids| ids.contains(&job.peer))
-    {
-        return Err(Reject::Denied);
-    }
-    let entity = agent(world, &job.target).ok_or(Reject::Missing)?;
-    if matches!(job.command, SessionCommand::Put { .. }) {
+fn apply(
+    world: &mut World,
+    peer: &str,
+    target: &str,
+    id: &str,
+    command: &SessionCommand,
+    recent: &mut VecDeque<Receipt>,
+) -> Result<Reply, Reject> {
+    let entity = agent(world, target).ok_or(Reject::Missing)?;
+    if matches!(command, SessionCommand::Put { .. }) {
         return world
             .resource_mut::<crate::files::Files>()
-            .put(&job.peer, entity, &job.command);
+            .put(peer, entity, command);
     }
-    if job.command.reads() {
-        return Ok(execute(world, entity, &job.command));
+    if command.reads() {
+        return Ok(execute(world, entity, command));
     }
-    if !(1..=128).contains(&job.id.len()) {
+    if !(1..=128).contains(&id.len()) {
         return Err(Reject::Invalid);
     }
-    let key =
-        serde_json::to_vec(&(&job.peer, &job.target, &job.id)).map_err(|_| Reject::Invalid)?;
+    let key = serde_json::to_vec(&(peer, target, id)).map_err(|_| Reject::Invalid)?;
     let key = content_hash(&key).0;
-    let hash = content_hash(&serde_json::to_vec(&job.command).map_err(|_| Reject::Invalid)?).0;
+    let hash = content_hash(&serde_json::to_vec(command).map_err(|_| Reject::Invalid)?).0;
     if let Some(old) = recent.iter().find(|old| old.key == key) {
         return if old.hash == hash {
             Ok(old.reply.clone())
@@ -108,7 +112,7 @@ fn apply(world: &mut World, job: &Job, recent: &mut VecDeque<Receipt>) -> Result
     }
     // A reload can keep the same incarnation but lose the reply. Claim the ID
     // before running a plugin, without writing arguments or notices to disk.
-    let dir = dir.join("commands");
+    let dir = RigHome::of(world).node().join("commands");
     std::fs::create_dir_all(&dir).map_err(|_| Reject::Unsaved)?;
     std::fs::File::create_new(dir.join(&key)).map_err(|error| {
         if error.kind() == io::ErrorKind::AlreadyExists {
@@ -120,7 +124,7 @@ fn apply(world: &mut World, job: &Job, recent: &mut VecDeque<Receipt>) -> Result
     std::fs::File::open(dir)
         .and_then(|dir| dir.sync_all())
         .map_err(|_| Reject::Unsaved)?;
-    let reply = execute(world, entity, &job.command);
+    let reply = execute(world, entity, command);
     if recent.len() == 32 {
         recent.pop_front();
     }
@@ -168,6 +172,10 @@ fn execute(world: &mut World, entity: Entity, command: &SessionCommand) -> Reply
             Reply::Command(json!({"ok":line::complete(world, entity, text)}))
         }
         SessionCommand::Writing => Reply::Command(json!({"ok":line::writing(world)})),
+        SessionCommand::Keep { text } => match line::keep(world, text) {
+            Ok(()) => Reply::Command(json!({"ok":{}})),
+            Err(_) => Reply::Rejected(Reject::Unsaved),
+        },
         SessionCommand::Unsent { newest } => {
             Reply::Command(json!({"ok":line::unsent(world, entity, *newest)}))
         }

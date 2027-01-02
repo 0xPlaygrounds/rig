@@ -49,6 +49,16 @@ pub struct AnswerDraft {
     pub choices: Vec<String>,
 }
 
+/// What ending a session would discard for one listed agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Unsent {
+    pub key: String,
+    pub name: String,
+    pub draft: String,
+    pub answer: Option<AnswerDraft>,
+    pub files: usize,
+}
+
 /// What a page can ask. `target` is a key that it was told. `Companion` has the
 /// fox and the voice talk to that agent.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -85,6 +95,10 @@ pub enum Action {
         text: String,
         #[serde(default)]
         at: Option<usize>,
+    },
+    Files {
+        target: String,
+        count: usize,
     },
     AnswerDraft {
         target: String,
@@ -124,6 +138,10 @@ pub enum Tell {
         agents: Vec<Agent>,
         /// Whom the person talks to.
         companion: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ended: Option<serde_json::Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next: Option<serde_json::Value>,
     },
     /// The page is to show this agent, as the one it shows is gone.
     Turn {
@@ -455,6 +473,8 @@ pub struct Page {
     waits: Vec<Message>,
     world: Option<Tell>,
     companion: Option<Target>,
+    ended: Option<String>,
+    next: Option<(Target, String)>,
     picked: Option<(Target, String)>,
     /// The agent to go to instead of one that is gone since before this run. Once.
     turn: Option<Option<String>>,
@@ -644,6 +664,20 @@ impl Page {
         !self.under.is_empty() || self.desk.waits(self.now)
     }
 
+    /// The agent actually in sight, if still reachable.
+    pub fn in_sight(&self) -> Option<(Target, String)> {
+        let key = self.desk.shown.as_deref()?;
+        let view = self.views.iter().find(|view| view.key == key)?;
+        (self.stale(key).is_none() && view.why.is_none())
+            .then(|| (view.target.clone(), view.row.title.clone()))
+    }
+
+    /// The confirmed end of the selected session and an optional replacement to offer.
+    pub fn ended(&mut self, name: Option<String>, next: Option<(Target, String)>) {
+        self.ended = name;
+        self.next = next;
+    }
+
     /// Whom the person talks to now.
     pub fn companion(&mut self, target: Option<Target>) {
         self.companion = target;
@@ -680,7 +714,7 @@ impl Page {
         Some((view.target.clone(), view.incarnation.clone()))
     }
 
-    /// Why this listing cannot be used to close an agent or end the session.
+    /// Why this view shows the last known roster instead of a fresh one.
     pub fn stale(&self, key: &str) -> Option<&str> {
         let view = self.views.iter().find(|view| view.key == key)?;
         view.stale
@@ -688,22 +722,68 @@ impl Page {
             .or_else(|| self.sessions.iter().find(|s| view.is_in(s))?.why.as_deref())
     }
 
-    /// Whether closing this agent or its whole session would leave a draft behind.
-    pub fn has_draft(&self, key: &str, session: bool) -> bool {
+    /// Unsent work for this agent or its session. Gone agents can still have letters but no view.
+    pub fn unsent(&self, key: &str, session: bool) -> Vec<Unsent> {
         let Some((target, _)) = self.listing(key) else {
-            return false;
+            return Vec::new();
         };
-        self.views.iter().any(|view| {
-            (view.key == key
-                || session
-                    && view.target.node == target.node
-                    && view.target.session == target.session)
-                && self
-                    .desk
-                    .all
-                    .get(&view.key)
-                    .is_some_and(|its| its.answer.is_some() || !its.draft.trim().is_empty())
-        })
+        self.views
+            .iter()
+            .filter(|view| {
+                view.key == key
+                    || session
+                        && view.target.node == target.node
+                        && view.target.session == target.session
+            })
+            .filter_map(|view| {
+                let it = self.desk.all.get(&view.key)?;
+                (it.answer.is_some() || !it.draft.trim().is_empty() || it.files > 0).then(|| {
+                    Unsent {
+                        key: view.key.clone(),
+                        name: view.row.title.clone(),
+                        draft: it.draft.clone(),
+                        answer: it.answer.clone(),
+                        files: it.files,
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// Removes only the drafts that were kept before a successful stop.
+    pub fn ended(&mut self, drafts: &[Unsent]) {
+        for draft in drafts {
+            let Some(it) = self.desk.all.get_mut(&draft.key) else {
+                continue;
+            };
+            if it.draft == draft.draft {
+                it.draft.clear();
+                it.caret = None;
+            }
+            if it.answer == draft.answer {
+                it.answer = None;
+            }
+            it.files = 0;
+        }
+        self.tidy();
+    }
+
+    /// Puts `texts`, which the agent with this key no longer has, before what is
+    /// typed for it. Done twice it is there once.
+    pub fn takes_back(&mut self, key: &str, texts: &[&str]) {
+        let letters = self.desk.all.entry(key.to_owned()).or_default();
+        let words = texts.join("\n\n");
+        if words.trim().is_empty() || letters.draft.starts_with(&words) {
+            return;
+        }
+        letters.caret = None;
+        letters.draft = match letters.draft.trim() {
+            "" => words,
+            _ => format!("{words}\n\n{}", letters.draft),
+        };
+        if let Some(view) = self.views.iter().find(|view| view.key == key) {
+            letters.name = view.row.title.clone();
+        }
     }
 
     /// Asks everything anew, as about once a second.
@@ -865,6 +945,14 @@ impl Page {
             nodes: nodes.collect(),
             agents,
             companion: self.companion.as_ref().map(key),
+            ended: self
+                .ended
+                .as_ref()
+                .map(|name| serde_json::json!({"name":name})),
+            next: self
+                .next
+                .as_ref()
+                .map(|(t, name)| serde_json::json!({"name":name,"target":key(t)})),
         }
     }
 
@@ -875,7 +963,12 @@ impl Page {
         let mut keys: BTreeSet<_> = with_words.map(|(key, _)| key.clone()).collect();
         keys.extend(self.desk.shown.clone());
         let companion = self.companion.as_ref().map(key);
-        keys.extend(companion.filter(|key| self.names.contains_key(key)));
+        keys.extend(
+            companion
+                .iter()
+                .filter(|key| self.names.contains_key(*key))
+                .cloned(),
+        );
         keys.retain(|key| self.views.iter().all(|view| view.key != *key));
         let agents = keys.into_iter().filter_map(|key| {
             let letters = self.desk.all.get(&key);
@@ -889,6 +982,16 @@ impl Page {
                 }
                 Some(_) => "its machine is not reachable",
                 None if self.sessions.is_empty() => return None,
+                None if companion.as_ref() == Some(&key)
+                    && self.ended.is_none()
+                    && !self.companion.as_ref().is_some_and(|target| {
+                        self.views.iter().any(|it| {
+                            it.target.node == target.node && it.target.session == target.session
+                        })
+                    }) =>
+                {
+                    "cannot be reached now"
+                }
                 None => "no longer there",
             };
             let name = letters.map(|it| &it.name).filter(|name| !name.is_empty());
@@ -943,6 +1046,7 @@ impl Page {
         | Action::Again { target, .. }
         | Action::Dismiss { target, .. }
         | Action::Draft { target, .. }
+        | Action::Files { target, .. }
         | Action::AnswerDraft { target, .. }
         | Action::Show { target }
         | Action::Stop { target, .. }
@@ -968,6 +1072,9 @@ impl Page {
             Action::Show { .. } => {
                 self.show(key);
                 self.tidy();
+            }
+            Action::Files { count, .. } => {
+                self.desk.all.entry(key).or_default().files = count;
             }
             Action::AnswerDraft { answer, .. } => {
                 self.desk.all.entry(key).or_default().answer = answer;

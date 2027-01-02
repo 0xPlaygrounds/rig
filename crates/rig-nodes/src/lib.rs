@@ -18,7 +18,9 @@ pub use network::pairing::{PairCheck, PairedNode};
 #[cfg(feature = "network")]
 pub use network::{Grant, Grants, Link, Node, Pending};
 
-pub use page::{Action, Agent, AnswerDraft, Desk, Lost, Machine, Message, Page, Sending, Tell};
+pub use page::{
+    Action, Agent, AnswerDraft, Desk, Lost, Machine, Message, Page, Sending, Tell, Unsent,
+};
 pub use reader::{Change, Reader};
 
 /// The most bytes that a request takes as JSON.
@@ -109,6 +111,10 @@ pub enum SessionCommand {
     /// What the line to write in goes by: the person's own keys, and what they
     /// wrote before in this project, the newest last.
     Writing,
+    /// Puts a draft that the person threw away in the history of the project.
+    Keep {
+        text: String,
+    },
     /// Gives back words of a person that no model got, and that none gets then: all that
     /// wait for the agent or that a stopped turn left over, or the `newest` alone.
     Unsent {
@@ -164,6 +170,7 @@ impl SessionCommand {
             | Self::TerminalSize { .. } => 32,
             Self::Tree | Self::Complete { .. } | Self::Writing => 2,
             Self::Unsent { .. } => 2048,
+            Self::Keep { .. } => 32768,
             Self::Work => 64,
             Self::Picker | Self::Choose { .. } | Self::Cancel { .. } => 4,
             Self::Status => 1024,
@@ -303,6 +310,8 @@ pub enum Op {
     /// As [`Op::List`], with what the status line of each agent says. A build
     /// that does not know this refuses it, and refuses an [`AgentRow`] with
     /// more than it knows, so only who asks for it gets it.
+    /// A node asked for one session (session set, agent empty) answers with that
+    /// session or a confirmed empty list. An error is not evidence of absence.
     ListAbout,
     /// The rows above the row `before`, for a reader that stands at `at`.
     Older {

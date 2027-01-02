@@ -22,15 +22,17 @@ use wayland_client::protocol::{
     wl_callback::{self, WlCallback},
     wl_compositor::WlCompositor,
     wl_keyboard::{self, KeyState, WlKeyboard},
-    wl_output::{self, Mode, Transform, WlOutput},
+    wl_output::WlOutput,
     wl_pointer::{self, WlPointer},
     wl_region::WlRegion,
-    wl_registry::{self, WlRegistry},
+    wl_registry::WlRegistry,
     wl_seat::{self, Capability, WlSeat},
     wl_surface::{self, WlSurface},
     wl_touch::{self, WlTouch},
 };
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_dispatch, delegate_noop,
+};
 use wayland_protocols::wp::cursor_shape::v1::client::{
     wp_cursor_shape_device_v1::WpCursorShapeDeviceV1,
     wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
@@ -48,8 +50,7 @@ use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
 use wayland_protocols::xdg::xdg_output::zv1::client::{
-    zxdg_output_manager_v1::ZxdgOutputManagerV1,
-    zxdg_output_v1::{self, ZxdgOutputV1},
+    zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1::ZxdgOutputV1,
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::ZwlrLayerShellV1,
@@ -63,6 +64,7 @@ use super::layer::{Role, Screen, Spot};
 use rig_basics::orchestrator::TalkKey;
 
 use crate::linux::keys::Keys;
+use crate::linux::outputs::{Follows, Outputs};
 use crate::linux::shortcuts::{
     hyprland_global_shortcut_v1::{self, HyprlandGlobalShortcutV1},
     hyprland_global_shortcuts_manager_v1::HyprlandGlobalShortcutsManagerV1,
@@ -124,20 +126,12 @@ pub enum Ask {
     End,
 }
 
-struct Output {
-    screen: Screen,
-    /// Its own pixels, and whether it stands on its side.
-    mode: IVec2,
-    turned: bool,
-}
-
 pub struct Listener {
     tell: Sender<Told>,
     /// Something was told since the app was last woken.
     told: bool,
     ended: bool,
-    places: ZxdgOutputManagerV1,
-    outputs: Vec<Output>,
+    outputs: Outputs,
     screens: Vec<Screen>,
     motions: ZwpRelativePointerManagerV1,
     mice: Option<WpCursorShapeManagerV1>,
@@ -181,8 +175,7 @@ impl Listener {
             tell,
             told: false,
             ended: false,
-            places: globals.bind(handle, 2..=3, ()).map_err(text)?,
-            outputs: Vec::new(),
+            outputs: Outputs::default(),
             screens: Vec::new(),
             motions: globals.bind(handle, 1..=1, ()).map_err(text)?,
             mice,
@@ -201,12 +194,9 @@ impl Listener {
             repeat: (Duration::from_millis(600), Duration::from_millis(40)),
             again: None,
         };
-        for global in globals.contents().clone_list() {
-            if global.interface == WlOutput::interface().name {
-                listener.plugged(globals.registry(), global.name, global.version, handle);
-            }
-            listener.kwin |= global.interface.starts_with("org_kde_kwin_");
-        }
+        listener.outputs.begin(globals, handle)?;
+        let all = globals.contents().clone_list();
+        listener.kwin = (all.iter()).any(|global| global.interface.starts_with("org_kde_kwin_"));
         Ok(listener)
     }
 
@@ -292,48 +282,21 @@ impl Listener {
         }
     }
 
-    fn plugged(
-        &mut self,
-        registry: &WlRegistry,
-        number: u32,
-        version: u32,
-        handle: &QueueHandle<Self>,
-    ) {
-        let output: WlOutput = registry.bind(number, version.min(4), handle, number);
-        self.places.get_xdg_output(&output, handle, number);
-        self.outputs.push(Output {
-            screen: Screen {
-                number,
-                output,
-                name: None,
-                at: IVec2::ZERO,
-                size: IVec2::ZERO,
-                scale: 1.0,
-            },
-            mode: IVec2::ZERO,
-            turned: false,
-        });
-    }
-
-    fn output(&mut self, number: u32) -> Option<&mut Output> {
-        let mut outputs = self.outputs.iter_mut();
-        outputs.find(|output| output.screen.number == number)
-    }
-
     /// Tells of the screens, if anything about them is new.
     fn tell_screens(&mut self) {
-        let known = |output: &&Output| output.mode.x > 0 && output.screen.size.x > 0;
-        let screens = self.outputs.iter().filter(known).map(|output| {
-            let mode = if output.turned {
-                output.mode.y
-            } else {
-                output.mode.x
-            };
+        let all = self.outputs.all.iter();
+        let known = all.filter(|it| it.upright()[0] > 0 && it.monitor.takes[0] > 0);
+        let screens = known.map(|it| {
+            let monitor = &it.monitor;
             // Compositors scale by whole 120ths, and round the size that comes of it.
-            let scale = mode as f32 / output.screen.size.x as f32;
+            let scale = it.upright()[0] as f32 / monitor.takes[0] as f32;
             Screen {
+                number: monitor.id,
+                output: it.output.clone(),
+                name: Some(monitor.name.clone()).filter(|name| !name.is_empty()),
+                at: monitor.at.into(),
+                size: monitor.takes.into(),
                 scale: (scale * 120.0).round() / 120.0,
-                ..output.screen.clone()
             }
         });
         let screens: Vec<Screen> = screens.collect();
@@ -478,91 +441,19 @@ fn wait(end: i32, limit: Option<Duration>) -> Result<bool, String> {
     Ok(told > 0)
 }
 
-impl Dispatch<WlRegistry, GlobalListContents> for Listener {
-    fn event(
-        listener: &mut Self,
-        registry: &WlRegistry,
-        event: wl_registry::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        handle: &QueueHandle<Self>,
-    ) {
-        match event {
-            wl_registry::Event::Global {
-                name,
-                interface,
-                version,
-            } if interface == WlOutput::interface().name => {
-                listener.plugged(registry, name, version, handle);
-            }
-            wl_registry::Event::GlobalRemove { name } => {
-                listener
-                    .outputs
-                    .retain(|output| output.screen.number != name);
-                listener.tell_screens();
-            }
-            _ => {}
-        }
+impl Follows for Listener {
+    fn outputs(&mut self) -> &mut Outputs {
+        &mut self.outputs
+    }
+
+    fn changed(&mut self, _: Option<u32>) {
+        self.tell_screens();
     }
 }
 
-impl Dispatch<WlOutput, u32> for Listener {
-    fn event(
-        listener: &mut Self,
-        _: &WlOutput,
-        event: wl_output::Event,
-        number: &u32,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        let Some(output) = listener.output(*number) else {
-            return;
-        };
-        match event {
-            wl_output::Event::Geometry {
-                transform: WEnum::Value(transform),
-                ..
-            } => {
-                output.turned = matches!(
-                    transform,
-                    Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
-                );
-            }
-            wl_output::Event::Mode {
-                flags: WEnum::Value(flags),
-                width,
-                height,
-                ..
-            } if flags.contains(Mode::Current) => output.mode = IVec2::new(width, height),
-            wl_output::Event::Name { name } => output.screen.name = Some(name),
-            wl_output::Event::Done => listener.tell_screens(),
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<ZxdgOutputV1, u32> for Listener {
-    fn event(
-        listener: &mut Self,
-        _: &ZxdgOutputV1,
-        event: zxdg_output_v1::Event,
-        number: &u32,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        let Some(output) = listener.output(*number) else {
-            return;
-        };
-        match event {
-            zxdg_output_v1::Event::LogicalPosition { x, y } => output.screen.at = IVec2::new(x, y),
-            zxdg_output_v1::Event::LogicalSize { width, height } => {
-                output.screen.size = IVec2::new(width, height);
-            }
-            zxdg_output_v1::Event::Done => listener.tell_screens(),
-            _ => {}
-        }
-    }
-}
+delegate_dispatch!(Listener: [WlRegistry: GlobalListContents] => Outputs);
+delegate_dispatch!(Listener: [WlOutput: ()] => Outputs);
+delegate_dispatch!(Listener: [ZxdgOutputV1: u32] => Outputs);
 
 impl Dispatch<ZwlrLayerSurfaceV1, Role> for Listener {
     fn event(

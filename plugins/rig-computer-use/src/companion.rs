@@ -7,7 +7,9 @@
 //! only from a press of the talk key on, for whom is picked then, and only while she is
 //! there to show it.
 
-use std::collections::BTreeMap;
+mod ended;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -30,6 +32,7 @@ use rig_tui::TuiSurfacePlugin;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use self::ended::{Ended, Former, KEPT, Kept, Next, OFFERED, is_yes};
 use crate::figure::Talk;
 use crate::fox::{Look, Mood};
 use crate::toy::{CanCall, Did, FoxWindow, Hers, KeyName, Shown, ToySystems};
@@ -108,6 +111,8 @@ struct Words {
     arrived: Sender<()>,
     /// They went on, so what comes of it is told with what they said then.
     goes_on: Arc<AtomicBool>,
+    /// Who has ended, by which no answer comes any more.
+    gone: Arc<Mutex<Option<Target>>>,
 }
 
 /// What was said last, as long as its answer is not over.
@@ -125,6 +130,12 @@ enum News {
     Computer(Option<Mood>),
     /// The session of this pick is not there.
     Gone(u64),
+    /// Whether the one that is picked has ended for good, and who is there in its place.
+    Ended(Option<(Former, Option<Next>)>),
+    /// Words for this pick went to nobody, for this reason, and whether they were spoken.
+    Unsent(Pick, String, bool, String),
+    /// Something is no longer to be shown, or kept.
+    Due,
     /// The node is there, or is not.
     Node(bool),
     /// An answer, to what was said while that one was picked.
@@ -158,6 +169,14 @@ enum Lost {
 }
 
 impl Node {
+    /// Writes down words that went to nobody.
+    fn put_aside(&self, text: &str) {
+        let mut file = File::options();
+        let file = file.create(true).append(true);
+        let kept = file.open(self.0.node().join("not-sent.txt"));
+        kept.and_then(|mut file| writeln!(file, "{text}")).ok();
+    }
+
     fn open(&self, first: &Value) -> Result<BufReader<UnixStream>, Lost> {
         let unsent = |_| Lost::Unsent("the node of this machine does not run".to_owned());
         let stream = UnixStream::connect(self.0.node_socket()).map_err(unsent)?;
@@ -236,6 +255,10 @@ fn follow(node: &Node, tell: &impl Fn(News)) {
     struct Said {
         pick: Saved,
         computer: Option<String>,
+        #[serde(default)]
+        ended: Option<Former>,
+        #[serde(default)]
+        next: Option<Next>,
     }
     #[derive(Deserialize)]
     struct Saved {
@@ -269,6 +292,16 @@ fn follow(node: &Node, tell: &impl Fn(News)) {
                     };
                     tell(News::Pick(last.clone()));
                 }
+                let next = said.next.map(|mut next| {
+                    // Its title alone may be that of many.
+                    let (name, fox, reached) = node.knows(&next.target);
+                    if reached {
+                        next.name = name;
+                    }
+                    next.fox = next.fox.or(fox.map(|fox| fox.name));
+                    next
+                });
+                tell(News::Ended(said.ended.map(|it| (it, next))));
             }
         }
         tell(News::Node(false));
@@ -301,15 +334,13 @@ fn say(node: &Node, words: &Words, tell: &impl Fn(News)) {
         id,
         arrived,
         goes_on,
+        gone,
     } = words;
     let Some(target) = &to.target else { return };
     let told = |what: &str| tell(News::Told(format!("{}: {what}.\n\n> {text}", to.name)));
     let unsent = |why: &str| {
-        let mut file = File::options();
-        let file = file.create(true).append(true);
-        let kept = file.open(node.0.node().join("not-sent.txt"));
-        kept.and_then(|mut file| writeln!(file, "{text}")).ok();
-        told(&format!("not sent, as {why}"));
+        let (text, spoken) = (text.clone(), spoken.is_some());
+        tell(News::Unsent(to.clone(), text, spoken, why.to_owned()));
         tell(News::Gone(to.revision));
     };
     // One after the other, and the first may still be on its way.
@@ -349,6 +380,12 @@ fn say(node: &Node, words: &Words, tell: &impl Fn(News)) {
     while begun.elapsed() < PATIENCE {
         if goes_on.load(Ordering::Relaxed) {
             return;
+        }
+        if gone.lock().is_ok_and(|gone| *gone == to.target) {
+            return told(match found {
+                true => "it had that, and ended before it answered",
+                false => "it ended, and it is not known whether that arrived",
+            });
         }
         let asked = reader.next();
         let asks = Instant::now();
@@ -415,7 +452,10 @@ fn start_fresh(node: &Node, pick: &Pick, tell: &impl Fn(News)) {
         agent: made.agent,
         ..target.clone()
     };
-    let turned = node.ask(&json!({"set_pick":{"revision":pick.revision,"target":target}}));
+    // Once it has ended, nobody else knows what it was called.
+    let (name, ..) = node.knows(&target);
+    let turned =
+        node.ask(&json!({"set_pick":{"revision":pick.revision,"target":target,"name":name}}));
     if turned.is_ok_and(|said| said.get("error").is_some()) {
         let why = "a new agent is there, and you had turned elsewhere by then";
         tell(News::Told(format!("{}: {why}.", pick.name)));
@@ -441,7 +481,14 @@ struct Mind {
     calls: BTreeMap<u64, Pick>,
     /// The call whose microphone is open, or about to be.
     call: Option<u64>,
+    /// Those for which the talk key is held, or she is, and not only tapped.
+    held: BTreeSet<u64>,
     sentence: Option<Sentence>,
+    /// The one that is picked, if it has ended for good.
+    ended: Option<Ended>,
+    /// The target of that, for those who wait for its answer.
+    gone: Arc<Mutex<Option<Target>>>,
+    kept: Kept,
     /// Counts what ends an earlier look for a session that was gone.
     looking: Arc<AtomicU64>,
     listens: bool,
@@ -459,6 +506,15 @@ struct Mind {
     /// For a test: each thing there was to see.
     log: Option<File>,
     logged: Value,
+}
+
+impl Drop for Mind {
+    fn drop(&mut self) {
+        // Nobody is there any more to choose for whom they are.
+        if let Some((text, _)) = self.kept.take() {
+            self.node.put_aside(&text);
+        }
+    }
 }
 
 impl Mind {
@@ -516,6 +572,9 @@ impl Mind {
         self.count += 1;
         (self.call, self.since, self.aloud) = (Some(self.count), down, None);
         self.calls.insert(self.count, self.pick.clone());
+        if down.is_some() {
+            self.held.insert(self.count);
+        }
         self.said = None;
         voice.open(self.count, down.is_some());
     }
@@ -556,7 +615,9 @@ impl Mind {
     /// The call goes on without anything that is held.
     fn stays_open(&mut self) {
         self.since = None;
-        if let Some(voice) = self.voice.as_ref().filter(|_| self.call.is_some()) {
+        let Some(call) = self.call else { return };
+        self.held.remove(&call);
+        if let Some(voice) = &self.voice {
             voice.stays();
         }
     }
@@ -581,8 +642,80 @@ impl Mind {
         voice.filter(|_| self.aloud == Some(number))
     }
 
+    /// Looks again at what is shown and kept, after this long.
+    fn comes_due(&self, wake: &Wake, after: Duration) {
+        let (tell, wake) = (self.tell.clone(), wake.clone());
+        thread::spawn(move || {
+            sleep(after + Duration::from_millis(50));
+            tell.send(News::Due).ok();
+            wake.wake();
+        });
+    }
+
+    /// Shows again that the one that is picked has ended, and who is next.
+    fn offers(&mut self, wake: &Wake) {
+        if let Some(ended) = &mut self.ended {
+            ended.offer();
+            self.comes_due(wake, OFFERED);
+        }
+    }
+
+    /// Asks somebody who speaks whether the next one it is.
+    fn asks_aloud(&mut self, wake: &Wake, held: bool) {
+        self.offers(wake);
+        self.count += 1;
+        let (number, kept) = (self.count, &self.kept);
+        let asks = self.ended.as_mut().map(|ended| ended.asks(kept, held));
+        if let (Some(asks), Some(voice)) = (asks, &self.voice) {
+            voice.hush();
+            self.aloud = Some(number);
+            voice.say(number, asks, true);
+        }
+    }
+
+    /// Keeps words for the one that has ended until the person chose somebody else.
+    fn keeps(&mut self, wake: &Wake, text: String, spoken: bool) {
+        self.kept.keep(text, spoken);
+        self.comes_due(wake, KEPT);
+        self.offers(wake);
+    }
+
+    /// Tells those who wait for an answer of `target` that none will come.
+    fn is_gone(&self, target: Option<Target>) {
+        if let Ok(mut gone) = self.gone.lock() {
+            *gone = target;
+        }
+    }
+
+    /// The person takes the offer. Whoever turned elsewhere meanwhile is not turned back.
+    fn takes_next(&mut self, wake: &Wake) {
+        let next = self.ended.as_ref().and_then(|ended| ended.next.clone());
+        let Some(Next { target, .. }) = next else {
+            return;
+        };
+        let revision = self.pick.revision;
+        self.starts(wake, move |node, _| {
+            node.ask(&json!({"set_pick":{"revision":revision,"target":target}}))
+                .ok();
+        });
+    }
+
     /// Sends what the person said or wrote.
-    fn sends(&mut self, wake: &Wake, to: Pick, text: String, is_spoken: bool) {
+    fn sends(&mut self, wake: &Wake, to: Pick, text: String, is_spoken: bool, held: bool) {
+        if self.ended.is_some() && to.revision == self.pick.revision {
+            let taken = (self.ended.as_ref()).is_some_and(|ended| ended.is_taken_by(&text, held));
+            if is_spoken && taken {
+                return self.takes_next(wake);
+            }
+            // A yes that nobody asked for is no words for anybody.
+            if !(is_spoken && is_yes(&text)) {
+                self.keeps(wake, text, is_spoken);
+            }
+            if is_spoken {
+                self.asks_aloud(wake, held);
+            }
+            return;
+        }
         self.hush();
         self.count += 1;
         let spoken = is_spoken.then_some(self.count);
@@ -594,6 +727,7 @@ impl Mind {
             before: (self.sentence.take()).filter(|before| is_spoken && before.to == to.target),
             id: uuid::Uuid::new_v4().to_string(),
             goes_on: Arc::default(),
+            gone: self.gone.clone(),
             arrived,
             to,
             text,
@@ -635,11 +769,12 @@ impl Mind {
             Heard::Said { call, text } => {
                 if let Some(to) = self.calls.get(&call).cloned() {
                     self.said = None;
-                    self.sends(wake, to, text, true);
+                    self.sends(wake, to, text, true, self.held.contains(&call));
                 }
             }
             Heard::Over(call) => {
                 self.calls.remove(&call);
+                self.held.remove(&call);
                 self.call.take_if(|now| *now == call);
             }
             Heard::Problem(why) => self.said = Some(format!("Voice: {why}.")),
@@ -665,7 +800,9 @@ impl Mind {
         let to = to.map(|to| format!("To {}", to.name));
         let away = "The node of this machine does not run. Nothing can be sent.";
         let away = self.away.then(|| away.to_owned());
-        let said = [to, away, self.said.clone()].into_iter().flatten();
+        let ended = self.ended.as_ref().filter(|_| to.is_none() && !self.away);
+        let ended = ended.and_then(|ended| ended.says(&self.kept));
+        let said = [to, away, self.said.clone(), ended].into_iter().flatten();
         let said = said.collect::<Vec<_>>().join("\n\n");
         Look {
             mood,
@@ -675,9 +812,15 @@ impl Mind {
                 // Or it is about to close.
                 _ => Talk::Held,
             },
-            reached: !self.away && (self.whose().target.is_none() || self.whose().reached),
+            reached: !self.away
+                && self.ended.is_none()
+                && (self.whose().target.is_none() || self.whose().reached),
             hears: self.computer.is_none(),
             number: None,
+            waits: self
+                .ended
+                .as_ref()
+                .is_some_and(|ended| ended.next.is_some()),
             line: self.line.is_some(),
             said: Some(said).filter(|said| !said.is_empty()),
         }
@@ -719,7 +862,14 @@ fn see(
                     mind.hang_up();
                     mind.hush();
                 }
+                let chosen = mind.pick.revision != pick.revision;
                 mind.pick = pick;
+                if chosen {
+                    mind.ended = None;
+                    if let Some((text, spoken)) = mind.kept.take() {
+                        mind.sends(&wake, mind.pick.clone(), text, spoken, false);
+                    }
+                }
                 if mind.pick.target.is_some() && !mind.pick.reached {
                     mind.looks_again(&wake);
                 }
@@ -728,6 +878,33 @@ fn see(
                 if revision == mind.pick.revision && mind.pick.reached {
                     mind.pick.reached = false;
                     mind.looks_again(&wake);
+                }
+            }
+            News::Ended(None) => {
+                mind.is_gone(None);
+                mind.ended = None;
+            }
+            News::Ended(Some((former, next))) => match &mut mind.ended {
+                Some(ended) => (ended.former, ended.next) = (former, next),
+                None => {
+                    mind.hang_up();
+                    mind.is_gone(mind.pick.target.clone());
+                    mind.ended = Some(Ended::new(former, next));
+                    mind.comes_due(&wake, OFFERED);
+                }
+            },
+            News::Unsent(to, text, spoken, _)
+                if mind.ended.is_some() && to.revision == mind.pick.revision =>
+            {
+                mind.keeps(&wake, text, spoken);
+            }
+            News::Unsent(to, text, _, why) => {
+                mind.node.put_aside(&text);
+                mind.said = Some(format!("{}: not sent, as {why}.\n\n> {text}", to.name));
+            }
+            News::Due => {
+                for text in mind.kept.expire() {
+                    mind.node.put_aside(&text);
                 }
             }
             News::Computer(mood) => mind.computer = mood,
@@ -768,6 +945,16 @@ fn see(
             }
             // While she listens that is the way to close the microphone, and no more.
             Did::Called if mind.call.is_some() => mind.hang_up(),
+            Did::Called if mind.ended.is_some() => {
+                let seen = mind
+                    .look()
+                    .said
+                    .is_some_and(|said| said.contains(" has ended"));
+                match &mind.ended {
+                    Some(Ended { next: Some(_), .. }) if seen => mind.takes_next(&wake),
+                    _ => mind.offers(&wake),
+                }
+            }
             Did::Called => mind.line = Some(mind.pick.clone()),
             Did::Stays => mind.stays_open(),
             Did::Wrote(text) => {
@@ -778,7 +965,7 @@ fn see(
                         mind.starts(&wake, move |node, tell| start_fresh(node, &to, &tell));
                     }
                     (Some(to), Some(text)) => {
-                        mind.sends(&wake, to, text.to_owned(), false);
+                        mind.sends(&wake, to, text.to_owned(), false, false);
                     }
                     _ => {}
                 }
@@ -891,7 +1078,11 @@ where
             voice,
             calls: BTreeMap::new(),
             call: None,
+            held: BTreeSet::new(),
             sentence: None,
+            ended: None,
+            gone: Arc::default(),
+            kept: Kept::default(),
             looking: Arc::default(),
             listens: false,
             since: None,

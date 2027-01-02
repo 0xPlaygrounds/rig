@@ -34,6 +34,8 @@ canvas { display: block; image-rendering: pixelated; }
 #name { width: 280px; height: 133px; margin: 0 auto; }
 #none { margin: var(--row) 0 0; color: var(--grey); }
 .home #log { display: none; }
+/* Above the border, which goes all around here. */
+.home #notices > :last-child { margin-bottom: 22px; }
 /* app.js keeps the place itself, in every browser the same way. */
 #log { flex: 1; min-height: 0; overflow-y: auto; padding: 0 2px 0 0; margin-right: calc(4px - var(--edge) + 18px); overflow-anchor: none; scrollbar-width: thin; }
 /* Out of the layout until near, and still found, selected, copied and read aloud. */
@@ -237,8 +239,8 @@ pre, code, .tool { font-variant-ligatures: none; }
 .work-warning .by { color: var(--warm); }
 .work-error .by { color: var(--red); }
 
-.new-agent { display: flex; flex-wrap: wrap; gap: 1ch; padding: 1ch var(--edge); }
-.new-agent input { flex: 1 1 40ch; min-width: 0; background: var(--band); }
+.new-agent, .too-old { display: flex; flex-wrap: wrap; gap: 1ch; padding: 1ch var(--edge); }
+.new-agent input, .too-old input { flex: 1 1 40ch; min-width: 0; background: var(--band); }
 .new-agent .error { color: var(--red); }
 
 .agent-switch { padding: 1ch var(--edge); }

@@ -87,6 +87,31 @@ fn what_was_written_before_comes_once_and_the_newest_last() {
 }
 
 #[test]
+fn a_draft_that_was_thrown_away_is_the_newest_that_was_written() {
+    let store = Arc::new(MemoryStore::default());
+    let mut world = World::new();
+    world.insert_resource(PluginData {
+        session: store.clone(),
+        project: store.clone(),
+        user: store,
+    });
+    assert!(keep(&mut world, "never mind\n").is_ok());
+    assert!(keep(&mut world, "two\nlines").is_ok());
+    let said = writing(&mut world);
+    assert_eq!(
+        said.get("before"),
+        Some(&json!(["never mind", "two\nlines"]))
+    );
+    // The terminal view has a history of its own, and its plugins.
+    world.init_resource::<Messages<rig_tui::Sent>>();
+    assert!(keep(&mut world, "for the view").is_ok());
+    let mut sent = world.resource_mut::<Messages<rig_tui::Sent>>();
+    let sent: Vec<_> = sent.drain().map(|sent| sent.0).collect();
+    assert_eq!(sent, ["for the view"]);
+    assert_eq!(writing(&mut world).get("before"), said.get("before"));
+}
+
+#[test]
 fn each_agent_says_whose_it_is() {
     use rig_harness::rig_ecs::spawn::{AgentSpec, Origin, spawn};
 

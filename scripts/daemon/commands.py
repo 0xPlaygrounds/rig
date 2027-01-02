@@ -95,11 +95,16 @@ def window(machine, run, session, new):
             expect(frame.locator('#paths > [aria-selected=true]')).to_contain_text('/'+name, timeout=10000)
             line.press('Enter')
 
-        for words in (f'/home/{machine.name} is a folder', f'/hepl {machine.name}'):
+        for words, refused in ((f'/home/{machine.name} is a folder', False), (f'/hepl {machine.name}', True)):
             line.press_sequentially(words)
             expect(frame.locator('#paths')).to_have_count(0)
             expect(line).to_have_value(words)
             line.press('Enter')
+            if refused:
+                expect(frame.locator('#notices')).to_contain_text('Unknown command /hepl.')
+                expect(line).to_have_value(words)
+                assert not any(words in turn[-1] for turn in requests), requests
+                line.press('Enter')
             expect(line).to_have_value('')
             wait(lambda: any(words in turn[-1] for turn in requests), 15)
         print('PASS', machine.name, 'what begins with / and is no command reaches the agent as written', flush=True)
@@ -121,7 +126,8 @@ def window(machine, run, session, new):
         expect(reply).to_have_value('with sugar', timeout=15000)
         expect(question.locator('input[value=p]')).to_be_checked()
         slash('quit')
-        expect(frame.locator('#confirmation')).to_contain_text('was not sent')
+        expect(frame.locator('#confirmation')).to_contain_text('answer (10 characters, 1 choice)')
+        frame.locator('#confirmation').get_by_text('Keep it', exact=True).click()
         question.get_by_text('Answer', exact=True).click()
         expect(question).not_to_be_visible()
         slash('picked')
@@ -244,6 +250,38 @@ def types(machine, run, session, agent):
             expect(frame.locator('#log .user', has_text='the first')).to_have_count(0)
             expect(frame.locator('#log .user', has_text='the second')).to_have_count(0)
             page.keyboard.press('Control+c')
+            dropped = f'never mind {browser.browser_type.name}'
+            line.press_sequentially(dropped)
+            page.keyboard.press('Control+c')
+            page.keyboard.press('Control+p')
+            expect(line).to_have_value(dropped)
+            page.keyboard.press('Control+c')
+            page.wait_for_timeout(700)
+            page.reload(wait_until='commit')
+            expect(line).to_have_value('', timeout=20000)
+            # As in the terminal what was said in this conversation comes first, and then the project.
+            found = []
+            for _ in range(12):
+                line.press('Control+p')
+                page.wait_for_timeout(300)
+                found.append(line.input_value())
+            assert dropped in found, found
+            line.fill('')
+            # Somebody takes one back and is with the next agent before it has come.
+            run('send', session, 'PleaseRun and wait', agent)
+            expect(tab).to_have_attribute('data-state', 'Working', timeout=15000)
+            line.press_sequentially('only for this one')
+            page.keyboard.press('Tab')
+            expect(waiting).to_have_count(1, timeout=10000)
+            page.keyboard.press('ArrowUp')
+            page.keyboard.press('F7')
+            expect(tab).not_to_have_attribute('aria-current', 'true')
+            wait(lambda: 'only for this one' in [it.get('draft') for it in json.loads((a.home/'node/tab').read_text())['desk']['all'].values()], 10)
+            tab.click()
+            expect(line).to_have_value('only for this one')
+            page.keyboard.press('Control+c')
+            page.keyboard.press('Escape')
+            expect(tab).not_to_have_attribute('data-state', 'Working', timeout=15000)
             line.press_sequentially('a draft')
             page.keyboard.press('ArrowLeft')
             page.keyboard.press('ArrowLeft')
@@ -257,6 +295,90 @@ def types(machine, run, session, agent):
             page.wait_for_timeout(700)
             browser.close()
     print('PASS', machine.name, 'files, words that wait, and the caret, in the window', flush=True)
+
+
+def ending(machine, run):
+    """Clear each kind of draft, end normally, then explicitly keep words from two agents."""
+    from playwright.sync_api import sync_playwright, expect
+
+    def start():
+        token = run('start', 'demo')['start']
+        return wait(lambda: next((s['id'] for s in run('list') if s['start'] == token), None), 90)
+
+    with sync_playwright() as pw:
+        for engine in (pw.chromium, pw.firefox):
+            browser = engine.launch()
+            page = browser.new_page()
+            frame = page.frame_locator('iframe.shown')
+            tabs = frame.locator(f'#agents button[title^="{machine.name} /"]:not([data-state=Unknown])')
+            line = frame.locator('#line textarea:visible')
+            reply = frame.get_by_placeholder('Your answer')
+            bar = frame.locator('#confirmation')
+            key = page.keyboard.press
+
+            def command(letter):
+                line.press('Control+b')
+                key(letter)
+
+            def attach():
+                with page.expect_file_chooser() as picker:
+                    frame.get_by_label('Attach files').click()
+                picker.value.set_files([dict(name='note.txt', mimeType='text/plain', buffer=b'tea')])
+                expect(frame.locator('#attached button')).to_have_count(1)
+
+            def fruit():
+                line.fill('/fruit')
+                line.press('Enter')
+                expect(reply).to_be_visible(timeout=10000)
+
+            message = f'before ending {engine.name}'
+            answer = f'fruit for {engine.name}'
+            for anyway in (False, True):
+                start()
+                page.goto(Path(a.ask({'open': 'current'})).as_uri(), wait_until='commit')
+                # The session before it may be in the row for a moment yet.
+                expect(tabs).to_have_count(1, timeout=15000)
+                tabs.first.click(timeout=15000)
+                command('t')
+                page.keyboard.type('Copper')
+                key('Enter')
+                expect(tabs.filter(has_text='Copper')).to_have_attribute('aria-current', 'true', timeout=15000)
+                line.fill(message)
+                key('F9')
+                expect(bar).to_contain_text('was not sent')
+                bar.get_by_text('All right').click()
+                if not anyway:
+                    line.fill('')
+                    key('F9')
+                    expect(tabs).to_have_count(1, timeout=15000)
+                tabs.first.click()
+                fruit()
+                reply.fill(answer)
+                attach()
+                command('E')
+                expect(bar).to_contain_text(f'answer ({len(answer)} characters')
+                expect(bar).to_contain_text('1 file')
+                if anyway:
+                    expect(bar).to_contain_text(f'Copper: message ({len(message)} characters)')
+                    bar.get_by_text('End it anyway', exact=True).click()
+                else:
+                    # The old confirmation cannot authorize a different set of drafts.
+                    reply.fill('')
+                    bar.get_by_text('End it anyway', exact=True).click()
+                    expect(bar).to_contain_text('1 file')
+                    expect(bar).not_to_contain_text('answer (')
+                    bar.get_by_text('Keep it', exact=True).click()
+                    frame.locator('#attached button').click()
+                    command('E')
+                    bar.get_by_text('End the session', exact=True).click()
+                wait(lambda: not run('list'), 15)
+            session = start()
+            history = run('call', session, body=dict(op='writing'))['ok']['before']
+            assert message in history and answer in history, history
+            run('stop', session, '--yes')
+            wait(lambda: not run('list'))
+            print('PASS', machine.name, engine.name, 'end after clearing, end anyway, both drafts in project history', flush=True)
+            browser.close()
 
 
 def scenario():
@@ -405,6 +527,7 @@ rig-harness = {{ path = "{harness}" }}
         finally:
             run('stop', row['id'], '--yes')
             wait(lambda: not run('list'))
+        ending(machine, run)
     assert not failed, failed
 
 

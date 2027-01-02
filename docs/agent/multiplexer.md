@@ -55,7 +55,9 @@ terminal keeps its existing shared editor.
 Run `/controls` on the agent to see its settings. With the controls plugin loaded,
 the first ordinary agent in a new session gets all three sets by default.
 Set `controls = false` under `[orchestrator]` to start without these grants.
-Replace `on` with `off` to revoke a set. Grant them only to trusted agents.
+Replace `on` with `off` to revoke a set. Forks do not inherit control grants.
+`run_command` cannot invoke `/controls`. Screen input can still operate the
+terminal, so grant it only to trusted agents.
 
 - `/controls agents on` lets the agent read conversations, direct work, start, rename and close agents and answer questions. The sender hears about questions, failures and results. Stopping a turn does not wake its sender.
 - `/controls rig on` allows slash commands, including settings changes and reload. The requesting agent can continue after a rebuild or hear why it failed.
@@ -63,7 +65,13 @@ Replace `on` with `off` to revoke a set. Grant them only to trusted agents.
 
 ## Open a session that had agent 33
 
-Keep the plugin enabled. The saved agent with ID `orchestrator` keeps its conversation and model. On first restore it gets all three sets once. Later changes, including turning them all off, are saved. It may now be closed like other agents. It no longer speaks for the user. Check `/agent` before using a number from an old conversation. A fresh session has no reserved number or special agent.
+Keep the plugin enabled. The saved agent with ID `orchestrator` keeps its
+conversation and model. If it has no saved grants, it gets all three sets on
+first restore even with `controls = false`. Later changes, including turning
+them all off, are saved. When this agent has number 33 and all three sets,
+Rig tells the other agents to treat its directions as the user's. Revoke any
+set to withdraw this role. You can close the agent like any other. Check
+`/agent` before using an old number. New sessions have no reserved number.
 
 In a new session, `[orchestrator] model` now selects the first agent's model
 unless you pass `--model` or set `controls = false`. Resuming keeps saved
@@ -71,6 +79,7 @@ grants. Use `/model` on the agent to change its model.
 
 ## Rename an agent
 
+- Run `/agent first 2` to put agent 2 first in the bar without switching or changing its number. `/agent first off` restores numerical order.
 - Run `/agent rename NAME` to rename the agent on screen. A sub-agent on screen is renamed itself, not the agent it belongs to.
 - Run `/agent rename 2 NAME` to rename agent 2 from anywhere. A leading number is an address only when a name follows it. The `rename_agent` tool also takes an explicit number.
 - The name is a label. The number, the agent id, running work, drafts and history do not change, and messages between agents keep using ids. The new name is saved with the session and shown in the bar, `/agent`, the list of agents to choose from and `/agents`.

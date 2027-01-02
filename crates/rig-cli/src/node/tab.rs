@@ -11,7 +11,7 @@
 //! and not a page that means harm: one that is in use can send messages to every
 //! agent as the person.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::DirBuilder;
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -23,10 +23,11 @@ use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use futures::future::{BoxFuture, FutureExt, Shared};
 use futures::stream;
 use hmac::{Hmac, KeyInit, Mac};
 use rig_harness_protocol::fs::{self, replace};
-use rig_nodes::{Action, Desk, Lost, Op, Page, PairedNode, Reject, Reply, Tell};
+use rig_nodes::{Action, Desk, Lost, Op, Page, PairedNode, Reject, Reply, Tell, Unsent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -170,6 +171,8 @@ struct Inner {
     refused: Option<String>,
     peers: Option<Vec<(String, String)>>,
     page: Page,
+    /// The last things asked of sessions, by the id of the call.
+    asks: VecDeque<(String, Asked)>,
     choice: Arc<Router>,
     /// What the person is told of this start, each time a page is loaded.
     notice: Option<String>,
@@ -498,6 +501,7 @@ impl Tab {
             refused: None,
             peers: None,
             page,
+            asks: VecDeque::new(),
             choice: reach.clone(),
             notice,
         };
@@ -510,6 +514,23 @@ impl Tab {
         runtime.spawn(async move {
             if let Ok(listener) = tokio::net::TcpListener::from_std(listener) {
                 let _ = axum::serve(listener, router).await;
+            }
+        });
+        let watch = tab.clone();
+        let router = reach.clone();
+        runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(ROUND).await;
+                let visible = {
+                    let inner = watch.lock();
+                    inner
+                        .news
+                        .as_ref()
+                        .filter(|n| !n.is_closed())
+                        .and_then(|_| inner.page.in_sight())
+                };
+                router.settle(visible).await;
+                watch.stirred.notify_one();
             }
         });
         runtime.spawn(tab.clone().run(reach));
@@ -567,7 +588,6 @@ impl Tab {
         loop {
             tokio::select! {
                 _ = round.tick() => {
-                    reach.settle().await;
                     self.round();
                 }
                 () = self.stirred.notified() => {}
@@ -589,11 +609,10 @@ impl Tab {
                     }
                     goes
                 });
-                if let Some((target, _)) = inner.page.picked() {
-                    inner.choice.pick(target);
+                if let Some((target, name)) = inner.page.picked() {
+                    inner.choice.pick(target, name);
                 }
-                let now = inner.choice.now();
-                inner.page.companion(now);
+                reach.tell_page(&mut inner.page);
                 let tells = inner.page.tells();
                 notifications.tell(&self, &inner, &tells);
                 if !tells.is_empty() {
@@ -750,6 +769,9 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
     )
 }
 
+/// What comes of a call, for each who waits for it.
+type Asked = Shared<BoxFuture<'static, Result<Value, StatusCode>>>;
+
 /// What a page asks the node for: `request` for the agent `target`, or for this machine.
 /// The same `id` is the same call, and `page` is the version that asks.
 #[derive(Deserialize)]
@@ -764,19 +786,91 @@ struct Called {
 /// How long a call can be.
 const CALL: usize = 64 * 1024;
 
+/// How many answers are kept for a tab that did not get them.
+const ASKS: usize = 16;
+
+/// Counts only. A question or a draft can contain private words.
+fn describe(draft: &Unsent) -> String {
+    let mut parts = Vec::new();
+    if !draft.draft.trim().is_empty() {
+        parts.push(format!(
+            "message ({} characters)",
+            draft.draft.chars().count()
+        ));
+    }
+    if let Some(answer) = &draft.answer {
+        parts.push(format!(
+            "answer ({} characters, {} choice{})",
+            answer.text.chars().count(),
+            answer.choices.len(),
+            if answer.choices.len() == 1 { "" } else { "s" }
+        ));
+    }
+    if draft.files > 0 {
+        parts.push(format!(
+            "{} file{}",
+            draft.files,
+            if draft.files == 1 { "" } else { "s" }
+        ));
+    }
+    format!("{}: {}", draft.name, parts.join(", "))
+}
+
 /// The answer to a call: `ok`, or `error` with a sentence for the person. Who may do what is
 /// decided where it is done.
 async fn call(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, StatusCode> {
     if body.len() > CALL {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
+    let called: Called = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if called.request.get("op").and_then(Value::as_str) != Some("session") {
+        return once(tab, headers, called).await;
+    }
+    // Starting, closing and ending go on though the tab is cut off. One that asks again
+    // under the same id gets what came of it, as the session can be gone by then.
+    let id = called.id.clone();
+    let asked = {
+        let mut inner = tab.lock();
+        if !allowed(&inner, headers) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let before = inner.asks.iter().find(|(asked, _)| *asked == id);
+        if let Some((_, before)) = before {
+            before.clone()
+        } else {
+            let (tab, headers) = (tab.clone(), headers.clone());
+            let done = tokio::spawn(async move { once(&tab, &headers, called).await });
+            let done = done.map(|it| it.unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR)));
+            let done = done.boxed().shared();
+            inner.asks.push_back((id.clone(), done.clone()));
+            if inner.asks.len() > ASKS {
+                inner.asks.pop_front();
+            }
+            done
+        }
+    };
+    let said = asked.await;
+    if said.is_err() {
+        // Nothing was done, and the tab tries it again.
+        tab.lock().asks.retain(|(asked, _)| *asked != id);
+    }
+    said
+}
+
+/// What comes of a call, each time it is made.
+async fn once(tab: &Tab, headers: &HeaderMap, called: Called) -> Result<Value, StatusCode> {
     let Called {
         id,
         page,
         target,
-        request,
-    } = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let (router, target) = {
+        mut request,
+    } = called;
+    // Words that no model got are their agent's draft before the page knows, as it can be
+    // gone by then, or with another agent.
+    let takes_back = request.get("op").and_then(Value::as_str) == Some("unsent");
+    let back = target.as_ref().filter(|_| takes_back);
+    let mut drafts = Vec::new();
+    let (router, listing) = {
         let inner = tab.lock();
         if !allowed(&inner, headers) {
             return Err(StatusCode::FORBIDDEN);
@@ -785,24 +879,19 @@ async fn call(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, Stat
             && let Some(key) = &target
         {
             let action = request.get("action").and_then(Value::as_str);
-            if matches!(action, Some("end" | "close"))
-                && let Some(why) = inner.page.stale(key)
-            {
-                return Ok(
-                    json!({"ok":{"failed":format!("Session {why}. Try again when it answers.")}}),
-                );
-            }
-            if matches!(action, Some("end" | "close"))
-                && (request.get("unsent") == Some(&Value::Bool(true))
-                    || inner.page.has_draft(key, action == Some("end")))
-            {
-                return Ok(
-                    json!({"ok":{"failed":"A message, file or answer was not sent. Send or clear it first."}}),
-                );
+            if matches!(action, Some("end" | "close")) {
+                drafts = inner.page.unsent(key, action == Some("end"));
+                if action == Some("close")
+                    && let Some(draft) = drafts.first()
+                {
+                    return Ok(
+                        json!({"ok":{"failed": format!("Something was not sent. {}. Send or clear it first.", describe(draft))}}),
+                    );
+                }
             }
         }
-        let target = match target {
-            Some(key) => match inner.page.listing(&key) {
+        let target = match &target {
+            Some(key) => match inner.page.listing(key) {
                 Some(target) => Some(target),
                 None => {
                     let gone = "That agent is not there any more.";
@@ -813,7 +902,82 @@ async fn call(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, Stat
         };
         (inner.choice.clone(), target)
     };
-    let answer = router.invoke(target, id, page, request).await;
+    let answer = match back {
+        None if !drafts.is_empty() => {
+            let revision = hex(&Sha256::digest(
+                serde_json::to_vec(&drafts).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            ));
+            let confirmed = request.get("sure").and_then(Value::as_bool) == Some(true)
+                && request.get("revision").and_then(Value::as_str) == Some(&revision);
+            request = json!({"op":"session", "action":"end", "sure":confirmed});
+            if confirmed {
+                let words: Vec<_> = drafts
+                    .iter()
+                    .flat_map(|draft| {
+                        std::iter::once(&draft.draft)
+                            .chain(draft.answer.as_ref().map(|answer| &answer.text))
+                    })
+                    .filter(|text| !text.trim().is_empty())
+                    .map(|text| json!({"op":"keep", "text":text}))
+                    .collect();
+                for (i, keep) in words.into_iter().enumerate() {
+                    let result = router
+                        .invoke(listing.clone(), format!("{id}:{i}"), page.clone(), keep)
+                        .await;
+                    if !matches!(result, Ok(ref data) if data.get("ok").is_some()) {
+                        return Ok(
+                            json!({"ok":{"failed":"Could not save the unsent words in project history. Send or clear them first."}}),
+                        );
+                    }
+                }
+                let inner = tab.lock();
+                if !allowed(&inner, headers)
+                    || target
+                        .as_ref()
+                        .is_none_or(|key| inner.page.unsent(key, true) != drafts)
+                {
+                    return Ok(
+                        json!({"ok":{"failed":"The drafts changed. Check them and try again."}}),
+                    );
+                }
+            }
+            let mut answer = router.invoke(listing, id, page, request).await;
+            if let Ok(data) = &mut answer {
+                if let Some(asks) = data.pointer_mut("/ok/asks") {
+                    asks["revision"] = json!(revision);
+                    asks["show"] = json!(drafts.first().map(|draft| &draft.key));
+                    asks["unsent"] =
+                        json!(drafts.iter().map(describe).collect::<Vec<_>>().join("; "));
+                } else if data.pointer("/ok/taken") == Some(&Value::Bool(true)) {
+                    let mut inner = tab.lock();
+                    inner.page.ended(&drafts);
+                    inner.keep();
+                }
+            }
+            answer
+        }
+        None => router.invoke(listing, id, page, request).await,
+        Some(key) => {
+            let mut tries = 0..4;
+            loop {
+                let (target, id, page) = (listing.clone(), id.clone(), page.clone());
+                let answer = router.invoke(target, id, page, request.clone()).await;
+                // The owner has no more of them, and says again what the same call gave.
+                let why = answer.as_ref().ok().and_then(|it| it.pointer("/error/why"));
+                if why.and_then(Value::as_str) == Some("uncertain") && tries.next().is_some() {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+                let texts = answer.as_ref().ok().and_then(|it| it.pointer("/ok/texts"));
+                let texts = texts.and_then(Value::as_array).into_iter().flatten();
+                let texts: Vec<_> = texts.filter_map(Value::as_str).collect();
+                let mut inner = tab.lock();
+                inner.page.takes_back(key, &texts);
+                inner.keep();
+                break answer;
+            }
+        }
+    };
     tab.stirred.notify_one();
     match answer {
         Ok(answer) => Ok(answer),

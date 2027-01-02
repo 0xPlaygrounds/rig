@@ -24,6 +24,8 @@ pub struct Look {
     pub hears: bool,
     /// The number of the agent that has the computer, when it is not hers.
     pub number: Option<usize>,
+    /// She waits for the person to choose somebody, which a small mark says.
+    pub waits: bool,
     /// The line to type in is open beside her, and has the keys.
     pub line: bool,
     /// What she says beside her, as markdown.
