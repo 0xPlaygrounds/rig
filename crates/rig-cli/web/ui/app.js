@@ -5,7 +5,7 @@
 import { boxes } from './boxes.js'
 import { LOOK, cutName, embroider, seedOf, stream } from './cloth.js'
 import { foxes } from './foxes.js'
-import { INK, fox, kitOf } from './ink.js'
+import { INK, fox as foxOn, kitOf } from './ink.js'
 import { called, lined, render } from './markdown.js'
 
 const $ = id => document.getElementById(id)
@@ -261,7 +261,7 @@ const genesFor = group => { if (given.has(group)) return given.get(group); if (!
 let [her, hers] = [null, null]
 function largeOne(group) {
   const g = group ? genesFor(group) : INK
-  if (g !== hers) { hers = g; her = fox($('fox'), g, TONES) }
+  if (g !== hers) { hers = g; her = foxOn($('fox'), g, TONES) }
 }
 $('fox').onpointerdown = () => her?.love()
 /** The small one in the row, by her canvas. */
@@ -269,7 +269,7 @@ const kits = new Map()
 function kit(button, { group, state }) {
   const canvas = button.lastChild
   const g = group ? genesFor(group) : INK
-  if (kits.get(canvas)?.g !== g) kits.set(canvas, fox(canvas, g, TONES))
+  if (kits.get(canvas)?.g !== g) kits.set(canvas, foxOn(canvas, g, TONES))
   kits.get(canvas).state(state === 'Working', !['Working', 'Waiting', 'Starting'].includes(state))
 }
 addEventListener('pointermove', event => { if (document.body.classList.contains('home')) her?.sees(event.clientX, event.clientY) }, { passive: true })
