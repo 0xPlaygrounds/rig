@@ -459,6 +459,12 @@ $('menu').onclick = () => rig.send({ t: 'menu' })
 $('talk').onclick = () => rig.send({ t: 'companion', target })
 /** Chromium lets no frame take the keys before the window gave them to it. Then they are for the message box, unless something else has them. */
 addEventListener('focus', () => { if (target !== null && document.activeElement === document.body) box.of(target).focus() })
+// A click in the conversation takes the keys from the box, so that one can select and copy. What is typed or pasted next is a message again.
+addEventListener('keydown', event => {
+  const { key, ctrlKey, metaKey, altKey, isComposing } = event
+  if (target === null || isComposing || altKey || document.activeElement !== document.body) return
+  if (ctrlKey || metaKey ? key.toLowerCase() === 'v' : key.length === 1 && key !== '/') box.of(target).focus()
+})
 /** The turn that ran as the button went down. By the time it is up another can have begun. */
 let pressed = null
 $('stop').onpointerdown = () => { pressed = { target, turn: runs } }

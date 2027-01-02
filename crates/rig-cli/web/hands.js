@@ -296,6 +296,8 @@ await check('the list of commands keeps the keys though the page takes them', as
   await until('the form is open', () => tab.outer(() => !document.getElementById('launch').hidden), 3000)
   await press('Escape')
   await until('the page has the keys again', () => tab.outer(() => document.activeElement.localName === 'iframe'), 3000)
+  await types('mine')
+  await empty()
 })
 await check('a button stays with its agent when the list changes', async () => {
   const src = await tab.outer(async () => {
