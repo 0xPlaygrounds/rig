@@ -11,7 +11,7 @@ export function foxes(root, tones, choose, shows) {
   /** What was before each step: { kin, kept }. */
   let line = []
   const now = () => line.at(-1)
-  const begin = g => { const first = { g, name: 'Ink', from: [] }; return { kin: [first, ...breed([first], 8, .75, random)], kept: new Set() } }
+  const begin = g => { const first = { g, name: g === INK ? 'Ink' : 'This one', from: [] }; return { kin: [first, ...breed([first], 8, .75, random)], kept: new Set() } }
   const title = element('h2')
   const arena = element('div', { className: 'arena' })
   const note = element('small', { role: 'status' })
@@ -44,7 +44,7 @@ export function foxes(root, tones, choose, shows) {
       const its = fox(canvas, one.g, tones, { touch: true })
       const keep = button('Keep', () => { const { kept } = now(); if (!kept.delete(at)) { kept.add(at); its.love() } mark() })
       canvas.addEventListener('pointermove', event => its.sees(event.clientX, event.clientY), { passive: true })
-      return element('article', {}, canvas, element('div', {}, element('b', { textContent: one.name }), element('small', { textContent: `${one.stays ? 'stayed' : one.from.length ? `kit of ${one.from.join(' and ')}` : 'the original'}. ${traits(one.g)}` })), keep)
+      return element('article', {}, canvas, element('div', {}, element('b', { textContent: one.name }), element('small', { textContent: `${one.stays ? 'stayed' : one.from.length ? `kit of ${one.from.join(' and ')}` : one.g === INK ? 'the original' : 'the fox of this session'}. ${traits(one.g)}` })), keep)
     }))
     mark()
   }
