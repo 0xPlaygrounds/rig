@@ -191,6 +191,7 @@ fn what_a_removed_machine_has_in_the_queue_stays_dead() {
         Request { target, op }
     };
     let say = |id: &str, text: String| Op::Submit {
+        continues: None,
         id: id.into(),
         text,
         from: Origin::Person,
@@ -325,6 +326,7 @@ fn a_message_on_a_link_that_a_read_closes_is_done_once() {
     };
     let text = world.token("said a");
     let message = request(Op::Submit {
+        continues: None,
         id: "once".into(),
         text: text.clone(),
         from: Origin::Person,

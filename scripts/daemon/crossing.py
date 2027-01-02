@@ -1,13 +1,11 @@
 """Start four real Rigs and keep four shell commands alive across router death."""
-from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
 import subprocess as sp
 import sys
-import threading
 from playwright.sync_api import expect, sync_playwright
 from lab import Machine, pair, wait
-from model import Model, requests
+from model import requests, serve
 from view import Terminal
 
 
@@ -28,9 +26,17 @@ def roster(node):
     return answer.get('Sessions',[]) if isinstance(answer,dict) else []
 
 
+def name(session):
+    """Its name, which is its id if nobody named it, so that it can be found on the page."""
+    saved=next(it for m in (a,b) if (it:=m.home/'sessions'/session['id']).exists())/'name'
+    if not saved.exists():
+        saved.write_text(session['id'])
+    return saved.read_text()
+
+
 def select(session):
     ui=page.frame_locator('iframe.shown')
-    ui.locator('#agents button').filter(has_text=session['id']).first.click()
+    ui.locator('#agents button').filter(has_text=name(session)).first.click()
     return ui
 
 
@@ -53,7 +59,12 @@ def scripts():
     literal = '/quit\nλ & $(false)'
     first = run(there, 'send', right, literal)
     text = answer(there, first)
-    assert text.endswith(literal) and 'rig node json' in text
+    assert text.endswith(literal) and 'rig node json from alpha' in text
+    peer=a.ask({'status':True})['peers'][0][0]
+    rows=cli({'Read':{'after':None}},peer,right,first['agent'])['Snapshot']['rows']
+    report,=[row for row in rows if row.get('sent')==first['id']]
+    assert report['kind']=='report' and report['by']=='plugin rig node json from alpha'
+    print('PASS paired JSON message names the sending machine, not the receiver')
     print('PASS script sent multiline slash text as program input, not a command')
     relay = run(here, 'send', left, text)
     slow = run(there, 'send', right, 'PleaseRunAutomated')
@@ -80,13 +91,14 @@ def crossing():
         wait(lambda: cli('Sessions',node)=={'Sessions':[]})
         print('PASS paired with no sessions', m.name)
     for node,m in nodes:
-        page.click('#start summary')
+        for folder in ('page','terminal','automation'):
+            (m.work/folder).mkdir()
+        page.click('#new')
         page.select_option('#machine',node)
         page.fill('#folder','page')
         print('page start',m.name)
         page.click('#launch button')
-        expect(page.locator('#result')).to_have_text('Starting',timeout=15000)
-        page.click('#start summary')
+        expect(page.locator('#launch')).to_be_hidden(timeout=450000)
         assert cli({'Start':dict(id='terminal',folder='terminal',resume=None)},node)=='Starting'
     owners=[]
     for node,m in nodes:
@@ -98,8 +110,9 @@ def crossing():
             owners.append((s,target,label,m.work/s['start']))
             print('owner',label,s['pid'],s['id'])
     assert len({s['pid'] for s,*_ in owners})==4
-    for s,*_ in owners:
-        select(s)
+    for s,target,*_ in owners:
+        machine='alpha' if target[0]=='local' else 'bravo'
+        expect(select(s).locator('#agents button[aria-current=true] .name')).to_contain_text(machine+' / ')
     print('PASS both sessions on each machine selectable on the same browser page')
     for s,target,label,work in owners:
         if s['start']=='page':
@@ -180,6 +193,7 @@ def crossing():
     print('PASS paired terminal sent by name, detached during shell, returned after restart and UDP change')
     initial=a.ask({'pick':True})
     assert initial['revision']==1 and initial['target']['node']=='local'
+    assert initial['automatic']
     remote=next(target for _,target,*_ in owners if target[0]==peer)
     chosen=dict(zip(('node','session','agent'),remote))
     change={'set_pick':dict(revision=initial['revision'],target=chosen)}
@@ -259,6 +273,15 @@ def crossing():
     view.until(b'Answered')
     view.send(b'Draft')
     view.until(b'Draft')
+    other_view=Terminal(a,a.work,'node','attach',row['id'])
+    other_view.until(b'Draft')
+    view.until(b'Press Enter to take it back')
+    view.send(b'\r')
+    view.until(b'Draft')
+    other_view.until(b'Press Enter to take it back')
+    other_view.send(b'\x04')
+    assert other_view.close()
+    print('PASS displaced terminal stayed open and reclaimed the same draft')
     view.send(b'\x1b[20')
     assert view.close()
     view=Terminal(a,a.work,'node','attach',row['id'])
@@ -268,7 +291,7 @@ def crossing():
     assert (work/'effects').read_text().splitlines()==['done']
     assert (work/'began').read_text().splitlines()==[str(work)]
     print('PASS terminal hangup mid-tool, same owner, exactly once, draft retained across half key')
-    view.send(b'/quit\r')
+    view.quit()
     wait(lambda:len(roster('local'))==1)
     assert view.close()
     assert second.close()
@@ -279,13 +302,13 @@ def crossing():
     sp.run([a.env['CROSS_RIG'],'node','shutdown'],env=a.env,check=True)
 
 
-model=ThreadingHTTPServer(('127.0.0.1',11434),Model)
-threading.Thread(target=model.serve_forever,daemon=True).start()
+serve()
 a,b=Machine('alpha'),Machine('bravo')
 a.start(); b.start()
 try:
     with sync_playwright() as pw:
-        browser=pw.chromium.launch(channel='chrome', headless=True)
+        channel='chrome' if Path('/opt/google/chrome/chrome').exists() else None
+        browser=pw.chromium.launch(channel=channel, headless=True)
         page=browser.new_page()
         page.on('pageerror',lambda why: print('browser error',why))
         crossing()

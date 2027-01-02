@@ -43,7 +43,7 @@ fn make(world: &mut World, wishes: &std::sync::mpsc::Receiver<Wish>) {
             continue;
         }
         let id = format!("{peer}-{id}");
-        let fresh = format!("fresh-{id}");
+        let fresh = format!("{}{id}", list::FRESH);
         if agent(world, &fresh).is_none() {
             let made = agent(world, &like).and_then(|like| {
                 let spec = AgentSpec {

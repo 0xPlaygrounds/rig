@@ -128,12 +128,15 @@
   // A copy, as JSON would make.
   const send = message => post({ action: JSON.parse(JSON.stringify(message)) })
   const report = why => post({ fault: String(why).slice(0, 2000) })
-  // That one is no fault: the rest is observed a frame later.
-  addEventListener('error', event => /^ResizeObserver loop/.test(event.message) || report(event.message
+  // A page runs nothing but files of its own. What another file did is an extension's of the browser, and no fault of the page. Without a file it is what its HTML asks for.
+  const foreign = file => !!file && !file.startsWith(`${location.origin}/`)
+  const extra = node => /^[a-z-]+-extension:/.test(node?.src || node?.href || '')
+  // The first is no fault: the rest is observed a frame later.
+  addEventListener('error', event => /^ResizeObserver loop/.test(event.message) || foreign(event.filename) || extra(event.target) || report(event.message
     ? `${event.message} (${event.filename}:${event.lineno})`
     : `Could not load ${event.target?.src || event.target?.href}`), true)
   addEventListener('unhandledrejection', ({ reason }) => report(`Unhandled rejection: ${reason?.stack || reason}`))
-  addEventListener('securitypolicyviolation', event => report(`${event.violatedDirective} does not allow ${event.blockedURI}`))
+  addEventListener('securitypolicyviolation', event => foreign(event.sourceFile) || report(`${event.violatedDirective} does not allow ${event.blockedURI}`))
   Object.defineProperty(window, 'rig', { value: Object.freeze({
     listen(listener) { hear = listener; post({ ready: true }) },
     send,

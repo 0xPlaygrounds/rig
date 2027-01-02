@@ -7,7 +7,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { createServer } from 'node:http'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { firefox } from './drivers/firefox.js'
 import { sleep } from './seam/play.js'
 import { broken, good } from './traces/edits.js'
@@ -17,7 +17,7 @@ const [file, folder] = process.argv.slice(2)
 const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]()
 /** `more`: another file that opens a tab. `built-in`: the same, with the page that is built in. `down`, `up`: Rig ends and comes back. `long`, `longer`: a conversation of 500 answers, or of 1500. */
 const rig = async word => { console.log(word); return JSON.parse((await lines.next()).value) }
-const shipped = Object.fromEntries(await Promise.all(['index.html', 'style.css', 'app.js', 'boxes.js', 'markdown.js'].map(async name => [name, await readFile(new URL(`ui/${name}`, import.meta.url), 'utf8')])))
+const shipped = Object.fromEntries(await Promise.all(['index.html', 'style.css', 'app.js', 'boxes.js', 'cloth.js', 'markdown.js'].map(async name => [name, await readFile(new URL(`ui/${name}`, import.meta.url), 'utf8')])))
 
 const until = async (what, holds, ms = 20_000) => {
   let last
@@ -243,7 +243,7 @@ await check('the corner leads back from a page that breaks each message to Rig',
 await check('the command leads back to the page that is built in', async () => {
   const before = await shown()
   const next = await browser.open(pathToFileURL(await rig('built-in')).href)
-  await until('the page that is built in is there', async () => await next.inner(() => getComputedStyle(document.body).backgroundColor) === 'rgb(22, 24, 29)')
+  await until('the page that is built in is there', async () => await next.inner(() => getComputedStyle(document.body).backgroundColor) === 'rgb(5, 4, 4)')
   // And the one before is still there to go back to.
   await next.click('#back', next.outer)
   await until('it asks which', async () => (await next.bar()).includes('the one before'))
@@ -427,7 +427,11 @@ await check('another page of the same browser reaches nothing', async () => {
 })
 
 await rig('long')
-await check('a long chat begins at its end', () => until('the last answer is in sight', () => sees('mark499e')))
+await check('a long chat begins at its end', () => until('the last answer is at the lower edge', () => tab.inner(() => {
+  const [log, last] = [document.getElementById('log'), document.querySelector('.chat:not([hidden])').lastElementChild]
+  const [edge, { top, bottom }] = [log.getBoundingClientRect(), last.getBoundingClientRect()]
+  return last.textContent.includes('mark499e') && top < edge.bottom && bottom <= edge.bottom + 1 && bottom > edge.bottom - 60
+})))
 await check('two long answers are shown whole, both asked for at once', async () => {
   const buttons = () => tab.inner(() => document.querySelectorAll('.whole').length)
   await until('both are there', async () => await buttons() === 2)
@@ -536,6 +540,38 @@ await check('an older tab that was away does not take the place of the newer one
   await sleep(5000)
   is('the newer one', await newer.bar(), '')
   is('the older one says so', (await older.bar()).includes('newer tab'), true)
+})
+
+/** What the policy of the page in use blocked of the extension, by the files that Firefox names. */
+const blocked = tab => until('the extension is blocked', () => tab.inner(() => { const files = JSON.parse(document.documentElement.dataset.blocked ?? '[]'); return files.length > 1 && files }))
+await check('a page that an agent made stays though an extension puts scripts into it', async () => {
+  const newest = await browser.open(pathToFileURL(await rig('more')).href)
+  await until('it has the agent', () => newest.inner(() => document.querySelectorAll('#agents button').length > 0))
+  Object.assign(tab, newest)
+  await tried(color('rgb(0, 70, 90)')(shipped))
+  await offered()
+  await change('rgb(0, 70, 90)')
+  await browser.install(fileURLToPath(new URL('drivers/extension', import.meta.url)))
+  await press('F5')
+  await sleep(500)
+  await until('a page is there', () => tab.inner(() => document.querySelectorAll('#agents button').length > 0))
+  console.log(`      blocked: ${await blocked(tab)}`)
+  await sleep(2000)
+  is('the page', await shown(), 'rgb(0, 70, 90)')
+  is('the bar', await tab.bar(), '')
+})
+await check('a page that breaks its policy itself is still refused beside that extension', async () => {
+  const own = {
+    'a script by its text': "document.body.append(Object.assign(document.createElement('script'), { textContent: '1' }))",
+    'a picture from elsewhere': "document.body.append(Object.assign(new Image(), { src: 'http://127.0.0.1:1/a.png' }))",
+  }
+  for (const [what, text] of Object.entries(own)) {
+    const why = await tried(more(text)(shipped))
+    if (!why.includes('does not allow')) throw new Error(`${what}: ${why}`)
+  }
+  const files = { ...shipped, 'index.html': shipped['index.html'].replace('</body>', '<script>1</script></body>') }
+  const why = await tried(files)
+  if (!why.includes('does not allow inline')) throw new Error(`in the HTML: ${why}`)
 })
 
 await browser.close()

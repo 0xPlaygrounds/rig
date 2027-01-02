@@ -1,6 +1,6 @@
 // What ui/markdown.js makes of a text, without a browser, and that no text keeps it
 // busy: the work grows with the length and no faster.
-import { render } from './ui/markdown.js'
+import { called, render } from './ui/markdown.js'
 
 /** As little of a document as that needs. */
 const node = tag => ({ tag, children: [], append(...more) { this.children.push(...more) } })
@@ -18,6 +18,9 @@ const MARKS = {
   '[a](https://b.c/d) [e](f) [g] h[1](2)': '<p <a a (https://b.c/d)> [e](f) [g] h[1](2)>',
   '[a](http:) [b](https://c d)': '<p [a](http:) [b](https://c d)>',
   '**`a` `b`** `c`': '<p <strong <code a> <code b>> <code c>>',
+  '*a* and *b **c*** d': '<p <em a> and *b <strong c>* d>',
+  '*a `b` **c** d* e': '<p <em a <code b> <strong c> d> e>',
+  '2*3*4 *.rs *args, **kw a * b * c': '<p 2*3*4 *.rs *args, **kw a * b * c>',
   '# A `b`': '<h1 A <code b>>',
   '- a\n- **b**': '<ul <li a><li <strong b>>>',
   '```js\n`a` **b**\n```\nc': '<pre <code `a` **b**>><p c>',
@@ -25,9 +28,21 @@ const MARKS = {
 }
 const BITS = ['`', '``', '`x ', '``` x ', '**', '**x ', '***', '*', '[', '[x', '[x]', '[x](', '[x](http:', '[x](https://y', '](', ')', '# ', '#', ' ', '- ', '1', '1. ', '~~~', '```', '\n', '\n- ', '\u2028', '\r', 'x']
 
+const CALLS = [
+  ['shell', '{"command":"./check.sh"}', './check.sh'],
+  ['shell', '{"command":"echo \\"a\\"\\nls","cwd":"web","timeout_secs":null}', 'echo "a"\nls (cwd: web)'],
+  ['read', '{"path":"a.rs","offset":3}', 'read a.rs (offset: 3)'],
+  ['search', '{"path":"src","pattern":"x y"}', 'search x y (path: src)'],
+  ['list', '{}', 'list'],
+  ['edit', '{"path":"a","edits":[{"old_text":"b"}]}', 'edit a (edits: [{"old_text":"b"}])'],
+  ['shell', '{"command":"./che', 'shell {"command":"./che'],
+  ['odd', '[1]', 'odd [1]'],
+]
+
 /** What is wrong, or null. */
 export function wrong() {
   for (const [source, wanted] of Object.entries(MARKS)) if (drawn(source) !== wanted) return `${JSON.stringify(source)} is ${drawn(source)}, not ${wanted}`
+  for (const [tool, args, wanted] of CALLS) if (called(tool, args) !== wanted) return `${tool} ${args} is ${called(tool, args)}, not ${wanted}`
   const long = Array.from({ length: 1203 }, (_, i) => `line ${i}`).join('\n')
   if (drawn(`\`\`\`\n${long}\n\`\`\``).replaceAll(/<\/?(pre|code|div)? ?|>/g, '') !== long) return 'a long block of code is not what it was'
   // Each alone and after each other one, and with an end that fits none of them.

@@ -7,7 +7,7 @@ import subprocess as sp
 import threading
 from types import SimpleNamespace
 from lab import LAB, wait
-from model import Model, offers
+from model import Model, models, offers
 from terminal import ask
 from view import Terminal
 
@@ -60,7 +60,7 @@ def former(row):
 submit(former(old_row),'SyntheticHistory')
 wait(lambda:answers(former(old_row))==['Answered SyntheticHistory'])
 sets=set('list_agents new_agent close_agent rename_agent send_prompt stop_turn read_conversation agent_status answer_question run_command list_commands look type_text press_keys switch_agent'.split())
-assert sets <= offers['SyntheticHistory']
+assert sets <= offers['SyntheticHistory'] and models[-1]=='qwen3-coder',models
 command('node','stop',legacy_id,'--yes')
 wait(lambda:not sessions())
 assert legacy.close()
@@ -116,7 +116,7 @@ restored=former(wait(lambda:sessions().get(legacy_id)))
 assert answers(restored)==['Answered SyntheticHistory']
 submit(restored,'AfterMigration')
 wait(lambda:answers(restored)==['Answered SyntheticHistory','Answered AfterMigration'])
-assert sets <= offers['AfterMigration']
+assert sets <= offers['AfterMigration'] and models[-1]=='qwen3-coder',models
 print('PASS copy of old session kept orchestrator history and all three tool sets')
 copy.send(b'/controls screen off\r')
 copy.until(b'this screen: off')
@@ -130,4 +130,17 @@ print('PASS explicit screen revocation survived reload of converted session')
 command('node','stop',legacy_id,'--yes')
 wait(lambda:not sessions())
 assert copy.close()
+fresh=Terminal(machine,work)
+fresh.until(b'qwen3')
+ordinary,=wait(sessions).values()
+agent,=ordinary['agents']
+assert agent['agent']!='orchestrator'
+submit(ordinary,'FirstOrdinary')
+wait(lambda:answers(ordinary)==['Answered FirstOrdinary'])
+assert models[-1]=='qwen3' and not sets.intersection(offers['FirstOrdinary']),models
+assert '[orchestrator]' in (home/'settings.toml').read_text()
+print('PASS legacy model saved with its agent, not applied to a new session; settings intact')
+command('node','stop',ordinary['id'],'--yes')
+wait(lambda:not sessions())
+assert fresh.close()
 command('node','shutdown')

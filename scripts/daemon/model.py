@@ -1,12 +1,20 @@
 """Loopback model with a shell call held until its working directory is released."""
-from http.server import BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import threading
 
 requests=[]
+models=[]
 offers={}
+writes={}
+desktops={}
+pauses={}
+COMMAND='pwd >> began; while ! test -f release; do sleep .1; done; echo done >> effects; echo finished'
+
+
 class Model(BaseHTTPRequestHandler):
     def do_GET(self):
-        self.respond({'models': [{'name': 'qwen3', 'model': 'qwen3'}]})
+        self.respond({'models': [{'name': name, 'model': name} for name in ('qwen3', 'qwen3-coder')]})
 
     def respond(self, body, stream=False):
         data = json.dumps(body)
@@ -31,12 +39,22 @@ class Model(BaseHTTPRequestHandler):
         turns = [text_of(m['content']) for m in messages if m['role'] == 'user']
         print('model turns:', turns)
         requests.append(turns)
+        if turns[-1] in pauses:
+            pauses[turns[-1]].wait(90)
+            return
+        models.append(req['model'])
         offers[turns[-1]] = {t['function']['name'] for t in req.get('tools', [])}
         finish = 'stop'
         message = {'role': 'assistant', 'content': 'Answered ' + turns[-1]}
-        if 'PleaseRun' in turns[-1] and messages[-1]['role'] == 'user':
-            command = 'pwd >> began; while ! test -f release; do sleep .1; done; echo done >> effects; echo finished'
-            function = {'name': 'shell', 'arguments': json.dumps({'command': command})}
+        tool = None
+        if 'PleaseRun' in turns[-1]:
+            tool = ('shell', {'command':COMMAND})
+        elif turns[-1] in desktops:
+            tool = ('virtual_desktop',desktops[turns[-1]])
+        elif turns[-1] in writes:
+            tool = ('write',writes[turns[-1]])
+        if tool and messages[-1]['role']=='user':
+            function = {'name': tool[0], 'arguments': json.dumps(tool[1])}
             call = {'index': 0, 'id': 'one', 'type': 'function', 'function': function}
             message = {'role': 'assistant', 'content': None, 'tool_calls': [call]}
             finish = 'tool_calls'
@@ -46,3 +64,8 @@ class Model(BaseHTTPRequestHandler):
         usage = {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}
         self.respond({'id': 'c', 'object': 'chat.completion.chunk' if stream else 'chat.completion',
                       'created': 0, 'model': 'qwen3', 'choices': [choice], 'usage': usage}, stream)
+
+
+def serve():
+    server=ThreadingHTTPServer(('127.0.0.1',11434),Model)
+    threading.Thread(target=server.serve_forever,daemon=True).start()

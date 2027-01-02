@@ -35,4 +35,15 @@ Five rules keep the page apart from what is behind it:
 - The page cannot approve a call, pair a machine or change its own version.
 
 `Action` and `Tell` in `crates/rig-nodes/src/page.rs` are all that is said
-between the two.
+between the two, but for `turn`, with which the tab has the page show another agent.
+The strip above the page is the tab's own: sessions are begun and ended there, and
+no version of the page can do that.
+
+The outer tab can read the visible agent's virtual desktop with `POST /desktop`
+and the same `x-rig-token` as `/session`. Send `{"target":"opaque key","after":null}`
+first, then the last `x-rig-frame` string in `after`. Make only one request at a
+time while visible. Discard the picture and cursor on a switch. A 200 holds a
+whole PNG and `x-rig-size` gives the original desktop dimensions. The image can
+be smaller to fit the link. An unchanged screen waits up to a second and returns
+204. A missing or stale view returns 404. A replaced tab gets 403. The stream
+accepts no keyboard or pointer input and does not show the person's screen.

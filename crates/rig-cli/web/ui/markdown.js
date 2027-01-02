@@ -24,16 +24,16 @@ function next(text, what) {
   }
 }
 
-/** `code`, **weight** and [links](https://a.b), each on one line but for the words of a link. Code ends with as many marks as it began with. */
+/** `code`, **weight**, *stress* and [links](https://a.b), each on one line but for the words of a link. Code ends with as many marks as it began with. */
 function inline(text, weighs = true) {
-  const [line, weight, close, stop] = [/\n/g, /\*\*/g, /\]/g, /[\s)]/g].map(what => next(text, what))
+  const [line, weight, close, stop, stress] = [/\n/g, /\*\*/g, /\]/g, /[\s)]/g, /(?<=[^\s*])\*(?![\w*])/g].map(what => next(text, what))
   /** The places of the marks of code, by how many there are in a row. */
   const marks = new Map()
   for (const { 0: { length }, index } of text.matchAll(/`+/g)) { if (!marks.has(length)) marks.set(length, { passed: 0, places: [] }); marks.get(length).places.push(index) }
   const nodes = []
   let at = 0
   const put = (from, to, node) => { nodes.push(text.slice(at, from), node); at = to }
-  const begins = /`+|\*\*|\[/g
+  const begins = /`+|\*\*|(?<![\w*])\*(?=[^\s*])|\[/g
   for (let match; (match = begins.exec(text));) {
     const { 0: mark, index } = match
     const from = index + mark.length
@@ -45,6 +45,9 @@ function inline(text, weighs = true) {
     } else if (mark === '**' && weighs) {
       const end = weight(from + 1)
       if (end < line(index)) put(index, end + 2, element('strong', {}, ...inline(text.slice(from, end), false)))
+    } else if (mark === '*') {
+      const end = stress(from)
+      if (end < line(index)) put(index, end + 1, element('em', {}, ...inline(text.slice(from, end), weighs)))
     } else if (mark === '[') {
       const label = close(from)
       const address = label + 2
@@ -99,3 +102,14 @@ function draw(block) {
 
 /** Shows `source` in `node`. */
 export const render = (node, source) => node.append(...blocks(source).map(draw))
+
+/** What a tool was told to do, as a person would say it: a command as it is, else the tool and what it is for, and then the rest. `args` is JSON, unless it was shortened. */
+export function called(tool, args) {
+  let given = null
+  try { given = JSON.parse(args) } catch { /* shortened, and shown as it came */ }
+  if (Object(given) !== given || Array.isArray(given)) return `${tool} ${args}`.trim()
+  const main = ['command', 'pattern', 'path'].find(name => typeof given[name] === 'string')
+  const plain = value => typeof value === 'string' ? value : JSON.stringify(value)
+  const rest = Object.entries(given).filter(([name, value]) => name !== main && value !== null).map(([name, value]) => `${name}: ${plain(value)}`)
+  return [main === 'command' ? '' : tool, given[main], rest.length ? `(${rest.join(', ')})` : ''].filter(Boolean).join(' ')
+}

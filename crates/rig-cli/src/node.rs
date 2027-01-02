@@ -10,10 +10,10 @@ mod tests;
 
 use crate::run::{ask_secret, refused};
 use rig_harness_protocol::{
-    DescribedSecret, Home, config,
+    DescribedSecret, Home, config, fs,
     launch::{Launch, Purpose},
 };
-use rig_nodes::{PAIRING_DEFAULT, PairedNode, SessionRow};
+use rig_nodes::{PairedNode, SessionRow};
 use serde_json::{Value, json};
 use std::{
     error::Error,
@@ -24,14 +24,14 @@ use std::{
 };
 
 pub(crate) const USAGE: &str =
-    "Usage: rig node serve | shutdown | status | attach [ID|NAME] | stop ID [--yes] | open [--built-in] | invite | pair | unpair <name>
+    "Usage: rig node serve | shutdown | status | attach [ID|NAME] | stop ID|NAME [--yes] | open [--built-in] | invite | pair | unpair <name>
   serve     Run this user's node in the foreground. Sessions reconnect on restart.
   attach    Return to a local session by id, name or numbered list.
   attach --node MACHINE [SESSION [AGENT]]  Open a paired conversation here.
   json [--node MACHINE] list | start FOLDER | send SESSION TEXT [AGENT]
                         | wait SESSION MESSAGE_ID [AGENT] | stop SESSION --yes
   status    Show the node, sessions and pairings.
-  stop ID   Stop just the named session after confirmation.
+  stop      Stop just that session after confirmation.
   shutdown  Disconnect the node without stopping its sessions.
   open      Open the session page in your browser. This also starts the node.
   invite    Show a one-time code for another machine.
@@ -44,6 +44,59 @@ pub(super) fn enabled(home: &Home) -> Result<bool, Box<dyn Error>> {
         .on
         .iter()
         .any(|name| name == "rig_node::RigNodePlugin"))
+}
+
+/// Move a detached child out of the terminal's systemd unit before it starts work.
+#[cfg(target_os = "linux")]
+pub(crate) fn scope(launch: &Launch, kind: &str) -> io::Result<()> {
+    let uid = rustix::process::geteuid().as_raw();
+    let group = || fs::read_to_string("/proc/self/cgroup");
+    let manager = format!("/user@{uid}.service/");
+    if !group().is_ok_and(|path| path.contains(&manager)) {
+        return Ok(());
+    }
+    let unit = format!("rig-{kind}-{}.scope", uuid::Uuid::new_v4());
+    // Keep the original PID, environment and holder handshake descriptors. Only
+    // the PID goes to the user manager, not the launcher's environment.
+    let result = launch
+        .build_child(Purpose::Busctl)
+        .env_clear()
+        .args([
+            &format!("--address=unix:path=/run/user/{uid}/bus"),
+            "--timeout=4s",
+            "call",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "StartTransientUnit",
+            "ssa(sv)a(sa(sv))",
+            &unit,
+            "fail",
+            "1",
+            "PIDs",
+            "au",
+            "1",
+            &std::process::id().to_string(),
+            "0",
+        ])
+        .stdin(Stdio::null())
+        .output()?;
+    if !result.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&result.stderr).into_owned(),
+        ));
+    }
+    // StartTransientUnit returns a job path, not confirmation of the move.
+    let began = Instant::now();
+    while !group()?.contains(&unit) {
+        if began.elapsed() >= Duration::from_secs(4) {
+            return Err(io::Error::other(
+                "systemd did not move Rig into its own scope",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
 }
 
 fn detach(cmd: &mut Command) {
@@ -111,9 +164,21 @@ pub(super) fn ensure(launch: &Launch) -> io::Result<()> {
         if child.is_none() {
             let mut cmd = launch.build_child(Purpose::Node);
             detach(&mut cmd);
-            child = Some(cmd.args(["node", "serve"]).spawn()?);
+            child = Some(cmd.args(["node", "--detached"]).spawn()?);
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn version_notice(machine: &str, here: &str, there: Option<&str>) -> Option<String> {
+    match there {
+        Some(version) if version == here => None,
+        Some(version) => Some(format!(
+            "{machine} runs Rig {version}, this node runs {here}. Some commands may need both machines updated."
+        )),
+        None => Some(format!(
+            "{machine} did not report its Rig version. It may be older or unreachable."
+        )),
     }
 }
 
@@ -125,7 +190,11 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
             return remote::attach(launch, machine, rest);
         }
         ["attach"] | ["attach", _] => return held::choose(launch, words.get(1).copied()),
-        ["serve"] => {
+        ["serve" | "--detached"] => {
+            #[cfg(target_os = "linux")]
+            if words == ["--detached"] {
+                scope(launch, "node")?;
+            }
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -133,7 +202,7 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
                 .block_on(daemon::serve(launch))
                 .map_err(|why| format!("{why:#}"))?;
         }
-        ["status"] => match request(&home, json!({"status":true})) {
+        ["status"] => match request(&home, json!({"status":true,"versions":true})) {
             Ok((_, v)) => {
                 println!(
                     "Node {}: {}",
@@ -144,8 +213,14 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
                         .and_then(Value::as_str)
                         .ok_or("missing node status")?
                 );
-                for row in sessions(&home)? {
-                    println!("{}: {} agents", row.id, row.agents.len());
+                if v.get("version").and_then(Value::as_str) != Some(crate::LONG_VERSION) {
+                    println!(
+                        "The local node may be from an older build. Restart it to use this launcher’s version."
+                    );
+                }
+                let rows = sessions(&home)?;
+                for (row, name) in rows.iter().zip(SessionRow::names(&rows)) {
+                    println!("{name}: {} agents", row.agents.len());
                 }
             }
             Err(e) if absent(&e) => println!(
@@ -158,15 +233,13 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
             request(&home, json!({"shutdown":true}))?;
         }
         ["stop", id] | ["stop", id, "--yes"] => {
-            let row = sessions(&home)?
-                .into_iter()
-                .find(|row| row.id == *id)
-                .ok_or("no such session")?;
+            let rows = sessions(&home)?;
+            let row = find(&rows, id).ok_or("no such session")?;
             if words.len() == 2 {
                 if !launch.terminal {
                     return Ok(refused("use --yes to stop without a terminal"));
                 }
-                eprint!("Stop session {id} and any work in progress? [y/N] ");
+                eprint!("Stop {id} and any work in progress? [y/N] ");
                 let mut answer = String::new();
                 io::stdin().read_line(&mut answer)?;
                 if !answer.trim().eq_ignore_ascii_case("y") {
@@ -175,9 +248,9 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
             }
             let op = rig_nodes::Op::Stop {
                 id: uuid::Uuid::new_v4().to_string(),
-                incarnation: row.incarnation,
+                incarnation: row.incarnation.clone(),
             };
-            if local(&home, id, op)? != rig_nodes::Reply::Stopping {
+            if local(&home, &row.id, op)? != rig_nodes::Reply::Stopping {
                 return Err("not stopped".into());
             }
             println!("Stopping {id}.");
@@ -209,7 +282,6 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
         ["invite" | "pair"] if !launch.terminal => return Ok(refused("pair at a terminal")),
         ["invite"] => {
             ensure(launch)?;
-            println!("{PAIRING_DEFAULT}");
             let (mut w, code) = request(&home, json!({"invite":true}))?;
             println!(
                 "Enter on the other machine with rig node pair:\n{}",
@@ -230,7 +302,6 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
         }
         ["pair"] => {
             ensure(launch)?;
-            println!("{PAIRING_DEFAULT}");
             let secret = DescribedSecret {
                 name: "not shown as you type".into(),
                 help: "The other machine's code".into(),
@@ -271,7 +342,26 @@ fn find<'a>(rows: &'a [SessionRow], wanted: &str) -> Option<&'a SessionRow> {
     matches.next().is_none().then_some(row)
 }
 
-fn sessions(home: &Home) -> io::Result<Vec<rig_nodes::SessionRow>> {
+/// Keeps why a session that the node started ended, for whoever asked for it.
+pub(crate) fn ended(
+    home: &Home,
+    result: Result<ExitCode, Box<dyn Error>>,
+) -> Result<ExitCode, Box<dyn Error>> {
+    if std::env::var_os("RIG_NODE_START").is_some()
+        && let Ok(run) = std::env::var("RIG_NODE_RUN")
+    {
+        let why = match &result {
+            Ok(_) => {
+                "It ended before it was ready. Start rig in that folder to see why.".to_owned()
+            }
+            Err(why) => why.to_string().chars().take(2000).collect(),
+        };
+        let _ = fs::replace(&home.node().join(format!("ended-{run}")), why.as_bytes());
+    }
+    result
+}
+
+fn sessions(home: &Home) -> io::Result<Vec<SessionRow>> {
     let rig_nodes::Reply::Sessions(rows) = local(home, "", rig_nodes::Op::Sessions)? else {
         return Err(io::Error::other("could not list sessions"));
     };

@@ -159,7 +159,8 @@ def scenario():
     for node in ('local', peer):
         wait(lambda: a.ask({'call': dict(node=node, session='', agent='', op='Sessions')}) == {'Sessions': []})
         for name in ('one', 'two'):
-            op = {'Start': dict(id=name, folder=name, resume=None)}
+            (a if node=='local' else b).work.joinpath(name).mkdir()
+            op = {'Start': dict(id=name, folder=name, resume=None, model=None)}
             assert a.ask({'call': dict(node=node, session='', agent='', op=op)}) == 'Starting'
     targets, starts = [], []
     for node in ('local', peer):
@@ -334,20 +335,21 @@ def scenario():
     check('and nobody else got it', everywhere('To-nobody')[:2] == [0, 0])
 
 
-model = ThreadingHTTPServer(('127.0.0.1', 11434), Model)
-threading.Thread(target=model.serve_forever, daemon=True).start()
-a, b = Machine('alpha'), Machine('bravo')
-a.start(); b.start()
-fox = None
-try:
-    scenario()
-finally:
-    release.set(); hold_computer.set()
-    if fox:
-        fox.proc.terminate()
-    for m in (a, b):
-        m.proc.terminate()
-        m.proc.wait(5)
-print('FAILED', failed)
-print('COMPANION', (LAB / 'companion.log').read_text()[-3000:])
-raise SystemExit(bool(failed))
+if __name__ == '__main__':
+    model = ThreadingHTTPServer(('127.0.0.1', 11434), Model)
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    a, b = Machine('alpha'), Machine('bravo')
+    a.start(); b.start()
+    fox = None
+    try:
+        scenario()
+    finally:
+        release.set(); hold_computer.set()
+        if fox:
+            fox.proc.terminate()
+        for m in (a, b):
+            m.proc.terminate()
+            m.proc.wait(5)
+    print('FAILED', failed)
+    print('COMPANION', (LAB / 'companion.log').read_text()[-3000:])
+    raise SystemExit(bool(failed))

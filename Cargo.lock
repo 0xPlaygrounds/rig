@@ -14848,6 +14848,7 @@ version = "0.48.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.23.1",
  "crossterm",
  "ctrlc",
  "futures",
@@ -14908,6 +14909,7 @@ dependencies = [
  "schemars 1.2.1",
  "serde",
  "serde_json",
+ "tokio",
  "uuid",
  "wayland-client",
  "wayland-protocols",

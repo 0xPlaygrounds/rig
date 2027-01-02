@@ -134,13 +134,6 @@ const AGENTS: &str = include_str!("help-agents.txt");
 /// Runs the `rig` command on this process's arguments and environment, and
 /// returns its exit code; every failure is printed to stderr first.
 pub fn main() -> ExitCode {
-    #[cfg(unix)]
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|word| word == rig_workspaces::hold::holder::READY_FLAG)
-    {
-        return rig_workspaces::hold::cli::launcher();
-    }
     let mut launch = match Launch::from_process() {
         Ok(launch) => launch,
         Err(failure) => {
@@ -148,6 +141,19 @@ pub fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    #[cfg(unix)]
+    if launch
+        .args
+        .first()
+        .is_some_and(|word| word == rig_workspaces::hold::holder::READY_FLAG)
+    {
+        #[cfg(target_os = "linux")]
+        if let Err(why) = node::scope(&launch, "session") {
+            eprintln!("cannot start session scope: {why}");
+            return ExitCode::FAILURE;
+        }
+        return rig_workspaces::hold::cli::launcher();
+    }
     let words = std::mem::take(&mut launch.args);
     let args = match text_words(&words) {
         Ok(words) => words,
@@ -174,7 +180,7 @@ pub fn main() -> ExitCode {
         #[cfg(unix)]
         [node::UNATTENDED, rest @ ..] => {
             launch.args.push(node::UNATTENDED.into());
-            run::run(launch, rest, safe)
+            node::ended(&home, run::run(launch, rest, safe))
         }
         #[cfg(unix)]
         [] | ["--terminal"] | ["--window"] | ["-r" | "--resume", _]

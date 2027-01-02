@@ -16,14 +16,24 @@ Once Rig says it is held, closing the terminal or losing SSH disconnects only
 that view. Press Ctrl+\ twice to detach, or `/quit` to end the session.
 Use `rig node attach` for a numbered list or `rig node attach <id or name>`
 to move a live local terminal view here, including one started from the page.
+The previous terminal stays open. Press Enter there to take the session back,
+or Ctrl+D to leave it here. Only one local terminal controls a session at a time.
+When started inside a Linux systemd user unit, the automatic node and each
+session use separate transient scopes via `/usr/bin/busctl`. Closing the terminal
+service does not stop them. This does not guarantee survival across logout.
 `rig --window` starts a separate native window with the window plugin. Use
 `rig node attach` on that desktop to show it again. For a stopped session,
 `rig -r <id or name>` resumes saved history. The first start builds
 the agent. The launcher starts the node for you.
 
-`rig node open` opens the page. Choose **New session**, select a machine, and
-give a folder name under the directory its daemon was started in. These sessions
-run without a window. Closing the browser does not stop them.
+`rig node open` opens the page. Choose **New session**, a machine, a folder that is
+there, such as `~/project`, and a model. These sessions
+run without a window. Closing the browser does not stop them. **New agent** makes
+another one in the session in sight, with the same model and an empty conversation.
+**End session** ends it. Both ask first only if something is working.
+
+A session goes by the name that `/name` gave it, or by its folder and the first thing
+it was asked, as in `rig · fix the login page`. Its number is added where that does not tell two apart.
 
 Enter sends what you typed now, and Tab once the agent's turn is over. Rig keeps what you write, for each agent apart, also
 when it restarts or you load the tab again. What you write while Rig is away is lost if
@@ -33,10 +43,12 @@ Later, or if nobody knows whether one arrived, the page asks you. Opening anothe
 ends the one before. If an agent changed the page and
 it is no good, `rig node open --built-in` brings back the one that Rig came with.
 
-`rig node status` shows the running local session IDs. `rig node stop ID` asks
+`rig node status` shows the running local sessions. `rig node stop <id or name>` asks
 before stopping a session. In a script append `--yes`. `rig node shutdown`
 ends the daemon, not the sessions. `rig node serve` starts it in the foreground.
-After updating the launcher restart the daemon to load the new version.
+`rig node status` also reports a connected node running a different build or one
+that cannot report its version. After updating the launcher restart the daemon
+to load the new version.
 
 ## From a shell
 
@@ -52,9 +64,10 @@ rig node json wait "$session" "$(echo "$receipt" | jq -r .id)" "$(echo "$receipt
 rig node json stop "$session" --yes
 ```
 
-`start` returns a `start` token. Match it to the `start` field in `list` once
+`start` takes a folder that is there and returns a `start` token. Match it to the `start` field in `list` once
 that session appears and use its `id` for `session`. `send` queues literal
-program input, not user instructions or slash commands. Append an agent ID to
+program input, not user instructions or slash commands. The receiver labels
+it with the sending machine’s name. Append an agent ID to
 `send` or `wait` to choose another agent instead of the first. `wait` reads
 the saved answer row for that message after the agent goes idle. Answers over
 8 MiB of JSON are refused. Errors go to stderr with a nonzero exit. Retry `wait`,
@@ -69,9 +82,7 @@ Turn the plugin on there too. Pairing works even before the first session:
 2. On the other, run `rig node pair` and enter the code.
 3. Both show a name and two words. If they are the same, say yes on the first.
 
-**A paired machine can do all that you can.** It can have your agents run any
-command, change your files and use your logins, without asking. Pair only machines
-that are yours.
+A paired machine can have your agents run commands, change your files and use your logins without asking.
 
 `rig node attach --node MACHINE` lists that machine's live sessions. Choose a
 number or append a session ID or quoted name and, optionally, an agent ID.

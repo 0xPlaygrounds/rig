@@ -74,10 +74,14 @@ def remap(a, b, read):
         m.env['CROSS_PRIVATE'] = str(m.home)
     a.start()
     b.start()
+    def connected():
+        # A read can succeed on an incoming link before the reverse dial completes.
+        status = [m.ask({'status': True}) for m in machines]
+        return status if all(': connected,' in row['status'] for row in status) else None
     old = Mappings(machines, (42106, 42107))
     try:
         wait(read, 60)
-        before = [m.ask({'status': True}) for m in machines]
+        before = wait(connected, 60)
     finally:
         old.close()
     assert not read(), 'traffic bypassed the dead mappings'
@@ -85,7 +89,8 @@ def remap(a, b, read):
     new = Mappings(machines, (42108, 42109))
     try:
         wait(read, 60)
-        assert before == [m.ask({'status': True}) for m in machines]
+        after = wait(connected, 60)
+        assert before == after, (before, after)
     finally:
         new.close()
     print('PASS live UDP remap, unchanged daemons, seconds', time.monotonic()-start)

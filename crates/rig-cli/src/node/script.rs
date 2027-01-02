@@ -28,9 +28,11 @@ pub(super) fn run(launch: &Launch, args: &[&str]) -> Result<Value, Box<dyn Error
             id: id.clone(),
             folder: (*folder).into(),
             resume: None,
+            model: None,
         };
         return match call(launch, &target, op)? {
             Reply::Starting => Ok(json!({"start":id})),
+            Reply::Failed(why) => Err(why.into()),
             reply => Err(format!("start: {reply:?}").into()),
         };
     }
@@ -72,6 +74,7 @@ pub(super) fn run(launch: &Launch, args: &[&str]) -> Result<Value, Box<dyn Error
     match args {
         ["send", _, text, ..] => {
             let op = Op::Submit {
+                continues: None,
                 id: id.clone(),
                 text: (*text).into(),
                 queue: true,

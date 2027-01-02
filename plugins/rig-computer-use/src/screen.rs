@@ -65,6 +65,8 @@ pub struct Picture {
     pub size: [u32; 2],
     /// Which one it is: 0 before the first.
     pub count: u64,
+    #[cfg(target_os = "linux")]
+    pub frame: u64,
     /// When much of it last changed.
     at: Option<Instant>,
 }
@@ -194,7 +196,7 @@ fn repeat(pixels: &[u8], width: u32, times: usize) -> Vec<u8> {
 }
 
 /// `pixels` made smaller, each new pixel the average of those it covers.
-fn shrink(pixels: &[u8], from: [u32; 2], to: [u32; 2]) -> Vec<u8> {
+pub(crate) fn shrink(pixels: &[u8], from: [u32; 2], to: [u32; 2]) -> Vec<u8> {
     if from == to {
         return pixels.to_vec();
     }
@@ -302,6 +304,12 @@ impl Screen {
             pixels: Arc::new(pixels),
             size,
             count: before.count + 1,
+            #[cfg(target_os = "linux")]
+            frame: {
+                // Reopening a desktop resets count but must not reuse a viewer's cursor.
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            },
             at: if much {
                 Some(Instant::now())
             } else {
@@ -324,6 +332,20 @@ impl Screen {
             None => Ok(state.0.clone()),
             Some(why) => Err(format!("the screen is gone: {why}")),
         }
+    }
+
+    /// Wait for a change without joining the queue of tool calls.
+    #[cfg(target_os = "linux")]
+    pub fn after(&self, frame: u64) -> Option<Picture> {
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(
+                lock(&self.state),
+                Duration::from_secs(1),
+                |(picture, error)| picture.frame == frame && error.is_none(),
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        (state.1.is_none() && state.0.count != 0).then(|| state.0.clone())
     }
 
     /// The picture once the screen answered what was done until `done`, begun after picture `since`: it

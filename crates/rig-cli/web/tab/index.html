@@ -6,8 +6,20 @@
 <link rel="stylesheet" href="tab.css">
 <script type="module" src="tab.js"></script>
 </head>
-<body><details id="start"><summary>New session</summary>
-<form id="launch"><label>Machine <select id="machine" required></select></label>
-<label>Folder <input id="folder" required pattern="[a-zA-Z0-9_\-]{1,64}"></label>
-<button>Start</button><output id="result"></output></form></details><div id="bar" role="status" hidden></div><div id="left"></div><button id="back" type="button" title="Use another page" hidden>⟲</button></body>
+<body>
+<header id="top">
+<b id="here"></b>
+<button id="fresh" type="button" title="Another agent in this session, with the same model and nothing of the conversation" hidden>New agent</button>
+<button id="end" type="button" hidden>End session</button>
+<button id="new" type="button" aria-expanded="false" aria-controls="launch">New session</button>
+<button id="back" type="button" title="Use another page" hidden>⟲</button>
+<form id="launch" hidden>
+<label>Machine <select id="machine" required></select></label>
+<label>Folder <input id="folder" required placeholder="~/project" autocomplete="off" spellcheck="false"></label>
+<label>Model <select id="model"></select></label>
+<button>Start</button>
+<output id="result"></output>
+</form>
+</header>
+<div id="bar" role="status" hidden></div><div id="left"></div></body>
 </html>

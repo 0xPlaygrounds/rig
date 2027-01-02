@@ -972,3 +972,59 @@ fn a_second_session_with_the_same_agent_id_does_not_replace_the_first() {
     page.listed("n", Ok(Reply::Sessions(vec![session("other")])));
     assert!(page.key(&first).is_none() && page.key(&second).is_some());
 }
+
+#[test]
+fn a_session_goes_by_its_name_or_its_folder_and_first_words() {
+    let row = |id: &str, name: Option<&str>, folder: Option<&str>, first: Option<&str>| {
+        crate::SessionRow {
+            id: id.into(),
+            start: id.into(),
+            incarnation: format!("run {id}"),
+            pid: 1,
+            agents: vec![crate::AgentRow {
+                title: "main".into(),
+                ..agent_row("main")
+            }],
+            name: name.map(str::to_owned),
+            first: first.map(str::to_owned),
+            folder: folder.map(str::to_owned),
+        }
+    };
+    let rows = vec![
+        row("1", Some("roof"), Some("/w/house"), Some("mend it")),
+        row("2", Some(" "), Some("/w/house/"), Some("paint\u{1b} it")),
+        row("3", None, Some("/w/yard"), None),
+        row("4", None, Some("/v/yard"), None),
+        row("5", None, None, None),
+    ];
+    let names = [
+        "roof",
+        "house · paint it",
+        "yard · new (3)",
+        "yard · new (4)",
+        "5",
+    ];
+    assert_eq!(crate::SessionRow::names(&rows), names);
+
+    let mut page = Page::default();
+    page.machines(machine("n"));
+    answer(&mut page, Reply::Sessions(rows.clone()));
+    let Tell::World { agents, .. } = page.world() else {
+        return;
+    };
+    let shown: Vec<_> = agents.iter().map(|it| it.name.as_str()).collect();
+    assert_eq!(shown, names);
+    let first = agents.first().map(|it| it.target.clone());
+    let run = first.and_then(|key| page.listing(&key)).map(|it| it.1);
+    assert_eq!(run.as_deref(), Some("run 1"));
+
+    // Once it has two agents their names tell them apart.
+    let mut two = row("1", Some("roof"), None, None);
+    two.agents.push(agent_row("b"));
+    page.listed("n", Ok(Reply::Sessions(vec![two])));
+    let Tell::World { agents, .. } = page.world() else {
+        return;
+    };
+    let shown: Vec<_> = agents.iter().map(|it| it.name.as_str()).collect();
+    assert_eq!(shown, ["roof / main", "roof / title b"]);
+}

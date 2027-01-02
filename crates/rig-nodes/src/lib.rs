@@ -12,7 +12,7 @@ mod network;
 mod page;
 mod reader;
 #[cfg(all(unix, feature = "pairing"))]
-pub use network::pairing::{PAIRING_DEFAULT, PairCheck, PairedNode};
+pub use network::pairing::{PairCheck, PairedNode};
 #[cfg(feature = "network")]
 pub use network::{Grant, Grants, Link, Node, Pending};
 
@@ -53,7 +53,15 @@ pub struct Cursor {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Op {
+    /// The running node's build, independent of the builds of its sessions.
+    Version,
     Sessions,
+    /// The latest virtual desktop picture for this agent and session run. A
+    /// matching cursor waits for a change for up to a second. Zero asks anew.
+    Desktop {
+        incarnation: String,
+        after: u64,
+    },
     /// Route a conversation operation only to this live session incarnation.
     Attached {
         incarnation: String,
@@ -61,9 +69,20 @@ pub enum Op {
     },
     Start {
         id: String,
+        /// One that is there: a whole path, one from `~`, or one from the
+        /// folder that [`Reply::Choices`] names.
         folder: String,
         resume: Option<String>,
+        /// `vendor/model`, or none for the usual one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
+    /// What became of the [`Op::Start`] with this id from the same peer.
+    Started {
+        id: String,
+    },
+    /// What a session can be started with.
+    Choices,
     Stop {
         id: String,
         incarnation: String,
@@ -98,6 +117,9 @@ pub enum Op {
     /// it with `queue`, as in the terminal at the machine.
     Submit {
         id: String,
+        /// A previous submission by this peer to this agent that the person continues.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continues: Option<String>,
         text: String,
         from: Origin,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -308,8 +330,26 @@ impl SessionRow {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Reply {
+    Version(String),
+    /// A complete base64 PNG, or empty when the frame hasn't changed.
+    Picture {
+        frame: u64,
+        png: String,
+    },
     Sessions(Vec<SessionRow>),
     Starting,
+    /// The session that was started is there.
+    Started(SessionRow),
+    /// It was not started, and why, in words for the person.
+    Failed(String),
+    Choices {
+        /// The usual one, if the machine has one.
+        model: Option<String>,
+        /// Others that were used there, without the usual one.
+        models: Vec<String>,
+        /// Where a folder that is no whole path begins.
+        folder: String,
+    },
     Stopping,
     /// The agent that was made, once it is saved.
     Agent(AgentRow),

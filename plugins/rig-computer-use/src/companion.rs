@@ -251,6 +251,7 @@ fn say(node: &Node, words: &Words, tell: &impl Fn(News)) {
     };
     let id = uuid::Uuid::new_v4().to_string();
     let op = Op::Submit {
+        continues: None,
         id: id.clone(),
         text: text.clone(),
         from: Origin::Person,

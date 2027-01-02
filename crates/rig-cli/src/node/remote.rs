@@ -260,6 +260,7 @@ fn screen(
                 continue;
             }
             KeyCode::Enter | KeyCode::Tab if !draft.trim().is_empty() => Op::Submit {
+                continues: None,
                 id: Uuid::new_v4().to_string(),
                 text: draft.clone(),
                 from: Origin::Person,
@@ -293,7 +294,7 @@ fn draw(
     if let Some(reader) = view {
         for row in reader.rows() {
             let label = row.call.as_ref().map_or_else(
-                || format!("{:?}", row.kind),
+                || row.by.clone().unwrap_or_else(|| format!("{:?}", row.kind)),
                 |c| format!("{} {:?}", clean(&c.tool), c.status),
             );
             for text in format!("{label}: {}", row.text).lines() {

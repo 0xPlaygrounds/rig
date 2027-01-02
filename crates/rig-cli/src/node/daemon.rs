@@ -1,19 +1,26 @@
 //! One identity and page per private Rig home. Owners connect back after a restart.
+mod desktop;
 use super::tab::Tab;
 use anyhow::{Context, Result, ensure};
 use rig_harness_protocol::{
+    SessionDir,
+    config::SettingsFile,
     fs,
     launch::{Launch, Purpose},
 };
 use rig_nodes::{Op, PairedNode, Reject, Reply, Request, SessionRow, Target};
+use rig_workspaces::hold::{HoldLayout, list_sessions};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{OpenOptions, Permissions},
     io::Write,
     os::unix::fs::{FileTypeExt, PermissionsExt},
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -35,6 +42,9 @@ struct Owner {
 struct Pick {
     revision: u64,
     target: Option<Target>,
+    /// Nobody picked it: it is only the first agent there was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    automatic: bool,
 }
 /// What the companion and the session that has the computer are told of each other.
 #[derive(Default)]
@@ -47,6 +57,8 @@ struct Show {
 pub(super) struct Desk {
     launcher: Launch,
     pick: std::sync::Mutex<Pick>,
+    /// For how many rounds the session of an automatic pick seemed to have ended.
+    gone: AtomicU8,
     show: Mutex<Show>,
     news: tokio::sync::watch::Sender<u64>,
     node: PairedNode,
@@ -70,8 +82,10 @@ async fn write(w: &mut Wire, v: Value) -> Result<()> {
 #[serde(default)]
 struct Meta {
     title: Option<String>,
+    model: String,
+    updated: u64,
 }
-fn meta(session: &rig_harness_protocol::SessionDir) -> Meta {
+fn meta(session: &SessionDir) -> Meta {
     let file = session.path().join("files/meta.json");
     let bytes = fs::read(file).unwrap_or_default();
     serde_json::from_slice(&bytes).unwrap_or_default()
@@ -84,13 +98,21 @@ fn safe(s: &str) -> bool {
 impl Desk {
     pub(super) fn open(node: PairedNode, dir: PathBuf, launcher: Launch) -> Result<Arc<Self>> {
         let pick = match fs::read(dir.join("pick")) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Ok(bytes) => {
+                let mut pick: Pick = serde_json::from_slice(&bytes)?;
+                // In a file that does not say so the first one of this node was. An
+                // "orchestrator" was never taken by itself then.
+                let first = |it: &Target| it.node == "local" && it.agent != "orchestrator";
+                pick.automatic |= pick.revision == 1 && pick.target.as_ref().is_some_and(first);
+                pick
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Pick::default(),
             Err(e) => return Err(e.into()),
         };
         Ok(Arc::new(Self {
             launcher,
             pick: std::sync::Mutex::new(pick),
+            gone: AtomicU8::new(0),
             show: Mutex::default(),
             news: tokio::sync::watch::channel(0).0,
             node,
@@ -108,12 +130,100 @@ impl Desk {
             agent: agent.into(),
         })
     }
+    /// The folder that the person calls `asked`, or why there is none.
+    fn folder(&self, asked: &str) -> Result<PathBuf> {
+        let here = self.launcher.here.as_deref();
+        let own = asked.strip_prefix('~');
+        let own = own.filter(|rest| rest.is_empty() || rest.starts_with('/'));
+        let path = match own {
+            Some(rest) => std::env::home_dir()
+                .context("This user has no home folder.")?
+                .join(rest.trim_start_matches('/')),
+            None => here.context("no working directory")?.join(asked),
+        };
+        let shown = path.display();
+        ensure!(!asked.is_empty(), "Say which folder.");
+        ensure!(path.try_exists()?, "There is no folder {shown}.");
+        ensure!(path.is_dir(), "{shown} is a file, not a folder.");
+        Ok(path)
+    }
+    /// The file that says why a start ended, which [`super::ended`] writes.
+    fn ended(&self, run: &str) -> PathBuf {
+        self.dir.join(format!("ended-{run}"))
+    }
+    async fn started(&self, peer: &str, id: &str) -> Result<Reply> {
+        ensure!(safe(peer) && safe(id), "bad name");
+        let key = match fs::read(self.dir.join(format!("start-{peer}-{id}"))) {
+            Ok(key) => key,
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Reply::Rejected(Reject::Missing));
+            }
+            Err(why) => return Err(why.into()),
+        };
+        let key: Value = serde_json::from_slice(&key)?;
+        let run = key.get("run").and_then(Value::as_str).context("run")?;
+        let owners = self.owners.lock().await;
+        let row = owners.values().find(|it| it.row.incarnation == run);
+        if let Some(owner) = row {
+            return Ok(Reply::Started(self.known(owner.row.clone())));
+        }
+        drop(owners);
+        Ok(match fs::optional(fs::read_to_string(self.ended(run)))? {
+            Some(why) => Reply::Failed(why),
+            None => Reply::Starting,
+        })
+    }
+    /// `row` with what this home knows of the session by now.
+    fn known(&self, mut row: SessionRow) -> SessionRow {
+        if let Ok(id) = row.id.parse() {
+            let session = self.launcher.home().session(&id);
+            row.name = session.name().ok().flatten();
+            row.first = meta(&session).title;
+        }
+        row
+    }
+    fn choices(&self) -> Result<Reply> {
+        let home = self.launcher.home();
+        let settings = SettingsFile::read(&home.settings())?;
+        let usual = settings.document.get("model");
+        let usual = usual.and_then(|table| table.get("default")?.as_str());
+        let saved = home.saved_sessions();
+        let mut used: Vec<_> = saved.iter().map(|(_, session)| meta(session)).collect();
+        used.sort_by_key(|it| std::cmp::Reverse(it.updated));
+        let mut models: Vec<String> = Vec::new();
+        for model in used.into_iter().map(|it| it.model) {
+            if !model.is_empty() && Some(model.as_str()) != usual && !models.contains(&model) {
+                models.push(model);
+            }
+        }
+        models.truncate(30);
+        let here = self.launcher.here.as_deref();
+        Ok(Reply::Choices {
+            model: usual.map(str::to_owned),
+            models,
+            folder: here.context("no working directory")?.display().to_string(),
+        })
+    }
     async fn launch(&self, peer: &str, op: &Op) -> Result<Reply> {
-        let Op::Start { id, folder, resume } = op else {
+        let Op::Start {
+            id,
+            folder,
+            resume,
+            model,
+        } = op
+        else {
             anyhow::bail!("not start")
         };
+        let fits = |model: &String| {
+            (1..=256).contains(&model.len())
+                && !model.starts_with('-')
+                && !model.contains(|it: char| it.is_control() || it.is_whitespace())
+        };
         ensure!(
-            safe(id) && safe(folder) && safe(peer) && resume.as_deref().is_none_or(safe),
+            safe(id)
+                && safe(peer)
+                && resume.as_deref().is_none_or(safe)
+                && model.as_ref().is_none_or(fits),
             "bad name"
         );
         let _guard = self.start.lock().await;
@@ -129,19 +239,18 @@ impl Desk {
                 Reply::Rejected(Reject::Conflict)
             });
         }
-        ensure!(
-            super::enabled(&self.launcher.home())
-                .map_err(|why| anyhow::anyhow!(why.to_string()))?,
-            "enable rig_node::RigNodePlugin before starting sessions"
-        );
-        let work = self
-            .launcher
-            .here
-            .as_deref()
-            .context("no working directory")?
-            .join(folder);
-        fs::create_dir_all(&work)?;
-        ensure!(fs::symlink_metadata(&work)?.is_dir(), "not directory");
+        match super::enabled(&self.launcher.home()) {
+            Ok(true) => {}
+            Ok(false) => {
+                let why = "First turn on the plugin rig_node::RigNodePlugin on that machine.";
+                return Ok(Reply::Failed(why.to_owned()));
+            }
+            Err(why) => return Ok(Reply::Failed(why.to_string())),
+        }
+        let work = match self.folder(folder) {
+            Ok(work) => work,
+            Err(why) => return Ok(Reply::Failed(why.to_string())),
+        };
         let run = Uuid::new_v4().to_string();
         let mut cmd = self.launcher.build_child(Purpose::Node);
         cmd.current_dir(work)
@@ -151,25 +260,33 @@ impl Desk {
         if let Some(saved) = resume {
             args.extend(["-r".into(), saved.into()]);
         }
+        if let Some(model) = model {
+            args.extend(["--model".into(), model.into()]);
+        }
         let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
         writeln!(tmp, "{}", json!({"op":op,"run":run}))?;
         tmp.as_file().sync_all()?;
         tmp.persist_noclobber(key)?;
         fs::open(OpenOptions::new().read(true), &self.dir)?.sync_all()?;
-        let (mut child, _, _) = super::held::start(&self.launcher.home(), &run, cmd, false, args)?;
+        let ended = self.ended(&run);
+        let held = super::held::start(&self.launcher.home(), &run, cmd, false, args);
+        let (mut child, _, _) = match held {
+            Ok(held) => held,
+            Err(why) => {
+                let why = why.to_string();
+                fs::replace(&ended, why.as_bytes())?;
+                return Ok(Reply::Failed(why));
+            }
+        };
         std::thread::spawn(move || {
-            eprintln!("launcher {} exit {:?}", child.id(), child.wait());
+            let status = child.wait();
+            eprintln!("launcher {} exit {status:?}", child.id());
+            // It says why itself, unless it was killed.
+            if !ended.exists() {
+                let _ = fs::replace(&ended, b"It was ended before it was ready.");
+            }
         });
         Ok(Reply::Starting)
-    }
-    /// `row` with what this home knows of the session by now.
-    fn known(&self, mut row: SessionRow) -> SessionRow {
-        if let Ok(id) = row.id.parse() {
-            let session = self.launcher.home().session(&id);
-            row.name = session.name().ok().flatten();
-            row.first = meta(&session).title;
-        }
-        row
     }
     /// Refresh live agent lists concurrently. A stalled session must not hide
     /// the others or make the page throw away its drafts.
@@ -212,15 +329,23 @@ impl Desk {
 
     async fn dispatch(&self, peer: String, mut req: Request) -> Result<Reply> {
         ensure!(req.target.node == self.node.id(), "wrong node");
-        if matches!(req.op, Op::Start { .. } | Op::Sessions)
-            && (!req.target.session.is_empty() || !req.target.agent.is_empty())
+        if matches!(
+            req.op,
+            Op::Start { .. } | Op::Started { .. } | Op::Choices | Op::Sessions | Op::Version
+        ) && (!req.target.session.is_empty() || !req.target.agent.is_empty())
             || matches!(req.op, Op::Stop { .. }) && !req.target.agent.is_empty()
         {
             return Ok(Reply::Rejected(Reject::Invalid));
         }
         match &req.op {
+            Op::Desktop { incarnation, after } => {
+                return Ok(self.picture(&req.target, incarnation, *after).await);
+            }
+            Op::Version => return Ok(Reply::Version(crate::LONG_VERSION.into())),
             Op::Sessions => return Ok(Reply::Sessions(self.sessions(&peer).await)),
             Op::Start { .. } => return self.launch(&peer, &req.op).await,
+            Op::Started { id } => return self.started(&peer, id).await,
+            Op::Choices => return self.choices(),
             _ => {}
         }
         let queue = self
@@ -247,6 +372,24 @@ impl Desk {
                 return Ok(Reply::Rejected(Reject::Invalid));
             }
             req.op = *op;
+        }
+        // Attribute scripted input at the receiver using the authenticated pairing.
+        if let Op::Submit {
+            from: rig_nodes::Origin::Program { name },
+            ..
+        } = &mut req.op
+            && name == "rig node json"
+        {
+            let source = if peer == self.node.id() {
+                self.node.name()
+            } else {
+                let Some((_, source)) = self.node.peers().into_iter().find(|(id, _)| *id == peer)
+                else {
+                    return Ok(Reply::Rejected(Reject::Denied));
+                };
+                source
+            };
+            *name = format!("rig node json from {source}");
         }
         let (tx, rx) = oneshot::channel();
         if queue.try_send((peer, req, tx)).is_err() {
@@ -298,7 +441,56 @@ impl Desk {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .revision;
-        let _ = self.turn(revision, Some(target));
+        let _ = self.turn(revision, Some(target), false);
+    }
+
+    /// Moves an automatic pick whose session has ended to the first agent of the oldest
+    /// session that is connected. One that a person made stays. It is called each round.
+    pub(super) async fn settle(&self) {
+        let before = self.gone.swap(0, Ordering::Relaxed);
+        let pick = self
+            .pick
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(target) = pick.target.filter(|_| pick.automatic) else {
+            return;
+        };
+        let owners = self.owners.lock().await;
+        if owners.contains_key(&target.session) {
+            return;
+        }
+        let first = owners.values().find_map(|owner| {
+            Some(Target {
+                node: "local".into(),
+                session: owner.row.id.clone(),
+                agent: owner.row.agents.first()?.agent.clone(),
+            })
+        });
+        let known: BTreeSet<_> = (owners.values())
+            .map(|owner| owner.row.incarnation.clone())
+            .collect();
+        drop(owners);
+        let home = self.launcher.home();
+        let Some(first) = first else {
+            return;
+        };
+        // A launcher holds the lock of its session but for a moment of a reload. Then it is
+        // still in its holder, which like one that has not come back yet is not known here.
+        let ended = tokio::task::spawn_blocking(move || {
+            let free = (target.session.parse()).is_ok_and(|id| !home.session(&id).runs_elsewhere());
+            let layout = HoldLayout::new(home.root()).launcher();
+            free && list_sessions(&layout)
+                .is_ok_and(|held| held.iter().all(|it| known.contains(&it.name)))
+        });
+        if !ended.await.unwrap_or(false) {
+            return;
+        }
+        if before < 2 {
+            self.gone.store(before + 1, Ordering::Relaxed);
+        } else {
+            let _ = self.turn(pick.revision, Some(first), true);
+        }
     }
 
     pub(super) fn now(&self) -> Option<Target> {
@@ -315,7 +507,7 @@ impl Desk {
     }
 
     /// Turns the companion to `target`, if nobody did since `revision`.
-    fn turn(&self, revision: u64, target: Option<Target>) -> Result<Value> {
+    fn turn(&self, revision: u64, target: Option<Target>, automatic: bool) -> Result<Value> {
         let mut pick = self
             .pick
             .lock()
@@ -324,6 +516,7 @@ impl Desk {
         let next = Pick {
             revision: revision.checked_add(1).context("revision exhausted")?,
             target,
+            automatic,
         };
         fs::replace(&self.dir.join("pick"), &serde_json::to_vec(&next)?)?;
         *pick = next;
@@ -438,7 +631,7 @@ impl Desk {
                 session: id.clone(),
                 agent: first.agent.clone(),
             };
-            let _ = self.turn(0, Some(target));
+            let _ = self.turn(0, Some(target), true);
         }
         self.publish(&id, "")?;
         for a in &row.agents {
@@ -492,6 +685,43 @@ impl Desk {
         }
         result
     }
+    /// Only a person asking for status waits for a peer, never a startup probe.
+    async fn versions(&self) -> String {
+        let connected = self
+            .node
+            .connected()
+            .into_iter()
+            .map(|(name, link)| async move {
+                let target = Target {
+                    node: link.peer(),
+                    session: String::new(),
+                    agent: String::new(),
+                };
+                let ask = link.request(Request {
+                    target,
+                    op: Op::Version,
+                });
+                let got = timeout(Duration::from_secs(2), ask).await;
+                let version = match got {
+                    Ok(Ok(Reply::Version(v)))
+                        if v.len() <= 80
+                            && v.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+                            && !v.is_empty() =>
+                    {
+                        Some(v)
+                    }
+                    _ => None,
+                };
+                super::version_notice(&name, crate::LONG_VERSION, version.as_deref())
+            });
+        futures::future::join_all(connected)
+            .await
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     async fn client(&self, w: &mut Wire, tab: &Tab) -> Result<()> {
         let v = read(w).await?;
         let response = if let Some(row) = v.get("owner") {
@@ -511,7 +741,7 @@ impl Desk {
         } else if let Some(set) = v.get("set_pick") {
             let revision = set.get("revision").and_then(Value::as_u64);
             let target = serde_json::from_value(set.get("target").context("target")?.clone())?;
-            self.turn(revision.context("revision")?, target)?
+            self.turn(revision.context("revision")?, target, false)?
         } else if let Some(call) = v.get("call") {
             self.call(call.clone()).await?
         } else if let Some(open) = v.get("open") {
@@ -524,7 +754,15 @@ impl Desk {
             self.shutdown.notify_one();
             return Ok(());
         } else if v.get("status").is_some() {
-            json!({"id":self.node.id(),"peers":self.node.peers(),"pid":std::process::id(),"protocol":1,"status":self.node.status()?})
+            let mut status = self.node.status()?;
+            if v.get("versions") == Some(&Value::Bool(true)) {
+                let notes = self.versions().await;
+                if !notes.is_empty() {
+                    status.push('\n');
+                    status.push_str(&notes);
+                }
+            }
+            json!({"id":self.node.id(),"peers":self.node.peers(),"pid":std::process::id(),"protocol":1,"status":status,"version":crate::LONG_VERSION})
         } else if let Some(name) = v.get("unpair").and_then(Value::as_str) {
             json!({"removed":self.node.unpair(name)?})
         } else if v.get("invite").is_some() {

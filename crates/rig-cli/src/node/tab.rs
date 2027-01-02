@@ -26,7 +26,9 @@ use axum::response::{IntoResponse, Response};
 use futures::stream;
 use hmac::{Hmac, KeyInit, Mac};
 use rig_harness_protocol::fs::{self, replace};
-use rig_nodes::{Action, Desk, Lost, Op, Page, PairedNode, Reply, Tell};
+use rig_nodes::{
+    Action, AgentState, Desk, Lost, Op, Page, PairedNode, Reject, Reply, Target, Tell,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -34,6 +36,7 @@ use subtle::ConstantTimeEq;
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc};
 
+mod desktop;
 use super::daemon::Desk as Router;
 
 /// How long the code of `rig node open` can be used.
@@ -71,13 +74,25 @@ const OURS: [(&str, &str, &str); 7] = [
     ("/page.js", "text/javascript", web!("tab/page.js")),
     ("/trial.js", "text/javascript", web!("traces/trial.js")),
 ];
+/// The letters of the tab and of every version of the page.
+const FONTS: [(&str, &[u8]); 2] = [
+    (
+        "JetBrainsMono-Regular.woff2",
+        include_bytes!("../../web/fonts/JetBrainsMono-Regular.woff2"),
+    ),
+    (
+        "JetBrainsMono-Bold.woff2",
+        include_bytes!("../../web/fonts/JetBrainsMono-Bold.woff2"),
+    ),
+];
 /// What goes into each version of the page.
 const FRAME: &str = web!("tab/frame.js");
-const PAGE: [(&str, &str); 5] = [
+const PAGE: [(&str, &str); 6] = [
     ("index.html", web!("ui/index.html")),
     ("style.css", web!("ui/style.css")),
     ("app.js", web!("ui/app.js")),
     ("boxes.js", web!("ui/boxes.js")),
+    ("cloth.js", web!("ui/cloth.js")),
     ("markdown.js", web!("ui/markdown.js")),
 ];
 
@@ -535,7 +550,10 @@ impl Tab {
         round.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                _ = round.tick() => self.round(),
+                _ = round.tick() => {
+                    reach.settle().await;
+                    self.round();
+                }
                 () = self.stirred.notified() => {}
             }
             let asks = {
@@ -650,11 +668,17 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
     if let (&Method::GET, Some((_, kind, text))) = (&head.method, ours) {
         let port = own.rsplit(':').next().unwrap_or_default();
         let policy = format!(
-            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+            "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; \
              frame-src http://*.localhost:{port}; base-uri 'none'; form-action 'none'; \
              frame-ancestors 'none'"
         );
         return alone(reply(kind, &policy, *text));
+    }
+    let font = FONTS
+        .iter()
+        .find(|(it, _)| path.strip_prefix('/') == Some(*it));
+    if let (&Method::GET, Some((_, bytes))) = (&head.method, font) {
+        return alone(reply("font/woff2", "default-src 'none'", *bytes));
     }
     if !from_ours(&head.headers, &own) {
         return no(StatusCode::FORBIDDEN, "Not from there");
@@ -668,26 +692,14 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
     let Ok(body) = to_bytes(body, LARGEST).await else {
         return no(StatusCode::PAYLOAD_TOO_LARGE, "Too long");
     };
+    if path == "/desktop" {
+        return desktop::picture(&tab, &head.headers, &body).await;
+    }
     let answer = match path.as_str() {
-        "/start" => {
-            let router = {
-                let inner = tab.lock();
-                if !allowed(&inner, &head.headers) {
-                    return no(StatusCode::FORBIDDEN, "Not allowed");
-                }
-                inner.choice.clone()
-            };
-            let Ok(request) = serde_json::from_slice::<rig_nodes::Request>(&body) else {
-                return no(StatusCode::BAD_REQUEST, "Invalid request");
-            };
-            if !matches!(request.op, Op::Start { .. }) {
-                return no(StatusCode::BAD_REQUEST, "Not a start");
-            }
-            Some(match router.ask(request).await {
-                Ok(reply) => json!(reply),
-                Err(_) => json!({"error":"Start not confirmed. Check the session list."}),
-            })
-        }
+        "/session" => match session(&tab, &head.headers, &body).await {
+            Ok(answer) => Some(answer),
+            Err(status) => return no(status, "Not taken"),
+        },
         "/enter" => enter(&tab, &body),
         "/hello" => hello(&tab, &body),
         "/prove" => prove(&tab, &body),
@@ -708,6 +720,161 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
             ))
         },
     )
+}
+
+/// What the person wants of sessions. The page in a frame cannot ask for it.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Wanted {
+    Choices {
+        node: String,
+    },
+    Start {
+        node: String,
+        id: String,
+        folder: String,
+        model: Option<String>,
+    },
+    /// What became of the start `id`.
+    Started {
+        node: String,
+        id: String,
+    },
+    /// The session of the agent `target` is to end. Unless the person is `sure`, not
+    /// while something in it works.
+    End {
+        target: String,
+        id: String,
+        sure: bool,
+    },
+    /// An agent like `target`, without its conversation. Unless the person is `sure`,
+    /// not while that one works.
+    Fresh {
+        target: String,
+        id: String,
+        sure: bool,
+    },
+}
+
+/// Whether something works in the session of `target`, or the agent of it, if it names
+/// one. The session itself is asked, as what the page knows is a second old. One that
+/// does not say may work.
+async fn works(router: &Router, target: &Target) -> bool {
+    let mut target = target.clone();
+    let agent = std::mem::take(&mut target.agent);
+    let op = Op::List;
+    let listed = router.ask(rig_nodes::Request { target, op }).await;
+    let Ok(Reply::Agents { agents, .. }) = listed else {
+        return true;
+    };
+    let mut agents = agents.iter();
+    agents.any(|row| {
+        let works = matches!(row.state, AgentState::Working | AgentState::Asking);
+        works && (agent.is_empty() || row.agent == agent)
+    })
+}
+
+/// Does it, and says what came of it: `failed` with a reason, `busy`, `unknown`, or what was
+/// asked for. An agent that is new is told by its key.
+async fn session(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, StatusCode> {
+    let wanted = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let sure = match &wanted {
+        Wanted::End { sure, .. } | Wanted::Fresh { sure, .. } => *sure,
+        _ => true,
+    };
+    let (router, request) = {
+        let inner = tab.lock();
+        if !allowed(&inner, headers) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let on = |node: String, op| {
+            let node = if node == "local" {
+                inner.node.id()
+            } else {
+                node
+            };
+            let (session, agent) = (String::new(), String::new());
+            let target = Target {
+                node,
+                session,
+                agent,
+            };
+            Some(rig_nodes::Request { target, op })
+        };
+        let request = match wanted {
+            Wanted::Choices { node } => on(node, Op::Choices),
+            Wanted::Started { node, id } => on(node, Op::Started { id }),
+            Wanted::Start {
+                node,
+                id,
+                folder,
+                model,
+            } => {
+                let resume = None;
+                let op = Op::Start {
+                    id,
+                    folder,
+                    resume,
+                    model,
+                };
+                on(node, op)
+            }
+            Wanted::End { target, id, .. } => {
+                let listing = inner.page.listing(&target);
+                listing.map(|(mut target, incarnation)| {
+                    target.agent.clear();
+                    let op = Op::Stop { id, incarnation };
+                    rig_nodes::Request { target, op }
+                })
+            }
+            Wanted::Fresh { target, id, .. } => {
+                let listing = inner.page.listing(&target);
+                let op = Op::NewAgent { id };
+                listing.map(|(target, _)| rig_nodes::Request { target, op })
+            }
+        };
+        (inner.choice.clone(), request)
+    };
+    let Some(request) = request else {
+        return Ok(json!({"failed": "It is not there any more."}));
+    };
+    if !sure && works(&router, &request.target).await {
+        return Ok(json!({"busy": true}));
+    }
+    let mut target = request.target.clone();
+    let again = matches!(request.op, Op::Started { .. });
+    let reply = router.ask(request).await;
+    tab.stirred.notify_one();
+    let made = |target: &Target| json!({"made": Page::key_of(target)});
+    Ok(match reply {
+        Ok(Reply::Started(row)) => {
+            let first = row.agents.first();
+            target.agent = first.map(|it| it.agent.clone()).unwrap_or_default();
+            target.session = row.id;
+            made(&target)
+        }
+        Ok(Reply::Agent(row)) => {
+            target.agent = row.agent;
+            made(&target)
+        }
+        Ok(Reply::Failed(why)) => json!({"failed": why}),
+        Ok(Reply::Rejected(Reject::Uncertain)) | Err(Lost::Unknown) => json!({"unknown": true}),
+        // This one only asks, and is asked again.
+        Ok(Reply::Rejected(Reject::Busy)) | Err(Lost::Unsent) if again => json!({"unknown": true}),
+        Ok(Reply::Rejected(reject)) => json!({"failed": match reject {
+            Reject::Denied => "That machine does not allow it.",
+            Reject::Busy => "It has too much to do. Try again.",
+            Reject::Missing => "It is not there, so nothing was done.",
+            _ => "It was not understood there. Is Rig on that machine up to date?",
+        }}),
+        Err(Lost::Unsent) => json!({"failed": "That machine cannot be reached. Nothing was done."}),
+        Ok(Reply::Choices {
+            model,
+            models,
+            folder,
+        }) => json!({"model": model, "models": models, "folder": folder}),
+        Ok(_) => json!({"taken": true}),
+    })
 }
 
 /// Keeps it from pages of other addresses.
@@ -752,16 +919,20 @@ fn frame(
         Some("js") => "text/javascript",
         Some("css") => "text/css",
         Some("svg") => "image/svg+xml",
+        Some("woff2") => "font/woff2",
         _ => "application/octet-stream",
     };
-    let body = match (method, name, files.get(name)) {
+    let font = FONTS.iter().find(|(it, _)| *it == name);
+    // A version can have letters of its own by the same name.
+    let own_file = (files.get(name).cloned()).or_else(|| font.map(|(_, bytes)| bytes.to_vec()));
+    let body = match (method, name, own_file) {
         (&Method::GET, "frame.js", _) => FRAME.as_bytes().to_vec(),
         (&Method::GET, "index.html", Some(page)) => [
             b"<!doctype html><script src=\"frame.js\"></script>",
             page.as_slice(),
         ]
         .concat(),
-        (&Method::GET, _, Some(body)) => body.clone(),
+        (&Method::GET, _, Some(body)) => body,
         _ => return no(StatusCode::NOT_FOUND, "There is no such file"),
     };
     // No 'self', as in a sandbox that is nobody.

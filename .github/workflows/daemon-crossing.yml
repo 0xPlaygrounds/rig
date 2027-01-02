@@ -1,10 +1,53 @@
 name: Daemon crossing
 on:
   push:
-    branches: [nodes/daemon]
+    branches: [nodes/daemon, nodes/daemon-page, nodes/page-looks, nodes/page-szczja]
 permissions:
   contents: read
 jobs:
+  virtual-desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          alsa: 'true'
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y sway swaybg dbus-daemon util-linux mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          export LAB=$(mktemp -d /tmp/v.XXXXXXXX) VIRTUAL=1 XDG_RUNTIME_DIR=$(mktemp -d)
+          bash scripts/daemon/build.sh
+          timeout 600 python3 -u scripts/daemon/desktop.py
+  terminal-service:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 44d39eca20f9442b98cf67ffb3c63059ffef369e
+          path: before
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - run: |
+          export LAB=$(mktemp -d /tmp/s.XXXXXXXX)
+          export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          sudo systemctl start "user@$(id -u).service"
+          systemctl --user show-environment >/dev/null
+          export RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
+          cargo build --manifest-path before/Cargo.toml --locked -p rig --no-default-features --features cli,rig-cli/isolated-node --bin rig --target-dir "$LAB/before-target"
+          cp "$LAB/before-target/debug/rig" "$LAB/before"
+          bash scripts/daemon/build.sh
+          python3 -u scripts/daemon/scope.py || {
+            journalctl --user -u 'rig-terminal-*' --no-pager -n 30
+            exit 1
+          }
   crossing:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -22,6 +65,46 @@ jobs:
             find "$LAB" -name "*.log" -exec tail -30 {} \;
             exit 1
           }
+  person:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - run: |
+          export LAB=$(mktemp -d /tmp/c.XXXXXXXX)
+          bash scripts/daemon/build.sh
+          python3 -m venv "$LAB/python"
+          "$LAB/python/bin/pip" install -q playwright
+          "$LAB/python/bin/playwright" install --with-deps firefox
+          timeout 900 "$LAB/python/bin/python" -u scripts/daemon/person.py || {
+            find "$LAB" -name "*.log" -exec tail -30 {} \;
+            exit 1
+          }
+      - if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: page
+          path: page.png
+  hands:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: |
+          export RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
+          cargo test --locked -p rig-cli --lib --no-run
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth python3-xlib
+          xvfb-run -a -s '-screen 0 1100x900x24' cargo test --locked -p rig-cli --lib the_tab_works_under_the_hands -- --ignored --nocapture
   session-and-page:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -82,7 +165,7 @@ jobs:
           export CARGO_PROFILE_RELEASE_OPT_LEVEL=0 CARGO_PROFILE_RELEASE_LTO=false
           export CARGO_TARGET_DIR="$LAB/install"
           mkdir -p "$RIG_HOME" "$LAB/work"
-          printf '[model]\ndefault = "ollama/qwen3"\n[tools]\npatience_secs = 1200\n[plugins]\nenable = ["rig_node::RigNodePlugin", "rig_basics::orchestrator::OrchestratorPlugin"]\n' >"$RIG_HOME/settings.toml"
+          printf '[model]\ndefault = "ollama/qwen3"\n[orchestrator]\nmodel = "ollama/qwen3-coder"\n[tools]\npatience_secs = 1200\n[plugins]\nenable = ["rig_node::RigNodePlugin", "rig_basics::orchestrator::OrchestratorPlugin"]\n' >"$RIG_HOME/settings.toml"
           cargo install --locked --path before --root "$LAB"
           "$LAB/bin/rig" build || { tail -50 "$RIG_HOME/build.log"; exit 1; }
           timeout 1200 python3 -u scripts/daemon/update.py || {

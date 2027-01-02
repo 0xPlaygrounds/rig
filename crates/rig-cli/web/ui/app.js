@@ -3,7 +3,8 @@
 // that the person did is told to Rig at once, and a replacement is told everything
 // again. ../README.md lists the messages.
 import { boxes } from './boxes.js'
-import { lined, render } from './markdown.js'
+import { cutName, drawFox, embroider } from './cloth.js'
+import { called, lined, render } from './markdown.js'
 
 const $ = id => document.getElementById(id)
 const log = $('log')
@@ -32,7 +33,7 @@ const draw = {
   tool({ text, call: { tool, arguments: args, status } }) {
     const node = row(`tool ${status}`, '')
     // No <button>, as what is in one cannot be selected.
-    const head = row('head', `${ENDED[status] ?? 'how it ended was not understood:'} ${tool} ${args}`.trim())
+    const head = row('head', `${ENDED[status] ?? 'how it ended was not understood:'} ${called(tool, args)}`.trim())
     const toggle = () => head.setAttribute('aria-expanded', node.classList.toggle('open'))
     for (const [attribute, value] of Object.entries({ role: 'button', tabindex: 0, 'aria-expanded': false })) head.setAttribute(attribute, value)
     head.onclick = () => { if (getSelection().isCollapsed) toggle() }
@@ -198,11 +199,16 @@ sizes.observe(log)
 
 // --- what Rig says
 
+/** Makes the box as high as what is in it, up to what style.css allows. */
+function grow(node) {
+  node.style.height = ''
+  if (node.scrollHeight > node.clientHeight) node.style.height = `${node.scrollHeight}px`
+}
 const box = boxes(whose => {
   const node = Object.assign(document.createElement('textarea'), { rows: 2, ariaLabel: 'Message', hidden: true })
-  node.oninput = () => box.typed(whose)
+  node.oninput = () => { box.typed(whose); grow(node) }
   node.onkeydown = event => press(event, whose)
-  $('composer').insertBefore(node, $('talk'))
+  $('composer').insertBefore(node, $('acts'))
   return node
 }, rig.send)
 /** Has the conversation and the box of the agent in sight take the place of the others. */
@@ -211,6 +217,7 @@ function turn() {
   lookAt(target)
   box.of(target).hidden = false
   for (const [whose, node] of box.all) node.hidden = whose !== target
+  grow(box.of(target))
 }
 /** From now on all that is typed and pressed is for `next`, whatever Rig still says of the one before. */
 function show(next) {
@@ -223,11 +230,26 @@ function show(next) {
   opening = true
   hear.pending({ target, pending: [] })
   mark()
+  dress()
   go()
   box.of(target).focus()
 }
 /** Until Rig told where the person read in the conversation in sight. */
 let opening = true
+
+/** The border is of the session in sight. One without a word yet has the message box in the middle. */
+const sew = embroider($('trim'))
+let sewn = null
+function dress() {
+  const { group } = agents.find(agent => agent.target === target) ?? {}
+  if (group && group !== sewn || sewn === null) sew(sewn = group || 'rig')
+  const empty = agents.length || target !== null ? target !== null && !opening && !view.first && !view.seen.length && !$('pending').firstChild : told
+  document.body.classList.toggle('home', empty)
+  $('none').hidden = agents.length > 0 || target !== null
+  $('composer').hidden = target === null
+}
+/** Whether Rig said which agents there are. */
+let told = false
 
 /** Says which agent is shown, and offers to stop it while it works. */
 let [busy, runs] = [false, null]
@@ -237,7 +259,8 @@ function mark() {
   ;[busy, runs] = [agent.busy, agent.turn ?? null]
   $('talk').hidden = target === null || target === fox || state === 'Unknown'
   $('stop').hidden = runs === null
-  if (target !== null) box.of(target).placeholder = busy ? 'Enter: say it now. Tab: after this turn.' : ''
+  $('send').hidden = target === null
+  if (target !== null) box.of(target).placeholder = busy ? 'Enter: say it now. Tab: after this turn.' : 'Write to this agent'
 }
 
 /** By agent. A button is of one agent for good, so that a list that changes under a finger picks nobody else. */
@@ -246,6 +269,7 @@ const buttons = new Map()
 const hear = {
   world({ nodes, agents: now, companion }) {
     agents = now
+    told = true
     fox = companion
     // Nothing that was read of an agent that is gone stays.
     for (const [key, { node }] of views) {
@@ -262,23 +286,30 @@ const hear = {
         button.append(row('name', ''), row('status', ''))
         buttons.set(agent.target, button)
       }
-      const words = [`${agent.node} / ${agent.name}${agent.target === fox ? ' (fox)' : ''}`, agent.status]
+      const name = `${agent.name}${agent.target === fox ? ' (fox)' : ''}`
+      const full = `${agent.node} / ${name}`
+      // With one machine its name tells nobody anything.
+      const words = [nodes.length === 1 && nodes[0].name === agent.node ? name : full, agent.status]
       const button = buttons.get(agent.target)
       if (bar.children[i] !== button) bar.insertBefore(button, bar.children[i] ?? null)
       for (const [j, text] of words.entries()) if (button.children[j].textContent !== text) button.children[j].textContent = text
-      button.title = words.join(', ')
+      button.title = `${full}, ${agent.status}`
       button.dataset.state = agent.state
+      button.classList.toggle('old', !!agent.old)
       button.onclick = () => show(agent)
     }
     $('nodes').replaceChildren(...nodes.filter(node => node.why).map(node => row('', `${node.name}: ${node.why}`)))
     if (fox != null && agents.length && !agents.some(agent => agent.target === fox)) $('nodes').append(row('', 'The agent you talk to cannot be reached now. What you say goes to no other.'))
     mark()
   },
+  /** The person is taken to an agent that they had made, or from one that they ended. */
+  turn({ target: next }) { show(agents.find(({ target }) => target === next)) },
   drafts({ drafts }) { box.drafts(drafts) },
   chat(chat) {
     // Else it is of one that was in sight before.
     if (!box.isOf(chat.target)) return
-    if (target === null) { turn(); box.of(target).focus() }
+    // The box is out of sight while there is no agent, and then takes no focus.
+    if (target === null) { turn(); dress(); box.of(target).focus() }
     turnTo(chat)
     if (opening) place = chat.place
     opening = false
@@ -319,11 +350,20 @@ function press(event, whose) {
   if (event.key !== 'Enter' && !later || event.shiftKey || event.isComposing) return
   event.preventDefault()
   if (!box.enter(whose, later ? { queue: true } : {})) return
+  grow(box.of(whose))
   place = ''
   keep()
   go()
 }
+$('composer').onsubmit = event => {
+  event.preventDefault()
+  if (target === null) return
+  if (box.enter(target, {})) { grow(box.of(target)); place = ''; keep(); go() }
+  box.of(target).focus()
+}
 $('talk').onclick = () => rig.send({ t: 'companion', target })
+/** Chromium lets no frame take the keys before the window gave them to it. Then they are for the message box, unless something else has them. */
+addEventListener('focus', () => { if (target !== null && document.activeElement === document.body) box.of(target).focus() })
 /** The turn that ran as the button went down. By the time it is up another can have begun. */
 let pressed = null
 $('stop').onpointerdown = () => { pressed = { target, turn: runs } }
@@ -339,8 +379,11 @@ addEventListener('keydown', event => {
   show(agents[digit ? digit - 1 : (at + step + agents.length) % agents.length])
 })
 
+cutName($('name'))
+drawFox($('fox'))
 rig.listen(messages => {
   look() // or go() would undo a scroll that was not told of yet
   for (const message of messages) hear[message.t]?.(message)
+  dress()
   go()
 })

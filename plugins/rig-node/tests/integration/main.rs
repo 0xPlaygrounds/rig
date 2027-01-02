@@ -164,6 +164,7 @@ impl Adapter for Trial<'_> {
                 let request = Request {
                     target: reader.target().clone(),
                     op: Op::Submit {
+                        continues: None,
                         id: uuid::Uuid::new_v4().to_string(),
                         text: text.clone(),
                         from: Origin::Person,
@@ -274,6 +275,7 @@ impl Adapter for Trial<'_> {
                 let request = Request {
                     target: voice.target().clone(),
                     op: Op::Submit {
+                        continues: None,
                         id: id.clone(),
                         text: text.clone(),
                         from: Origin::Person,

@@ -122,7 +122,7 @@ impl Running {
                 name: None,
                 id: session,
                 agents,
-                pid: 1,
+                pid: std::process::id(),
                 incarnation: "first".into(),
                 start: "first".into(),
             };
@@ -167,6 +167,7 @@ impl Running {
         let request = Request {
             target,
             op: Op::Submit {
+                continues: None,
                 id: "one".into(),
                 text: "go".into(),
                 from: rig_nodes::Origin::Person,
