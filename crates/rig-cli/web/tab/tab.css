@@ -40,3 +40,11 @@ iframe.shown { z-index: 1; pointer-events: auto; }
 @media (any-pointer: coarse) { #list div { padding-block: 7px; } #corner button, #corner select, #launch input { min-height: 40px; } }
 /* A click beside the list is the tab's, and closes it. */
 body:has(#commands:not([hidden])) iframe { pointer-events: none; }
+
+/* A read-only 1280 by 800 desktop takes at most half of the window. */
+body:has(#desktop:not([hidden])) { grid-template-columns: minmax(0, 1fr) min(50vw, 160vh); }
+#desktop { grid-area: 1 / 2; place-self: center; width: 100%; aspect-ratio: 8 / 5; pointer-events: none; }
+@media (aspect-ratio < 1/1) {
+  body:has(#desktop:not([hidden])) { grid-template: minmax(0, 1fr) min(50vh, 62.5vw) / minmax(0, 1fr); }
+  #desktop { grid-area: 2 / 1; height: 100%; width: auto; }
+}

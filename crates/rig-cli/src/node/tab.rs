@@ -66,7 +66,7 @@ macro_rules! web {
 }
 
 /// What only the tab itself gets. No agent edits it.
-const OURS: [(&str, &str, &str); 8] = [
+const OURS: [(&str, &str, &str); 9] = [
     ("/", "text/html", web!("tab/index.html")),
     ("/tab.js", "text/javascript", web!("tab/tab.js")),
     ("/stream.js", "text/javascript", web!("tab/stream.js")),
@@ -74,6 +74,7 @@ const OURS: [(&str, &str, &str); 8] = [
     ("/play.js", "text/javascript", web!("seam/play.js")),
     ("/page.js", "text/javascript", web!("tab/page.js")),
     ("/title.js", "text/javascript", web!("tab/title.js")),
+    ("/desktop.js", "text/javascript", web!("tab/desktop.js")),
     ("/trial.js", "text/javascript", web!("traces/trial.js")),
 ];
 /// Shiki and its languages, as web/shiki/pack.sh packs them: a line of JSON with the name

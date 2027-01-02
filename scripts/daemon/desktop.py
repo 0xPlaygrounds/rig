@@ -1,6 +1,7 @@
 """A virtual desktop owned by the other machine. Build with VIRTUAL=1."""
 from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
+import os
 import time
 from lab import Machine, pair, wait
 from model import desktops, serve
@@ -44,6 +45,9 @@ def desktop():
         assert 'Snapshot' in call({'Read':{'after':None}},*target)
         assert not pending.done()
         assert pending.result()=={'Picture':dict(frame=frame['frame'],png='')}
+    if os.environ.get("WATCH"):
+        from watching import watch
+        watch(a)
     act('close')
     assert picture()=={'Rejected':'Missing'}
     print('PASS quiet screen waited without blocking conversation; closed desktop gone')
