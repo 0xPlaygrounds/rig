@@ -71,6 +71,8 @@ def begins(folder, model=None):
 
 def looks():
     """Of a session that works and is in sight, while the tab asks something."""
+    # The page hears of it a moment after the session itself knows.
+    expect(frame().locator('#agents button[aria-current=true]')).to_have_attribute('data-state', 'Working', timeout=15000)
     mark = frame().locator('#agents button[aria-current=true]').evaluate('it => getComputedStyle(it, "::before").content')
     assert '▸' in mark, mark
     colors = [page.locator(it).first.evaluate('it => getComputedStyle(it).backgroundColor') for it in ('#bar button', '#new')]
