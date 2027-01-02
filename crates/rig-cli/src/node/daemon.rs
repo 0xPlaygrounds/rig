@@ -664,7 +664,13 @@ impl Desk {
         self.news.send_modify(|at| *at += 1);
         result
     }
-    pub(super) async fn owner(&self, w: &mut Wire, row: SessionRow, about: bool) -> Result<()> {
+    pub(super) async fn owner(
+        &self,
+        w: &mut Wire,
+        row: SessionRow,
+        about: bool,
+        settings: bool,
+    ) -> Result<()> {
         let id = row.id.clone();
         if let Some(first) = row.agents.first() {
             let target = Target {
@@ -691,6 +697,11 @@ impl Desk {
                     job=rx.recv()=>{
                         let Some((peer,req,answer))=job else {break};
                         if answer.is_closed() { continue; }
+                        // Older owners hang up on an operation they cannot decode.
+                        if !settings && matches!(req.op, Op::Settings { .. }) {
+                            let _ = answer.send(Reply::Rejected(Reject::Denied));
+                            continue;
+                        }
                         write(w,json!([peer,req])).await?;
                         let reply=serde_json::from_value(read(w).await?)?;
                         if let Reply::Agents{agents,..} = &reply {
@@ -768,8 +779,9 @@ impl Desk {
         let response = if let Some(row) = v.get("owner") {
             ensure!(super::compatible(&v), "incompatible owner protocol");
             let about = v.get("about") == Some(&Value::Bool(true));
+            let settings = v.get("settings") == Some(&Value::Bool(true));
             return self
-                .owner(w, serde_json::from_value(row.clone())?, about)
+                .owner(w, serde_json::from_value(row.clone())?, about, settings)
                 .await;
         } else if v.get("companion").is_some() {
             return self.companion(w).await;

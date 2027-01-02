@@ -132,7 +132,7 @@ impl Running {
                 start: "first".into(),
             };
             let mut wire = BufReader::new(a);
-            let service = owner.owner(&mut wire, row, knows);
+            let service = owner.owner(&mut wire, row, knows, false);
             let serve = async {
                 let mut wire = BufReader::new(b);
                 loop {
@@ -144,7 +144,9 @@ impl Running {
                     else {
                         break;
                     };
-                    if !knows && request.op == Op::ListAbout {
+                    if (!knows && request.op == Op::ListAbout)
+                        || matches!(request.op, Op::Settings { .. })
+                    {
                         break;
                     }
                     let reply = client.request(peer, request).await;
