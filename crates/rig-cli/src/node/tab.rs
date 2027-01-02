@@ -734,12 +734,17 @@ enum Wanted {
         node: String,
         id: String,
     },
-    /// The session of the agent `target` is to end. Unless the person is `sure`, not
-    /// while something in it works.
+    /// The session of the agent `target` is to end, with all its agents. Unless the
+    /// person is `sure`, it only says what there is to lose.
     End {
         target: String,
         id: String,
         sure: bool,
+    },
+    /// The agent `target` is to be closed, and its session goes on.
+    Close {
+        target: String,
+        id: String,
     },
     /// An agent like `target`, without its conversation. Unless the person is `sure`,
     /// not while that one works.
@@ -766,6 +771,20 @@ async fn works(router: &Router, target: &Target) -> bool {
         let works = matches!(row.state, AgentState::Working | AgentState::Asking);
         works && (agent.is_empty() || row.agent == agent)
     })
+}
+
+/// How many agents the session of `target` has, and how many of them work or ask; nothing
+/// if it does not say.
+async fn losing(router: &Router, target: &Target) -> Option<Value> {
+    let (target, op) = (target.clone(), Op::List);
+    let listed = router.ask(rig_nodes::Request { target, op }).await;
+    let Ok(Reply::Agents { agents, .. }) = listed else {
+        return None;
+    };
+    let works =
+        |row: &&rig_nodes::AgentRow| matches!(row.state, AgentState::Working | AgentState::Asking);
+    let busy = agents.iter().filter(works).count();
+    Some(json!({"agents": agents.len(), "work": busy}))
 }
 
 /// Does it, and says what came of it: `failed` with a reason, `busy`, `unknown`, or what was
@@ -821,6 +840,16 @@ async fn session(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, S
                     rig_nodes::Request { target, op }
                 })
             }
+            Wanted::Close { target, id } => {
+                if inner.page.has_draft(&target) {
+                    let why =
+                        "There is a message for it that was not sent. Send or clear it first.";
+                    return Ok(json!({"failed": why}));
+                }
+                let listing = inner.page.listing(&target);
+                let op = Op::CloseAgent { id };
+                listing.map(|(target, _)| rig_nodes::Request { target, op })
+            }
             Wanted::Fresh { target, id, .. } => {
                 let listing = inner.page.listing(&target);
                 let op = Op::NewAgent { id };
@@ -832,6 +861,9 @@ async fn session(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, S
     let Some(request) = request else {
         return Ok(json!({"failed": "It is not there any more."}));
     };
+    if !sure && matches!(request.op, Op::Stop { .. }) {
+        return Ok(json!({"asks": losing(&router, &request.target).await}));
+    }
     if !sure && works(&router, &request.target).await {
         return Ok(json!({"busy": true}));
     }

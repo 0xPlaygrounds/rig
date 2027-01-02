@@ -29,7 +29,7 @@
   // These keys are Rig's, and no page gets them. One that a script made up is none.
   addEventListener('keydown', event => {
     const key = event.key === '=' ? '+' : event.key
-    if (!event.isTrusted || event.isComposing || !event.ctrlKey || event.altKey || event.metaKey || !/^[b0-9+-]$/.test(key)) return
+    if (!event.isTrusted || event.isComposing || event.altKey || event.metaKey || !(event.ctrlKey ? /^[b0-9+-]$/ : /^F9$/).test(key)) return
     event.preventDefault()
     event.stopImmediatePropagation()
     if (key === 'b') handing = event.timeStamp

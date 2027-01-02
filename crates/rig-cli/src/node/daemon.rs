@@ -37,6 +37,8 @@ struct Owner {
     row: SessionRow,
     continues: bool,
     about: bool,
+    /// Whether it knows [`Op::CloseAgent`].
+    closes: bool,
     queue: mpsc::Sender<Work>,
 }
 /// Whom the companion of this desktop is for. Written by this process alone.
@@ -376,13 +378,11 @@ impl Desk {
             Op::Choices => return self.choices(),
             _ => {}
         }
-        let queue = self
-            .owners
-            .lock()
-            .await
-            .get(&req.target.session)
-            .map(|o| (o.row.incarnation.clone(), o.queue.clone(), o.continues));
-        let Some((current, queue, continues)) = queue else {
+        let queue = self.owners.lock().await.get(&req.target.session).map(|o| {
+            let knows = (o.continues, o.closes);
+            (o.row.incarnation.clone(), o.queue.clone(), knows)
+        });
+        let Some((current, queue, (continues, closes))) = queue else {
             return Ok(Reply::Rejected(Reject::Missing));
         };
         if let Op::Attached { incarnation, op } = req.op {
@@ -403,6 +403,10 @@ impl Desk {
         }
         // An old session cannot parse the extra field. Never turn a continuation
         // silently into an ordinary send, which would also change its receipt.
+        if !closes && matches!(req.op, Op::CloseAgent { .. }) {
+            let why = "This session runs an older Rig, which cannot close one from here. Its terminal can.";
+            return Ok(Reply::Failed(why.to_owned()));
+        }
         if !continues
             && matches!(
                 &req.op,
@@ -701,6 +705,7 @@ impl Desk {
         row: SessionRow,
         about: bool,
         continues: bool,
+        closes: bool,
     ) -> Result<()> {
         let id = row.id.clone();
         if let Some(first) = row.agents.first() {
@@ -724,6 +729,7 @@ impl Desk {
                 queue,
                 about,
                 continues,
+                closes,
             },
         );
         let result = async {
@@ -811,8 +817,15 @@ impl Desk {
             ensure!(super::compatible(&v), "incompatible owner protocol");
             let about = v.get("about") == Some(&Value::Bool(true));
             let continues = v.get("continues") == Some(&Value::Bool(true));
+            let closes = v.get("closes") == Some(&Value::Bool(true));
             return self
-                .owner(w, serde_json::from_value(row.clone())?, about, continues)
+                .owner(
+                    w,
+                    serde_json::from_value(row.clone())?,
+                    about,
+                    continues,
+                    closes,
+                )
                 .await;
         } else if v.get("companion").is_some() {
             return self.companion(w).await;

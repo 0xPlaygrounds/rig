@@ -92,6 +92,12 @@ pub enum Op {
     NewAgent {
         id: String,
     },
+    /// Closes the target with its sub-agents and keeps what they said, as `/agent close`
+    /// does: not while it works, asks or is the last. The answer is [`Reply::Closed`] or
+    /// [`Reply::Failed`] with the reason.
+    CloseAgent {
+        id: String,
+    },
     /// What changed since the `through` of an earlier reply, or the newest of
     /// it all.
     Read {
@@ -152,6 +158,7 @@ impl Op {
                 | Self::Start { .. }
                 | Self::Stop { .. }
                 | Self::NewAgent { .. }
+                | Self::CloseAgent { .. }
         )
     }
 }
@@ -366,6 +373,8 @@ impl SessionRow {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Reply {
+    /// The agent was closed.
+    Closed,
     Version(String),
     /// A complete base64 PNG, or empty when the frame hasn't changed.
     Picture {

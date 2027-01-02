@@ -408,17 +408,28 @@ launch.onsubmit = async event => {
 
 /** Says something that needs no answer, for a while. */
 function brief(text) { note(text); setTimeout(() => { if (bar.textContent === text) note('') }, 6000) }
-/** Unless the person is `sure`, Rig does nothing while something works, and says so. */
+/** Ends a whole session, and always asks first: all its agents go, also those out of sight. */
 async function ends(agent, sure) {
   if (!agent) return
   const { target, group, session: name } = agent
   const since = acts
   const answer = await wants({ end: { target, id: crypto.randomUUID(), sure } })
-  if (answer.busy) return note(`${name} is still working. Ending it stops that.`, ['End it', () => { note(''); ends(agent, true) }], ['Leave it', () => note('')])
+  if ('asks' in answer) {
+    const { agents: all = 0, work = 0 } = answer.asks ?? {}
+    const has = answer.asks ? `${all === 1 ? 'Its one agent' : `All ${all} agents of it`} will stop${work ? `, and ${work === 1 ? 'one' : work} still ${work === 1 ? 'works' : 'work'}` : ''}.` : 'It does not say whether something works in it.'
+    return note(`End the session ${name}? ${has} What was said stays saved.`, ['End the session', () => { note(''); ends(agent, true) }], ['Keep it', () => { note(''); keys() }])
+  }
   if (answer.failed) return note(`${name} was not ended. ${answer.failed}`)
   note(answer.unknown ? `It is not known whether ${name} ends. If it does, it goes from the list.` : `${name} is ending.`)
   ending = { group, name, since }
   tell(arrivals())
+}
+/** Closes the agent in sight, by the rule of `/agent close`: not while it works or asks, and not the last one. Its session goes on. */
+async function closes(agent) {
+  if (!agent) return
+  const answer = await wants({ close: { target: agent.target, id: crypto.randomUUID() } })
+  if (answer.failed) return note(`${agent.name} was not closed. ${answer.failed}`, ['All right', () => { note(''); keys() }])
+  brief(answer.unknown ? `It is not known whether ${agent.name} was closed. If it was, it goes from the list.` : `${agent.name} was closed. What was said stays saved.`)
 }
 async function begins(agent, sure) {
   if (!agent) return
@@ -458,7 +469,8 @@ const COMMANDS = [
     ['Backspace', 'last shown', () => go(agents.find(agent => agent.target === before)), () => !agents.some(agent => agent.target === before) && 'There was none before.'],
     ['n', 'new session', opens],
     ['t', 'new agent in this session', () => begins(inSight(), false), () => !inSight() && 'No session is in sight.'],
-    ['x', 'end this session', () => ends(inSight(), false), () => !inSight() && 'No session is in sight.'],
+    ['x', 'close this agent', () => closes(inSight()), () => !inSight() && 'No session is in sight.'],
+    ['E', 'end the whole session', () => ends(inSight(), false), () => !inSight() && 'No session is in sight.'],
     ['r', 'rename', () => {}, () => NOT_YET],
     ['s', 'send to another agent', () => {}, () => NOT_YET],
   ]],
@@ -548,13 +560,14 @@ addEventListener('pointerdown', event => { if (!menu.hidden && !menu.contains(ev
 /** A key that the window keeps for Rig, pressed in the page or here. */
 function command(key) {
   if (key === 'b') return menu.hidden ? commands(false) : shut()
+  if (key === 'F9') return closes(inSight())
   if (/^[1-9]$/.test(key)) return go(listed().find(({ number }) => number === Number(key)))
   if (key === '0') return sized(14.67)
   sized(key === '-' ? size / 1.1 : size * 1.1)
 }
 addEventListener('keydown', event => {
   const key = event.key === '=' ? '+' : event.key
-  if (!event.isTrusted || !menu.hidden || !event.ctrlKey || event.altKey || event.metaKey || !/^[b0-9+-]$/.test(key)) return
+  if (!event.isTrusted || !menu.hidden || event.altKey || event.metaKey || !(event.ctrlKey ? /^[b0-9+-]$/ : /^F9$/).test(key)) return
   event.preventDefault()
   command(key)
 }, true)

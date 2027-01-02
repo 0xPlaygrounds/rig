@@ -176,9 +176,13 @@ def person():
     wait(lambda: (a.work/'house/began').exists())
     assert models[-1] == 'qwen3', models
     command('x')
-    expect(page.locator('#bar')).to_contain_text('still working')
+    expect(page.locator('#bar')).to_contain_text('was not closed')
+    page.click('#bar button')
+    command('E')
+    expect(page.locator('#bar')).to_contain_text('one still works')
     looks()
-    page.click('#bar button:text("Leave it")')
+    page.click('#bar button:text("Keep it")')
+    assert len(roster()) == 1
     command('t')
     expect(page.locator('#bar')).to_contain_text('still working')
     page.click('#bar button:text("Start a new agent")')
@@ -203,6 +207,24 @@ def person():
     assert page.locator('#bar').is_hidden()
     no_numbers()
     print('PASS a new agent has an empty conversation, and nothing is asked while all rests')
+
+    # One closes an agent, and never its session.
+    box().fill('not sent')
+    page.wait_for_timeout(600)
+    command('x')
+    expect(page.locator('#bar')).to_contain_text('was not sent')
+    page.click('#bar button')
+    box().fill('')
+    page.wait_for_timeout(600)
+    for left in (2, 1):
+        command('x') if left == 2 else page.keyboard.press('F9')
+        wait(lambda: len(roster()[0]['agents']) == left)
+        expect(tabs()).to_have_count(left, timeout=15000)
+    command('x')
+    expect(page.locator('#bar')).to_contain_text('the last agent')
+    page.click('#bar button')
+    assert len(roster()) == 1 and len(roster()[0]['agents']) == 1
+    print('PASS x and F9 close the agent in sight and never the session, not with a draft and not the last')
 
     command('n')
     page.locator('#folder').press('Escape')
@@ -257,21 +279,20 @@ def person():
 
     for left in (3, 2):
         expect(shown()).to_contain_text('house · new', timeout=15000)
-        command('x')
-        wait(lambda: len(roster()) == left)
-        expect(page.locator('#bar')).not_to_contain_text('still working')
+        ends(left)
         if left == 3:
             frame().locator('#agents button').filter(has_text='house · new').first.click()
     expect(shown()).to_contain_text('PleaseRun the roof', timeout=15000)
-    print('PASS an idle session ends at once, and another is in sight')
+    print('PASS a session ends once that is confirmed, and another is in sight')
 
     frame().locator('#agents button').filter(has_text='fence').click()
     (a.work/'house/release').unlink()
     (a.work/'house/began').unlink()
     says('PleaseRun again')
     wait(lambda: (a.work/'house/began').exists())
-    command('x')
-    page.click('#bar button:text("End it")')
+    command('E')
+    expect(page.locator('#bar')).to_contain_text('one still works')
+    page.click('#bar button:text("End the session")')
     wait(lambda: len(roster()) == 1)
     expect(shown()).to_contain_text('PleaseRun the roof', timeout=15000)
     print('PASS a working session ends once that is confirmed')
@@ -298,7 +319,10 @@ def pick():
 
 
 def ends(left):
-    command('x')
+    command('E')
+    expect(page.locator('#bar')).to_contain_text('End the session')
+    assert len(roster()) == left + 1
+    page.click('#bar button:text("End the session")')
     wait(lambda: len(roster()) == left)
 
 
