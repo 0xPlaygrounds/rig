@@ -721,7 +721,7 @@ fn the_line_is_where_there_is_room() {
         if let Some(mut window) = fox.app.world_mut().get_mut::<Window>(window) {
             window.position = WindowPosition::At(IVec2::new(x, 0));
         }
-        fox.show(line());
+        fox.open();
         let of_line = fox.body(|world, body| {
             let node = world.get::<ComputedNode>(body.board)?;
             let at = world.get::<UiGlobalTransform>(body.board)?.translation;
@@ -776,6 +776,7 @@ fn an_answer_is_drawn_whole_as_far_as_there_is_room() {
         line: true,
         ..said("Done.")
     });
+    fox.focus(true);
     assert_eq!(size(&mut fox), Some((columns(WIDEST), 2)));
 }
 
