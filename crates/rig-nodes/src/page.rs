@@ -306,6 +306,7 @@ struct View {
     key: String,
     target: Target,
     row: AgentRow,
+    stale: Option<String>,
     fox: Option<FoxRow>,
     /// What the person calls its session, and which run of it that is.
     session: String,
@@ -331,6 +332,7 @@ impl View {
             reader: Reader::new(target.clone()),
             target,
             row,
+            stale: None,
             fox: None,
             session: String::new(),
             incarnation: String::new(),
@@ -360,7 +362,8 @@ impl View {
     }
 
     fn agent(&self, session: Option<&Session>) -> Agent {
-        let old = self.why.is_some() || session.is_some_and(|session| session.why.is_some());
+        let stale = self.stale.as_ref().or_else(|| session?.why.as_ref());
+        let old = self.why.is_some() || stale.is_some();
         let (state, status) = match (self.row.state, self.row.tool.as_ref()) {
             (AgentState::Idle, _) => ("Idle", "idle".to_owned()),
             (AgentState::Starting, what) => {
@@ -382,17 +385,19 @@ impl View {
             session: self.session.clone(),
             fox: self.fox.clone(),
             name: self.row.title.clone(),
-            status: [
-                status.as_str(),
-                match self.row.kept {
-                    true => ", a message goes with your next one",
-                    false => "",
-                },
-                if old { ", not up to date" } else { "" },
-            ]
-            .concat(),
-            state,
-            busy: self.reader.turn().is_some() || state == "Working",
+            status: stale.cloned().unwrap_or_else(|| {
+                [
+                    status.as_str(),
+                    match self.row.kept {
+                        true => ", a message goes with your next one",
+                        false => "",
+                    },
+                    if old { ", not up to date" } else { "" },
+                ]
+                .concat()
+            }),
+            state: if stale.is_some() { "Unknown" } else { state },
+            busy: stale.is_some() || self.reader.turn().is_some() || state == "Working",
             turn: self.turn(),
             old,
             of: self.of.clone(),
@@ -627,6 +632,14 @@ impl Page {
     pub fn listing(&self, key: &str) -> Option<(Target, String)> {
         let view = self.views.iter().find(|view| view.key == key)?;
         Some((view.target.clone(), view.incarnation.clone()))
+    }
+
+    /// Why this listing cannot be used to close an agent or end the session.
+    pub fn stale(&self, key: &str) -> Option<&str> {
+        let view = self.views.iter().find(|view| view.key == key)?;
+        view.stale
+            .as_deref()
+            .or_else(|| self.sessions.iter().find(|s| view.is_in(s))?.why.as_deref())
     }
 
     /// Whether something was typed for the agent with this key and not sent.
@@ -1026,7 +1039,7 @@ impl Page {
             reply,
             Err(_) | Ok(Reply::Rejected(Reject::Busy | Reject::Stale))
         );
-        if matches!(reply, Ok(Reply::Rejected(Reject::Busy))) {
+        if asked.op != Op::ListAbout && matches!(reply, Ok(Reply::Rejected(Reject::Busy))) {
             return;
         }
         // A lost link belongs to the machine, even if the person switches agents.
@@ -1075,7 +1088,7 @@ impl Page {
                 let named = named.map(|(row, name)| {
                     // The id of the only one tells nobody anything.
                     let says = !alone || name != row.id;
-                    let called = (name, row.incarnation, says, row.fox, row.tree);
+                    let called = (name, row.incarnation, says, row.fox, row.tree, row.why);
                     (row.id, row.agents, Some(called))
                 });
                 named.collect()
@@ -1107,7 +1120,7 @@ impl Page {
                 })
         });
         for (session, rows, called) in groups {
-            let (name, incarnation, says, fox, tree) = called.unwrap_or_default();
+            let (name, incarnation, says, fox, tree, stale) = called.unwrap_or_default();
             // One whose agent is not listed is as any other.
             let above = |agent: &str| {
                 let of = tree.get(agent).filter(|of| of.as_str() != agent)?;
@@ -1155,6 +1168,7 @@ impl Page {
                             matches!(row.state, AgentState::Working | AgentState::Asking)
                         };
                         view.unseen |= works(&view.row) && !works(&row) && !shown;
+                        view.stale.clone_from(&stale);
                         view.fox.clone_from(&fox);
                         if view.of != of {
                             (view.of, view.number) = (of, next);
@@ -1166,6 +1180,7 @@ impl Page {
                         read: shown,
                         of,
                         number: next,
+                        stale: stale.clone(),
                         fox: fox.clone(),
                         session: name,
                         incarnation,

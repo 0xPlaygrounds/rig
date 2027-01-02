@@ -223,7 +223,12 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
                 }
                 let rows = sessions(&home)?;
                 for (row, name) in rows.iter().zip(SessionRow::names(&rows)) {
-                    println!("{name}: {} agents", row.agents.len());
+                    let why = row
+                        .why
+                        .as_ref()
+                        .map(|why| format!(", {why}"))
+                        .unwrap_or_default();
+                    println!("{name}: {} agents{why}", row.agents.len());
                 }
             }
             Err(e) if absent(&e) => println!(

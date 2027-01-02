@@ -417,6 +417,9 @@ pub struct SessionRow {
     /// passes over it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tree: BTreeMap<String, String>,
+    /// Why the last complete roster is shown instead of a fresh one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// What a fox is called, and its genes as `rig_ink::Genome` reads them.

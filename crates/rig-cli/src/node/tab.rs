@@ -909,6 +909,11 @@ async fn session(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, S
             };
             Some(rig_nodes::Request { target, op })
         };
+        if let Wanted::End { target, .. } | Wanted::Close { target, .. } = &wanted
+            && let Some(why) = inner.page.stale(target)
+        {
+            return Ok(json!({"failed":format!("Session {why}. Try again when it answers.")}));
+        }
         let request = match wanted {
             Wanted::Choices { node } => on(node, Op::Choices),
             Wanted::Started { node, id } => on(node, Op::Started { id }),
@@ -957,7 +962,10 @@ async fn session(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, S
         return Ok(json!({"failed": "It is not there any more."}));
     };
     if !sure && matches!(request.op, Op::Stop { .. }) {
-        return Ok(json!({"asks": losing(&router, &request.target).await}));
+        return Ok(match losing(&router, &request.target).await {
+            Some(counts) => json!({"asks": counts}),
+            None => json!({"failed":"The session is not answering. Nothing was stopped."}),
+        });
     }
     if !sure && works(&router, &request.target).await {
         return Ok(json!({"busy": true}));

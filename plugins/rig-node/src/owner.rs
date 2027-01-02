@@ -261,6 +261,7 @@ pub(super) fn install(app: &mut App) {
                     first: None,
                     folder: folder.clone(),
                     fox: None,
+                    why: None,
                     tree: Default::default(),
                 };
                 writeln!(

@@ -7,6 +7,7 @@ from playwright.sync_api import expect, sync_playwright
 from lab import Machine, pair, wait
 from model import models, requests, serve
 from view import Terminal
+from stale import stale
 
 
 def cli(op, node, session='', agent=''):
@@ -305,6 +306,7 @@ def crossing():
     sp.run([a.env['CROSS_RIG'],'node','stop',other['id'],'--yes'],env=a.env,check=True)
 
     sp.run([a.env['CROSS_RIG'],'node','shutdown'],env=a.env,check=True)
+    stale(b.home)
 
 
 serve()

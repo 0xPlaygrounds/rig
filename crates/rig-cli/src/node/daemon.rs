@@ -32,12 +32,25 @@ use tokio::{
 };
 use uuid::Uuid;
 
+fn not_answering() -> String {
+    let now = std::time::SystemTime::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_secs();
+    format!(
+        "not answering since {:02}:{:02}:{:02} UTC",
+        now / 3600 % 24,
+        now / 60 % 60,
+        now % 60
+    )
+}
+
 type Wire = BufReader<UnixStream>;
 type Work = (String, Request, oneshot::Sender<Reply>);
 struct Owner {
     row: SessionRow,
+    tree_known: bool,
     continues: bool,
-    commands: u64,
     about: bool,
     /// Whether it knows [`Op::CloseAgent`].
     closes: bool,
@@ -76,8 +89,6 @@ pub(super) struct Desk {
     node: PairedNode,
     dir: PathBuf,
     owners: Mutex<BTreeMap<String, Owner>>,
-    /// By the run of a session: its agents as they were asked whose they are, and that.
-    trees: Mutex<BTreeMap<String, (Vec<rig_nodes::AgentRow>, BTreeMap<String, String>)>>,
     start: Mutex<()>,
     shutdown: tokio::sync::Notify,
 }
@@ -134,7 +145,6 @@ impl Desk {
             node,
             dir,
             owners: Mutex::default(),
-            trees: Mutex::default(),
             start: Mutex::new(()),
             shutdown: tokio::sync::Notify::new(),
         }))
@@ -369,58 +379,72 @@ impl Desk {
             .await
             .values()
             .map(|owner| {
-                let knows = (owner.about, owner.commands);
+                let knows = (owner.about, owner.commands, owner.tree_known);
                 (owner.row.clone(), knows, owner.queue.clone())
             })
             .collect();
         futures::future::join_all(owners.into_iter().map(
-            |(mut row, (knows, commands), queue)| async move {
+            |(mut row, (knows, commands, tree_known), queue)| async move {
                 let target = Target {
                     node: self.node.id(),
                     session: row.id.clone(),
                     agent: String::new(),
                 };
                 let (tx, rx) = oneshot::channel();
-                if queue.capacity() > 1
-                    && queue
-                        .try_send((
-                            peer.to_owned(),
-                            Request {
-                                target,
-                                op: if about && knows {
-                                    Op::ListAbout
-                                } else {
-                                    Op::List
-                                },
-                            },
-                            tx,
-                        ))
-                        .is_ok()
-                    && let Ok(Ok(Reply::Agents { session, agents })) =
-                        timeout(Duration::from_millis(500), rx).await
-                    && row.id == session
+                let fresh = async {
+                    if queue.capacity() <= 1 {
+                        return None;
+                    }
+                    let op = if about && knows {
+                        Op::ListAbout
+                    } else {
+                        Op::List
+                    };
+                    queue
+                        .try_send((peer.to_owned(), Request { target, op }, tx))
+                        .ok()?;
+                    let Reply::Agents { session, agents } =
+                        timeout(Duration::from_millis(500), rx).await.ok()?.ok()?
+                    else {
+                        return None;
+                    };
+                    if session != row.id {
+                        return None;
+                    }
+                    let same = row
+                        .agents
+                        .iter()
+                        .map(|it| &it.agent)
+                        .eq(agents.iter().map(|it| &it.agent));
+                    let tree =
+                        if agents.len() < 2 || commands & SessionCommand::Tree.capability() == 0 {
+                            BTreeMap::new()
+                        } else if tree_known && same {
+                            row.tree.clone()
+                        } else {
+                            self.tree(peer, &row, &agents, &queue).await?
+                        };
+                    Some((agents, tree))
+                }
+                .await;
+                // Cache state and parentage together. A late reply alone is not a refresh.
+                if let Some(owner) = self.owners.lock().await.get_mut(&row.id)
+                    && owner.queue.same_channel(&queue)
                 {
-                    let same = |old: &[rig_nodes::AgentRow]| {
-                        let ids = |it: &rig_nodes::AgentRow| it.agent.clone();
-                        old.iter().map(ids).eq(agents.iter().map(ids))
-                    };
-                    // Whose an agent is never changes, so this is asked only of new ones.
-                    let known = self.trees.lock().await.get(&row.incarnation).cloned();
-                    let known = known.filter(|(rows, _)| same(rows)).map(|(_, tree)| tree);
-                    row.tree = match known {
-                        Some(tree) => tree,
-                        None if agents.len() > 1 => {
-                            let tree = self.tree(peer, &row, commands, &agents, &queue).await;
-                            if let Some(tree) = &tree {
-                                let kept = (agents.clone(), tree.clone());
-                                let mut trees = self.trees.lock().await;
-                                trees.insert(row.incarnation.clone(), kept);
-                            }
-                            tree.unwrap_or_default()
+                    match fresh {
+                        Some((agents, tree)) => {
+                            owner.row.agents = agents;
+                            owner.row.tree = tree;
+                            owner.tree_known = true;
+                            owner.row.why = None;
                         }
-                        None => BTreeMap::new(),
-                    };
-                    row.agents = agents;
+                        None => {
+                            owner.row.why.get_or_insert_with(not_answering);
+                        }
+                    }
+                    row.clone_from(&owner.row);
+                } else {
+                    row.why = Some(not_answering());
                 }
                 if !about {
                     for agent in &mut row.agents {
@@ -438,14 +462,10 @@ impl Desk {
         &self,
         peer: &str,
         row: &SessionRow,
-        commands: u64,
         agents: &[rig_nodes::AgentRow],
         queue: &mpsc::Sender<Work>,
     ) -> Option<BTreeMap<String, String>> {
         let command = rig_nodes::SessionCommand::Tree;
-        if command.capability() & commands == 0 {
-            return None;
-        }
         let target = Target {
             node: self.node.id(),
             session: row.id.clone(),
@@ -499,12 +519,19 @@ impl Desk {
             _ => {}
         }
         let queue = self.owners.lock().await.get(&req.target.session).map(|o| {
-            let knows = (o.continues, o.closes);
+            let knows = (o.continues, o.closes, o.row.why.clone());
             (o.row.incarnation.clone(), o.queue.clone(), knows)
         });
-        let Some((current, queue, (continues, closes))) = queue else {
+        let Some((current, queue, (continues, closes, stale))) = queue else {
             return Ok(Reply::Rejected(Reject::Missing));
         };
+        if matches!(req.op, Op::Stop { .. } | Op::CloseAgent { .. })
+            && let Some(why) = stale
+        {
+            return Ok(Reply::Failed(format!(
+                "Session {why}. Try again when it answers."
+            )));
+        }
         if let Op::Attached { incarnation, op } = req.op {
             if incarnation != current {
                 return Ok(Reply::Rejected(Reject::Stale));
@@ -848,11 +875,11 @@ impl Desk {
             id.clone(),
             Owner {
                 row,
+                tree_known: false,
                 queue,
                 about,
                 commands,
                 continues,
-                commands,
                 closes,
             },
         );
@@ -878,7 +905,6 @@ impl Desk {
                                 for agent in agents.iter().filter(|agent|!owner.row.agents.iter().any(|a| a.agent==agent.agent)) {
                                     self.publish(&id,&agent.agent)?;
                                 }
-                                owner.row.agents.clone_from(agents);
                             }
                         } else if let Reply::Agent(made) = &reply {
                             self.publish(&id, &made.agent)?;
@@ -886,6 +912,7 @@ impl Desk {
                                 && owner.queue.same_channel(&handle)
                                 && !owner.row.agents.iter().any(|it| it.agent == made.agent)
                             {
+                                owner.tree_known = false;
                                 owner.row.agents.push(made.clone());
                             }
                         }
@@ -901,11 +928,7 @@ impl Desk {
             .get(&id)
             .is_some_and(|o| o.queue.same_channel(&handle))
         {
-            let gone = owners.remove(&id);
-            drop(owners);
-            if let Some(gone) = gone {
-                self.trees.lock().await.remove(&gone.row.incarnation);
-            }
+            owners.remove(&id);
         }
         result
     }

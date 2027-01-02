@@ -953,6 +953,7 @@ fn a_second_session_with_the_same_agent_id_does_not_replace_the_first() {
         first: None,
         folder: None,
         fox: None,
+        why: None,
         tree: Default::default(),
         name: None,
         id: name.into(),
@@ -995,6 +996,7 @@ fn a_sessions_fox_follows_every_agent_even_when_it_changes() {
             first: None,
             folder: None,
             fox: fox.clone(),
+            why: None,
             tree: Default::default(),
         };
         page.listed("n", Ok(Reply::Sessions(vec![session])));
@@ -1011,6 +1013,7 @@ fn a_helper_says_whose_it_is_and_takes_no_number() {
         first: None,
         folder: None,
         fox: None,
+        why: None,
         tree: (tree.iter())
             .map(|(agent, of)| ((*agent).to_owned(), (*of).to_owned()))
             .collect(),
@@ -1027,7 +1030,8 @@ fn a_helper_says_whose_it_is_and_takes_no_number() {
             .collect(),
     };
     let tree = [("below", "main"), ("deep", "below"), ("lost", "gone")];
-    let first = session("roof", &["main", "below", "deep"], &tree);
+    let mut first = session("roof", &["main", "below", "deep"], &tree);
+    first.why = Some("not answering since 09:00 UTC".into());
     page.listed(
         "n",
         Ok(Reply::Sessions(vec![
@@ -1050,6 +1054,11 @@ fn a_helper_says_whose_it_is_and_takes_no_number() {
         (Some("roof"), Some("below"))
     );
     assert_eq!((whose("roof"), whose("door")), (None, None), "{agents:#?}");
+    assert!(of("roof").is_some_and(|a| a.old
+        && a.busy
+        && a.state == "Unknown"
+        && page.stale(&a.target) == Some(a.status.as_str())));
+    assert!(of("door").is_some_and(|a| !a.old && page.stale(&a.target).is_none()));
     let number = |name: &str| of(name).map(|agent| agent.number);
     assert_eq!(
         ["roof", "below", "deep", "door"].map(number),
@@ -1073,6 +1082,7 @@ fn a_session_goes_by_its_name_or_its_folder_and_first_words() {
             first: first.map(str::to_owned),
             folder: folder.map(str::to_owned),
             fox: None,
+            why: None,
             tree: Default::default(),
         }
     };

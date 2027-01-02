@@ -36,6 +36,7 @@ fn attachment_prefers_an_id_and_never_guesses_between_matching_names() {
         first: None,
         folder: None,
         fox: None,
+        why: None,
         tree: Default::default(),
         id: id.into(),
         name: Some(name.into()),
