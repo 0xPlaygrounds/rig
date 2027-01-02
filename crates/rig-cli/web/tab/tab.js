@@ -142,6 +142,7 @@ let [target, pending] = [null, []]
 const names = new Map()
 /** All agents that Rig told of last, and how often the person did something in the page. */
 let [agents, acts] = [[], 0]
+let nodes = []
 /** The same, and those that Rig has not taken. */
 function waiting() {
   const why = token ? null : 'Rig is away, and this is not saved yet'
@@ -151,7 +152,7 @@ function waiting() {
 const tellPending = () => { if (target !== null) tell([{ t: 'pending', target, pending: waiting() }]) }
 function withHeld(messages) {
   for (const message of messages) {
-    if (message.t === 'world') { ({ agents } = message); for (const { target, name } of agents) names.set(target, name) }
+    if (message.t === 'world') { ({ agents, nodes } = message); for (const { target, name } of agents) names.set(target, name) }
     if (message.t === 'chat') target ??= message.target
     if ((message.t === 'chat' || message.t === 'pending') && message.target === target) { ({ pending } = message); message.pending = waiting() }
   }
@@ -306,7 +307,7 @@ async function wants(what) {
 const inSight = () => agents.find(agent => agent.target === target && agent.group)
 function strip() {
   const agent = inSight()
-  here.textContent = here.title = agent ? `${agent.node} / ${agent.session}` : ''
+  here.textContent = here.title = agent ? `${nodes.length > 1 ? `${agent.node} / ` : ''}${agent.session}` : ''
   fresh.hidden = end.hidden = !agent
 }
 

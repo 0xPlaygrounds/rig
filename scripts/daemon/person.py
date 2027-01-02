@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess as sp
 from playwright.sync_api import expect, sync_playwright
 from lab import Machine, wait
-from model import models, requests, serve
+from model import COMMAND, models, requests, serve
 from view import Terminal
 
 USUAL, OTHER = 'ollama/qwen3', 'ollama/qwen3-coder'
@@ -69,6 +69,18 @@ def begins(folder, model=None):
     page.click('#launch button')
 
 
+def looks():
+    """Of a session that works and is in sight, while the tab asks something."""
+    edges = frame().locator('#agents button[aria-current=true]').evaluate(
+        'it => [getComputedStyle(it).borderLeftColor, getComputedStyle(it).borderTopColor]')
+    assert edges[0] == 'rgb(122, 162, 255)' and edges[1] != edges[0], edges
+    colors = [page.locator(it).first.evaluate('it => getComputedStyle(it).backgroundColor') for it in ('#bar button', '#new')]
+    assert colors[0] == colors[1], colors
+    expect(frame().locator('.tool .head').first).to_have_text(f'running: {COMMAND}')
+    assert 'alpha' not in ' '.join([*tabs().all_inner_texts(), page.locator('#here').inner_text()])
+    print('PASS working and in sight differ, buttons match, a command reads as one, one machine goes unnamed')
+
+
 def no_numbers():
     text = ' '.join([*tabs().all_inner_texts(), page.locator('#here').inner_text()])
     assert not [row['id'] for row in roster() if row['id'] in text], text
@@ -89,7 +101,7 @@ def person():
     begins('house')
     expect(page.locator('#result')).to_contain_text('Starting')
     expect(page.locator('#launch')).to_be_hidden(timeout=450000)
-    expect(shown()).to_contain_text('alpha / house · new', timeout=15000)
+    expect(shown()).to_contain_text('house · new', timeout=15000)
     expect(box()).to_be_focused()
     no_numbers()
     print('PASS the form closes and the new session is in sight')
@@ -100,6 +112,7 @@ def person():
     assert models[-1] == 'qwen3', models
     page.click('#end')
     expect(page.locator('#bar')).to_contain_text('still working')
+    looks()
     page.click('#bar button:text("Leave it")')
     page.click('#fresh')
     expect(page.locator('#bar')).to_contain_text('still working')
@@ -135,11 +148,11 @@ def person():
     assert box().input_value() == 'half a tho'
     expect(page.locator('#launch')).to_be_hidden()
     page.click('#bar button:text("Show it")')
-    expect(shown()).to_contain_text('alpha / house · new', timeout=15000)
+    expect(shown()).to_contain_text('house · new', timeout=15000)
     says('mend the fence')
     wait(lambda: asked('mend the fence') is not None)
     assert models[asked('mend the fence')] == OTHER.split('/')[1], models
-    expect(shown()).to_contain_text('alpha / house · mend the fence', timeout=15000)
+    expect(shown()).to_contain_text('house · mend the fence', timeout=15000)
     uncovered('the form is closed')
     print('PASS the chosen model is used, and nobody is taken away from what they write')
 
@@ -158,7 +171,7 @@ def person():
     view.until(b'fence')
     assert view.close()
     (a.home/'sessions'/second['id']/'name').write_text('fence')
-    expect(frame().locator('#agents')).to_contain_text('alpha / fence', timeout=15000)
+    expect(frame().locator('#agents')).to_contain_text('fence', timeout=15000)
     view = Terminal(a, a.work, 'node', 'attach', 'fence')
     view.until(b'fence')
     assert view.close()
@@ -166,7 +179,7 @@ def person():
 
     begins('house')
     expect(page.locator('#launch')).to_be_hidden(timeout=90000)
-    expect(shown()).to_contain_text('alpha / house · new', timeout=15000)
+    expect(shown()).to_contain_text('house · new', timeout=15000)
     begins('house')
     expect(page.locator('#launch')).to_be_hidden(timeout=90000)
     same = [row for row in roster() if not row['first']]

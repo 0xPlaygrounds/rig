@@ -3,7 +3,7 @@
 // that the person did is told to Rig at once, and a replacement is told everything
 // again. ../README.md lists the messages.
 import { boxes } from './boxes.js'
-import { lined, render } from './markdown.js'
+import { called, lined, render } from './markdown.js'
 
 const $ = id => document.getElementById(id)
 const log = $('log')
@@ -32,7 +32,7 @@ const draw = {
   tool({ text, call: { tool, arguments: args, status } }) {
     const node = row(`tool ${status}`, '')
     // No <button>, as what is in one cannot be selected.
-    const head = row('head', `${ENDED[status] ?? 'how it ended was not understood:'} ${tool} ${args}`.trim())
+    const head = row('head', `${ENDED[status] ?? 'how it ended was not understood:'} ${called(tool, args)}`.trim())
     const toggle = () => head.setAttribute('aria-expanded', node.classList.toggle('open'))
     for (const [attribute, value] of Object.entries({ role: 'button', tabindex: 0, 'aria-expanded': false })) head.setAttribute(attribute, value)
     head.onclick = () => { if (getSelection().isCollapsed) toggle() }
@@ -262,11 +262,14 @@ const hear = {
         button.append(row('name', ''), row('status', ''))
         buttons.set(agent.target, button)
       }
-      const words = [`${agent.node} / ${agent.name}${agent.target === fox ? ' (fox)' : ''}`, agent.status]
+      const name = `${agent.name}${agent.target === fox ? ' (fox)' : ''}`
+      const full = `${agent.node} / ${name}`
+      // With one machine its name tells nobody anything.
+      const words = [nodes.length === 1 && nodes[0].name === agent.node ? name : full, agent.status]
       const button = buttons.get(agent.target)
       if (bar.children[i] !== button) bar.insertBefore(button, bar.children[i] ?? null)
       for (const [j, text] of words.entries()) if (button.children[j].textContent !== text) button.children[j].textContent = text
-      button.title = words.join(', ')
+      button.title = `${full}, ${agent.status}`
       button.dataset.state = agent.state
       button.onclick = () => show(agent)
     }
