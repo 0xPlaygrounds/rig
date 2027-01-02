@@ -493,3 +493,28 @@ fn the_settings_form_knows_the_actual_bindings_even_when_a_key_is_disabled() {
     );
     assert_eq!(app.world().resource::<Keys>().next, "");
 }
+
+#[test]
+fn standing_first_survives_resume_without_switching_or_renumbering() -> Result<(), String> {
+    use rig_harness::rig_ecs::commands::run_chosen;
+    let store = MemoryStore::default();
+    let (mut app, _) = session(&store, true);
+    let world = app.world_mut();
+    let main = roster::resolve(world, Some(1))?;
+    let api = create(world, "api", 2)?;
+    run_chosen(main, "agent first 2").apply(world);
+    assert_eq!(roots(world), [(2, api), (1, main)]);
+    assert_eq!(selected(world), Some(main));
+    app.update();
+    drop(app);
+
+    let (mut app, _) = session(&store, false);
+    let world = app.world_mut();
+    let main = roster::resolve(world, Some(1))?;
+    let api = roster::resolve(world, Some(2))?;
+    assert_eq!(roots(world), [(2, api), (1, main)]);
+    assert_eq!(rig_harness::roster::first_ordinary(world), Some(main));
+    run_chosen(main, "agent first off").apply(world);
+    assert_eq!(roots(world), [(1, main), (2, api)]);
+    Ok(())
+}

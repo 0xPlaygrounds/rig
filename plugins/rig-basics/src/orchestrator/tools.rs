@@ -373,6 +373,9 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
         }
         "run_command" => {
             let line = text("line").trim().trim_start_matches('/').to_owned();
+            if line.split_whitespace().next() == Some("controls") {
+                return "Only the user can change control grants.".to_owned();
+            }
             if line.is_empty() {
                 return "No command line was given.".to_owned();
             }
