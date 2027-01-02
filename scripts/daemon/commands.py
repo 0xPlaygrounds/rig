@@ -170,7 +170,7 @@ def window(machine, run, session, new):
         expect(frame.locator('.agent-profile')).not_to_be_visible()
         expect(tabs.filter(has_text='Flour Office')).to_have_count(1)
         key('m')
-        model = frame.get_by_label('Model', exact=True)
+        model = frame.locator('.new-agent').get_by_label('Model', exact=True)
         model.fill('ollama/qwen3')
         model.press('Enter')
         expect(frame.locator('.agent-profile')).not_to_be_visible()

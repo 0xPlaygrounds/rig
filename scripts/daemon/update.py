@@ -137,9 +137,9 @@ agent,=ordinary['agents']
 assert agent['agent']!='orchestrator'
 submit(ordinary,'FirstOrdinary')
 wait(lambda:answers(ordinary)==['Answered FirstOrdinary'])
-assert models[-1]=='qwen3' and not sets.intersection(offers['FirstOrdinary']),models
+assert models[-1]=='qwen3-coder' and sets <= offers['FirstOrdinary'],models
 assert '[orchestrator]' in (home/'settings.toml').read_text()
-print('PASS legacy model saved with its agent, not applied to a new session; settings intact')
+print('PASS legacy model and controls applied to the first ordinary agent; settings intact')
 command('node','stop',ordinary['id'],'--yes')
 wait(lambda:not sessions())
 assert fresh.close()

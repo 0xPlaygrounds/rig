@@ -251,7 +251,7 @@ every call is drawn whole.";
 done with them, and /agent.";
             off rig_basics::orchestrator::OrchestratorPlugin, "rig-basics",
                 "Agent controls", [], None,
-                "Give an agent tools with /controls agents|rig|screen on|off. Each set starts off. Adds the agent bar.";
+                "Start the first agent with all controls unless [orchestrator] controls = false. Change grants with /controls. Adds the agent bar.";
             off rig_basics::fast::FastPlugin, "rig-basics", "Fast mode", [], None,
                 "/fast: faster answers at a higher price for one agent, on models that offer \
 them.";

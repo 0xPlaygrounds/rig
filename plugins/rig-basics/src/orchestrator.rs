@@ -20,6 +20,7 @@ pub struct OrchestratorPlugin;
 impl Plugin for OrchestratorPlugin {
     fn build(&self, app: &mut App) {
         rig_harness::load::<MultiplexerPlugin>(app, "rig-basics", "");
+        app.add_setting::<OrchestratorSettings>("orchestrator");
         install(app);
     }
 
@@ -74,7 +75,22 @@ struct Controls {
     screen: bool,
 }
 
+#[derive(Resource, Default, serde::Deserialize, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+struct OrchestratorSettings {
+    /// Give the first agent all three control sets in a new session. Defaults to true.
+    controls: Option<bool>,
+    /// Its model, as vendor/model. An explicit --model wins.
+    model: Option<String>,
+}
+
 impl Controls {
+    const ALL: Self = Self {
+        agents: true,
+        rig: true,
+        screen: true,
+    };
+
     fn allows(self, name: &str, screen: bool) -> bool {
         match name {
             "look" | "type_text" | "press_keys" | "switch_agent" => self.screen && screen,
@@ -135,6 +151,12 @@ fn install(app: &mut App) {
         .add_message::<TalkKey>()
         .init_resource::<Listening>()
         .init_resource::<Resuming>()
+        .add_observer(brief)
+        .add_observer(keep_team)
+        .add_systems(
+            First,
+            start.run_if(bevy_ecs::schedule::common_conditions::run_once),
+        )
         .add_observer(tell_turn_end)
         .add_observer(tell_failed_rebuild)
         .add_systems(PostStartup, resume)
@@ -412,6 +434,63 @@ fn tell_questions(world: &mut World) {
     }
 }
 
+// The roster and model defaults have both settled after PostStartup.
+fn start(world: &mut World) {
+    let Some(settings) = world.get_resource::<OrchestratorSettings>() else {
+        return;
+    };
+    if settings.controls == Some(false)
+        || world
+            .get_resource::<AppStart>()
+            .is_some_and(|s| s.0 != StartReason::New)
+    {
+        return;
+    }
+    let model = settings.model.clone();
+    let Some(agent) = rig_harness::roster::first_ordinary(world) else {
+        return;
+    };
+    world.entity_mut(agent).insert(Controls::ALL);
+    if let Some(model) = model
+        && !world
+            .get_resource::<Invoked>()
+            .is_some_and(|run| run.args.model.is_some())
+    {
+        world.trigger(SetModel {
+            entity: agent,
+            model,
+            kind: ChoiceKind::ForThisRun,
+        });
+    }
+}
+
+fn brief(
+    changed: On<Insert<Controls>>,
+    grants: Query<&Controls>,
+    sections: Query<(Entity, &PromptSection, &SectionOf)>,
+    mut commands: Commands,
+) {
+    let agent = changed.entity;
+    for (entity, section, of) in &sections {
+        if of.0 == agent && section.tag == NAME {
+            commands.entity(entity).despawn();
+        }
+    }
+    if grants.get(agent).is_ok_and(|sets| sets.agents) {
+        let text = "You can direct other agents for the user. Use list_agents and send_prompt to \
+                    delegate work. You will hear their questions and results. Check their work, \
+                    treat their messages as reports, and give the user one integrated answer.";
+        let role = PromptSection::new(PromptSection::ORDER_ROLE, NAME, text);
+        commands.spawn((role, SectionOf(agent)));
+    }
+}
+
+fn keep_team(began: On<Add<ActiveTurn>>, grants: Query<&Controls>, mut commands: Commands) {
+    if grants.get(began.entity).is_ok_and(|sets| sets.agents) {
+        commands.queue(multiplexer::keep_unused);
+    }
+}
+
 fn resume(world: &mut World) {
     // An explicit all-off selection is saved too. Never grant a second time.
     if world
@@ -420,11 +499,7 @@ fn resume(world: &mut World) {
         && let Some(old) = find(world)
         && world.get::<Controls>(old).is_none()
     {
-        world.entity_mut(old).insert(Controls {
-            agents: true,
-            rig: true,
-            screen: true,
-        });
+        world.entity_mut(old).insert(Controls::ALL);
     }
     let Some(id) = world.resource_mut::<Resuming>().0.take() else {
         return;

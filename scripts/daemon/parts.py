@@ -22,6 +22,7 @@ globalThis.rig = { send: message => sent.push(structuredClone(message)), listen:
   }
   if (request.op === 'commands' && globalThis.slowly) await new Promise(resolve => setTimeout(resolve, slowly))
   if (request.op === 'commands') return { commands: [['/help', 'Shows what there is', false], ['/model', 'Another model', true], ['/models', 'All of them', false], ['/cd', 'Goes to another home', true]].map(([name, help, args]) => ({ name, help, args })) }
+  if (request.op === 'session' && request.action === 'end') return request.sure ? {} : { asks: { agents: 1, work: 0 } }
   // What other parts ask for is not looked at here.
   return { commands: [], notices: [], work: [], question: null, sections: [] }
 } }
@@ -104,6 +105,27 @@ def commands(page, line):
     key('Escape')
     line.click()
     key('Control+c')
+
+
+def ends(page):
+    """Somebody ends one session and then another, and hears late that the first has ended."""
+    one, two = agent('a', 'main', 1, session='first', group='g1'), agent('b', 'second', 2, session='other', group='g2')
+    bar = page.locator('#confirmation')
+    world(page, one, two)
+    for its, name in ((0, 'first'), (1, 'other')):
+        page.locator('#agents button:visible').nth(its).click()
+        page.keyboard.press('Control+b')
+        page.keyboard.press('E')
+        bar.get_by_text('Keep it').wait_for()
+        if name == 'first':
+            bar.get_by_text('End the session', exact=True).click()
+            page.wait_for_function("() => document.querySelector('#confirmation').textContent.includes('is ending')")
+    world(page, two)
+    check('a question stays though the session before it has ended', 'End the session other?' in bar.inner_text() and bar.get_by_role('button').count() == 2, bar.inner_text())
+    check('and that is said beside it', 'first has ended.' in page.locator('#notices').inner_text(), page.locator('#notices').inner_text())
+    bar.get_by_text('Keep it').click()
+    world(page, agent('a', 'main', 1), agent('b', 'second', 2))
+    page.locator('#agents button:visible').first.click()
 
 
 serve = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(UI))
@@ -277,6 +299,7 @@ with sync_playwright() as play:
         check('and so does what was written before', box.input_value() == 'older\nof two lines', box.input_value())
         early.close()
         commands(page, line)
+        ends(page)
         quick = open_.new_page()
         quick.add_init_script(RIG + 'globalThis.slowly = 700')
         quick.goto(page.url)

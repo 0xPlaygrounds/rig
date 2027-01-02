@@ -37,7 +37,8 @@ export function sessionCommands(page) {
     }, error => {
       if (error.why === 'refused') {
         if (request === loading) known = true
-        return void page.older.add(target)
+        page.older.add(target)
+        return page.commandsChanged()
       }
       if (request === loading) request = null
       throw error

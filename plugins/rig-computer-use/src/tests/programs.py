@@ -6,6 +6,7 @@ given, and write where on them things are. `programs.py editor FILE`, `programs.
 import json
 import os
 import sys
+import time
 
 os.environ["GDK_BACKEND"] = "wayland"
 import gi
@@ -64,13 +65,16 @@ elif kind in ("red", "green"):
     colours.load_from_data(
         b"* { background: linear-gradient(white, white) 0 0 / 200px 200px no-repeat, %s; }" % kind.encode()
     )
+    if "PAD_FILLS" in os.environ:
+        window.fullscreen()
     inside = Gtk.EventBox(can_focus=True)
     inside.add_events(Gdk.EventMask.ALL_EVENTS_MASK)
-    window.fullscreen()
 
     def note(*what):
         with open(file, "a") as notes:
             print(*what, file=notes)
+        with open(file + ".times", "a") as times:
+            print(time.time(), file=times)
 
     def at(event):
         return round(event.x), round(event.y)
