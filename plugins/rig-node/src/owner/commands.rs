@@ -1,4 +1,5 @@
 //! Session commands run on the owning app's thread, against its current plugins.
+mod pick;
 mod profile;
 mod questions;
 use super::*;
@@ -131,6 +132,14 @@ fn execute(world: &mut World, entity: Entity, command: &SessionCommand) -> Reply
     match command {
         SessionCommand::Work => Reply::Command(json!({"ok": super::work::read(world, entity)})),
         SessionCommand::Rename { name, session } => profile::rename(world, entity, name, *session),
+        SessionCommand::Picker => pick::show(world, entity),
+        SessionCommand::Choose {
+            id,
+            revision,
+            items,
+            text,
+        } => pick::answer(world, entity, id, revision, Some((items, text.as_deref()))),
+        SessionCommand::Cancel { id, revision } => pick::answer(world, entity, id, revision, None),
         SessionCommand::ModelOptions => profile::options(world, entity),
         SessionCommand::Model { model, effort } => {
             profile::change(world, entity, model.as_deref(), effort.as_deref())

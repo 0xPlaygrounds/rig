@@ -53,6 +53,22 @@ rig-harness = {{ path = "{harness}" }}
             assert call('run', line='ordinary words')['error']['why'] == 'invalid'
             assert call('run', line='/missing-command')['error']['why'] == 'invalid'
             print('PASS', machine.name, 'session commands and notices', flush=True)
+            assert 'ok' in call('run', line='/model')
+            picker = call('picker')['ok']['picker']
+            assert picker['title'] == 'Model'
+            assert all('command' not in item for item in picker['items'])
+            which = dict(id=picker['id'], revision=picker['revision'])
+            assert call('choose', **which, items=['bad'])['error']['why'] == 'invalid'
+            assert call('cancel', id=picker['id'], revision='old')['error']['why'] == 'gone'
+            assert call('cancel', **which) == {'ok': {}}
+            assert 'ok' in call('run', line='/model')
+            second = call('picker')['ok']['picker']
+            assert call('cancel', **which)['error']['why'] == 'gone'
+            item = next(i for i in second['items'] if i['label'].startswith('ollama/qwen3-coder '))
+            assert call('choose', id=second['id'], revision=second['revision'], items=[item['id']]) == {'ok': {}}
+            assert call('picker')['ok']['picker'] is None
+            assert call('model_options')['ok']['model'] == 'ollama/qwen3-coder'
+            print('PASS', machine.name, 'live model picker, cancel and stale selection', flush=True)
             assert 'ok' in call('run', line='/fruit')
             result = call('question')
             assert 'ok' in result, result
