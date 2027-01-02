@@ -42,7 +42,7 @@ export function files(page) {
   page.$('send').after(choose, picker)
   let picking
   choose.onclick = () => { picking = page.target; picker.click() }
-  picker.onchange = () => { if (picking === page.target) add(picker.files); picker.value = ''; page.line?.focus() }
+  picker.onchange = () => { if (picking === page.target) add(picker.files); picker.value = ''; page.toLine() }
   function mark() {
     choose.hidden = !page.target
     tray.replaceChildren(...(page.line?.uploads ?? []).map(entry => entry.button))
@@ -58,7 +58,7 @@ export function files(page) {
       const button = element('button', { type: 'button', title: `Remove ${file.name}`, textContent: `${file.name} …` })
       const entry = { button }
       list.push(entry)
-      button.onclick = () => { entry.removed = true; list.splice(list.indexOf(entry), 1); changed(); line.focus() }
+      button.onclick = () => { entry.removed = true; list.splice(list.indexOf(entry), 1); changed(); page.toLine() }
       upload(page, target, file, entry).then(() => {
         button.className = 'ready'
         button.textContent = `${file.name} ×`

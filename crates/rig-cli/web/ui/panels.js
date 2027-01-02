@@ -44,7 +44,7 @@ export function panels(page) {
       root.close()
       root.remove()
       active = null
-      page.line?.focus()
+      page.toLine()
     }
     const view = active = { close, target }
     root.oncancel = event => { event.preventDefault(); close() }

@@ -2,6 +2,7 @@
 // prompt, show, stop, draft, place, older, whole, companion, dismiss, again. All
 // that the person did is told to Rig at once, and a replacement is told everything
 // again. ../README.md lists the messages.
+import { byFinger } from './asked.js'
 import { controls } from './controls.js'
 import { boxes } from './boxes.js'
 import * as code from './code.js'
@@ -255,8 +256,10 @@ function show(next) {
   mark()
   dress()
   go()
-  box.of(target).focus()
+  toLine()
 }
+/** Gives the keys to the line after something else was pressed. After a finger it gets them only when it is tapped itself. */
+function toLine() { if (target !== null && !byFinger()) box.of(target).focus() }
 /** Until Rig told where the person read in the conversation in sight. */
 let opening = true
 
@@ -472,19 +475,22 @@ function submit(whose, later) {
   keep()
   go()
 }
+// A finger that sends leaves the keys, and the keyboard on the screen, where they are.
+$('send').onmousedown = event => event.preventDefault()
 $('send').onclick = () => {
   if (target === null) return
   // First, as a command may open something that takes the keys.
-  box.of(target).focus()
+  toLine()
   submit(target)
 }
 $('talk').onclick = () => rig.send({ t: 'companion', target })
 /** Chromium lets no frame take the keys before the window gave them to it. Then they are for the message box, unless something else has them. */
-addEventListener('focus', () => { if (target !== null && document.activeElement === document.body) box.of(target).focus() })
-// A click in the conversation takes the keys from the box, so that one can select and copy. What is typed or pasted next is a message again.
+addEventListener('focus', () => { if (document.activeElement === document.body) toLine() })
+// A click in the conversation takes the keys from the box, so that one can select and copy, and so does a finger on a name. What is typed or pasted next is a message again.
 addEventListener('keydown', event => {
   const { key, ctrlKey, metaKey, altKey, isComposing } = event
-  if (target === null || isComposing || altKey || document.activeElement !== document.body) return
+  const has = document.activeElement
+  if (target === null || isComposing || altKey || has !== document.body && (key === ' ' || !has.matches(':is(#agents, #kin, #status, #line) button'))) return
   if (ctrlKey || metaKey ? key.toLowerCase() === 'v' : key.length === 1) box.of(target).focus()
 })
 /** The turn that ran as the button went down. By the time it is up another can have begun. */
@@ -532,10 +538,11 @@ const page = {
     $('composer').prepend(node)
     return () => { node.remove(); page.rest() }
   },
+  toLine,
   /** Gives the keys to the line, or to `node`, if nothing in sight has them. */
-  rest(node = page.line) {
+  rest(node) {
     const has = document.activeElement
-    if (!has || has === document.body || has.disabled || !has.getClientRects().length) node?.focus()
+    if (!has || has === document.body || has.disabled || !has.getClientRects().length) node ? node.focus() : toLine()
   },
 }
 const commands = () => hooks.flatMap(part => part.commands ?? [])

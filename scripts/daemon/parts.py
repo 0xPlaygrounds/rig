@@ -204,6 +204,28 @@ def touches(browser, url):
             rows.nth(3).tap()
             check('a tap takes what it is on, and the line has the keys', (line.input_value(), page.evaluate('document.activeElement.tagName')) == (taken, 'TEXTAREA'), line.input_value())
             page.keyboard.press('Control+c')
+    # Who only reads wants no keyboard over half of the screen: after a finger the line has the keys once it is tapped.
+    page.keyboard.press('Escape')
+    line.fill('')
+    page.evaluate('message => hear([message])', {'t': 'world', 'nodes': [], 'agents': [agent('a', 'main', 1), agent('b', 'second', 2), agent('b1', 'helps', of='b')], 'companion': None})
+    names, has = page.locator('#agents button:visible'), lambda: page.evaluate('document.activeElement.tagName')
+    line.tap()
+    check('a finger on the line gives it the keys', has() == 'TEXTAREA', has())
+    for what, press in (('another agent', names.nth(1).tap), ('a helper', page.locator('#kin button:visible').nth(1).tap), ('the first again', names.first.tap)):
+        press()
+        check(f'a finger on {what} gives the line no keys', has() != 'TEXTAREA', has())
+    page.keyboard.type('hi')
+    check('but a keyboard writes there at once', (line.input_value(), has()) == ('hi', 'TEXTAREA'), (line.input_value(), has()))
+    page.locator('#send').tap()
+    check('a finger that sends leaves the keys in the line', (line.input_value(), has()) == ('', 'TEXTAREA'), (line.input_value(), has()))
+    page.locator('#log').tap()
+    page.locator('#menu').tap()
+    page.locator('#list [role=option]').filter(has_text='rename').first.tap()
+    check('a form that was asked for has them', has() == 'INPUT', has())
+    page.locator('.agent-profile button').filter(has_text='Cancel').tap()
+    check('and the line has none as it closes', has() != 'TEXTAREA', has())
+    names.nth(1).click()
+    check('with a mouse the line has the keys at once', has() == 'TEXTAREA', has())
     context.close()
 
 
