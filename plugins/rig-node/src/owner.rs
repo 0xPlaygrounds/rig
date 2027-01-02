@@ -13,6 +13,7 @@ struct Wish {
     peer: String,
     id: String,
     like: String,
+    birth: Option<rig_nodes::Birth>,
     tell: std::sync::mpsc::Sender<Option<String>>,
 }
 
@@ -32,6 +33,7 @@ fn make(world: &mut World, wishes: &std::sync::mpsc::Receiver<Wish>) {
         peer,
         id,
         like,
+        birth,
         tell,
     }) = wishes.try_recv()
     {
@@ -48,12 +50,41 @@ fn make(world: &mut World, wishes: &std::sync::mpsc::Receiver<Wish>) {
         let fresh = format!("{}{id}", list::FRESH);
         if agent(world, &fresh).is_none() {
             let made = agent(world, &like).and_then(|like| {
+                let mut name = String::new();
+                let mut work = world.get::<WorkDir>(like).cloned();
+                if let Some(options) = birth {
+                    if !options.name.trim().is_empty() {
+                        name = rig_harness::agent_title::checked(&options.name).ok()?;
+                    }
+                    if !options.folder.is_empty() {
+                        let path = std::path::Path::new(&options.folder);
+                        let root = world.get_resource::<ProjectRoot>()?;
+                        let folder = match path.strip_prefix("~") {
+                            Ok(rest) => std::env::home_dir()?.join(rest),
+                            Err(_) => root.0.join(path),
+                        }
+                        .canonicalize()
+                        .ok()?;
+                        if !folder.is_dir() {
+                            return None;
+                        }
+                        work = Some(WorkDir(folder));
+                    }
+                }
                 let spec = AgentSpec {
+                    name: name.clone(),
                     id: Some(AgentId(fresh.clone())),
                     ..Default::default()
                 };
                 let like = rig_harness::prelude::Origin::Like(like);
-                rig_harness::rig_ecs::spawn::spawn(world, like, spec).ok()
+                let agent = rig_harness::rig_ecs::spawn::spawn(world, like, spec).ok()?;
+                if !name.is_empty() {
+                    world.entity_mut(agent).insert(AgentTitle(name));
+                }
+                if let Some(work) = work {
+                    world.entity_mut(agent).insert(work);
+                }
+                Some(agent)
             });
             let log = made.and_then(|agent| world.get_mut::<Conversation>(agent));
             let Some(mut log) = log else {
@@ -193,7 +224,7 @@ pub(super) fn install(app: &mut App) {
                 writeln!(
                     reader.get_mut(),
                     "{}",
-                    serde_json::json!({"owner":row,"about":true,"continues":true,"settings":true,"commands":(1 | 8 | 16),"protocol":1})
+                    serde_json::json!({"owner":row,"about":true,"continues":true,"settings":true,"commands":(1 | 8 | 16 | 128),"protocol":1})
                 )?;
                 loop {
                     let mut line = String::new();
@@ -253,16 +284,22 @@ pub(super) fn install(app: &mut App) {
                         } else {
                             Reply::Rejected(Reject::Denied)
                         }
-                    } else if let Op::NewAgent { id } = &request.op {
+                    } else if let Op::NewAgent { id, birth } = &request.op {
                         let (tell, made) = std::sync::mpsc::channel();
                         let like = request.target.agent.clone();
-                        if !(1..=64).contains(&id.len())
+                        if birth
+                            .as_ref()
+                            .is_some_and(|it| it.incarnation != incarnation)
+                        {
+                            Reply::Rejected(Reject::Stale)
+                        } else if !(1..=128).contains(&id.len())
                             || !valid()
                             || wish
                                 .send(Wish {
                                     peer,
                                     id: id.clone(),
                                     like,
+                                    birth: birth.clone(),
                                     tell,
                                 })
                                 .is_err()

@@ -88,6 +88,21 @@ rig-harness = {{ path = "{harness}" }}
             if changes['efforts']:
                 assert 'ok' in call('model', effort=changes['efforts'][0]['name'])
             print('PASS', machine.name, 'agent and session names, model and effort', flush=True)
+            folder = machine.work/'demo'/'other folder'
+            folder.mkdir()
+            (folder/'release').touch()
+            result = call('create_agent', name='Flour Mill', folder='other folder')
+            assert 'ok' in result, result
+            assert result['ok']['made']
+            new = wait(lambda: next((r for r in run('list')[0]['agents'] if r['title'] == 'Flour Mill'), None), 10)
+            assert new['agent'] != row['agents'][0]['agent']
+            run('send', row['id'], 'PleaseRun in your folder', new['agent'])
+            wait(lambda: (folder/'effects').exists(), 15)
+            assert (folder/'began').read_text().splitlines() == [str(folder)]
+            assert not (folder.parent/'began').exists()
+            assert 'error' in call('create_agent', name='bad', folder='missing')
+            assert len(run('list')[0]['agents']) == 2
+            print('PASS', machine.name, 'named agent, own working directory', flush=True)
         except (AssertionError, sp.CalledProcessError) as error:
             failed.append((machine.name, str(error)))
         finally:

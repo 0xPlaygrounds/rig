@@ -160,3 +160,7 @@ pre { margin: var(--row) 0; padding: 0 1ch; background: var(--bar); border-left:
 .agent-profile .title { color: var(--warm); }
 .agent-profile .error { color: var(--red); }
 .agent-profile input { min-width: 10ch; flex: 1; background: var(--band); }
+
+.new-agent { display: flex; flex-wrap: wrap; gap: 1ch; padding: 1ch var(--edge); }
+.new-agent input { flex: 1 1 40ch; min-width: 0; background: var(--band); }
+.new-agent .error { color: var(--red); }

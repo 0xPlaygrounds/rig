@@ -30,14 +30,11 @@ pub enum RenameError {
 /// The longest name an agent can be given.
 const NAME_MAX: usize = 40;
 
-/// Rename a live agent, top-level or a sub-agent, and return the new
-/// name. Its number and id stay, so nothing addressed to it moves. The
-/// saved title is the name's one owner; `Name` follows it here too, for an
-/// app without the subagents plugin.
+/// Normalize the name of an agent before creating or renaming it.
 ///
 /// # Errors
-/// Returns the name validation error or [`RenameError::Gone`] for a retired agent.
-pub fn rename(world: &mut World, agent: Entity, name: &str) -> Result<String, RenameError> {
+/// Refuses empty, numeric or overly long names.
+pub fn checked(name: &str) -> Result<String, RenameError> {
     let name: String = name.chars().filter(|c| !c.is_control()).collect();
     let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
     if name.is_empty() {
@@ -49,6 +46,18 @@ pub fn rename(world: &mut World, agent: Entity, name: &str) -> Result<String, Re
     if name.chars().count() > NAME_MAX {
         return Err(RenameError::Long);
     }
+    Ok(name)
+}
+
+/// Rename a live agent, top-level or a sub-agent, and return the new
+/// name. Its number and id stay, so nothing addressed to it moves. The
+/// saved title is the name's one owner; `Name` follows it here too, for an
+/// app without the subagents plugin.
+///
+/// # Errors
+/// Returns the name validation error or [`RenameError::Gone`] for a retired agent.
+pub fn rename(world: &mut World, agent: Entity, name: &str) -> Result<String, RenameError> {
+    let name = checked(name)?;
     if world.get::<rig_ecs::agent::Agent>(agent).is_none() {
         return Err(RenameError::Gone);
     }

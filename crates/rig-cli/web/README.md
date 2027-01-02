@@ -168,3 +168,18 @@ await rig.call(target, {op:'model', model:'ollama/qwen3'})
 ```sh
 printf '%s\n' '{"op":"model","effort":"default"}' | rig node json call "$session" "$agent"
 ```
+
+## New agent
+
+Ctrl+B t asks for a name and a working directory. Both can be empty. A
+relative path starts at the project on the session machine. An empty path
+keeps the copied agent's working directory. The new agent starts without
+the conversation. `made` is its key in the next list of agents.
+
+```js
+const { made } = await rig.call(target, {op:'create_agent', name:'review', folder:'tests'})
+```
+
+```sh
+printf '%s\n' '{"op":"create_agent","name":"review","folder":"tests"}' | rig node json call "$session" "$agent"
+```
