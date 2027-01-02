@@ -141,6 +141,11 @@ fn execute(world: &mut World, entity: Entity, command: &SessionCommand) -> Reply
             choices,
             text,
         } => questions::answer(world, entity, question, choices, text.as_deref()),
+        SessionCommand::Tree => Reply::Command(json!({"ok":line::tree(world)})),
+        SessionCommand::Complete { text } => {
+            Reply::Command(json!({"ok":line::complete(world, entity, text)}))
+        }
+        SessionCommand::Writing => Reply::Command(json!({"ok":line::writing(world)})),
         SessionCommand::Commands => {
             let mut commands: Vec<_> = world
                 .query::<(&Name, &SlashCommand)>()

@@ -9,6 +9,8 @@ import { work } from './work.js'
 import { questions } from './questions.js'
 import { profile } from './profile.js'
 import { create } from './create.js'
+import { kin } from './kin.js'
+import { line } from './line.js'
 
 export const parts = [
   selection,
@@ -18,4 +20,6 @@ export const parts = [
   questions,
   profile,
   create,
+  kin,
+  line,
 ]

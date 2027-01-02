@@ -498,7 +498,8 @@ addEventListener('keydown', event => {
   if (!step && !digit) return
   event.preventDefault()
   const at = agents.findIndex(agent => agent.target === target)
-  show(agents[digit ? digit - 1 : (at + step + agents.length) % agents.length])
+  // The helpers of an agent are in the list too, and have no number.
+  show(digit ? agents.find(({ number }) => number === Number(digit)) : agents[(at + step + agents.length) % agents.length])
 })
 
 // --- the parts in files of their own

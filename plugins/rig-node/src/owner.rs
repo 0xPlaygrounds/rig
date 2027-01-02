@@ -1,6 +1,7 @@
 //! One outgoing connection from the session. Losing it never ends the app.
 mod background;
 mod commands;
+mod line;
 mod settings;
 mod work;
 use super::*;
@@ -260,11 +261,12 @@ pub(super) fn install(app: &mut App) {
                     first: None,
                     folder: folder.clone(),
                     fox: None,
+                    tree: Default::default(),
                 };
                 writeln!(
                     reader.get_mut(),
                     "{}",
-                    serde_json::json!({"owner":row,"about":true,"continues":true,"closes":true,"settings":true,"commands":1 | 8 | 16 | 64 | 128,"protocol":1})
+                    serde_json::json!({"owner":row,"about":true,"continues":true,"closes":true,"settings":true,"commands":1 | 2 | 8 | 16 | 64 | 128,"protocol":1})
                 )?;
                 loop {
                     let mut line = String::new();

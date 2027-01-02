@@ -953,6 +953,7 @@ fn a_second_session_with_the_same_agent_id_does_not_replace_the_first() {
         first: None,
         folder: None,
         fox: None,
+        tree: Default::default(),
         name: None,
         id: name.into(),
         start: name.into(),
@@ -994,11 +995,66 @@ fn a_sessions_fox_follows_every_agent_even_when_it_changes() {
             first: None,
             folder: None,
             fox: fox.clone(),
+            tree: Default::default(),
         };
         page.listed("n", Ok(Reply::Sessions(vec![session])));
         assert!(matches!(page.world(), Tell::World { agents, .. }
             if agents.len() == 2 && agents.iter().all(|it| it.fox == fox)));
     }
+}
+
+#[test]
+fn a_helper_says_whose_it_is_and_takes_no_number() {
+    let mut page = Page::default();
+    page.machines(machine("n"));
+    let session = |name: &str, agents: &[&str], tree: &[(&str, &str)]| crate::SessionRow {
+        first: None,
+        folder: None,
+        fox: None,
+        tree: (tree.iter())
+            .map(|(agent, of)| ((*agent).to_owned(), (*of).to_owned()))
+            .collect(),
+        name: Some(name.into()),
+        id: name.into(),
+        start: name.into(),
+        incarnation: name.into(),
+        pid: 1,
+        agents: (agents.iter())
+            .map(|agent| AgentRow {
+                title: (*agent).to_owned(),
+                ..agent_row(agent)
+            })
+            .collect(),
+    };
+    let tree = [("below", "main"), ("deep", "below"), ("lost", "gone")];
+    let first = session("roof", &["main", "below", "deep"], &tree);
+    page.listed(
+        "n",
+        Ok(Reply::Sessions(vec![
+            first,
+            session("door", &["lost"], &tree),
+        ])),
+    );
+    let Tell::World { agents, .. } = page.world() else {
+        return assert!(matches!(page.world(), Tell::World { .. }));
+    };
+    let of = |name: &str| agents.iter().find(|agent| agent.name == name);
+    let whose = |name: &str| {
+        let above = of(name)?.of.as_ref()?;
+        let above = agents.iter().find(|agent| agent.target == *above)?;
+        Some(above.name.as_str())
+    };
+    // The session is as if it had one agent, whose helpers go by their own names.
+    assert_eq!(
+        (whose("below"), whose("deep")),
+        (Some("roof"), Some("below"))
+    );
+    assert_eq!((whose("roof"), whose("door")), (None, None), "{agents:#?}");
+    let number = |name: &str| of(name).map(|agent| agent.number);
+    assert_eq!(
+        ["roof", "below", "deep", "door"].map(number),
+        [Some(1), Some(0), Some(0), Some(2)]
+    );
 }
 
 #[test]
@@ -1017,6 +1073,7 @@ fn a_session_goes_by_its_name_or_its_folder_and_first_words() {
             first: first.map(str::to_owned),
             folder: folder.map(str::to_owned),
             fox: None,
+            tree: Default::default(),
         }
     };
     let rows = vec![

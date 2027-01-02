@@ -73,6 +73,8 @@ pub(super) struct Desk {
     node: PairedNode,
     dir: PathBuf,
     owners: Mutex<BTreeMap<String, Owner>>,
+    /// By the run of a session: its agents as they were asked whose they are, and that.
+    trees: Mutex<BTreeMap<String, (Vec<rig_nodes::AgentRow>, BTreeMap<String, String>)>>,
     start: Mutex<()>,
     shutdown: tokio::sync::Notify,
 }
@@ -129,6 +131,7 @@ impl Desk {
             node,
             dir,
             owners: Mutex::default(),
+            trees: Mutex::default(),
             start: Mutex::new(()),
             shutdown: tokio::sync::Notify::new(),
         }))
@@ -308,48 +311,107 @@ impl Desk {
             .lock()
             .await
             .values()
-            .map(|owner| (owner.row.clone(), owner.about, owner.queue.clone()))
+            .map(|owner| {
+                let knows = (owner.about, owner.commands);
+                (owner.row.clone(), knows, owner.queue.clone())
+            })
             .collect();
-        futures::future::join_all(
-            owners
-                .into_iter()
-                .map(|(mut row, knows, queue)| async move {
-                    let target = Target {
-                        node: self.node.id(),
-                        session: row.id.clone(),
-                        agent: String::new(),
-                    };
-                    let (tx, rx) = oneshot::channel();
-                    if queue.capacity() > 1
-                        && queue
-                            .try_send((
-                                peer.to_owned(),
-                                Request {
-                                    target,
-                                    op: if about && knows {
-                                        Op::ListAbout
-                                    } else {
-                                        Op::List
-                                    },
+        futures::future::join_all(owners.into_iter().map(
+            |(mut row, (knows, commands), queue)| async move {
+                let target = Target {
+                    node: self.node.id(),
+                    session: row.id.clone(),
+                    agent: String::new(),
+                };
+                let (tx, rx) = oneshot::channel();
+                if queue.capacity() > 1
+                    && queue
+                        .try_send((
+                            peer.to_owned(),
+                            Request {
+                                target,
+                                op: if about && knows {
+                                    Op::ListAbout
+                                } else {
+                                    Op::List
                                 },
-                                tx,
-                            ))
-                            .is_ok()
-                        && let Ok(Ok(Reply::Agents { session, agents })) =
-                            timeout(Duration::from_millis(500), rx).await
-                        && row.id == session
-                    {
-                        row.agents = agents;
-                    }
-                    if !about {
-                        for agent in &mut row.agents {
-                            agent.about = None;
+                            },
+                            tx,
+                        ))
+                        .is_ok()
+                    && let Ok(Ok(Reply::Agents { session, agents })) =
+                        timeout(Duration::from_millis(500), rx).await
+                    && row.id == session
+                {
+                    let same = |old: &[rig_nodes::AgentRow]| {
+                        let ids = |it: &rig_nodes::AgentRow| it.agent.clone();
+                        old.iter().map(ids).eq(agents.iter().map(ids))
+                    };
+                    // Whose an agent is never changes, so this is asked only of new ones.
+                    let known = self.trees.lock().await.get(&row.incarnation).cloned();
+                    let known = known.filter(|(rows, _)| same(rows)).map(|(_, tree)| tree);
+                    row.tree = match known {
+                        Some(tree) => tree,
+                        None if agents.len() > 1 => {
+                            let tree = self.tree(peer, &row, commands, &agents, &queue).await;
+                            if let Some(tree) = &tree {
+                                let kept = (agents.clone(), tree.clone());
+                                let mut trees = self.trees.lock().await;
+                                trees.insert(row.incarnation.clone(), kept);
+                            }
+                            tree.unwrap_or_default()
                         }
+                        None => BTreeMap::new(),
+                    };
+                    row.agents = agents;
+                }
+                if !about {
+                    for agent in &mut row.agents {
+                        agent.about = None;
                     }
-                    self.known(row)
-                }),
-        )
+                }
+                self.known(row)
+            },
+        ))
         .await
+    }
+
+    /// Whose each helper of a session is. None if it did not say.
+    async fn tree(
+        &self,
+        peer: &str,
+        row: &SessionRow,
+        commands: u64,
+        agents: &[rig_nodes::AgentRow],
+        queue: &mpsc::Sender<Work>,
+    ) -> Option<BTreeMap<String, String>> {
+        let command = rig_nodes::SessionCommand::Tree;
+        if command.capability() & commands == 0 {
+            return None;
+        }
+        let target = Target {
+            node: self.node.id(),
+            session: row.id.clone(),
+            agent: agents.first()?.agent.clone(),
+        };
+        let op = Op::Command {
+            incarnation: row.incarnation.clone(),
+            id: String::new(),
+            command,
+        };
+        let (tx, rx) = oneshot::channel();
+        let asked = (peer.to_owned(), Request { target, op }, tx);
+        queue.try_send(asked).ok()?;
+        let said = timeout(Duration::from_millis(500), rx).await.ok()?.ok()?;
+        let Reply::Command(said) = said else {
+            return None;
+        };
+        let agents = said.pointer("/ok/agents")?.as_array()?.iter();
+        let pair = |it: &Value| {
+            let name = |of: &str| Some(it.get(of)?.as_str()?.to_owned());
+            Some((name("agent")?, name("of")?))
+        };
+        Some(agents.filter_map(pair).collect())
     }
 
     async fn dispatch(&self, peer: String, mut req: Request) -> Result<Reply> {
@@ -731,6 +793,7 @@ impl Desk {
                 row,
                 queue,
                 about,
+                commands,
                 continues,
                 closes,
             },
@@ -780,7 +843,11 @@ impl Desk {
             .get(&id)
             .is_some_and(|o| o.queue.same_channel(&handle))
         {
-            owners.remove(&id);
+            let gone = owners.remove(&id);
+            drop(owners);
+            if let Some(gone) = gone {
+                self.trees.lock().await.remove(&gone.row.incarnation);
+            }
         }
         result
     }
