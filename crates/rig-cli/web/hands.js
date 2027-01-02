@@ -289,7 +289,7 @@ await check('2: one that is hidden in the middle of its trial is tried again', a
 })
 
 await check('a part in a file of its own has a command, a key and the rows', async () => {
-  const part = `export const parts = [page => ({ commands: [{ key: 'g', name: 'say hello', group: 'Mine', does: () => page.write('hello ') }], key: event => event.key === 'F9' && (page.write('nine'), true), row(told, node) { node.dataset.mine = told.kind } })]`
+  const part = `export const parts = [page => ({ commands: [{ key: 'g', name: 'say hello', group: 'Mine', does: () => page.write('hello ') }], key: event => event.key === 'F4' && (page.write('four'), true), row(told, node) { node.dataset.mine = told.kind } })]`
   const before = await shown()
   await put(color('rgb(0, 50, 90)')({ ...shipped, 'parts.js': part }))
   await offered()
@@ -299,8 +299,8 @@ await check('a part in a file of its own has a command, a key and the rows', asy
   await until('the list has it', () => tab.outer(() => document.getElementById('commands').innerText.includes('say hello')))
   await press('g')
   await until('the command was done', async () => await tab.box() === 'hello ')
-  await press('F9')
-  await until('the key was taken', async () => await tab.box() === 'hello nine')
+  await press('F4')
+  await until('the key was taken', async () => await tab.box() === 'hello four')
   is('a row was given to it', await tab.inner(() => document.querySelectorAll('[data-mine]').length > 0), true)
   await empty()
   await put(color(before)(shipped))

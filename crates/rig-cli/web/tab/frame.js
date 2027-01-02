@@ -74,7 +74,8 @@
     const found = [...document.querySelectorAll('button, a, summary, [role=button], [role=tab], [role=option], [role=menuitem]')]
       .map(node => ({ node, box: node.getBoundingClientRect(), label: `${node.innerText} ${node.ariaLabel ?? ''} ${node.title}` }))
       .filter(({ node, box, label }) => box.width && box.height && !node.disabled && words.every(word => label.includes(word)))
-      .sort((a, b) => a.box.width * a.box.height - b.box.width * b.box.height)[0]
+      // Two that look the same can differ by a part of a pixel. Then it is the first.
+      .sort((a, b) => Math.round(a.box.width) * Math.round(a.box.height) - Math.round(b.box.width) * Math.round(b.box.height))[0]
     return found && [found.box.x + found.box.width / 2, found.box.y + found.box.height / 2]
   }
 
