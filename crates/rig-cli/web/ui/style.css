@@ -67,7 +67,6 @@ pre { margin: var(--row) 0; padding: 0 1ch; background: var(--bar); border-left:
 .tool .output { max-height: calc(5 * var(--row)); overflow: hidden; padding-left: 1ch; border-left: 1px solid var(--line); }
 .tool .output:empty { display: none; }
 .edits .new { color: var(--text); }
-.edits .old { text-decoration: line-through; text-decoration-color: var(--rim); }
 .tool.open .head { white-space: pre-wrap; }
 .tool.open .output { max-height: none; }
 .thought, #nodes, #pending, #notices, .by { color: var(--grey); }
