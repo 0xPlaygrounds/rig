@@ -46,5 +46,8 @@ fn input(world: &mut World, id: &str, input: TerminalInput) -> bool {
             return true;
         }
     };
-    bytes.is_some_and(|bytes| pane.session().is_some_and(|session| session.send_input(bytes)))
+    bytes.is_some_and(|bytes| {
+        pane.session()
+            .is_some_and(|session| session.send_input(bytes))
+    })
 }
