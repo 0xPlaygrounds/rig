@@ -3,10 +3,12 @@
 //! She is Bevy UI under a camera of her own, whose target is her window. `frame` has that camera draw
 //! only when there is something new. What moves her asks for the next frame it needs, and at rest she
 //! asks for none. `beside` is what is written beside her, and `hands` what is done to her.
+//! `mark` is the small microphone above her.
 
 mod beside;
 mod frame;
 mod hands;
+mod mark;
 
 use std::time::Duration;
 
@@ -67,6 +69,7 @@ struct Body {
     picture: Handle<Image>,
     number: Entity,
     board: Entity,
+    mark: Entity,
 }
 
 /// What she is in the middle of.
@@ -79,6 +82,12 @@ struct Life {
     /// Where the mouse was on her, without a button.
     strokes: Option<Vec2>,
     held: Option<Held>,
+    /// How far a finger petted her since she felt it last, in logical pixels.
+    petted: f64,
+    /// Where the small microphone is in her window while it is there.
+    mark: Option<Rect>,
+    /// Where her middle is on her screen, and how large that is, in logical pixels.
+    screen: Option<(Vec2, Vec2)>,
     /// How wide what is beside her can be, in logical pixels, how many rows it has at most, and
     /// whether it grows up from her.
     room: f32,
@@ -104,7 +113,9 @@ pub fn add(app: &mut App) {
                 (hands::be_touched, beside::be_typed)
                     .chain()
                     .before(ToySystems::Face),
-                (show, beside::write).chain().after(ToySystems::Face),
+                (mark::show, show, beside::write)
+                    .chain()
+                    .after(ToySystems::Face),
             )
                 .run_if(any_with_component::<Body>),
         )
@@ -222,12 +233,17 @@ fn appear(
         .add_child(written)
         .id();
 
+    let mark = commands.spawn(mark::picture(&mut images)).id();
+
     let life = Life {
         at: bounds(&figure),
         figure,
         drawn: None,
         strokes: None,
         held: None,
+        petted: 0.0,
+        mark: None,
+        screen: None,
         room: WIDEST,
         rows: 1,
         up: true,
@@ -238,6 +254,7 @@ fn appear(
         picture,
         number,
         board,
+        mark,
     };
     let all = Node {
         justify_content: JustifyContent::Center,
@@ -246,7 +263,7 @@ fn appear(
     };
     commands
         .spawn((all, UiTargetCamera(camera), body, life))
-        .add_children(&[middle, board]);
+        .add_children(&[middle, board, mark]);
 }
 
 /// All of her goes with her window.
@@ -366,6 +383,7 @@ fn show(
         let size = Vec2::new(screen.physical_width as f32, screen.physical_height as f32);
         Some((here, size / window.scale_factor()))
     });
+    life.screen = on_screen;
     let (here, size) = on_screen.unwrap_or((Vec2::MAX, Vec2::MAX));
     let (right, room) = side(here.x, size.x, life.at);
     (life.up, life.rows) = rows(here.y, size.y);
@@ -408,6 +426,8 @@ fn show(
         let top = her().center().y - BOX / 2.0;
         now.push(Rect::new(left, top, left + wide, top + BOX));
     }
+    // Else the mouse would be gone from her before it is known where she was let go of.
+    now.extend(life.mark.map(|mark| mark.inflate(mark::NEAR)));
     if solid.is_none_or(|solid| solid.0 != now) {
         commands.entity(hers).insert(Solid(now));
     }
@@ -465,7 +485,7 @@ fn move_about(
             Some(_) => Hand::Down,
             None => Hand::None,
         },
-        stroked: strokes(life, window),
+        stroked: strokes(life, window) + std::mem::take(&mut life.petted),
         mouse: away.map_or([0; 2], towards),
         senses: feels.0.felt(),
     };

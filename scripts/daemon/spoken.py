@@ -197,6 +197,45 @@ def paced(look):
     time.sleep(1)
 
 
+HER, MARK = (1244, 684), (1244, 603)
+
+
+def by_hand():
+    """Held, she listens until she is let go of. Let go of on the small microphone she goes on, looks
+    different, and a tap ends it and opens no line."""
+    since = len(seen())
+    look = lambda name: sp.Popen(['sh', '-c', f'sleep 1.3; grim -s 2 -g "1000,420 280x300" {LAB}/{name}.png; cp {LAB}/{name}.png target/'])
+    a_look = look('held')
+    does('slide {} {} {} {}'.format(*HER, *HER))
+    a_look.wait()
+    check('held, she listens', bool(wait(lambda: any(s['talk'] == 'Held' for s in seen()[since:]), 5)))
+    wait(lambda: seen()[-1]['talk'] == 'None', 5)
+    time.sleep(1)
+    check('and no longer once she is let go of', seen()[-1]['talk'] == 'None' and not any(s['talk'] == 'Open' for s in seen()[since:]), seen()[-3:])
+    since = len(seen())
+    a_look = look('on-the-mark')
+    does('slide {} {} {} {}'.format(*HER, *MARK))
+    a_look.wait()
+    time.sleep(1.5)
+    check('let go of on the microphone, the call stays open', seen()[-1]['talk'] == 'Open', seen()[-3:])
+    sp.run(['grim', '-s', '2', '-g', '1000,420 280x300', 'target/open.png'])
+    at = play(clips[0])
+    told = until('told', at, is_said)
+    check('and she hears', bool(told))
+    until('speaker', at, lambda e: e['more'] == 'sounds'); until('speaker', at, lambda e: e['more'] == 'silent')
+    time.sleep(1)
+    check('it is open after the answer too', seen()[-1]['talk'] == 'Open', seen()[-1])
+    since = len(seen())
+    does('click {} {}'.format(*HER))
+    time.sleep(1.5)
+    check('a tap ends it', seen()[-1]['talk'] == 'None', seen()[-1])
+    check('and opens no line', not any(s['line'] for s in seen()[since:]), seen()[since:])
+    fox = seen()[-1]['fox']
+    session = next(s for s in a.ask({'call': dict(node='local', session='', agent='', op='Sessions')})['Sessions']
+                   if s['id'] == seen()[-1]['pick']['session'])
+    check("she is the fox of the picked agent's session", session['fox']['name'] == fox, session.get('fox'), fox)
+
+
 def quits():
     """Asked to, as at the end of a desktop session, she goes."""
     wait(seen)
@@ -367,6 +406,7 @@ def scenario():
     check('the key closes it', bool(until('microphone', at - 1, lambda e: e['more'] == 'closed')))
     wait(lambda: seen()[-1]['mood'] != 'Listening')
     Near.made['Yes.', False] = Near.made['Yes.', True] = bytes(4800)
+    by_hand()
     for look in (480, 240):
         paced(look)
     goes_on()

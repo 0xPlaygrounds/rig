@@ -63,6 +63,10 @@ pub struct Mused(pub Option<String>);
 #[derive(Resource, Debug, Clone, PartialEq, Eq)]
 pub struct Shown(pub Look);
 
+/// There for who can keep a call open once she is let go of.
+#[derive(Resource, Debug, Default)]
+pub struct CanCall;
+
 /// Where her window takes the mouse, in logical pixels from its top left. Clicks elsewhere reach what
 /// is under it. Set by `toy::body` alone.
 #[derive(Component, Debug, Clone, PartialEq, Default)]
@@ -78,6 +82,8 @@ pub struct Mouse(pub Option<Vec2>);
 pub enum Did {
     /// Clicked her, which a drag is not, or pressed her key.
     Called,
+    /// Let go of her on the small microphone, so the call stays open.
+    Stays,
     /// Ended the line, once the key that ended it is up: with what was written, or none for Escape.
     Wrote(Option<String>),
 }

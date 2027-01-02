@@ -278,7 +278,10 @@ impl Face {
                 true => Mood::Listening,
                 false => worn.unwrap_or(own),
             },
-            talk: crate::figure::Talk::None,
+            talk: match self.listening.is_some() {
+                true => crate::figure::Talk::Held,
+                false => crate::figure::Talk::None,
+            },
             reached: true,
             hears: hears(mood),
             number: self.number.filter(|_| worn.is_some()),
@@ -509,7 +512,7 @@ fn be_told(mut told: MessageReader<Did>, wake: Res<Wake>, mut face: ResMut<Face>
                     found
                 }));
             }
-            Did::Called => {}
+            Did::Called | Did::Stays => {}
             Did::Wrote(wrote) => {
                 let wrote = face.close(wrote.clone());
                 face.sending = wrote.map(|wrote| (wrote, Instant::now() + BACK));

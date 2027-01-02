@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, sleep};
@@ -24,18 +24,22 @@ use bevy::winit::WinitPlugin;
 use rig_basics::orchestrator::{CanTalk, TalkKey};
 use rig_harness::harness_protocol::Home;
 use rig_harness::prelude::*;
+use rig_ink::Genome;
 use rig_nodes::{Op, Origin, Reader, Reject, Reply, Request, Row, RowKind, SessionRow, Target};
 use rig_tui::crossterm::event::KeyCode;
 use rig_tui::{InputAction, KeyBinding, KeyPress, KeyScope, TuiSurfacePlugin};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::figure::Talk;
 use crate::fox::{Look, Mood};
-use crate::toy::{Did, FoxWindow, Shown, ToySystems};
+use crate::toy::{CanCall, Did, FoxWindow, Hers, Shown, ToySystems};
 use crate::{draws, face, system, toy};
 
 /// How long it looks for what became of words, or for an answer, before it gives up.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// How often it looks whether a session that was gone is there.
+const AGAIN: Duration = Duration::from_secs(10);
 /// How long the talk key is down when it is held and not tapped.
 const HOLD: Duration = Duration::from_millis(400);
 
@@ -45,6 +49,21 @@ struct Pick {
     revision: u64,
     target: Option<Target>,
     name: String,
+    /// The fox of that session, as far as its node tells.
+    fox: Genome,
+    /// Whether that session was there when it was last asked for.
+    reached: bool,
+}
+
+impl Pick {
+    /// The fox of this target, of which its node told that or nothing. One that is known
+    /// stays, and the first of all is for who has none.
+    fn fox_of(&self, target: Option<&Target>, told: Option<Genome>) -> Genome {
+        let session = |it: &Target| (it.node.clone(), it.session.clone());
+        let same = self.target.as_ref().map(session) == target.map(session);
+        let known = same.then(|| self.fox.clone());
+        told.or(known).unwrap_or_default()
+    }
 }
 
 /// What hears the person and speaks to them. Each call has a number.
@@ -99,6 +118,8 @@ enum News {
     Pick(Pick),
     /// What an agent does that has this computer.
     Computer(Option<Mood>),
+    /// The session of this pick is not there.
+    Gone(u64),
     /// The node is there, or is not.
     Node(bool),
     /// An answer, to what was said while that one was picked.
@@ -159,8 +180,9 @@ impl Node {
         }
     }
 
-    /// What a person knows `target` as. Without its session, only by its ids.
-    fn name(&self, target: &Target) -> String {
+    /// What a person knows `target` as, its session's fox and whether that is there. Without
+    /// its session it has only its ids for a name.
+    fn knows(&self, target: &Target) -> (String, Option<Genome>, bool) {
         let asked = Target {
             session: String::new(),
             agent: String::new(),
@@ -171,7 +193,8 @@ impl Node {
             op: Op::Sessions,
         });
         let Ok(Reply::Sessions(sessions)) = sessions else {
-            return format!("{} in {}", target.agent, target.session);
+            let name = format!("{} in {}", target.agent, target.session);
+            return (name, None, false);
         };
         let names = SessionRow::names(&sessions);
         let mut all = sessions.iter().zip(names);
@@ -187,14 +210,14 @@ impl Node {
                 format!("on {}", name.unwrap_or("a machine that is gone"))
             }
         };
-        match session {
-            Some((session, name)) => {
-                let agent = session.agents.iter().find(|it| it.agent == target.agent);
-                let title = agent.map_or(&target.agent, |it| &it.title);
-                format!("{title} in {name} {place}")
-            }
-            None => format!("{} {place}", target.agent),
-        }
+        let Some((session, name)) = session else {
+            return (format!("{} {place}", target.agent), None, false);
+        };
+        let agent = session.agents.iter().find(|it| it.agent == target.agent);
+        let title = agent.map_or(&target.agent, |it| &it.title);
+        let fox = session.fox.as_ref();
+        let fox = fox.and_then(|fox| Genome::new(&fox.name, &fox.genes));
+        (format!("{title} in {name} {place}"), fox, true)
     }
 }
 
@@ -226,11 +249,14 @@ fn follow(node: &Node, tell: &impl Fn(News)) {
                 })));
                 let Saved { revision, target } = said.pick;
                 if last.revision != revision || last.name.is_empty() {
-                    let name = target.as_ref().map(|it| node.name(it));
+                    let known = target.as_ref().map(|it| node.knows(it));
+                    let (name, fox, reached) = known.unwrap_or_default();
                     last = Pick {
+                        fox: last.fox_of(target.as_ref(), fox),
                         revision,
                         target,
-                        name: name.unwrap_or_default(),
+                        name,
+                        reached,
                     };
                     tell(News::Pick(last.clone()));
                 }
@@ -275,6 +301,7 @@ fn say(node: &Node, words: &Words, tell: &impl Fn(News)) {
         let kept = file.open(node.0.node().join("not-sent.txt"));
         kept.and_then(|mut file| writeln!(file, "{text}")).ok();
         told(&format!("not sent, as {why}"));
+        tell(News::Gone(to.revision));
     };
     // One after the other, and the first may still be on its way.
     let has_arrived = |before: &&Sentence| {
@@ -393,6 +420,8 @@ struct Mind {
     /// The call whose microphone is open, or about to be.
     call: Option<u64>,
     sentence: Option<Sentence>,
+    /// Counts what ends an earlier look for a session that was gone.
+    looking: Arc<AtomicU64>,
     listens: bool,
     /// Since when the talk key is down, if that opened it.
     since: Option<Instant>,
@@ -417,6 +446,31 @@ impl Mind {
             tell(News::Busy(true));
             work(&node, &tell);
             tell(News::Busy(false));
+        });
+    }
+
+    /// Tells once the session that is picked is there again, unless another one is by then.
+    fn looks_again(&self, wake: &Wake) {
+        let (node, tell, wake) = (self.node.clone(), self.tell.clone(), wake.clone());
+        let (looking, mut pick) = (self.looking.clone(), self.pick.clone());
+        let turn = looking.fetch_add(1, Ordering::Relaxed) + 1;
+        thread::spawn(move || {
+            let Some(target) = pick.target.clone() else {
+                return;
+            };
+            loop {
+                sleep(AGAIN);
+                if looking.load(Ordering::Relaxed) != turn {
+                    return;
+                }
+                let (name, fox, reached) = node.knows(&target);
+                if reached && looking.load(Ordering::Relaxed) == turn {
+                    pick.fox = pick.fox_of(Some(&target), fox);
+                    (pick.name, pick.reached) = (name, true);
+                    tell.send(News::Pick(pick)).ok();
+                    return wake.wake();
+                }
+            }
         });
     }
 
@@ -509,6 +563,12 @@ impl Mind {
         }
     }
 
+    /// Whom she is now: while a line is open or the microphone is, whom that is for.
+    fn whose(&self) -> &Pick {
+        let call = self.call.and_then(|call| self.calls.get(&call));
+        self.line.as_ref().or(call).unwrap_or(&self.pick)
+    }
+
     fn look(&self) -> Look {
         let mood = match self.computer.filter(|_| self.line.is_none()) {
             _ if self.listens => Mood::Listening,
@@ -526,8 +586,13 @@ impl Mind {
         let said = said.collect::<Vec<_>>().join("\n\n");
         Look {
             mood,
-            talk: crate::figure::Talk::None,
-            reached: true,
+            talk: match self.since {
+                _ if !self.listens => Talk::None,
+                None if self.call.is_some() => Talk::Open,
+                // Or it is about to close.
+                _ => Talk::Held,
+            },
+            reached: !self.away && (self.whose().target.is_none() || self.whose().reached),
             hears: self.computer.is_none(),
             number: None,
             line: self.line.is_some(),
@@ -543,6 +608,7 @@ fn see(
     there: Query<(), (With<FoxWindow>, With<RawHandleWrapper>)>,
     wake: Res<Wake>,
     mut shown: ResMut<Shown>,
+    mut hers: ResMut<Hers>,
 ) {
     let mind = &mut *mind;
     let there = !there.is_empty();
@@ -569,6 +635,7 @@ fn see(
     for news in news {
         match news {
             News::Pick(pick) => {
+                mind.looking.fetch_add(1, Ordering::Relaxed);
                 // What the one before said is not shown any more.
                 // Not as it is known for the first time.
                 if mind.pick.revision != pick.revision && mind.pick.target.is_some() {
@@ -577,6 +644,15 @@ fn see(
                     mind.hush();
                 }
                 mind.pick = pick;
+                if mind.pick.target.is_some() && !mind.pick.reached {
+                    mind.looks_again(&wake);
+                }
+            }
+            News::Gone(revision) => {
+                if revision == mind.pick.revision && mind.pick.reached {
+                    mind.pick.reached = false;
+                    mind.looks_again(&wake);
+                }
             }
             News::Computer(mood) => mind.computer = mood,
             News::Node(there) => (mind.away, mind.met) = (!there, true),
@@ -612,7 +688,10 @@ fn see(
             Did::Called if mind.pick.target.is_none() => {
                 mind.said = Some("There is no agent yet.".to_owned());
             }
+            // While she listens that is the way to close the microphone, and no more.
+            Did::Called if mind.call.is_some() => mind.hang_up(),
             Did::Called => mind.line = Some(mind.pick.clone()),
+            Did::Stays => mind.since = None,
             Did::Wrote(text) => {
                 let (to, text) = (mind.line.take(), text.as_deref().map(str::trim));
                 mind.said = None;
@@ -629,17 +708,27 @@ fn see(
         }
     }
     let look = mind.look();
+    let fox = mind.whose().fox.clone();
     if let Some(log) = &mut mind.log {
         let Look {
-            mood, line, said, ..
+            mood,
+            line,
+            said,
+            talk,
+            reached,
+            ..
         } = &look;
         let (pick, name) = (&mind.pick.target, &mind.pick.name);
         let mood = format!("{mood:?}");
-        let seen = json!({"mood":mood,"line":line,"said":said,"pick":pick,"name":name});
+        let talk = format!("{talk:?}");
+        let seen = json!({"talk":talk,"reached":reached,"fox":fox.name,"mood":mood,"line":line,"said":said,"pick":pick,"name":name});
         if mind.logged != seen {
             writeln!(log, "{seen}").ok();
             mind.logged = seen;
         }
+    }
+    if !mind.listens || mind.call.is_some() {
+        hers.set_if_neq(Hers(fox));
     }
     shown.set_if_neq(Shown(look));
 }
@@ -706,7 +795,7 @@ impl Plugin for CompanionPlugin {
             Err(why) => (None, Some(format!("There is no voice: {why}."))),
         };
         if voice.is_some() {
-            app.insert_resource(CanTalk);
+            app.insert_resource(CanTalk).insert_resource(CanCall);
         }
         let mind = Mind {
             node: Node(self.0.clone()),
@@ -723,6 +812,7 @@ impl Plugin for CompanionPlugin {
             calls: BTreeMap::new(),
             call: None,
             sentence: None,
+            looking: Arc::default(),
             listens: false,
             since: None,
             count: 0,
@@ -821,6 +911,12 @@ pub fn hand() -> Result<(), String> {
                 let at: Vec<u32> = at.split(' ').filter_map(|it| it.parse().ok()).collect();
                 let at = <[u32; 2]>::try_from(at).map_err(|_| "no place".to_owned())?;
                 input.click(at, Button::Left, 1)?;
+            }
+            Some(("slide", way)) => {
+                let way: Vec<u32> = way.split(' ').filter_map(|it| it.parse().ok()).collect();
+                let way = <[u32; 4]>::try_from(way).map_err(|_| "no way".to_owned())?;
+                let [x, y, to_x, to_y] = way;
+                input.slide([x, y], [to_x, to_y])?;
             }
             Some(("key", key)) => input.press(&chord(key)?, 50)?,
             Some(("text", text)) => input.type_text(text, 20)?,

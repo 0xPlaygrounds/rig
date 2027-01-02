@@ -1,4 +1,5 @@
-//! What the person's mouse or finger does to her: it carries her, calls her, or is the talk key.
+//! What the person's mouse or finger does to her: it carries her, pets her, calls her, or is the
+//! talk key, and then it can slide onto the small microphone.
 
 use std::time::{Duration, Instant};
 
@@ -8,8 +9,10 @@ use bevy::math::Vec2;
 use bevy::window::{Window, WindowPosition};
 use bevy_ecs::prelude::*;
 use rig_basics::orchestrator::{CanTalk, TalkKey};
+use rig_ink::Stroke;
 
-use super::{Life, place};
+use super::{Life, mark, place};
+use crate::figure::Talk;
 use crate::toy::{Did, FoxWindow, Mouse, Shown};
 
 /// How far the mouse goes, in logical pixels, before a press is a drag. A finger is never quite still.
@@ -27,10 +30,14 @@ pub struct Held {
     pub since: Instant,
     /// The talk key is down until she is let go of.
     pub talks: bool,
+    /// What it strokes, where it was last, and whether that pets her.
+    stroke: Option<Stroke>,
+    last: Vec2,
+    pets: bool,
 }
 
 /// Takes what the mouse does to her: a drag carries her, a press without one calls her, and a long one
-/// is the talk key where there is voice.
+/// is the talk key where there is voice. In an open call a press only ever ends that.
 pub fn be_touched(
     mut buttons: MessageReader<MouseButtonInput>,
     mouse: Res<Mouse>,
@@ -61,12 +68,21 @@ pub fn be_touched(
                 dragged: false,
                 since: Instant::now(),
                 talks: false,
+                stroke: None,
+                last: Vec2::ZERO,
+                pets: false,
             });
             continue;
         }
         carry(&mut life, &mut window, &mouse);
         match life.held.take() {
-            Some(held) if held.talks => _ = keys.write(TalkKey::Up(Instant::now())),
+            Some(held) if held.talks => {
+                if mark::is_meant(life.mark, window.cursor_position()) {
+                    did.write(Did::Stays);
+                } else {
+                    keys.write(TalkKey::Up(Instant::now()));
+                }
+            }
             Some(held) if held.dragged => {}
             Some(_) => _ = did.write(Did::Called),
             None => {}
@@ -75,6 +91,7 @@ pub fn be_touched(
     carry(&mut life, &mut window, &mouse);
     if let Some(held) = &mut life.held
         && can_talk.is_some()
+        && shown.0.talk != Talk::Open
         && !held.talks
         && !held.dragged
         && held.since.elapsed() >= HOLD
@@ -95,6 +112,17 @@ fn carry(life: &mut Life, window: &mut Mut<Window>, mouse: &Mouse) {
     let scale = window.scale_factor();
     let to = mouse / scale - grab;
     held.dragged |= to.distance(held.from) >= DRAG;
+    let at = [to.x, to.y].map(f64::from);
+    let began = [held.from.x, held.from.y].map(f64::from);
+    let now = held.since.elapsed().as_secs_f64();
+    let stroke = held.stroke.get_or_insert_with(|| Stroke::new(began));
+    held.pets |= stroke.moves(at, now);
+    if held.pets {
+        life.petted += f64::from(to.distance(held.last));
+    }
+    held.last = to;
+    // Petted, she is where she was.
+    let to = if held.pets { held.from } else { to };
     let to = WindowPosition::At((to * scale).round().as_ivec2());
     if held.dragged && window.position != to {
         window.position = to;
