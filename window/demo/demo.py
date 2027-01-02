@@ -102,14 +102,14 @@ class Session(threading.Thread):
         if name:
             (kept/'name').write_text(name)
 
-    def list(self):
+    def list(self, about=False):
         return [{'agent': it.id, 'title': it.title, 'state': it.state, **({'tool': 'shell'} if it.state == 'working' else {}),
-                 'about': {'model': it.model, 'effort': it.effort, 'doing': it.doing, 'since': it.since, 'context': it.context}} for it in self.agents]
+                 **({'about': {'model': it.model, 'effort': it.effort, 'doing': it.doing, 'since': it.since, 'context': it.context}} if about else {})} for it in self.agents]
 
     def reply(self, request):
         op = request['op']
-        if op == 'List':
-            return {'Agents': {'session': self.id, 'agents': self.list()}}
+        if op in ('List', 'ListAbout'):
+            return {'Agents': {'session': self.id, 'agents': self.list(op == 'ListAbout')}}
         kind, args = next(iter(op.items()))
         if kind == 'NewAgent':
             new = Agent(f'fresh-{args["id"]}', 'new agent', [], 'idle')
@@ -140,7 +140,7 @@ class Session(threading.Thread):
         with connect() as it:
             wire = it.makefile('rb')
             row = {'id': self.id, 'start': self.id, 'incarnation': f'demo-{self.id}', 'pid': os.getpid(), 'agents': self.list(), 'folder': self.folder}
-            it.sendall(json.dumps({'owner': row, 'protocol': 1}).encode() + b'\n')
+            it.sendall(json.dumps({'owner': row, 'about': True, 'protocol': 1}).encode() + b'\n')
             for line in wire:
                 _, request = json.loads(line)
                 reply = self.reply(request)
