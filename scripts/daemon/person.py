@@ -127,12 +127,15 @@ def every_way():
 
 def on_touch(browser):
     """As on a handheld: the page is as high as its window, though a finger hits more than what is seen."""
+    begins('house')
+    expect(control('New session')).to_be_hidden(timeout=90000)
     for high in (535, 562, 800):
         context = browser.new_context(viewport=dict(width=1000, height=high), device_scale_factor=2, has_touch=True)
         its = context.new_page()
         its.goto(Path(a.ask({'open': 'current'})).as_uri(), wait_until='commit')
         inner = its.frame_locator('iframe.shown')
         inner.locator('#agents button').first.wait_for()
+        inner.locator('#agents button[data-state=Idle]').first.tap()
         its.wait_for_timeout(300)
         for where in (its.locator('html'), inner.locator('html')):
             moved = where.evaluate('it => { const view = it.ownerDocument.defaultView; view.scrollTo(0, 99); it.scrollTop = 99; it.ownerDocument.body.scrollTop = 99; return [view.scrollY, it.scrollTop, it.ownerDocument.body.scrollTop, view.innerWidth - it.clientWidth] }')
