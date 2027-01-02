@@ -640,12 +640,9 @@ impl EditorKeys<'_, '_> {
 #[derive(Component)]
 pub(crate) struct InlineKey;
 
-/// Spawns the view's own key bindings, in the input's scope, and Esc on
-/// the transcript, which gives the keys back to the input; the keys that
-/// answer a question shown beside the work, Alt+1 to Alt+9 and Alt+0,
-/// stay disabled until one shows. A plugin's global binding of the same
-/// keys wins over them.
-pub(crate) fn add_built_in(app: &mut App) {
+/// Binds the keys of Rig's input, as its view does, for an app with a line of its own and no view
+/// ([`EditorKeys`]).
+pub fn bind_input_keys(app: &mut App) {
     app.init_resource::<KeyFocus>();
     use InputAction as Do;
     use KeyCode as K;
@@ -740,6 +737,15 @@ pub(crate) fn add_built_in(app: &mut App) {
             }
         }
     }
+}
+
+/// Spawns the view's own key bindings, in the input's scope, and Esc on
+/// the transcript, which gives the keys back to the input; the keys that
+/// answer a question shown beside the work, Alt+1 to Alt+9 and Alt+0,
+/// stay disabled until one shows. A plugin's global binding of the same
+/// keys wins over them.
+pub(crate) fn add_built_in(app: &mut App) {
+    bind_input_keys(app);
     let back = KeyBinding::new(KeyPress::key(KeyCode::Esc), "Back to the input");
     if let Some(mut bound) = bind(app.world_mut(), back.in_scope(KeyScope::Transcript)) {
         bound.insert(InputAction::Deselect);

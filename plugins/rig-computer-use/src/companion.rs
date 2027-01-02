@@ -26,8 +26,7 @@ use rig_harness::harness_protocol::Home;
 use rig_harness::prelude::*;
 use rig_ink::Genome;
 use rig_nodes::{Op, Origin, Reader, Reject, Reply, Request, Row, RowKind, SessionRow, Target};
-use rig_tui::crossterm::event::KeyCode;
-use rig_tui::{InputAction, KeyBinding, KeyPress, KeyScope, TuiSurfacePlugin};
+use rig_tui::TuiSurfacePlugin;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -847,13 +846,7 @@ impl Plugin for CompanionPlugin {
                 wake.wake();
             });
         });
-        for (key, action) in [
-            (KeyCode::Enter, InputAction::Send),
-            (KeyCode::Backspace, InputAction::Backspace),
-        ] {
-            let key = KeyBinding::new(KeyPress::key(key), "").in_scope(KeyScope::Input);
-            app.world_mut().spawn((key, action));
-        }
+        rig_tui::bind_input_keys(app);
     }
 }
 
