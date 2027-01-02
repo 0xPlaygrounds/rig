@@ -47,6 +47,8 @@ fn run() -> Result<ExitCode, String> {
         no_sandbox: std::env::var_os("RIG_WINDOW_NO_SANDBOX").is_some().into(),
         root_cache_path: CefString::from(home.to_string_lossy().as_ref()),
         background_color: 0xFF05_0404,
+        #[cfg(feature = "inspect")]
+        remote_debugging_port: 9333,
         log_severity: LogSeverity::ERROR,
         ..Default::default()
     };
