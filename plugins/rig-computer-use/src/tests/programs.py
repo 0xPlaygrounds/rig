@@ -6,6 +6,7 @@ given, and write where on them things are. `programs.py editor FILE`, `programs.
 import json
 import os
 import sys
+import time
 
 os.environ["GDK_BACKEND"] = "wayland"
 import gi
@@ -72,6 +73,8 @@ elif kind in ("red", "green"):
     def note(*what):
         with open(file, "a") as notes:
             print(*what, file=notes)
+        with open(file + ".times", "a") as times:
+            print(time.time(), file=times)
 
     def at(event):
         return round(event.x), round(event.y)

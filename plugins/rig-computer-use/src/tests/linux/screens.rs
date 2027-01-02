@@ -20,13 +20,13 @@ const RED: [u8; 4] = [0, 0, 255, 255];
 const GREEN: [u8; 4] = [0, 128, 0, 255];
 
 /// The desktop, and a pad on each screen: the red one below and the green one above, in front.
-struct Two {
-    desktop: Desktop,
-    scratch: PathBuf,
+pub struct Two {
+    pub desktop: Desktop,
+    pub scratch: PathBuf,
 }
 
 impl Two {
-    fn start(name: &str) -> Option<Self> {
+    pub fn start(name: &str) -> Option<Self> {
         Self::laid_out(name, "default")
     }
 
@@ -92,7 +92,7 @@ impl Two {
         pad
     }
 
-    fn agent(&self) -> Agent {
+    pub fn agent(&self) -> Agent {
         Agent::new(&self.desktop.desk().host)
     }
 
