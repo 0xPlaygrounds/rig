@@ -310,7 +310,8 @@ pre, code, .tool { font-variant-ligatures: none; }
   #agents button { height: var(--thumb); }
   #paths { max-height: min(calc(6 * var(--thumb)), 45vh); }
   #paths > div { line-height: var(--thumb); }
-  #attached button, #older, .whole, #pending button, #foxes button { min-height: var(--thumb); }
+  #attached button, #older, .whole, #pending button, #foxes :is(button, label, input) { min-height: var(--thumb); }
+  #foxes label { display: flex; align-items: center; gap: 1ch; }
   .over :is(button, select, textarea, input:not([type=radio], [type=checkbox])) { min-height: var(--thumb); padding-inline: 1ch; }
   .over > label { display: flex; align-items: center; gap: 1ch; min-height: var(--thumb); }
   #list div { padding-block: 10px; }
@@ -319,5 +320,6 @@ pre, code, .tool { font-variant-ligatures: none; }
 /* With a keyboard over the other half. Whom one writes to stays in sight, and the helpers only if one of them is that.
    Who writes in a field above the line needs no line. */
 @media (any-pointer: coarse) and (max-height: 360px) {
+  .over { max-height: calc(100vh - 3.5 * var(--thumb)); }
   #kin:has(> :first-child[aria-current=true]), #composer:has(.over :focus) #line { display: none; }
 }

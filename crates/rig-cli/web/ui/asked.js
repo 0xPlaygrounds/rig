@@ -22,7 +22,7 @@ on('blur', ({ target }) => { if (target === window) held.clear() })
 
 /** Whether a finger did what was done last. A line that gets the keys then calls the keyboard on the screen, which covers half of it.
  * As the window opens nobody did anything in it, and where there are fingers it can have been one. What is typed is for the line all the same. */
-export const byFinger = () => hand ? hand === 'touch' : navigator.maxTouchPoints > 0
+export const byFinger = () => hand ? hand === 'touch' : matchMedia('(any-pointer: coarse)').matches
 
 /** Called as the person asks for something. Gives a function that says whether they still wait for it. The key that asked may still be down. */
 export function asked() {
