@@ -234,9 +234,7 @@ fn measure_the_pauses() {
             let all: Vec<_> = whole.split_whitespace().collect();
             pieces += ends.len();
             for (_, words, text) in ends.iter().take(ends.len().saturating_sub(1)) {
-                let right = all
-                    .get(words - 1)
-                    .is_some_and(|word| word.ends_with(['.', '!', '?']));
+                let right = all.get(words - 1).is_some_and(|word| is_whole(word));
                 if !right {
                     wrong += 1;
                     if look == 240 && end == 880 {

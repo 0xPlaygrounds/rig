@@ -113,20 +113,16 @@ jobs:
         with:
           alsa: "true"
       - run: |
-          docker run -d --name speech -p 127.0.0.1:18080:8000 ghcr.io/speaches-ai/speaches:latest-cpu
-          docker image inspect ghcr.io/speaches-ai/speaches:latest-cpu --format '{{index .RepoDigests 0}}'
           sudo apt-get install -y --no-install-recommends sway grim dbus-daemon mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
           export LAB=$(mktemp -d /tmp/c.XXXXXXXX) COMPANION=1
           echo "LAB=$LAB" >> "$GITHUB_ENV"
           bash scripts/daemon/build.sh
       - run: |
           curl -sSfL -o "$LAB/jfk.wav" https://github.com/ggml-org/whisper.cpp/raw/v1.7.4/samples/jfk.wav
-          for model in Systran/faster-distil-whisper-small.en speaches-ai/Kokoro-82M-v1.0-ONNX; do
-            curl -sS --retry 20 --retry-all-errors --retry-delay 3 -X POST "http://127.0.0.1:18080/v1/models/$model"; echo
-          done
+          bash scripts/daemon/speech.sh
           DRIVER=spoken bash scripts/daemon/companion.sh || {
             tail -n 40 "$LAB/companion.log"; tail -n 20 "$LAB/seen"; tail -n 60 "$LAB/voice/log"
-            docker logs --tail 40 speech
+            tail -n 40 target/speech/log
             find "$LAB/alpha" -name "*.log" -exec tail -n 15 {} \;
             exit 1
           }
@@ -150,21 +146,6 @@ jobs:
         with:
           alsa: "true"
       - run: |
-          docker run -d --name speech -p 127.0.0.1:18080:8000 ghcr.io/speaches-ai/speaches:latest-cpu
-          export SPEECH_CLIPS=$(mktemp -d /tmp/clips.XXXX) SPEECH_URL=http://127.0.0.1:18080/v1 RUSTFLAGS='-Copt-level=1 -Cdebuginfo=0'
-          python3 -m venv /tmp/py && /tmp/py/bin/pip install -q pandas pyarrow soundfile
-          curl -sSfL -o /tmp/read.parquet "https://huggingface.co/api/datasets/hf-internal-testing/librispeech_asr_dummy/parquet/clean/validation/0.parquet"
-          /tmp/py/bin/python - <<'PY'
-          import io, os, pandas, soundfile
-          # LibriSpeech, people reading books, CC BY 4.0. The first 30 of 3 to 15 seconds.
-          kept = 0
-          for row in pandas.read_parquet('/tmp/read.parquet').itertuples():
-              sound, rate = soundfile.read(io.BytesIO(row.audio['bytes']), dtype='int16')
-              if 3 <= len(sound) / rate <= 15 and kept < 30:
-                  soundfile.write(f"{os.environ['SPEECH_CLIPS']}/{kept:02}.wav", sound, rate, subtype='PCM_16')
-                  kept += 1
-          print('recordings', kept)
-          PY
-          curl -sS --retry 20 --retry-all-errors --retry-delay 3 -X POST "$SPEECH_URL/models/Systran/faster-distil-whisper-small.en"; echo
-          cp Cargo.lock plugins/rig-voice/Cargo.lock
-          cargo test --manifest-path plugins/rig-voice/Cargo.toml --target-dir target/voice --lib -- --ignored --nocapture measure_the_pauses
+          export RUSTFLAGS='-Copt-level=1 -Cdebuginfo=0'
+          bash scripts/daemon/speech.sh
+          bash scripts/daemon/pauses.sh

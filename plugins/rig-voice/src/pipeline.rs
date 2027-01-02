@@ -65,6 +65,8 @@ pub struct TtsSettings {
     pub model: Option<String>,
     /// Default `marin`; needed with another server.
     pub voice: Option<String>,
+    /// How fast it speaks. Default 1, and 1.35 is brisk.
+    pub speed: Option<f32>,
     /// As [`SttSettings::key_env`].
     pub key_env: Option<String>,
 }
@@ -321,7 +323,10 @@ pub(crate) fn open(world: &mut World, me: Entity, settings: &VoiceSettings) -> R
         tts: speaks
             .client
             .audio_generation(speaks.or("model", &tts.model, GPT_4O_MINI_TTS)?),
-        voice: speaks.or("voice", &tts.voice, voice)?,
+        voice: (
+            speaks.or("voice", &tts.voice, voice)?,
+            tts.speed.unwrap_or(1.0),
+        ),
         hears: hears.named("speech to text"),
         speaks: speaks.named("text to speech"),
         devices: world.resource::<Devices>().clone(),
@@ -680,7 +685,8 @@ struct Worker {
     wanted: Arc<Mutex<Option<u32>>>,
     stt: Model<Transcriptions>,
     tts: Model<Speech>,
-    voice: String,
+    /// By name, and how fast.
+    voice: (String, f32),
     /// The two services, for a failure.
     hears: String,
     speaks: String,
@@ -851,7 +857,7 @@ fn failure(service: &str, why: &dyn std::fmt::Display) -> String {
 /// while it still plays. Dropping this silences it.
 async fn speak(
     tts: Model<Speech>,
-    voice: String,
+    (voice, speed): (String, f32),
     service: String,
     open: Arc<dyn Fn() -> Result<Device, String> + Send + Sync>,
     mut texts: UnboundedReceiver<String>,
@@ -867,7 +873,9 @@ async fn speak(
     loop {
         if let Some(Some(text)) = texts.next().now_or_never() {
             silent = false;
-            let request = AudioGenerationRequest::new(text, &voice).format(AudioEncoding::Pcm);
+            let request = AudioGenerationRequest::new(text, &voice)
+                .speed(speed)
+                .format(AudioEncoding::Pcm);
             let mut audio = tts.stream(request).map_err(|error| failed(&error))?;
             let mut held = VecDeque::<u8>::new();
             loop {
