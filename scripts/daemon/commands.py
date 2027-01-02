@@ -2,7 +2,7 @@
 import json
 import os
 import subprocess as sp
-from lab import LAB, Machine, pair, wait
+from lab import LAB, Machine, pair, running, wait
 from pathlib import Path
 from model import offers, requests, serve
 
@@ -537,11 +537,5 @@ notify = LAB/'notify-send'
 notify.write_text(f'#!/bin/sh\necho "$*" >> "{LAB}/notified"\n')
 notify.chmod(0o700)
 a.env['PATH'] = f"{LAB}:{a.env['PATH']}"
-a.start()
-b.start()
-try:
+with running(a, b):
     scenario()
-finally:
-    for m in (a, b):
-        m.proc.terminate()
-        m.proc.wait(5)

@@ -779,6 +779,53 @@ fn typed_with(held: &[(PhysicalKey, Key)], logical: Key, text: &str) -> Vec<KeyE
     sent
 }
 
+#[test]
+fn all_function_keys_keep_their_number() {
+    let keys = [
+        Key::F1,
+        Key::F2,
+        Key::F3,
+        Key::F4,
+        Key::F5,
+        Key::F6,
+        Key::F7,
+        Key::F8,
+        Key::F9,
+        Key::F10,
+        Key::F11,
+        Key::F12,
+        Key::F13,
+        Key::F14,
+        Key::F15,
+        Key::F16,
+        Key::F17,
+        Key::F18,
+        Key::F19,
+        Key::F20,
+        Key::F21,
+        Key::F22,
+        Key::F23,
+        Key::F24,
+        Key::F25,
+        Key::F26,
+        Key::F27,
+        Key::F28,
+        Key::F29,
+        Key::F30,
+        Key::F31,
+        Key::F32,
+        Key::F33,
+        Key::F34,
+        Key::F35,
+    ];
+    for (number, key) in (1..=35).zip(keys) {
+        assert_eq!(
+            typed_with(&[], key, ""),
+            [KeyEvent::from(KeyCode::F(number))]
+        );
+    }
+}
+
 /// On a Mac Option types, unless Control or Cmd is held too, and never where a key types nothing.
 #[test]
 fn option_types_characters_on_a_mac_and_is_alt_elsewhere() {
@@ -851,6 +898,13 @@ fn device_translates_mouse_events_within_offset_grid_rect() {
         |e| events.push(e),
     );
 
+    device.mouse_wheel(
+        MouseScrollDelta::LineDelta(0.0, 1.0),
+        20.0,
+        rect.cell_at(p4),
+        |e| events.push(e),
+    );
+
     let mouse = |kind, column, row, modifiers| {
         Event::Mouse(MouseEvent {
             kind,
@@ -884,6 +938,50 @@ fn device_translates_mouse_events_within_offset_grid_rect() {
             mouse(MouseEventKind::Moved, 1, 3, KeyModifiers::SHIFT),
             mouse(MouseEventKind::ScrollDown, 1, 3, KeyModifiers::SHIFT),
             mouse(MouseEventKind::ScrollDown, 1, 3, KeyModifiers::SHIFT),
+            mouse(MouseEventKind::ScrollUp, 1, 3, KeyModifiers::SHIFT),
         ]
     );
+}
+
+#[test]
+fn the_window_flag_installs_the_runner_even_without_a_terminal() {
+    use rig_harness::{describe::WindowRunner, harness_protocol::Invocation};
+
+    for (args, windowed) in [(vec![], false), (vec!["--window"], true)] {
+        let mut app = App::new();
+        app.insert_resource(Invoked {
+            args: crate::tests::need_ok!(Invocation::parse(&args)),
+            terminal: false,
+        })
+        .add_plugins(WindowPlugin);
+        assert_eq!(app.world().contains_resource::<WindowRunner>(), windowed);
+        if windowed {
+            assert!(app.runs_front(crate::FRONT));
+        }
+    }
+}
+
+#[test]
+fn ime_commit_and_multiline_paste_insert_at_the_cursor() {
+    use crate::tests::{press, push, typed, view_app};
+
+    let (mut app, _) = view_app();
+    press(&mut app, "a b left");
+    let mut device = Device::default();
+    device.ime_commit("日本", |event| push(&mut app, KeyInput::Event(event)));
+    app.update();
+    assert_eq!(typed(&app), "a日本b");
+
+    let paste = key_input(
+        PhysicalKey::KeyV,
+        Key::Character("V".into()),
+        ButtonState::Pressed,
+        Some("V"),
+        false,
+    );
+    device.state = ModifiersState::CONTROL | ModifiersState::SHIFT;
+    assert!(is_paste_gesture(&paste, device.modifiers()));
+    push(&mut app, KeyInput::Event(Event::Paste("x\ny".to_owned())));
+    app.update();
+    assert_eq!(typed(&app), "a日本x\nyb");
 }

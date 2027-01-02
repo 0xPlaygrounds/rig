@@ -1,7 +1,7 @@
 """Change the selected session's settings through the live page on both machines."""
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
-from lab import Machine, pair, wait
+from lab import Machine, pair, running, wait
 from model import serve
 import tomllib
 
@@ -57,8 +57,7 @@ a, b = Machine('alpha'), Machine('bravo')
 for machine in (a,b):
     with (machine.home/'settings.toml').open('a') as settings:
         settings.write("\n# keep\n[unknown]\nkey='SECRET_CANARY'\n[retry]\nmax_retries=7\n")
-    machine.start()
-try:
+with running(a, b):
     pair(a,b)
     peer = a.ask({'status':True})['peers'][0][0]
     failures = []
@@ -83,7 +82,3 @@ try:
                     finally:
                         path.write_text(before)
     assert not failures, failures
-finally:
-    for machine in (a,b):
-        machine.proc.terminate()
-        machine.proc.wait(5)

@@ -3,7 +3,7 @@ import os
 import shutil
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
-from lab import LAB, Machine, pair, wait
+from lab import LAB, Machine, pair, running, wait
 from model import serve
 
 
@@ -97,15 +97,9 @@ if packed:
             machine.env['CARGO_HOME'] = os.environ['GITHUB_WORKSPACE']
         binary = 'target/debug/rig-harness-agent'
         shutil.copy2(LAB/'seed/rig'/binary, machine.home/binary)
-a.start()
-b.start()
-try:
+with running(a, b):
     pair(a, b)
     peer = a.ask({'status': True})['peers'][0][0]
     with sync_playwright() as pw:
         for machine, node in [(a, 'local'), (b, peer)]:
             exercise(machine, node, pw)
-finally:
-    for machine in (a, b):
-        machine.proc.terminate()
-        machine.proc.wait(5)

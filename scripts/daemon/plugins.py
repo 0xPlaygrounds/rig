@@ -1,7 +1,7 @@
 """Turn a plugin on at a paired owner, rebuild, and keep the running agent if a build fails."""
 import json
 import subprocess as sp
-from lab import LAB, Machine, pair, wait
+from lab import LAB, Machine, pair, running, wait
 from model import serve
 
 
@@ -59,10 +59,5 @@ def scenario():
 
 serve()
 a, b = Machine('alpha'), Machine('bravo')
-a.start(); b.start()
-try:
+with running(a, b):
     scenario()
-finally:
-    for owner in (a,b):
-        owner.proc.terminate()
-        owner.proc.wait(5)

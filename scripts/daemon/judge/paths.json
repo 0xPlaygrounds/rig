@@ -1,0 +1,29 @@
+{
+  "received": "cedar",
+  "partial": "Growing",
+  "answer": "Growing taller.",
+  "after_close": [
+    true
+  ],
+  "setting": [
+    "7",
+    "6"
+  ],
+  "said": [
+    "cedar",
+    "My name is Sam Rivera."
+  ],
+  "speech": [
+    "Yes.",
+    "Answered My name is Sam Rivera."
+  ],
+  "model": [
+    [
+      "cedar"
+    ],
+    [
+      "cedar",
+      "My name is Sam Rivera."
+    ]
+  ]
+}

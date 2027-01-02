@@ -472,9 +472,8 @@ struct Mind {
     line: Option<Pick>,
     said: Option<String>,
     computer: Option<Mood>,
-    away: bool,
-    /// The node told something.
-    met: bool,
+    /// Unknown until the node answers or the connection fails.
+    online: Option<bool>,
     busy: usize,
     voice: Option<Box<dyn Voice>>,
     /// Whom each call is for, until nothing more comes of it.
@@ -799,8 +798,9 @@ impl Mind {
         let to = self.line.as_ref().or(call);
         let to = to.map(|to| format!("To {}", to.name));
         let away = "The node of this machine does not run. Nothing can be sent.";
-        let away = self.away.then(|| away.to_owned());
-        let ended = self.ended.as_ref().filter(|_| to.is_none() && !self.away);
+        let away = (self.online == Some(false)).then(|| away.to_owned());
+        let ended = self.ended.as_ref();
+        let ended = ended.filter(|_| to.is_none() && self.online != Some(false));
         let ended = ended.and_then(|ended| ended.says(&self.kept));
         let said = [to, away, self.said.clone(), ended].into_iter().flatten();
         let said = said.collect::<Vec<_>>().join("\n\n");
@@ -812,7 +812,7 @@ impl Mind {
                 // Or it is about to close.
                 _ => Talk::Held,
             },
-            reached: !self.away
+            reached: self.online.unwrap_or(true)
                 && self.ended.is_none()
                 && (self.whose().target.is_none() || self.whose().reached),
             hears: self.computer.is_none(),
@@ -908,7 +908,7 @@ fn see(
                 }
             }
             News::Computer(mood) => mind.computer = mood,
-            News::Node(there) => (mind.away, mind.met) = (!there, true),
+            News::Node(there) => mind.online = Some(there),
             News::Answer(revision, said) if revision == mind.pick.revision => {
                 mind.said = Some(said);
             }
@@ -1072,8 +1072,7 @@ where
             line: None,
             said: silent,
             computer: None,
-            away: false,
-            met: false,
+            online: None,
             busy: 0,
             voice,
             calls: BTreeMap::new(),
@@ -1138,7 +1137,7 @@ where
 /// She comes once the node said whom she is for, or is not there. By then a session
 /// that has this computer took its own fox away.
 fn appear(mut mind: ResMut<Mind>, mut there: Local<bool>, mut commands: Commands) {
-    if !*there && (mind.away || !mind.pick.name.is_empty() || mind.met) {
+    if !*there && (mind.online.is_some() || !mind.pick.name.is_empty()) {
         *there = true;
         commands.spawn((face::surface(), FoxWindow));
         if let Some(log) = &mut mind.log {

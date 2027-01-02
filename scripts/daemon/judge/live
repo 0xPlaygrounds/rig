@@ -1,0 +1,14 @@
+#!/bin/bash
+# In the same isolated image as the crossing and spoken trials.
+set -euo pipefail
+export PYTHONPATH=scripts/daemon PATH=/opt/py/bin:$PATH
+export LAB=$(mktemp -d)
+export RECORD=$PWD/target/judge/paths-$(date +%s%N).json
+mkdir -p target/judge
+echo "$RECORD"
+bash scripts/daemon/build.sh
+cp Cargo.lock plugins/rig-voice/Cargo.lock
+cargo build --manifest-path plugins/rig-voice/companion/Cargo.toml --features trial --target-dir target/fast
+ln -s "$PWD/target/fast/debug/rig-companion" "$LAB/rig-companion"
+DRIVER=judge/paths bash scripts/daemon/companion.sh
+diff -u scripts/daemon/judge/paths.json "$RECORD"

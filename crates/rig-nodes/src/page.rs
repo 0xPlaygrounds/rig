@@ -751,7 +751,7 @@ impl Page {
     }
 
     /// Removes only the drafts that were kept before a successful stop.
-    pub fn ended(&mut self, drafts: &[Unsent]) {
+    pub fn forget(&mut self, drafts: &[Unsent]) {
         for draft in drafts {
             let Some(it) = self.desk.all.get_mut(&draft.key) else {
                 continue;
