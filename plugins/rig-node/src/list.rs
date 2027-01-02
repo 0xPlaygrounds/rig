@@ -68,10 +68,11 @@ impl Lines<'_, '_> {
         if begun.0 != doing {
             *begun = (doing.clone(), now);
         }
-        let effort = effort.and_then(|it| it.0).map(|it| match it {
-            Reasoning::Off => "no reasoning".to_owned(),
-            Reasoning::Effort(effort) => effort.as_str().to_owned(),
-            Reasoning::Budget { tokens } => format!("{tokens} tokens"),
+        let effort = effort.and_then(|it| match it.0? {
+            Reasoning::Off => Some("no reasoning".to_owned()),
+            Reasoning::Effort(effort) => Some(effort.as_str().to_owned()),
+            Reasoning::Budget { tokens } => Some(format!("{tokens} tokens")),
+            _ => None,
         });
         let used = usage.filter(|_| !stale).and_then(LastUsage::context);
         let limit = connection
