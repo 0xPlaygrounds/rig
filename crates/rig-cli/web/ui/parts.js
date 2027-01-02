@@ -8,6 +8,7 @@ import { sessionCommands } from './commands.js'
 import { work } from './work.js'
 import { questions } from './questions.js'
 import { profile } from './profile.js'
+import { create } from './create.js'
 
 export const parts = [
   selection,
@@ -16,4 +17,5 @@ export const parts = [
   work,
   questions,
   profile,
+  create,
 ]

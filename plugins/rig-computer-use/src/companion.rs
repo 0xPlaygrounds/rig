@@ -380,7 +380,7 @@ fn say(node: &Node, words: &Words, tell: &impl Fn(News)) {
 fn start_fresh(node: &Node, pick: &Pick, tell: &impl Fn(News)) {
     let Some(target) = &pick.target else { return };
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let op = Op::NewAgent { id };
+    let op = Op::NewAgent { id, birth: None };
     let made = node.call(&Request {
         target: target.clone(),
         op,

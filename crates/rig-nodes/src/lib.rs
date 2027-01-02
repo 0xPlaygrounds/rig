@@ -95,6 +95,15 @@ impl SessionCommand {
     }
 }
 
+/// A new agent's optional name and directory on the owner's machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Birth {
+    pub incarnation: String,
+    pub name: String,
+    pub folder: String,
+}
+
 /// Retry a command with the same ID and identical arguments. It is done once
 /// for each peer and target.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +157,8 @@ pub enum Op {
     /// its conversation. The same id makes it once.
     NewAgent {
         id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        birth: Option<Birth>,
     },
     /// Closes the target with its sub-agents and keeps what they said, as `/agent close`
     /// does: not while it works, asks or is the last. The answer is [`Reply::Closed`] or

@@ -943,7 +943,7 @@ async fn session(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, S
             }
             Wanted::Fresh { target, id, .. } => {
                 let listing = inner.page.listing(&target);
-                let op = Op::NewAgent { id };
+                let op = Op::NewAgent { id, birth: None };
                 listing.map(|(target, _)| rig_nodes::Request { target, op })
             }
         };

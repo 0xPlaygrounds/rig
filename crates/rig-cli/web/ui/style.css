@@ -219,3 +219,7 @@ pre, code, .tool { font-variant-ligatures: none; }
 
 .work-warning .by { color: var(--warm); }
 .work-error .by { color: var(--red); }
+
+.new-agent { display: flex; flex-wrap: wrap; gap: 1ch; padding: 1ch var(--edge); }
+.new-agent input { flex: 1 1 40ch; min-width: 0; background: var(--band); }
+.new-agent .error { color: var(--red); }

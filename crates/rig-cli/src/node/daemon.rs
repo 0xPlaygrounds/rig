@@ -744,6 +744,7 @@ impl Desk {
                         if answer.is_closed() { continue; }
                         // Older owners hang up on an operation they cannot decode.
                         if !settings && matches!(req.op, Op::Settings { .. })
+                            || commands & 128 == 0 && matches!(&req.op, Op::NewAgent { birth: Some(_), .. })
                             || matches!(&req.op, Op::Command {command,..} if command.capability() & commands == 0) {
                             let _ = answer.send(Reply::Rejected(Reject::Denied));
                             continue;
