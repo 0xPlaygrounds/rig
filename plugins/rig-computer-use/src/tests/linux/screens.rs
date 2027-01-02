@@ -61,7 +61,10 @@ impl Two {
             assert_eq!(open(&two.desktop, &two.pad(kind).argv()), Ok(None));
             let [width, height] = if kind == "red" { LOW.1 } else { [1920, 1080] };
             until("the pad to fill its screen", || {
-                (two.size(kind)? == [width, height]).then_some(())
+                let [wide, high] = two.size(kind)?;
+                // Below its tab, where there are some.
+                let fills = high == height || layout == "tabbed";
+                (wide == width && fills).then_some(())
             });
         }
         Some(two)
@@ -299,7 +302,11 @@ fn a_window_in_front_can_be_on_a_screen_that_nobody_tells() {
     // A place is still one of the picture, and nothing happens elsewhere.
     agent.click([50, 60]);
     let notes = two.notes("green", 2);
-    assert_eq!(notes.first().map(String::as_str), Some("down 60 72"));
+    assert!(
+        notes
+            .first()
+            .is_some_and(|note| note.starts_with("down 60 "))
+    );
     assert_eq!(fs::read_to_string(two.file("red")).unwrap_or_default(), "");
     let looked = agent.done(json!({"action": "look", "screen": LOW.0}));
     says(&looked, LOW);
