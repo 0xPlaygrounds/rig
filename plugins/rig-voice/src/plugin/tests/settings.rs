@@ -89,3 +89,76 @@ fn an_unknown_provider_opens_nothing_and_is_named() {
         assert!(opened == Some(provider), "{named:?}");
     }
 }
+
+#[test]
+fn voice_settings_reach_the_call_without_changing_the_defaults() {
+    let settings = Settings::from_toml(
+        r#"[voice]
+provider = "gemini"
+openai_model = "one"
+gemini_model = "two"
+xai_model = "three"
+turn_detection = { type = "server_vad", threshold = 0.75 }
+voice = "Kore"
+barge_in = true
+echo_cancel = true
+gate = 215
+instructions = "Speak slowly."
+mute = true
+clip = "test.wav"
+wire = "private"
+debug = false
+record = true
+talk = "toggle"
+"#,
+    );
+    let result = settings.get::<VoiceSettings>("voice");
+    let Ok(voice) = result else {
+        panic!("{result:?}");
+    };
+    let voice = VoiceTuning::default().over(voice);
+    assert_eq!(voice.provider.as_deref(), Some("gemini"));
+    assert_eq!(voice.openai_model.as_deref(), Some("one"));
+    assert_eq!(voice.gemini_model.as_deref(), Some("two"));
+    assert_eq!(voice.xai_model.as_deref(), Some("three"));
+    assert_eq!(
+        json!(voice.turn_detection),
+        json!({ "type": "server_vad", "threshold": 0.75 })
+    );
+    assert_eq!(voice.voice.as_deref(), Some("Kore"));
+    assert!(voice.barge_in && voice.echo_cancel && voice.mute && voice.record);
+    assert_eq!(voice.gate, Some(215));
+    assert_eq!(voice.instructions.as_deref(), Some("Speak slowly."));
+    assert_eq!(voice.clip, Some("test.wav".into()));
+    assert_eq!(voice.wire, Some("private".into()));
+    assert_eq!(voice.debug, Some(false));
+    assert_eq!(voice.talk, Talk::Toggle);
+    let defaults = VoiceSettings::default();
+    assert_eq!(defaults.talk, Talk::Hold);
+    assert!(!defaults.record && !defaults.barge_in && !defaults.echo_cancel);
+}
+
+#[test]
+fn voice_commands_choose_the_provider_and_override_the_gate_for_this_session() {
+    use rig_harness::rig_ecs::commands::run_chosen;
+
+    let (mut app, _) = started(VoiceSettings {
+        gate: Some(200),
+        ..VoiceSettings::default()
+    });
+    let world = app.world_mut();
+    let agent = spawn_root(world, AgentId("main".into())).id();
+    // Dispatch directly, without a frame that would open a device or dial a provider.
+    run_chosen(agent, "voice pipeline").apply(world);
+    let wanted = world.resource::<VoiceWanted>();
+    assert_eq!(wanted.provider.as_deref(), Some("pipeline"));
+    assert!(world.resource::<Pipeline>().is_wanted(wanted));
+    run_chosen(agent, "voice off").apply(world);
+    let wanted = world.resource::<VoiceWanted>();
+    assert!(!world.resource::<Pipeline>().is_wanted(wanted));
+    run_chosen(agent, "voice-config gate 100").apply(world);
+    assert_eq!(world.resource::<VoiceTuning>().gate, Some(100));
+    run_chosen(agent, "voice-config gate default").apply(world);
+    assert_eq!(world.resource::<VoiceTuning>().gate, None);
+    assert_eq!(world.resource::<VoiceSettings>().gate, Some(200));
+}
