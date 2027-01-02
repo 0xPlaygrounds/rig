@@ -53,10 +53,10 @@ jobs:
           cargo test --locked --no-fail-fast -p rig-computer-use --lib -- face:: toy::body || result=1
           cargo test --locked --no-fail-fast -p rig-harness --lib -- companion roster || result=1
           cargo test --locked -p rig-harness --doc companion || result=1
-          cargo clippy $voice --no-deps --all-targets -- -D warnings || result=1
-          cargo clippy --manifest-path plugins/rig-voice/companion/Cargo.toml --target-dir target/voice --no-deps -- -D warnings || result=1
-          cargo clippy --manifest-path plugins/rig-voice/companion/Cargo.toml --target-dir target/voice --no-deps --features trial -p rig-companion -p rig-voice -- -D warnings || result=1
-          cargo clippy --locked --no-deps --all-targets -p rig-computer-use -p rig-harness --features rig-computer-use/companion-trial -- -D warnings || result=1
+          cargo clippy --keep-going $voice --no-deps --all-targets -- -D warnings || result=1
+          cargo clippy --keep-going --manifest-path plugins/rig-voice/companion/Cargo.toml --target-dir target/voice --no-deps -- -D warnings || result=1
+          cargo clippy --keep-going --manifest-path plugins/rig-voice/companion/Cargo.toml --target-dir target/voice --no-deps --features trial -p rig-companion -p rig-voice -- -D warnings || result=1
+          cargo clippy --locked --keep-going --no-deps --all-targets -p rig-computer-use -p rig-harness --features rig-computer-use/companion-trial -- -D warnings || result=1
           exit "$result"
   second:
     name: A line at once after another, on a desktop

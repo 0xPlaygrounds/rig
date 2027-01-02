@@ -422,7 +422,7 @@ impl Mind {
     fn sends(&mut self, wake: &Wake, to: Pick, text: String, is_spoken: bool) {
         self.hush();
         self.count += 1;
-        let spoken = Some(self.count).filter(|_| is_spoken);
+        let spoken = is_spoken.then_some(self.count);
         if to.revision == self.pick.revision {
             self.aloud = spoken;
         }

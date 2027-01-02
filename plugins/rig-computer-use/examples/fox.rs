@@ -8,7 +8,6 @@ fn main() -> rig_harness::prelude::AppExit {
     use std::sync::mpsc::channel;
     use std::time::Instant;
 
-    use rig_basics::orchestrator;
     use rig_computer_use::{COMPUTER_TOOL, ComputerPlugin, FoxPlugin};
     use rig_core::Model;
     use rig_harness::prelude::*;
@@ -61,8 +60,11 @@ fn main() -> rig_harness::prelude::AppExit {
             // The person's own work is on Rig's screen.
             let first = first_agent(world);
             world.insert_resource(ShownAgent(first));
-            if let (Some(agent), Some(model)) = (orchestrator::find(world), connect(&model)) {
-                world.entity_mut(agent).insert(model);
+            // The one she is for, as in a session from before.
+            let hers = (AgentId("orchestrator".into()), ToolAccess::all());
+            let hers = rig_harness::rig_ecs::spawn::spawn_root(world, hers).id();
+            if let Some(model) = connect(&model) {
+                world.entity_mut(hers).insert(model);
             }
         })
         .add_systems(

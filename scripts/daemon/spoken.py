@@ -111,7 +111,8 @@ def sentence(path):
     last = next(e['at'] for e in now if e['what'] == 'last sound')
     end = [e['at'] for e in now if e['what'] == 'cut' and e['more'].startswith('Ends')][-1]
     look = [e['at'] for e in now if e['what'] == 'cut' and e['more'] == 'Look'][-1]
-    there = [e['at'] for e in now if e['what'] == 'transcript'][-1]
+    # A sentence that ended first has its transcript only as it is told.
+    there = ([e['at'] for e in now if e['what'] == 'transcript' and e['at'] >= look] or [told['at']])[-1]
     first = next(e['at'] for e in now if e['what'] == 'sentence')
     return dict(text=said_by(told)[1], said=sum(e['what'] == 'told' and is_said(e) for e in now),
                 end=end - last, stt=told['at'] - end, agent=first - told['at'], sound=sounds['at'] - first,
