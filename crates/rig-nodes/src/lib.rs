@@ -464,7 +464,7 @@ pub enum Reply {
     Choices {
         /// The usual one, if the machine has one.
         model: Option<String>,
-        /// Others that were used there, without the usual one.
+        /// Recent models followed by available ones on that machine, without the usual one.
         models: Vec<String>,
         /// Where a folder that is no whole path begins.
         folder: String,

@@ -9,7 +9,7 @@ use rig_harness_protocol::{
     fs,
     launch::{Launch, Purpose},
 };
-use rig_nodes::{Op, PairedNode, Reject, Reply, Request, SessionRow, Target};
+use rig_nodes::{Op, PairedNode, Reject, Reply, Request, SessionCommand, SessionRow, Target};
 use rig_workspaces::hold::{HoldLayout, list_sessions};
 use serde_json::{Value, json};
 use std::{
@@ -37,6 +37,7 @@ type Work = (String, Request, oneshot::Sender<Reply>);
 struct Owner {
     row: SessionRow,
     continues: bool,
+    commands: u64,
     about: bool,
     /// Whether it knows [`Op::CloseAgent`].
     closes: bool,
@@ -194,7 +195,55 @@ impl Desk {
         }
         row
     }
-    fn choices(&self) -> Result<Reply> {
+    /// Read the catalogue where the plugins and credentials live. Never block a
+    /// new session on an unresponsive owner or send a new request to an old one.
+    async fn available_models(&self, peer: &str) -> Vec<String> {
+        let command = SessionCommand::ModelOptions;
+        let (tx, rx) = oneshot::channel();
+        {
+            let owners = self.owners.lock().await;
+            let Some((owner, first)) = owners.values().rev().find_map(|owner| {
+                if owner.commands & command.capability() == 0 || owner.queue.capacity() <= 1 {
+                    return None;
+                }
+                Some((owner, owner.row.agents.first()?))
+            }) else {
+                return Vec::new();
+            };
+            let request = Request {
+                target: Target {
+                    node: self.node.id(),
+                    session: owner.row.id.clone(),
+                    agent: first.agent.clone(),
+                },
+                op: Op::Command {
+                    incarnation: owner.row.incarnation.clone(),
+                    id: Uuid::new_v4().to_string(),
+                    command,
+                },
+            };
+            if owner
+                .queue
+                .try_send((peer.to_owned(), request, tx))
+                .is_err()
+            {
+                return Vec::new();
+            }
+        }
+        let Ok(Ok(Reply::Command(reply))) = timeout(Duration::from_millis(500), rx).await else {
+            return Vec::new();
+        };
+        reply
+            .pointer("/ok/models")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    }
+    async fn choices(&self, peer: &str) -> Result<Reply> {
+        let available = self.available_models(peer).await;
         let home = self.launcher.home();
         let settings = SettingsFile::read(&home.settings())?;
         let usual = settings.document.get("model");
@@ -209,6 +258,12 @@ impl Desk {
             }
         }
         models.truncate(30);
+        let mut seen: BTreeSet<_> = models.iter().cloned().collect();
+        models.extend(
+            available
+                .into_iter()
+                .filter(|name| Some(name.as_str()) != usual && seen.insert(name.clone())),
+        );
         let here = self.launcher.here.as_deref();
         Ok(Reply::Choices {
             model: usual.map(str::to_owned),
@@ -376,7 +431,7 @@ impl Desk {
             Op::ListAbout => return Ok(Reply::Sessions(self.sessions(&peer, true).await)),
             Op::Start { .. } => return self.launch(&peer, &req.op).await,
             Op::Started { id } => return self.started(&peer, id).await,
-            Op::Choices => return self.choices(),
+            Op::Choices => return self.choices(&peer).await,
             _ => {}
         }
         let queue = self.owners.lock().await.get(&req.target.session).map(|o| {
@@ -732,6 +787,7 @@ impl Desk {
                 queue,
                 about,
                 continues,
+                commands,
                 closes,
             },
         );
