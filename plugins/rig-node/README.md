@@ -64,7 +64,8 @@ rig node json stop "$session" --yes
 
 `start` takes a folder that is there and returns a `start` token. Match it to the `start` field in `list` once
 that session appears and use its `id` for `session`. `send` queues literal
-program input, not user instructions or slash commands. Append an agent ID to
+program input, not user instructions or slash commands. The receiver labels
+it with the sending machine’s name. Append an agent ID to
 `send` or `wait` to choose another agent instead of the first. `wait` reads
 the saved answer row for that message after the agent goes idle. Answers over
 8 MiB of JSON are refused. Errors go to stderr with a nonzero exit. Retry `wait`,

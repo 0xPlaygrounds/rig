@@ -223,6 +223,9 @@ pub enum Purpose<'a> {
     Node,
     /// The system browser opener, without launch state.
     Browser,
+    /// The Linux user manager's bus client for a detached process's scope.
+    #[cfg(target_os = "linux")]
+    Busctl,
     /// `stty`, on the launcher's terminal.
     Stty,
 }
@@ -488,6 +491,8 @@ impl Launch {
             } else {
                 "xdg-open"
             }),
+            #[cfg(target_os = "linux")]
+            Purpose::Busctl => self.bare("/usr/bin/busctl"),
             Purpose::Stty => self.bare("stty"),
         }
     }

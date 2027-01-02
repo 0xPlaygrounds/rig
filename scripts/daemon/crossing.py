@@ -59,7 +59,12 @@ def scripts():
     literal = '/quit\nλ & $(false)'
     first = run(there, 'send', right, literal)
     text = answer(there, first)
-    assert text.endswith(literal) and 'rig node json' in text
+    assert text.endswith(literal) and 'rig node json from alpha' in text
+    peer=a.ask({'status':True})['peers'][0][0]
+    rows=cli({'Read':{'after':None}},peer,right,first['agent'])['Snapshot']['rows']
+    report,=[row for row in rows if row.get('sent')==first['id']]
+    assert report['kind']=='report' and report['by']=='plugin rig node json from alpha'
+    print('PASS paired JSON message names the sending machine, not the receiver')
     print('PASS script sent multiline slash text as program input, not a command')
     relay = run(here, 'send', left, text)
     slow = run(there, 'send', right, 'PleaseRunAutomated')
@@ -286,7 +291,7 @@ def crossing():
     assert (work/'effects').read_text().splitlines()==['done']
     assert (work/'began').read_text().splitlines()==[str(work)]
     print('PASS terminal hangup mid-tool, same owner, exactly once, draft retained across half key')
-    view.send(b'/quit\r')
+    view.quit()
     wait(lambda:len(roster('local'))==1)
     assert view.close()
     assert second.close()
@@ -302,7 +307,8 @@ a,b=Machine('alpha'),Machine('bravo')
 a.start(); b.start()
 try:
     with sync_playwright() as pw:
-        browser=pw.chromium.launch(channel='chrome', headless=True)
+        channel='chrome' if Path('/opt/google/chrome/chrome').exists() else None
+        browser=pw.chromium.launch(channel=channel, headless=True)
         page=browser.new_page()
         page.on('pageerror',lambda why: print('browser error',why))
         crossing()

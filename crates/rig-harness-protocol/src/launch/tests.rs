@@ -104,11 +104,15 @@ fn children(launch: &Launch) -> Vec<Command> {
         Purpose::Rebuild,
         Purpose::Node,
         Purpose::Browser,
+        #[cfg(target_os = "linux")]
+        Purpose::Busctl,
         Purpose::Stty,
     ];
     // A new purpose fails to compile here until it is listed above.
     for purpose in all {
         match purpose {
+            #[cfg(target_os = "linux")]
+            Purpose::Busctl => {}
             Purpose::Cargo
             | Purpose::Install(_)
             | Purpose::Git(_)
