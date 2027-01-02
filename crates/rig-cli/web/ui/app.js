@@ -6,7 +6,7 @@ import { boxes } from './boxes.js'
 import { cutName, embroider, seedOf, stream } from './cloth.js'
 import { foxes } from './foxes.js'
 import { INK, fox as foxOn, head, kitOf } from './ink.js'
-import { called, lined, render } from './markdown.js'
+import { called, changes, lined, render } from './markdown.js'
 
 const $ = id => document.getElementById(id)
 const log = $('log')
@@ -40,7 +40,9 @@ const draw = {
     for (const [attribute, value] of Object.entries({ role: 'button', tabindex: 0, 'aria-expanded': false })) head.setAttribute(attribute, value)
     head.onclick = () => { if (getSelection().isCollapsed) toggle() }
     head.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle() } }
-    node.append(head, long('output', text))
+    const edits = changes(args)
+    if (edits.length) node.append(head, Object.assign(row('output edits', ''), {}), long('output', text)), node.children[1].append(...edits.map(([sign, line]) => row(sign === '+' ? 'new' : 'old', `${sign} ${line}`)))
+    else node.append(head, long('output', text))
     return node
   },
 }
@@ -312,7 +314,8 @@ function says({ about, status = '', state }) {
   $('doing').classList.toggle('asks', asks)
   const others = agents.filter(agent => agent.target !== target)
   const [busy, asking] = [others.filter(agent => agent.state === 'Working').length, others.filter(agent => agent.state === 'Waiting').length]
-  text('others', [asking && `${asking} asks you`, busy && `${busy} other${busy > 1 ? 's' : ''} working`].filter(Boolean).join(' · '))
+  text('asking', asking ? `${asking} asks you` : '')
+  text('others', busy ? `${busy} other${busy > 1 ? 's' : ''} working` : '')
   text('context', about?.context != null ? `${about.context}% context` : '')
 }
 setInterval(() => { if (busy && document.visibilityState === 'visible') says(agents.find(agent => agent.target === target) ?? {}) }, 1000)
@@ -404,6 +407,8 @@ const hear = {
 
 /** How far back the words in the box are of those the person sent here, or -1 for their own. */
 let recalled = -1
+let asksMenu = -1e9
+addEventListener('blur', () => { asksMenu = -1e9 })
 const sent = () => view.seen.map(told => JSON.parse(told)).filter(({ kind, by }) => kind === 'user' && !by).map(({ text }) => text).reverse()
 function recall(step, whose) {
   const [all, node] = [sent(), box.of(whose)]
@@ -419,7 +424,9 @@ function recall(step, whose) {
 function press(event, whose) {
   const plain = !event.isComposing && !event.ctrlKey && !event.altKey && !event.metaKey
   if (plain && event.key === 'Escape') { event.preventDefault(); if (runs !== null) rig.send({ t: 'stop', target, turn: runs }); return }
-  if (plain && event.key === '/' && box.of(whose).value === '') { event.preventDefault(); return rig.send({ t: 'menu', find: true }) }
+  // Until the list of commands has the keys, which takes a moment, what is typed is for it.
+  if (plain && event.timeStamp - asksMenu < 700 && event.key.length === 1) { event.preventDefault(); return rig.send({ t: 'menu', find: true, text: event.key }) }
+  if (plain && event.key === '/' && box.of(whose).value === '') { event.preventDefault(); asksMenu = event.timeStamp; return rig.send({ t: 'menu', find: true }) }
   const edge = { ArrowUp: 1, ArrowDown: -1 }[event.key]
   if (plain && edge && !event.shiftKey && recall(edge, whose)) return event.preventDefault()
   // As in the terminal: Enter says it now, and Tab once the turn is over. Without a turn, Tab goes on to the next control.

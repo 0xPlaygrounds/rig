@@ -18,7 +18,7 @@ iframe.shown { z-index: 1; pointer-events: auto; }
 #corner button, #corner select, #launch input { font: inherit; color: inherit; background: #1b1c21; border: 1px solid #7d818c; border-radius: 0; padding: 1px 1ch; }
 #corner button { cursor: pointer; }
 #bar button { margin-left: 1ch; }
-#corner button:hover, #corner :focus-visible { border-color: #f08a4b; color: #f08a4b; outline: 0; }
+#corner button:hover, #corner :is(button, input, select):focus-visible { border-color: #f08a4b; color: #f08a4b; outline: 0; }
 #launch { display: grid; gap: 4px; padding: 6px 1ch; width: 54ch; box-sizing: border-box; }
 #launch label { display: grid; grid-template-columns: 9ch 1fr; align-items: center; }
 #launch :is(input, select) { min-width: 0; width: 100%; box-sizing: border-box; }
@@ -26,7 +26,7 @@ iframe.shown { z-index: 1; pointer-events: auto; }
 #corner small { font-size: 1em; color: #a3a7b1; }
 #result { overflow-wrap: anywhere; }
 #result:empty, #why:empty { display: none; }
-#commands { display: flex; flex-direction: column; width: 40ch; max-height: 100vh; box-sizing: border-box; }
+#commands { outline: 0; display: flex; flex-direction: column; width: 42ch; max-height: 100vh; box-sizing: border-box; }
 #list { overflow-y: auto; }
 #find { font: inherit; color: inherit; background: #1b1c21; border: 0; outline: 0; padding: 0 1ch; }
 #list b { display: block; padding: 0 1ch; color: #7d818c; font-weight: 400; }

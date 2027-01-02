@@ -17,12 +17,22 @@
     if (port) port.postMessage(message); else early.push(message)
   }
 
+  /** When the commands were asked for. Until they have the keys, which takes a moment, what is pressed is for them too. */
+  let handing = -1e9
+  addEventListener('blur', () => { handing = -1e9 })
+  addEventListener('keydown', event => {
+    if (!event.isTrusted || event.timeStamp - handing > 700 || ['Control', 'Shift', 'Alt', 'Meta'].includes(event.key)) return
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    post({ then: event.key })
+  }, true)
   // These keys are Rig's, and no page gets them. One that a script made up is none.
   addEventListener('keydown', event => {
     const key = event.key === '=' ? '+' : event.key
     if (!event.isTrusted || event.isComposing || !event.ctrlKey || event.altKey || event.metaKey || !/^[b0-9+-]$/.test(key)) return
     event.preventDefault()
     event.stopImmediatePropagation()
+    if (key === 'b') handing = event.timeStamp
     post({ command: key })
   }, true)
 
