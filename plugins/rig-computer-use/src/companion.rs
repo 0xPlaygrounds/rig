@@ -266,6 +266,11 @@ fn start_fresh(node: &Node, pick: &Pick, tell: &impl Fn(News)) {
         target: target.clone(),
         op,
     });
+    if let Err(Lost::Unsent(why)) = &made {
+        eprintln!("no new agent: {why}");
+    } else if let Ok(reply) = &made {
+        eprintln!("asked for a new agent: {reply:?}");
+    }
     let Ok(Reply::Agent(made)) = made else {
         let why = "no new agent could be made, so this one stays";
         return tell(News::Told(format!("{}: {why}.", pick.name)));
@@ -275,6 +280,9 @@ fn start_fresh(node: &Node, pick: &Pick, tell: &impl Fn(News)) {
         ..target.clone()
     };
     let turned = node.ask(&json!({"set_pick":{"revision":pick.revision,"target":target}}));
+    if let Ok(said) = &turned {
+        eprintln!("turned to it: {said}");
+    }
     if turned.is_ok_and(|said| said.get("error").is_some()) {
         let why = "a new agent is there, and you had turned elsewhere by then";
         tell(News::Told(format!("{}: {why}.", pick.name)));
@@ -367,6 +375,9 @@ fn see(
         }
     }
     for did in did.read() {
+        if let Some(log) = &mut mind.log {
+            writeln!(log, "{}", json!({"did":format!("{did:?}")})).ok();
+        }
         match did {
             Did::Called if mind.pick.target.is_none() => {
                 mind.said = Some("There is no agent yet.".to_owned());

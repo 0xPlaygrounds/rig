@@ -172,6 +172,32 @@ def scenario():
     print('windows of the desktop:', sp.check_output(['swaymsg', '-t', 'get_tree', '-r'], text=True).count('"app_id"'))
     sp.run(['grim', str(LAB / 'first.png')])
 
+    # 8. Start fresh, here and on the other machine, while the old one works.
+    for i in (1, 2):
+        old = targets[i]
+        pick(old); fox.until('pick', lambda s: s['pick'] == old, 20, len(fox.seen()) - 1); time.sleep(.3)
+        fox.write(f'Slow-old-{i}')
+        wait(lambda: times(old, f'Slow-old-{i}') == 1)
+        at = fox.write('/fresh')
+        hit = fox.until('the new agent', lambda s: s['pick'] and s['pick']['agent'].startswith('fresh-'), 30, at)
+        check(f'a fresh agent {i}', bool(hit))
+        if not hit:
+            print('did', [x for x in fox.seen()[at:] if 'did' in x])
+            print('rows', [(r['kind'], r['text'][:80]) for r in read(old)])
+            print('asked here', a.ask({'call': {**old, 'op': {'NewAgent': {'id': f'direct-{i}'}}}}))
+            release.set(); time.sleep(1); release.clear()
+            continue
+        new = hit['pick']
+        check(f'in the same session {i}', (new['node'], new['session']) == (old['node'], old['session']))
+        at = fox.write(f'New-{i}')
+        check(f'the new one answers {i}', bool(fox.until('answer', lambda s: f'Answered New-{i}' in (s['said'] or ''), 40, at)))
+        check(f'without a past {i}', [r['text'] for r in read(new) if r['kind'] == 'user'] == [f'New-{i}'], read(new))
+        check(f'no old words in its request {i}', not any(f'New-{i}' in t[-1] and len(t) > 2 for t in requests if t))
+        release.set()
+        wait(lambda: any(f'Answered Slow-old-{i}' in r['text'] for r in read(old)))
+        check(f'the old one went on {i}', True)
+        release.clear()
+
     # 2. Each of the four sessions.
     for i, target in enumerate(targets):
         check(f'picked {i}', 'revision' in pick(target))
@@ -245,29 +271,6 @@ def scenario():
     hit = fox.until('back', lambda s: s['pick'] == targets[1], 30, fox.from_here)
     check('her pick after her own restart', bool(hit))
 
-    # 8. Start fresh, here and on the other machine, while the old one works.
-    for i in (1, 2):
-        old = targets[i]
-        pick(old); fox.until('pick', lambda s: s['pick'] == old, 20, len(fox.seen()) - 1); time.sleep(.3)
-        fox.write(f'Slow-old-{i}')
-        wait(lambda: times(old, f'Slow-old-{i}') == 1)
-        at = fox.write('/fresh')
-        hit = fox.until('the new agent', lambda s: s['pick'] and s['pick']['agent'].startswith('fresh-'), 30, at)
-        check(f'a fresh agent {i}', bool(hit))
-        if not hit:
-            release.set(); time.sleep(1); release.clear()
-            continue
-        new = hit['pick']
-        check(f'in the same session {i}', (new['node'], new['session']) == (old['node'], old['session']))
-        at = fox.write(f'New-{i}')
-        check(f'the new one answers {i}', bool(fox.until('answer', lambda s: f'Answered New-{i}' in (s['said'] or ''), 40, at)))
-        check(f'without a past {i}', [r['text'] for r in read(new) if r['kind'] == 'user'] == [f'New-{i}'], read(new))
-        check(f'no old words in its request {i}', not any(f'New-{i}' in t[-1] and len(t) > 2 for t in requests if t))
-        release.set()
-        wait(lambda: any(f'Answered Slow-old-{i}' in r['text'] for r in read(old)))
-        check(f'the old one went on {i}', True)
-        release.clear()
-
     # 9. What she costs at rest, after all this.
     time.sleep(8)
     def ticks():
@@ -333,4 +336,5 @@ finally:
         m.proc.terminate()
         m.proc.wait(5)
 print('FAILED', failed)
+print('COMPANION', (LAB / 'companion.log').read_text()[-3000:])
 raise SystemExit(bool(failed))
