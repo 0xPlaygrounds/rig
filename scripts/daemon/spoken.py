@@ -48,6 +48,8 @@ class Near(BaseHTTPRequestHandler):
 voice = LAB / 'voice'
 voice.mkdir()
 failed = []
+# The measurements take longer than all checks together, so they are a run of their own.
+SPEEDS = 'SPEEDS' in os.environ
 
 
 class Model(scripted.Model):
@@ -359,7 +361,7 @@ def scenario():
     sp.run(['grim', '-s', '2', '-g', '620,440 660x280', str(LAB / 'listening.png')])
     time.sleep(1)
     times, expected = [], []
-    for n, (who, text) in enumerate(SENTENCES):
+    for n, (who, text) in enumerate(SENTENCES if SPEEDS else SENTENCES[:4]):
         got = sentence(clips[n])
         check(f'heard and answered aloud: {text}', bool(got))
         if got:
@@ -407,10 +409,11 @@ def scenario():
     wait(lambda: seen()[-1]['mood'] != 'Listening')
     Near.made['Yes.', False] = Near.made['Yes.', True] = bytes(4800)
     by_hand()
-    for look in (480, 240):
-        paced(look)
     goes_on()
-    brisk()
+    if SPEEDS:
+        for look in (480, 240):
+            paced(look)
+        brisk()
     quits()
 
 

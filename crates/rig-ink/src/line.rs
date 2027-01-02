@@ -125,7 +125,7 @@ impl Line {
         // Among a few they would all look like Ink.
         let wild = match self.0.len() {
             _ if wild => 0.95,
-            ..YOUNG => 0.75,
+            ..YOUNG => 0.95,
             _ => 0.45,
         };
         let mut kits = Vec::new();
