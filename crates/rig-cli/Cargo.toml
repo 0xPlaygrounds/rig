@@ -36,8 +36,10 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
 subtle = "2"
+syntect.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time"] }
+two-face.workspace = true
 unicode-width.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 

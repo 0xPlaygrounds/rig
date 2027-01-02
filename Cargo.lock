@@ -14869,8 +14869,10 @@ dependencies = [
  "sha2 0.11.1",
  "socket2 0.6.3",
  "subtle",
+ "syntect",
  "tempfile",
  "tokio",
+ "two-face",
  "unicode-width",
  "uuid",
 ]
