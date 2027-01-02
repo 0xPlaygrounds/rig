@@ -183,18 +183,6 @@ pub fn main() -> ExitCode {
             node::ended(&home, run::run(launch, rest, safe))
         }
         #[cfg(unix)]
-        [] | ["--terminal"] | ["--window"] | ["-r" | "--resume", _]
-            if !safe
-                && launch.carry.reason.is_none()
-                && (launch.terminal || args == ["--window"]) =>
-        {
-            match node::enabled(&home) {
-                Ok(true) => node::launch(&launch, args == ["--window"], args.get(1).copied()),
-                Ok(false) => run::run(launch, &args, safe),
-                Err(error) => Err(error),
-            }
-        }
-        #[cfg(unix)]
         ["node", command @ ..] => node::run(&launch, command),
         #[cfg(not(unix))]
         ["node", ..] => return run::refused("`rig node` needs Linux or macOS"),
@@ -214,6 +202,20 @@ pub fn main() -> ExitCode {
             Ok(ExitCode::SUCCESS)
         }
         ["help", command] => Ok(help(&home, command)),
+        #[cfg(unix)]
+        _ if !safe
+            && launch.carry.reason.is_none()
+            && (launch.terminal || args.contains(&"--window"))
+            && args.first().is_none_or(|word| {
+                word.starts_with('-') && !matches!(*word, "-p" | "--print" | "--json")
+            }) =>
+        {
+            match node::enabled(&home) {
+                Ok(true) => node::launch(launch, &args),
+                Ok(false) => run::run(launch, &args, safe),
+                Err(error) => Err(error),
+            }
+        }
         _ => run::run(launch, &args, safe),
     };
     result.unwrap_or_else(|failure| {

@@ -23,12 +23,17 @@ pub(super) fn run(launch: &Launch, args: &[&str]) -> Result<Value, Box<dyn Error
         ),
     };
     let id = Uuid::new_v4().to_string();
-    if let ["start", folder] = args {
+    if let ["start", folder, options @ ..] = args {
+        let model = match options {
+            [] => None,
+            ["--model" | "-m", model] => Some((*model).to_owned()),
+            _ => return Err(super::USAGE.into()),
+        };
         let op = Op::Start {
             id: id.clone(),
             folder: (*folder).into(),
             resume: None,
-            model: None,
+            model,
         };
         return match call(launch, &target, op)? {
             Reply::Starting => Ok(json!({"start":id})),

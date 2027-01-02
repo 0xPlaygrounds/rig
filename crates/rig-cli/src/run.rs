@@ -1368,14 +1368,9 @@ impl Drop for TypeAhead {
     }
 }
 
-/// Ask only on the caller's terminal. The launcher checks the selected build
-/// again without prompting, including after every reload.
+/// Read plugin options against the build that will start in the holder.
 #[cfg(unix)]
-pub(crate) fn before_hold(
-    launch: &Launch,
-    command: &mut Command,
-    window: bool,
-) -> Result<bool, Box<dyn Error>> {
+pub(crate) fn before_hold(launch: &Launch) -> Result<AgentDescription, Box<dyn Error>> {
     let home = launch.home();
     let output = build_output(!launch.terminal);
     let report = {
@@ -1392,15 +1387,21 @@ pub(crate) fn before_hold(
         // A busy build must not prevent an unattended start being found and stopped.
         if lock.is_some() {
             let built = rebuild(launch, None, output, false)?.is_none();
-            let report = candidate(launch, built)?;
-            if window && !supports_window(&report) {
-                return Err(WINDOW_REQUIRED.into());
-            }
-            report
+            candidate(launch, built)?
         } else {
             last_report(&home).unwrap_or_default()
         }
     };
+    Ok(report)
+}
+
+/// Ask only on the caller's terminal. The holder checks again without prompting.
+#[cfg(unix)]
+pub(crate) fn held_secrets(
+    launch: &Launch,
+    command: &mut Command,
+    report: &AgentDescription,
+) -> Result<bool, Box<dyn Error>> {
     for secret in &report.secrets {
         let variable = OsString::from(secret_variable(&secret.name));
         if !launch.secrets.contains_key(&variable) {
