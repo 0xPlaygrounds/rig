@@ -1,4 +1,4 @@
-//! The fox's window on macOS without Rig, a coloured square in her place, for the tests to use as a
+//! The fox's window on macOS without Rig, a striped square in her place, for the tests to use as a
 //! person does. It takes commands as lines, and writes what it hears as lines.
 
 // As in the crate, where they are found.
@@ -161,14 +161,23 @@ mod mac {
             height: px(her().height()),
             ..Default::default()
         };
-        // Her fur, which the tests look for.
-        let fur = BackgroundColor(Color::srgb_u8(226, 112, 58));
-        commands.spawn((
-            place(her().min.x, her().width()),
-            fur,
-            UiTargetCamera(camera),
-            Hers,
-        ));
+        // The screen probe recognizes white strokes one cell wide between black cells.
+        let cell = crate::figure::CELL as f32;
+        let edge = (her().width() - cell) / 2.0;
+        let mut x = her().min.x;
+        for (width, color) in [
+            (edge, Color::BLACK),
+            (cell, Color::WHITE),
+            (edge, Color::BLACK),
+        ] {
+            commands.spawn((
+                place(x, width),
+                BackgroundColor(color),
+                UiTargetCamera(camera),
+                Hers,
+            ));
+            x += width;
+        }
         let none = BackgroundColor(Color::NONE);
         let left = her().min.x - 4.0;
         commands.spawn((
