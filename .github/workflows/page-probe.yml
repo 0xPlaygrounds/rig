@@ -1,0 +1,28 @@
+# Temporary: what Firefox says of a script that an extension puts into a page.
+name: Page probe
+on:
+  push:
+    branches: [nodes/page-probe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth python3-xlib
+          firefox --version
+          xvfb-run -a -s '-screen 0 1100x900x24' node scripts/probe/probe.js
+          sudo mkdir -p /etc/firefox/policies
+          echo '{"policies":{"3rdparty":{"Extensions":{"uBlock0@raymondhill.net":{"toOverwrite":{"filters":["localhost##+js(set, uboProbe, 7)","*##+js(set, uboProbe, 7)"]}}}}}}' | sudo tee /etc/firefox/policies/policies.json
+          curl -fsSL -o /tmp/ubo.xpi https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi
+          ls -l /tmp/ubo.xpi
+          xvfb-run -a -s '-screen 0 1100x900x24' node scripts/probe/probe.js ubo /tmp/ubo.xpi

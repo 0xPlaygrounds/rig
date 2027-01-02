@@ -1,0 +1,1 @@
+browser.contentScripts.register({ matches: ['<all_urls>'], allFrames: true, runAt: 'document_start', js: [{ code: `{ const s = document.createElement('script'); s.textContent = '/*EXT registered*/ window.extRegistered = 1'; document.documentElement.append(s); s.remove() }` }] })
