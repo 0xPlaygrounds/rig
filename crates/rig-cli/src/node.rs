@@ -48,7 +48,7 @@ pub(super) fn enabled(home: &Home) -> Result<bool, Box<dyn Error>> {
 
 /// Move a detached child out of the terminal's systemd unit before it starts work.
 #[cfg(target_os = "linux")]
-pub(crate) fn scope(kind: &str) -> io::Result<()> {
+pub(crate) fn scope(launch: &Launch, kind: &str) -> io::Result<()> {
     let uid = rustix::process::geteuid().as_raw();
     let group = || fs::read_to_string("/proc/self/cgroup");
     let manager = format!("/user@{uid}.service/");
@@ -58,7 +58,8 @@ pub(crate) fn scope(kind: &str) -> io::Result<()> {
     let unit = format!("rig-{kind}-{}.scope", uuid::Uuid::new_v4());
     // Keep the original PID, environment and holder handshake descriptors. Only
     // the PID goes to the user manager, not the launcher's environment.
-    let result = Command::new("/usr/bin/busctl")
+    let result = launch
+        .build_child(Purpose::Busctl)
         .env_clear()
         .args([
             &format!("--address=unix:path=/run/user/{uid}/bus"),
@@ -180,7 +181,7 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
         ["serve" | "--detached"] => {
             #[cfg(target_os = "linux")]
             if words == ["--detached"] {
-                scope("node")?;
+                scope(launch, "node")?;
             }
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
