@@ -336,6 +336,8 @@ def ending(machine, run):
             for anyway in (False, True):
                 start()
                 page.goto(Path(a.ask({'open': 'current'})).as_uri(), wait_until='commit')
+                # The session before it may be in the row for a moment yet.
+                expect(tabs).to_have_count(1, timeout=15000)
                 tabs.first.click(timeout=15000)
                 command('t')
                 page.keyboard.type('Copper')
