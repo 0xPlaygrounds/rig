@@ -8,6 +8,7 @@ import { sessionCommands } from './commands.js'
 import { work } from './work.js'
 import { questions } from './questions.js'
 import { profile } from './profile.js'
+import { panels } from './panels.js'
 import { create } from './create.js'
 import { kin } from './kin.js'
 import { line } from './line.js'
@@ -19,6 +20,7 @@ export const parts = [
   work,
   questions,
   profile,
+  panels,
   create,
   kin,
   line,
