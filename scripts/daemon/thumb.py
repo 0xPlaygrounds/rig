@@ -16,11 +16,15 @@ MEASURE = '''() => {
     it.scrollIntoView({ block: 'nearest' })
     const box = it.getBoundingClientRect(), x = box.x + box.width / 2, y = box.y + box.height / 2
     const mine = at => { const hit = document.elementFromPoint(x, at); return !!hit && (it.contains(hit) || hit.closest('label')?.contains(it)) }
-    if (!mine(y)) { found.push([it.localName, it.id || it.className || it.type, (it.ariaLabel || it.textContent || it.placeholder || '').trim().slice(0, 30), 0]); continue }
+    if (!mine(y)) { found.push([it.localName, it.id || it.className || it.type, (it.ariaLabel || it.textContent || it.placeholder || '').trim().slice(0, 30), 0, 0]); continue }
     let [up, down] = [y, y]
     while (up > 0 && y - up < 60 && mine(up - 1)) up--
     while (down < innerHeight && down - y < 60 && mine(down + 1)) down++
-    found.push([it.localName, it.id || it.className || it.type, (it.ariaLabel || it.textContent || it.placeholder || '').trim().slice(0, 30), Math.round(down - up)])
+    let [left, right] = [x, x]
+    const beside = at => { const hit = document.elementFromPoint(at, y); return !!hit && it.contains(hit) }
+    while (left > 0 && x - left < 60 && beside(left - 1)) left--
+    while (right < innerWidth && right - x < 60 && beside(right + 1)) right++
+    found.push([it.localName, it.id || it.className || it.type, (it.ariaLabel || it.textContent || it.placeholder || '').trim().slice(0, 30), Math.round(down - up) + 1, Math.round(right - left) + 1])
   }
   return found
 }'''
@@ -109,10 +113,10 @@ with sync_playwright() as play:
                     page.wait_for_timeout(350)
                     page.screenshot(path=OUT / f'{name}-{high}.png')
                     print(f'{name} {high}', page.evaluate(LOOKS), flush=True)
-                    for kind, which, words, tall in page.evaluate(MEASURE):
-                        if tall < LEAST:
+                    for kind, which, words, tall, wide in page.evaluate(MEASURE):
+                        if min(tall, wide) < LEAST:
                             low.append((name, high, which, words, tall))
-                            print('  LOW', tall, kind, which, '|', words, flush=True)
+                            print('  LOW', tall, wide, kind, which, '|', words, flush=True)
                 except Exception as error:
                     print('FAILED', name, high, ' '.join(str(error).split())[:200], flush=True)
                     low.append((name, high, 'failed', '', 0))
