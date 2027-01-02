@@ -213,6 +213,7 @@ debug = false
 
 [profile.release]
 lto = true
+codegen-units = 1
 opt-level = "s"
 
 # The search of the kernel laws (rig-ecs's `laws` test): it plays thousands of
