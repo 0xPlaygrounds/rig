@@ -8,6 +8,7 @@ pub mod echo;
 pub mod engine;
 mod pipeline;
 mod plugin;
+mod sentence;
 mod sentences;
 pub mod trace;
 
