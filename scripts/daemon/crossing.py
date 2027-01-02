@@ -93,7 +93,8 @@ def crossing():
     for node,m in nodes:
         for folder in ('page','terminal','automation'):
             (m.work/folder).mkdir()
-        page.click('#new')
+        page.keyboard.press('Control+b')
+        page.keyboard.press('n')
         page.select_option('#machine',node)
         page.fill('#folder','page')
         print('page start',m.name)

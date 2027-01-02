@@ -2,6 +2,7 @@
 ends and names a session. Each line that passed says so."""
 import json
 from pathlib import Path
+import re
 import subprocess as sp
 from playwright.sync_api import expect, sync_playwright
 from lab import Machine, wait
@@ -46,22 +47,26 @@ def says(text):
     box().press('Enter')
 
 
+def command(key):
+    """As the person does it: Ctrl+B, and then the key."""
+    page.keyboard.press('Control+b')
+    expect(page.locator('#commands')).to_be_visible()
+    page.keyboard.press(key)
+
+
 def uncovered(what):
-    """Nothing of the tab lies over the page, and the last agent can be pressed."""
-    strip = page.locator('#top').bounding_box()
+    """The row of names is the last line, and the last agent can be pressed."""
     below = page.locator('iframe.shown').bounding_box()
-    assert strip['y'] + strip['height'] <= below['y'] + .5, (what, strip, below)
-    assert below['y'] + below['height'] <= 800.5 and below['width'] == 1280, (what, below)
-    for control in page.locator('#top button:visible').all():
-        it = control.bounding_box()
-        assert it['x'] >= 0 and it['x'] + it['width'] <= 1280, (what, it)
+    assert below['x'] == below['y'] == 0 and below['width'] == 1280 and below['height'] == 800, (what, below)
+    row = frame().locator('#agents').bounding_box()
+    assert row['y'] + row['height'] >= 799 and row['height'] < 45, (what, row)
     # It fails if anything else would get the click.
     frame().locator('#agents button').last.click()
 
 
 def begins(folder, model=None):
     if not page.locator('#launch').is_visible():
-        page.click('#new')
+        command('n')
     expect(page.locator('#model option').first).to_have_text(USUAL)
     page.fill('#folder', folder)
     if model:
@@ -73,17 +78,16 @@ def looks():
     """Of a session that works and is in sight, while the tab asks something."""
     # The page hears of it a moment after the session itself knows.
     expect(frame().locator('#agents button[aria-current=true]')).to_have_attribute('data-state', 'Working', timeout=15000)
-    mark = frame().locator('#agents button[aria-current=true]').evaluate('it => getComputedStyle(it, "::before").content')
-    assert '▶' in mark, mark
-    colors = [page.locator(it).first.evaluate('it => getComputedStyle(it).backgroundColor') for it in ('#bar button', '#new')]
-    assert colors[0] == colors[1], colors
+    expect(frame().locator('#agents button[aria-current=true] .mark')).to_have_text('●')
+    expect(frame().locator('#model')).to_have_text('qwen3')
+    expect(frame().locator('#doing')).to_contain_text('running tools…')
     expect(frame().locator('.tool .head').first).to_have_text(f'running: {COMMAND}')
-    assert 'alpha' not in ' '.join([*tabs().all_inner_texts(), page.locator('#here').inner_text()])
-    print('PASS working and in sight differ, buttons match, a command reads as one, one machine goes unnamed')
+    assert 'alpha' not in ' '.join(tabs().all_inner_texts())
+    print('PASS the marks and the line of status, a command reads as one, one machine goes unnamed')
 
 
 def no_numbers():
-    text = ' '.join([*tabs().all_inner_texts(), page.locator('#here').inner_text()])
+    text = ' '.join(tabs().all_inner_texts())
     assert not [row['id'] for row in roster() if row['id'] in text], text
 
 
@@ -111,11 +115,11 @@ def person():
     says('PleaseRun the roof')
     wait(lambda: (a.work/'house/began').exists())
     assert models[-1] == 'qwen3', models
-    page.click('#end')
+    command('x')
     expect(page.locator('#bar')).to_contain_text('still working')
     looks()
     page.click('#bar button:text("Leave it")')
-    page.click('#fresh')
+    command('t')
     expect(page.locator('#bar')).to_contain_text('still working')
     page.click('#bar button:text("Start a new agent")')
     expect(shown()).to_contain_text('new agent', timeout=15000)
@@ -133,15 +137,16 @@ def person():
     assert (a.work/'house/effects').read_text().splitlines() == ['done']
     wait(lambda: all(agent['state'] == 'done' for agent in roster()[0]['agents']))
     expect(frame().locator('#agents [data-state=Done]')).to_have_count(2, timeout=15000)
-    page.click('#fresh')
+    command('t')
     expect(tabs()).to_have_count(3, timeout=15000)
     expect(shown()).to_contain_text('new agent', timeout=15000)
     assert page.locator('#bar').is_hidden()
     no_numbers()
     print('PASS a new agent has an empty conversation, and nothing is asked while all rests')
 
-    page.click('#new')
-    uncovered('the form is open')
+    command('n')
+    page.locator('#folder').press('Escape')
+    uncovered('the form was closed')
     begins(str(a.work/'house'), OTHER)
     # Somebody who writes meanwhile stays where they write.
     box().fill('half a tho')
@@ -190,8 +195,8 @@ def person():
     print('PASS the number tells two of one name apart')
 
     for left in (3, 2):
-        expect(page.locator('#here')).to_contain_text('house · new', timeout=15000)
-        page.click('#end')
+        expect(shown()).to_contain_text('house · new', timeout=15000)
+        command('x')
         wait(lambda: len(roster()) == left)
         expect(page.locator('#bar')).not_to_contain_text('still working')
         if left == 3:
@@ -204,7 +209,7 @@ def person():
     (a.work/'house/began').unlink()
     says('PleaseRun again')
     wait(lambda: (a.work/'house/began').exists())
-    page.click('#end')
+    command('x')
     page.click('#bar button:text("End it")')
     wait(lambda: len(roster()) == 1)
     expect(shown()).to_contain_text('PleaseRun the roof', timeout=15000)
@@ -216,7 +221,7 @@ def person():
     settings = a.home/'settings.toml'
     before = settings.read_text()
     settings.write_text('not = [toml')
-    page.click('#new')
+    command('n')
     page.fill('#folder', 'house')
     page.click('#launch button')
     expect(page.locator('#result')).to_contain_text('Not started.', timeout=15000)
@@ -232,7 +237,7 @@ def pick():
 
 
 def ends(left):
-    page.click('#end')
+    command('x')
     wait(lambda: len(roster()) == left)
 
 
@@ -241,14 +246,14 @@ def picks(first):
     gone = 'cannot be reached now'
     assert pick()['target']['session'] == first['id'] and pick()['revision'] == 1, pick()
     # It is open still, with what it knew while the settings were broken.
-    page.click('#new')
+    page.locator('#folder').press('Escape')
     expect(page.locator('#launch')).to_be_hidden()
     ends(0)
     begins('house')
     expect(page.locator('#launch')).to_be_hidden(timeout=90000)
     second, = roster()
     wait(lambda: pick()['target']['session'] == second['id'], 10)
-    expect(tabs().first).to_contain_text('(fox)', timeout=15000)
+    expect(frame().locator('#agents button').first).to_have_attribute('title', re.compile(r'\(fox\)'), timeout=15000)
     expect(frame().locator('#nodes')).not_to_contain_text(gone)
     print('PASS a pick that nobody made goes on to the next agent')
     begins('house')
@@ -256,11 +261,11 @@ def picks(first):
     # An agent that is gone stays as long as it has a draft.
     expect(tabs().filter(has_text='house · new')).to_have_count(2, timeout=15000)
     third = next(row for row in roster() if row['id'] != second['id'])
-    expect(page.locator('#here')).to_contain_text(third['id'], timeout=15000)
+    expect(shown()).to_contain_text(third['id'], timeout=15000)
     frame().locator('#talk').click()
     wait(lambda: pick()['target']['session'] == third['id'], 10)
     ends(1)
-    expect(frame().locator('#agents [data-state=Unknown]').filter(has_text='(fox)')).to_contain_text('no longer there', timeout=15000)
+    expect(frame().locator('#agents [data-state=Unknown][title*="(fox)"]')).to_have_attribute('title', re.compile('no longer there'), timeout=15000)
     page.wait_for_timeout(5000)
     assert pick()['target']['session'] == third['id'], pick()
     print('PASS a pick that the person made stays')
@@ -286,7 +291,7 @@ try:
             person()
         except BaseException:
             page.screenshot(path='page.png')
-            print('strip:', page.locator('#top').inner_text(), '| bar:', page.locator('#bar').inner_text())
+            print('commands:', page.locator('#commands').is_visible(), '| bar:', page.locator('#bar').inner_text())
             print('agents:', tabs().all_inner_texts(), roster())
             raise
         browser.close()
