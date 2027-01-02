@@ -296,6 +296,12 @@ pub trait ReplayTarget: std::fmt::Debug + WasmCompatSync {
         false
     }
 
+    /// The non-blank instructions this wire sends as their own block ahead
+    /// of every request's system prompt. A bound item is bound to them too.
+    fn instructions(&self) -> Option<&str> {
+        None
+    }
+
     /// Whether `request` asks the provider to drop an item bound to another
     /// context itself (Anthropic's `drop_block`), so a turn made under
     /// another context replays verbatim rather than as another model's.
@@ -571,7 +577,8 @@ impl Default for Request {
 }
 
 /// The fingerprint of `request`'s tool definitions, by name, and of its
-/// system prompt as [`adapt`] sends it to `model` on `target`: what a
+/// system prompt as [`adapt`] sends it to `model` on `target`, after the
+/// target's own [`instructions`](ReplayTarget::instructions): what a
 /// context-bound item was made under. The prompt is the leading non-blank
 /// system messages, or every one when the target folds them into one, so
 /// the request before `adapt` and after it give the same fingerprint.
@@ -602,6 +609,9 @@ pub(crate) fn context_of(
     if folds && system.len() > 1 {
         joined = system.join("\n\n");
         system = vec![joined.as_str()];
+    }
+    if let Some(instructions) = target.instructions() {
+        system.insert(0, instructions);
     }
     if raw.is_empty() {
         crate::message::Fingerprint::of_canonical(&("context", tools, &system))

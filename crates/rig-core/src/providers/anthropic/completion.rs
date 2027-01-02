@@ -259,6 +259,10 @@ fn base(
         &request.chat_history,
         takes_mid_conversation_system(&wire.facts, model),
     );
+    let instructions = wire.instructions();
+    if let Some(instructions) = instructions {
+        system.insert(0, text(instructions));
+    }
     let ids = WireIds::for_target(&history, wire, model);
     let mut messages: Vec<Value> = Vec::new();
     // A turn's wire position and the end of its prefix differ when the
@@ -283,7 +287,9 @@ fn base(
             completion::CachePoint::Tools => Some(Spot::Tools),
             completion::CachePoint::System => Some(Spot::System),
             completion::CachePoint::SystemPrefix(count) => {
-                (count >= 1 && count <= leading_system_blocks).then_some(Spot::SystemBlock(count))
+                (count >= 1 && count <= leading_system_blocks).then_some(Spot::SystemBlock(
+                    count + usize::from(instructions.is_some()),
+                ))
             }
             completion::CachePoint::Messages(turns) => ending(turns),
             completion::CachePoint::Within { message, items } => {
