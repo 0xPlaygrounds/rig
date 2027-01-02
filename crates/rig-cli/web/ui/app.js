@@ -308,7 +308,8 @@ const hear = {
   chat(chat) {
     // Else it is of one that was in sight before.
     if (!box.isOf(chat.target)) return
-    if (target === null) { turn(); box.of(target).focus() }
+    // The box is out of sight while there is no agent, and then takes no focus.
+    if (target === null) { turn(); dress(); box.of(target).focus() }
     turnTo(chat)
     if (opening) place = chat.place
     opening = false
