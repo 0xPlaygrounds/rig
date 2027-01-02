@@ -59,7 +59,7 @@ export function panels(page) {
         const item = groups.flatMap(g => g.items).find(i => i.key === issue.key)
         if (item) Object.assign(item, issue)
       }
-      form = settings(root, { groups, machine, ...place }, act, close)
+      form = settings(root, { groups, machine, history: result.history, undo: result.undo, ...place }, act, close)
       root.focus()
     }
     async function read() {
@@ -75,15 +75,16 @@ export function panels(page) {
       } finally { reading = false }
     }
     async function act(op, item, value) {
-      if (!item || saving || !current()) return
+      if ((!item && op !== 'undo') || saving || !current()) return
       saving = true
-      const request = { op, revision, path: item.path }
+      const request = { op, revision, path: item?.path }
       try {
         if (op === 'set') request.value = parse(item, value)
         const result = await call(request)
         if (current()) show(result)
       } catch (error) {
         if (!current()) return
+        if (op === 'undo') { problem(error.text); return }
         const issue = { key: item.key, wrong: item.secret ? 'The secret could not be saved. Check its value and try again.' : error.text, typed: item.secret ? undefined : value }
         if (error.why === 'conflict') {
           try {

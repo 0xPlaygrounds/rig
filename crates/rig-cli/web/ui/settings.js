@@ -49,8 +49,19 @@ export function settings(root, data, act, leaves) {
   }, leaves)
   root.className = 'panel settings'
   root.tabIndex = -1
-  root.replaceChildren(element('header', {}, element('b', { textContent: `Settings · ${data.machine}` }), search, element('button', { type: 'button', textContent: 'Esc', title: 'Close', onclick: leaves })), element('div', { className: 'body' }, side, list), foot)
+  const header = element('header', {}, element('b', { textContent: `Settings · ${data.machine}` }), search)
+  const history = element('details', { className: 'history', open: data.expanded ?? false })
+  if (data.history?.length) {
+    header.append(element('button', { type: 'button', textContent: 'Undo', disabled: !data.undo, onclick: () => act('undo') }))
+    history.append(element('summary', { textContent: `Recent changes · ${data.history.length}` }),
+      ...data.history.slice().reverse().map(({ path, at, peer, page, undo }) => element('p', {},
+        element('b', { textContent: `${undo ? 'Undid · ' : ''}${path.join('.')}` }),
+        ` · ${new Date(at * 1000).toLocaleString()} · ${peer} · ${page}`)))
+  }
+  header.append(element('button', { type: 'button', textContent: 'Esc', title: 'Close', onclick: leaves }))
+  root.replaceChildren(header, element('div', { className: 'body' }, side, list), foot)
+  if (history.childElementCount) header.after(history)
   keys.at = data.at ?? 0
   keys.draw()
-  return { draw: keys.draw, search, place: () => ({ group, at: keys.at, search: search.value }) }
+  return { draw: keys.draw, search, place: () => ({ group, at: keys.at, search: search.value, expanded: history.open }) }
 }

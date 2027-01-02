@@ -115,3 +115,7 @@
 dialog.panel { padding: 0; margin: 0; border: 0; max-width: none; width: 100%; max-height: none; height: 100%; }
 .panel .field button { color: var(--warm); margin-left: 1ch; }
 .panel .problem { padding: .2em 1ch; color: var(--red); }
+.settings .history { max-height: 28vh; overflow: auto; padding: 0 1ch; color: var(--grey); overflow-wrap: anywhere; }
+.settings .history summary { cursor: pointer; }
+.settings .history b { color: var(--text); }
+.settings header button:disabled { opacity: .5; cursor: default; }
