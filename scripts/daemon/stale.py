@@ -36,7 +36,8 @@ def stale(home):
             before=listed()
             assert 'not answering since' in before.get('why',''), (mode,before)
             assert 'Failed' in call({'Stop':dict(id='stop',incarnation='test')},'stalled')
-            assert 'Failed' in call({'CloseAgent':dict(id='close')},'stalled','main')
+            close={'CloseAgent':dict(id='close')}
+            assert 'Failed' in call({'Attached':dict(incarnation='test',op=close)},'stalled','main')
             assert not closed,closed
             time.sleep(.4)
         mode='answered'

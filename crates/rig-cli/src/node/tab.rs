@@ -946,9 +946,13 @@ async fn session(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, S
                         "There is a message for it that was not sent. Send or clear it first.";
                     return Ok(json!({"failed": why}));
                 }
-                let listing = inner.page.listing(&target);
-                let op = Op::CloseAgent { id };
-                listing.map(|(target, _)| rig_nodes::Request { target, op })
+                inner.page.listing(&target).map(|(target, incarnation)| {
+                    let op = Op::Attached {
+                        incarnation,
+                        op: Box::new(Op::CloseAgent { id }),
+                    };
+                    rig_nodes::Request { target, op }
+                })
             }
             Wanted::Fresh { target, id, .. } => {
                 let listing = inner.page.listing(&target);
@@ -994,6 +998,7 @@ async fn session(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, S
             Reject::Denied => "That machine does not allow it.",
             Reject::Busy => "It has too much to do. Try again.",
             Reject::Missing => "It is not there, so nothing was done.",
+            Reject::Stale => "The session restarted. Choose the agent again.",
             _ => "It was not understood there. Is Rig on that machine up to date?",
         }}),
         Err(Lost::Unsent) => json!({"failed": "That machine cannot be reached. Nothing was done."}),
