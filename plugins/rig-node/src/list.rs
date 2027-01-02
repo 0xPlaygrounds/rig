@@ -49,7 +49,7 @@ pub(crate) struct Lines<'w, 's> {
             Option<&'static ReasoningSetting>,
             Option<&'static LastUsage>,
             Has<ContextStale>,
-            (Option<&'static InputLimit>, Option<&'static Connection>),
+            Option<&'static Connection>,
         ),
     >,
     /// What each did when last asked, and since when.
@@ -58,7 +58,7 @@ pub(crate) struct Lines<'w, 's> {
 
 impl Lines<'_, '_> {
     pub(crate) fn of(&mut self, agent: Entity, activity: &Activity) -> Option<About> {
-        let (model, effort, usage, stale, (limit, connection)) = self.agents.get(agent).ok()?;
+        let (model, effort, usage, stale, connection) = self.agents.get(agent).ok()?;
         let doing = activity.status.to_string();
         let now = now_ms();
         let begun = self
@@ -74,7 +74,9 @@ impl Lines<'_, '_> {
             Reasoning::Budget { tokens } => format!("{tokens} tokens"),
         });
         let used = usage.filter(|_| !stale).and_then(LastUsage::context);
-        let limit = InputLimit::of(limit, connection).filter(|limit| *limit > 0);
+        let limit = connection
+            .and_then(|it| it.spec.input_limit())
+            .filter(|limit| *limit > 0);
         let context = (used.zip(limit))
             .and_then(|(used, limit)| u8::try_from(used * 100 / u64::from(limit)).ok());
         Some(About {
