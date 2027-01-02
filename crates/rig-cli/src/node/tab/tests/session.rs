@@ -128,7 +128,7 @@ impl Running {
                 start: "first".into(),
             };
             let mut wire = BufReader::new(a);
-            let service = owner.owner(&mut wire, row);
+            let service = owner.owner(&mut wire, row, false);
             let serve = async {
                 let mut wire = BufReader::new(b);
                 loop {
