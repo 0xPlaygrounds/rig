@@ -157,6 +157,7 @@ export function fox(canvas, g, tones, { touch = false } = {}) {
   }
   const feel = () => { b.mood = asleep ? 'sleep' : love > 0 ? 'happy' : 'idle'; b.eyes = asleep ? 'shut' : love > 0 ? 'happy' : blink < 0 ? 'shut' : 'open' }
   const step = now => {
+    if (!running) return
     const dt = Math.min(.1, (now - last) / 1000)
     if (now - last >= 50) { // twenty pictures a second are enough for pixels
       last = now
@@ -180,6 +181,7 @@ export function fox(canvas, g, tones, { touch = false } = {}) {
   }
   const its = {
     g, draw,
+    stop() { running = false },
     love() { asleep = false; love = 1.6; vy = 42 * G.temper.bounce; b.twitch = 1; hearts = [0, 1, 2].map(i => ({ x: 12 + i * 14, at: 16 + (i % 2) * 5, life: 1.3 })); wake(1900) },
     /** She looks towards a place on the page. */
     sees(px, py) { const at = canvas.getBoundingClientRect(), dx = px - at.x - at.width / 2, dy = py - at.y - at.height / 2, far = Math.hypot(dx, dy) || 1, near = Math.min(1, far / 90); b.look = [dx / far * near, dy / far * near]; if (!asleep) wake(700) },
@@ -219,13 +221,6 @@ export function head(canvas, g, ink, ground, awake) {
     else pen.fillRect(x, top + 2, 1, 2)
   }
   pen.fillRect(8, top + 5, 1, 1)
-}
-
-/** The kit of `parent` that the session with this seed has, always the same one: of some that could be hers the one that looks least like her, so that one knows them apart. */
-export function kitOf(parent, random) {
-  const [look, found] = [portrait(parent), []]
-  for (let tries = 0; found.length < 7 && tries < 90; tries++) { const kit = mutate(parent, .95, random); if (viable(kit)) found.push({ kit, far: apart(look, portrait(kit)) }) }
-  return found.sort((a, b) => b.far - a.far)[0]?.kit ?? parent
 }
 
 export { GENES, INK, breed, read, traits, viable }

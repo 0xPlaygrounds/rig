@@ -1,9 +1,9 @@
-// Code in color. Rig says what each piece is, with the grammars of the terminal, and the
-// colors are laid over the text, so the text stays one plain text to select and copy.
+// Code in color. The tab says what each piece is, with Shiki and the grammars of VS Code
+// (../shiki), and the colors are laid over the text, so the text stays one plain text to select and copy.
 // Only what is near the eye is asked for and colored. A text that grows keeps the colors
 // it had until the new ones are there. ::highlight(...) in style.css has the colors.
 
-const KINDS = ['comment', 'string', 'escape', 'number', 'constant', 'keyword', 'operator', 'type', 'function', 'macro', 'attribute', 'property', 'parameter', 'tag']
+export const KINDS = ['comment', 'string', 'escape', 'number', 'constant', 'keyword', 'operator', 'type', 'function', 'macro', 'attribute', 'property', 'parameter', 'tag']
 const LONGEST = 400_000
 /** Answers that are kept, the newest last: `named\ntext` and its pieces. */
 const known = new Map()
@@ -15,7 +15,7 @@ let count = 0
 let send = null
 let eye = null
 
-/** `to` sends a message to Rig. Without it, as in a test without a browser, nothing is colored. */
+/** `to` sends a message to the tab. Without it, as in a test without a browser, nothing is colored. */
 export function start(to) {
   if (!globalThis.CSS?.highlights || !globalThis.IntersectionObserver) return
   send = to
@@ -78,16 +78,13 @@ function ask() {
     const id = ++count
     asked.set(id, { key, jobs: [job] })
     send({ t: 'paint', id, named: job.named, text: job.text })
-    // Rig may be away. Nobody waits for an answer for ever.
-    setTimeout(() => painted({ id, pieces: null }), 4000)
   }
 }
-/** Rig's answer. */
+/** The tab's answer. */
 export function painted({ id, pieces }) {
   const it = asked.get(id)
   if (!asked.delete(id)) return
-  if (!pieces) setTimeout(() => { for (const job of it.jobs) if (job.at.isConnected && !job.whole) waits.add(job); ask() }, 2000)
-  else {
+  if (pieces) {
     known.set(it.key, pieces)
     if (known.size > 300) known.delete(known.keys().next().value)
     for (const job of it.jobs) if (job.at.isConnected) { put(job, pieces); job.whole = true }

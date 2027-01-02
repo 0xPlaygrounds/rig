@@ -212,6 +212,7 @@ impl Plugin for NodePlugin {
 /// What a [`Node`] needs. Without one it does nothing.
 fn systems(app: &mut App) {
     app.add_observer(mark_ended)
+        .add_observer(mark_started)
         .add_observer(fork_replaced)
         .init_resource::<Waiting>()
         .add_systems(PostStartup, (reopen_replaced, come_back))
@@ -301,6 +302,80 @@ fn fork_replaced(
     read_replaced(forked.fork, store.as_deref(), &agents, &mut commands);
 }
 
+const CONTINUED: &str = "rig-node.continued";
+
+/// A completed or detached call can be gone by the time the person goes on.
+#[derive(Component)]
+struct UsedTool;
+
+fn mark_started(
+    started: On<Add<Started>>,
+    calls: Query<&CallOf, With<ToolRequest>>,
+    mut commands: Commands,
+) {
+    if let Ok(of) = calls.get(started.entity) {
+        commands.entity(of.0).try_insert(UsedTool);
+    }
+}
+
+/// Only the peer that gave this turn its last request may interrupt it.
+fn continues_turn(log: &Saved, turn: &Turn, peer: &str, earlier: &str) -> bool {
+    let Some(start) = log.index_of(turn.start) else {
+        return false;
+    };
+    let mut last = None;
+    for entry in log.entries().skip(start).filter(|e| e.is_request()) {
+        let Some((source, id)) = sent(entry.author) else {
+            return false;
+        };
+        if source != peer || !entry.is_users_own() {
+            return false;
+        }
+        last = Some(id);
+    }
+    last == Some(earlier)
+}
+
+fn interrupt(
+    commands: &mut Commands,
+    agent: Entity,
+    log: &Saved,
+    turn: &Turn,
+    calls: Option<&Calls>,
+) {
+    // A normal stop saves the interrupted draft. Here it never became an answer.
+    for call in calls.into_iter().flat_map(Calls::iter) {
+        commands.entity(call).try_remove::<Partial>();
+    }
+    commands.trigger(StopTurn::plugin_alone(
+        agent,
+        CONTINUED,
+        "the person continued speaking",
+    ));
+    // A tool waiting at the gate has an assistant entry already. The stop pairs it
+    // with a not-run result. Withdraw just that pair, never another request.
+    if turn.reply.is_some()
+        && let Some(last) = log.entries().next_back()
+        && let rig_harness::rig_core::message::Message::Assistant(reply) = last.message
+        && reply.tool_calls().next().is_some()
+    {
+        let proposal = last.id;
+        commands.queue(move |world: &mut World| {
+            let Some(mut log) = world.get_mut::<Conversation>(agent) else {
+                return;
+            };
+            if let Some(at) = log.index_of(proposal)
+                && log.entries().len() == at + 2
+                && log.entries().next_back().is_some_and(|entry| {
+                    !entry.is_request() && entry.message.results().next().is_some()
+                })
+            {
+                log.splice(at.., [], Author::plugin(CONTINUED));
+            }
+        });
+    }
+}
+
 #[derive(SystemParam)]
 struct Agents<'w, 's> {
     agents: Query<
@@ -331,6 +406,7 @@ struct Agents<'w, 's> {
         ),
         With<ToolRequest>,
     >,
+    used: Query<'w, 's, (), With<UsedTool>>,
     partials: Query<'w, 's, &'static Partial, With<TurnCall>>,
     /// The messages no agent has in its conversation yet.
     messages: Query<
@@ -785,13 +861,30 @@ impl Agents<'_, '_> {
         };
         match op {
             Op::Submit {
+                continues,
                 id,
-                text,
+                mut text,
                 from,
                 queue,
             } => {
                 if text.trim().is_empty() {
                     return Err(Reject::Invalid);
+                }
+                if let Some(earlier) = continues {
+                    if queue || from != Origin::Person || earlier.trim().is_empty() || earlier == id
+                    {
+                        return Err(Reject::Invalid);
+                    }
+                    let current = active
+                        .map(ActiveTurn::turn)
+                        .filter(|t| !self.used.contains(*t));
+                    if let Some((turn, calls)) = current.and_then(|t| self.turns.get(t).ok())
+                        && continues_turn(&conversation, turn, &peer, &earlier)
+                    {
+                        interrupt(&mut self.commands, agent, &conversation, turn, calls);
+                    } else {
+                        text = format!("[This continues my earlier message.]\n{text}");
+                    }
                 }
                 keep(&mut conversation);
                 let author = Author {

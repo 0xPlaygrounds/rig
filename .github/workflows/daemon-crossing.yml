@@ -5,6 +5,23 @@ on:
 permissions:
   contents: read
 jobs:
+  virtual-desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          alsa: 'true'
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y sway swaybg dbus-daemon util-linux mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          export LAB=$(mktemp -d /tmp/v.XXXXXXXX) VIRTUAL=1 XDG_RUNTIME_DIR=$(mktemp -d)
+          bash scripts/daemon/build.sh
+          timeout 600 python3 -u scripts/daemon/desktop.py
   terminal-service:
     runs-on: ubuntu-24.04
     timeout-minutes: 35

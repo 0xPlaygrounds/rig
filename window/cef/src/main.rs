@@ -283,7 +283,7 @@ wrap_app! {
     impl App {
         fn on_before_command_line_processing(&self, _kind: Option<&CefString>, line: Option<&mut CommandLine>) {
             let Some(line) = line else { return };
-            for name in ["disable-background-networking", "disable-component-update", "disable-sync", "no-first-run", "disable-extensions"] {
+            for name in ["disable-background-networking", "disable-component-update", "disable-sync", "no-first-run", "disable-extensions", "disable-accelerated-video-decode", "disable-accelerated-video-encode"] {
                 line.append_switch(Some(&CefString::from(name)));
             }
             if smoke() {

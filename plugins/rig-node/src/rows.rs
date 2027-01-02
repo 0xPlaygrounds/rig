@@ -7,7 +7,7 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::conversation::pairing::answered_by;
 use rig_harness::rig_core::conversation::{
     AsideId, Author, AuthorKind, CallRef, Conversation, Entry, Halt, MessageId, Note, ResultFacts,
-    TurnEnd, attached_file, unattached,
+    StopCause, TurnEnd, attached_file, unattached,
 };
 use rig_harness::rig_core::message::{AssistantContent, Message, ToolResult, UserContent};
 use rig_harness::rig_core::tool::{ContextValue, ExitStatus, ToolResultContext};
@@ -427,6 +427,10 @@ pub(crate) fn rows(
         }
         let text = match &turn.end {
             Some(TurnEnd::Failed { why, .. }) => format!("The turn failed: {why}"),
+            Some(TurnEnd::Stopped {
+                by: Some(StopCause::Plugin { by, .. }),
+                ..
+            }) if by == crate::CONTINUED => continue,
             Some(TurnEnd::Stopped { by: Some(by), .. }) => format!("Stopped: {by}."),
             Some(TurnEnd::Stopped { by: None, .. }) => "Stopped.".to_owned(),
             _ => continue,

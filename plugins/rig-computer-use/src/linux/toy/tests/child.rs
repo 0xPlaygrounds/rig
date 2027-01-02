@@ -45,7 +45,7 @@ static BEFORE_LIBTEST: extern "C" fn() = {
         };
         let mut app = match &*kind.to_string_lossy() {
             "window" | "alone" | "fifo" => rig(),
-            kind => plain(kind == "terminal"),
+            kind => plain(matches!(kind, "terminal" | "ink")),
         };
         let mut last = log.try_clone().ok();
         app.add_plugins(Stand {
@@ -162,11 +162,24 @@ impl Plugin for Stand {
                 window.present_mode = PresentMode::Fifo;
             });
         }
+        if self.kind == "ink" {
+            crate::toy::body::add(app);
+            super::super::add(app);
+            app.insert_resource(Shown(moods(Mood::Resting)))
+                .add_message::<Did>()
+                .add_systems(Startup, |mut commands: Commands| {
+                    let mut window = commands.spawn((FoxWindow, crate::face::surface()));
+                    window.insert(PrimaryWindow).remove::<CursorOptions>();
+                });
+            return;
+        }
         if !matches!(self.kind.as_str(), "window" | "terminal") {
             return;
         }
         let resting = Look {
             mood: Mood::Resting,
+            talk: crate::figure::Talk::None,
+            reached: true,
             hears: true,
             number: None,
             line: false,
@@ -299,7 +312,47 @@ fn obey(
         "exit" => {
             exit.write(AppExit::Success);
         }
-        what => log.say(format!("no such order: {what}")),
+        what => match what.split_once(' ') {
+            Some(("fox", session)) => {
+                let mut line = rig_ink::Line::default();
+                let mut genome = rig_ink::Genome::default();
+                // The family as it is once so many sessions were there.
+                for one in 1..=session.parse().unwrap_or(0) {
+                    genome = line.of(&format!("session {one}")).genome();
+                }
+                log.say(format!("fox {} {}", genome.name, genome.digits()));
+                commands.insert_resource(crate::toy::Hers(genome));
+            }
+            Some(("look", number)) => {
+                let number: usize = number.parse().unwrap_or(0);
+                let mood = Mood::ALL.get(number).copied().unwrap_or(Mood::Resting);
+                let mut look = moods(mood);
+                (look.talk, look.reached) = match number {
+                    6 => (crate::figure::Talk::Open, true),
+                    7 => (crate::figure::Talk::None, false),
+                    _ => (look.talk, true),
+                };
+                log.say(format!("look {number}"));
+                commands.insert_resource(Shown(look));
+            }
+            _ if matches!(what, "rings" | "dots") => {
+                crate::figure::RINGS.store(what == "rings", Ordering::Relaxed);
+                log.say(what);
+            }
+            _ => log.say(format!("no such order: {what}")),
+        },
+    }
+}
+
+fn moods(mood: Mood) -> Look {
+    Look {
+        mood,
+        talk: crate::figure::Talk::None,
+        reached: true,
+        hears: mood == Mood::Resting,
+        number: None,
+        line: false,
+        said: None,
     }
 }
 
@@ -485,7 +538,7 @@ fn answer(mut told: MessageReader<Did>, mut shown: ResMut<Shown>, mut log: ResMu
     for did in told.read() {
         shown.0.line = *did == Did::Called;
         match did {
-            Did::Called => {}
+            Did::Called | Did::Stays => {}
             Did::Wrote(Some(text)) => log.say(format!("wrote {text}")),
             Did::Wrote(None) => log.say("never mind"),
         }

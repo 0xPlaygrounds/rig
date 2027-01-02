@@ -124,15 +124,16 @@ impl Running {
             let row = SessionRow {
                 first: None,
                 folder: None,
+                fox: None,
                 name: None,
                 id: session,
                 agents,
-                pid: 1,
+                pid: std::process::id(),
                 incarnation: "first".into(),
                 start: "first".into(),
             };
             let mut wire = BufReader::new(a);
-            let service = owner.owner(&mut wire, row, knows);
+            let service = owner.owner(&mut wire, row, knows, false);
             let serve = async {
                 let mut wire = BufReader::new(b);
                 loop {
@@ -198,6 +199,7 @@ impl Running {
         let request = Request {
             target,
             op: Op::Submit {
+                continues: None,
                 id: "one".into(),
                 text: "go".into(),
                 from: rig_nodes::Origin::Person,

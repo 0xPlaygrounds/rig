@@ -1,9 +1,10 @@
 """The brief in one trace. Run with bash scripts/daemon/story.sh."""
 from pathlib import Path
+from threading import Event
 from playwright.sync_api import sync_playwright, expect
 from companion import Fox, failed, sessions
 from lab import Machine, pair, wait
-from model import offers, requests, serve, writes
+from model import offers, pauses, requests, serve, writes
 from view import Terminal
 
 
@@ -105,11 +106,34 @@ def story():
     wait(lambda:(work/'began').exists())
     assert 'shell' in offers['PleaseRun-cut']
     page.close()
+    # The two submissions cross the other direction while the remote shell is live.
+    name=b.ask({'status':True})['peers'][0][0]
+    first='Half spoken'
+    second='and now complete'
+    pauses[first]=Event()
+    def part(text,**extra):
+        op={'Submit':{'id':text,'text':text,'from':'person','queue':False,**extra}}
+        result=b.ask({'call':{**local,'node':name,'op':op}})
+        assert 'Accepted' in result,result
+    part(first)
+    wait(lambda:any(turns[-1]==first for turns in requests))
     a.proc.kill(); a.proc.wait(10)
     (work/'release').touch()
     wait(lambda:ledger(1))
     a.start()
     wait(lambda:len(sessions(a,peer))==1)
+    wait(lambda:len(sessions(b,name))==1)
+    part(second,continues=first)
+    # The Ollama adapter groups adjacent user entries into one message.
+    joined=first+' '+second
+    wait(lambda:'Answered '+joined in history(local,'agent'))
+    pauses[first].set()
+    part(first)
+    part(second,continues=first)
+    assert history(local)==['Blue panel','Break panel',first,second]
+    assert history(local,'agent').count('Answered '+joined)==1
+    assert sum(turns[-1]==joined for turns in requests)==1
+    print('PASS cut speech spans router death, two entries in one request, both retries deduplicated')
     terminal=Terminal(a,a.work,'node','attach','--node','bravo','server · Fox-one')
     terminal.displayed('Answered PleaseRun-cut')
     assert terminal.close()

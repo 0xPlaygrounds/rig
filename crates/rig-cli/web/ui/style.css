@@ -13,7 +13,7 @@
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-html, body { height: 100%; margin: 0; }
+html, body { height: 100%; margin: 0; overflow: clip; }
 body { display: flex; flex-direction: column; background: var(--back); color: var(--text); }
 button, textarea, input { font: inherit; color: inherit; background: none; border: 0; border-radius: 0; padding: 0; margin: 0; }
 button { cursor: pointer; }
@@ -169,6 +169,8 @@ pre, code, .tool { font-variant-ligatures: none; }
   #status button { position: relative; }
   #status button::after { content: ""; position: absolute; inset: -10px -1ch -6px; }
 }
+/* What a part puts over the line to write in, such as a list to choose from. */
+.over { max-height: 60vh; overflow-y: auto; background: var(--back); border-top: 1px solid var(--rim); }
 /* As the terminal does, what matters least goes first. */
 @media (max-width: 66rem) { #talk span { display: none; } }
 @media (max-width: 56rem) { #others { display: none; } }

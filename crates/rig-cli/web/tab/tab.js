@@ -177,6 +177,7 @@ function withHeld(messages) {
 /** What a page asks for. */
 function asked(action) {
   // It opens the commands, and does none of them.
+  if (action.t === 'commands') return offers(action.list)
   if (action.t === 'menu') { if (menu.hidden) commands(!!action.find); if (finds && action.text) { find.value += action.text; draw() } return }
   if (action.t === 'dismiss' && stream.takesBack(action.id)) return tellPending()
   stream.did(action, Date.now())
@@ -187,10 +188,27 @@ function asked(action) {
   deliver(action.t === 'draft' || action.t === 'place' ? 250 : 0)
 }
 
-/** What is what in code that the page shows, also while it is opened. It is asked of this machine alone, and kept nowhere. */
-async function paints({ id, named, text }, page) {
-  const pieces = token && typeof named === 'string' && typeof text === 'string' && await post('paint', { named, text }, { 'x-rig-token': token }).catch(() => null)
-  page.tell([{ t: 'painted', id, pieces: pieces || null }]).catch(() => {})
+/** What is what in code that the page shows, also while it is opened. It is found in a worker, so that nobody waits who types. */
+const painting = new Map()
+let painter = null
+let painted = 0
+function paints({ id, named, text }, page) {
+  const tells = pieces => page.tell([{ t: 'painted', id, pieces }]).catch(() => {})
+  if (typeof named !== 'string' || typeof text !== 'string') return tells(null)
+  if (!painter) {
+    painter = new Worker('painter.js', { type: 'module' })
+    painter.onmessage = ({ data }) => { const it = painting.get(data.id); painting.delete(data.id); clearTimeout(it?.late); it?.tells(data.pieces) }
+    painter.onerror = ends
+  }
+  painting.set(++painted, { tells, late: setTimeout(ends, 8000) })
+  painter.postMessage({ id: painted, named, text })
+}
+/** A text can hold anything, also what a grammar never ends with. Then those that wait stay plain, and the next one gets a new worker. */
+function ends() {
+  painter?.terminate()
+  painter = null
+  for (const { tells, late } of painting.values()) { clearTimeout(late); tells(null) }
+  painting.clear()
 }
 
 /** Says what becomes of what the person does now. */
@@ -223,7 +241,7 @@ let live = null
 let pages = []
 let trying = Promise.resolve()
 /** What the page in use can do here. One that is not yet, or no more, can do nothing. */
-const inUse = { touched: page => { if (page === live) { aside = true; keys() } }, asked: (action, page) => { if (action.t === 'paint') paints(action, page); else if (page === live) asked(action) }, command: (key, page) => { if (page === live) command(key) }, then: (key, page) => { if (page === live && !menu.hidden) pressed({ key }) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
+const inUse = { touched: page => { if (page === live) { aside = true; keys() } }, asked: (action, page) => { if (action.t === 'paint') return paints(action, page); if (action.t === 'commands') page.commands = action.list; if (page === live) asked(action) }, command: (key, page) => { if (page === live) command(key) }, then: (key, page) => { if (page === live && !menu.hidden) pressed({ key }) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
 
 // Who has the keys: the list of commands while it is open, else the form, else the page.
 // This is the only place that gives them. Whatever opens, closes or takes them calls `keys`.
@@ -263,6 +281,7 @@ async function first(messages) {
     }
     live = opened
     live.digest = page.digest
+    offers(live.commands)
     live.frame.className = 'shown'
     keys()
     if (page !== pages[0]) { say({ use: page.digest }); note(`The last page failed: ${problem.message}`) }
@@ -478,14 +497,29 @@ const COMMANDS = [
     ['m', 'choose the model', () => {}, () => NOT_YET],
   ]],
 ]
-const all = COMMANDS.flatMap(([, them]) => them)
+const own = COMMANDS.flatMap(([, them]) => them)
+let all = own
+/** The commands of the page in use, among those of Rig. It can add to them, and take none away. */
+let theirs = []
+function offers(list) {
+  if (!Array.isArray(list)) return
+  theirs = list.slice(0, 200).filter(one => typeof one?.name === 'string' && one.name.length < 80).map(({ key, name, group }) => ({ group: typeof group === 'string' ? group.slice(0, 40) : 'This page', one: [typeof key === 'string' && !own.some(([its]) => its === key) ? key.slice(0, 12) : '', name, () => tell([{ t: 'command', name }])] }))
+  all = [...own, ...theirs.map(({ one }) => one)]
+  if (!menu.hidden) draw()
+}
+/** By group, those of Rig first. */
+const groups = () => {
+  const found = COMMANDS.map(([group, them]) => [group, [...them]])
+  for (const { group, one } of theirs) { const its = found.find(([name]) => name === group); if (its) its[1].push(one); else found.push([group, [one]]) }
+  return found
+}
 let chosen = 0
 let finds = false
 const found = () => all.filter(([key, name]) => !finds || find.value.trim().toLowerCase().split(/\s+/).every(word => name.includes(word) || key.toLowerCase() === word))
 function draw() {
   const these = found()
   chosen = Math.min(Math.max(chosen, 0), these.length - 1)
-  list.replaceChildren(...COMMANDS.flatMap(([group, them]) => {
+  list.replaceChildren(...groups().flatMap(([group, them]) => {
     const here = them.filter(one => these.includes(one))
     return here.length ? [Object.assign(document.createElement('b'), { textContent: group }), ...here.map(one => {
       const [key, name, , why] = one

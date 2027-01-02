@@ -16,7 +16,7 @@ use std::fs::DirBuilder;
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, to_bytes};
@@ -36,8 +36,8 @@ use subtle::ConstantTimeEq;
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc};
 
+mod desktop;
 use super::daemon::Desk as Router;
-use super::paint::Painter;
 
 /// How long the code of `rig node open` can be used.
 const CODE: Duration = Duration::from_secs(60);
@@ -74,6 +74,26 @@ const OURS: [(&str, &str, &str); 7] = [
     ("/page.js", "text/javascript", web!("tab/page.js")),
     ("/trial.js", "text/javascript", web!("traces/trial.js")),
 ];
+/// Shiki and its languages, as web/shiki/pack.sh packs them: a line of JSON with the name
+/// and the length of each file, and then the files, each compressed with gzip.
+static SHIKI: &[u8] = include_bytes!("../../web/shiki.pack");
+
+/// A file of [`SHIKI`], compressed.
+fn packed(name: &str) -> Option<&'static [u8]> {
+    static FILES: LazyLock<BTreeMap<String, &'static [u8]>> = LazyLock::new(|| {
+        let end = SHIKI.iter().position(|it| *it == b'\n').unwrap_or_default();
+        let (list, rest) = SHIKI.split_at(end);
+        let list: Vec<(String, usize)> = serde_json::from_slice(list).unwrap_or_default();
+        let mut rest = rest.get(1..).unwrap_or_default();
+        let files = list.into_iter().map_while(|(name, length)| {
+            let (file, after) = rest.split_at_checked(length)?;
+            rest = after;
+            Some((name, file))
+        });
+        files.collect()
+    });
+    FILES.get(name).copied()
+}
 /// The letters of the tab and of every version of the page.
 const FONTS: [(&str, &[u8]); 2] = [
     (
@@ -87,17 +107,8 @@ const FONTS: [(&str, &[u8]); 2] = [
 ];
 /// What goes into each version of the page.
 const FRAME: &str = web!("tab/frame.js");
-const PAGE: [(&str, &str); 9] = [
-    ("index.html", web!("ui/index.html")),
-    ("style.css", web!("ui/style.css")),
-    ("app.js", web!("ui/app.js")),
-    ("boxes.js", web!("ui/boxes.js")),
-    ("cloth.js", web!("ui/cloth.js")),
-    ("code.js", web!("ui/code.js")),
-    ("foxes.js", web!("ui/foxes.js")),
-    ("ink.js", web!("ui/ink.js")),
-    ("markdown.js", web!("ui/markdown.js")),
-];
+/// The files of `web/ui`, as build.rs lists them.
+const PAGE: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/page.rs"));
 
 /// 32 random bytes, as letters.
 fn random() -> std::io::Result<String> {
@@ -677,6 +688,17 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
         );
         return alone(reply(kind, &policy, *text));
     }
+    let file = path.strip_prefix('/').and_then(packed);
+    if let (&Method::GET, Some(file)) = (&head.method, file) {
+        // A worker has the policy that it comes with.
+        let policy = "default-src 'none'; script-src 'self'";
+        let mut response = reply("text/javascript", policy, file);
+        let zipped = header::HeaderValue::from_static("gzip");
+        response
+            .headers_mut()
+            .insert(header::CONTENT_ENCODING, zipped);
+        return alone(response);
+    }
     let font = FONTS
         .iter()
         .find(|(it, _)| path.strip_prefix('/') == Some(*it));
@@ -695,12 +717,14 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
     let Ok(body) = to_bytes(body, LARGEST).await else {
         return no(StatusCode::PAYLOAD_TOO_LARGE, "Too long");
     };
+    if path == "/desktop" {
+        return desktop::picture(&tab, &head.headers, &body).await;
+    }
     let answer = match path.as_str() {
         "/session" => match session(&tab, &head.headers, &body).await {
             Ok(answer) => Some(answer),
             Err(status) => return no(status, "Not taken"),
         },
-        "/paint" => paint(&tab, &head.headers, &body).await,
         "/enter" => enter(&tab, &body),
         "/hello" => hello(&tab, &body),
         "/prove" => prove(&tab, &body),
@@ -721,29 +745,6 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
             ))
         },
     )
-}
-
-/// Code that the page shows, in the language or the file `named`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Shown {
-    named: String,
-    text: String,
-}
-
-/// What is what in it. It comes from the page and goes back to it, and is kept nowhere.
-async fn paint(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Option<Value> {
-    static PAINTER: Mutex<Painter> = Mutex::new(Painter::new());
-    if !allowed(&tab.lock(), headers) {
-        return None;
-    }
-    let Shown { named, text } = serde_json::from_slice(body).ok()?;
-    let paints = move || {
-        let mut painter = PAINTER.lock().unwrap_or_else(PoisonError::into_inner);
-        painter.paint(&named, &text)
-    };
-    let pieces = tokio::task::spawn_blocking(paints).await.ok()?;
-    Some(json!(pieces))
 }
 
 /// What the person wants of sessions. The page in a frame cannot ask for it.

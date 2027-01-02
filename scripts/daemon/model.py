@@ -7,6 +7,8 @@ requests=[]
 models=[]
 offers={}
 writes={}
+desktops={}
+pauses={}
 COMMAND='pwd >> began; while ! test -f release; do sleep .1; done; echo done >> effects; echo finished'
 
 
@@ -37,6 +39,9 @@ class Model(BaseHTTPRequestHandler):
         turns = [text_of(m['content']) for m in messages if m['role'] == 'user']
         print('model turns:', turns)
         requests.append(turns)
+        if turns[-1] in pauses:
+            pauses[turns[-1]].wait(90)
+            return
         models.append(req['model'])
         offers[turns[-1]] = {t['function']['name'] for t in req.get('tools', [])}
         finish = 'stop'
@@ -44,6 +49,8 @@ class Model(BaseHTTPRequestHandler):
         tool = None
         if 'PleaseRun' in turns[-1]:
             tool = ('shell', {'command':COMMAND})
+        elif turns[-1] in desktops:
+            tool = ('virtual_desktop',desktops[turns[-1]])
         elif turns[-1] in writes:
             tool = ('write',writes[turns[-1]])
         if tool and messages[-1]['role']=='user':

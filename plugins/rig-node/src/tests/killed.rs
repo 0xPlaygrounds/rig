@@ -203,6 +203,7 @@ fn a_power_cut_keeps_the_words_when_another_tool_started_between() {
     });
     assert_eq!(ledger(dir.path()), "");
     let waits = Op::Submit {
+        continues: None,
         id: "2".into(),
         text: "for later".into(),
         from: Origin::Person,

@@ -1,5 +1,6 @@
 //! One identity and page per private Rig home. Owners connect back after a restart.
-use super::tab::Tab;
+mod desktop;
+use super::{foxes::Foxes, tab::Tab};
 use anyhow::{Context, Result, ensure};
 use rig_harness_protocol::{
     SessionDir,
@@ -34,7 +35,7 @@ type Wire = BufReader<UnixStream>;
 type Work = (String, Request, oneshot::Sender<Reply>);
 struct Owner {
     row: SessionRow,
-    /// Whether it knows [`Op::ListAbout`].
+    continues: bool,
     about: bool,
     queue: mpsc::Sender<Work>,
 }
@@ -58,6 +59,8 @@ struct Show {
 pub(super) struct Desk {
     launcher: Launch,
     pick: std::sync::Mutex<Pick>,
+    /// The fox of each session.
+    pub(super) foxes: Foxes,
     /// For how many rounds the session of an automatic pick seemed to have ended.
     gone: AtomicU8,
     /// The machines whose build does not know [`Op::ListAbout`], and when that showed.
@@ -115,6 +118,7 @@ impl Desk {
         Ok(Arc::new(Self {
             launcher,
             pick: std::sync::Mutex::new(pick),
+            foxes: Foxes::open(dir.join("foxes")),
             gone: AtomicU8::new(0),
             plain: Mutex::default(),
             show: Mutex::default(),
@@ -183,6 +187,7 @@ impl Desk {
             let session = self.launcher.home().session(&id);
             row.name = session.name().ok().flatten();
             row.first = meta(&session).title;
+            row.fox = self.foxes.of(&row.id);
         }
         row
     }
@@ -360,6 +365,9 @@ impl Desk {
             return Ok(Reply::Rejected(Reject::Invalid));
         }
         match &req.op {
+            Op::Desktop { incarnation, after } => {
+                return Ok(self.picture(&req.target, incarnation, *after).await);
+            }
             Op::Version => return Ok(Reply::Version(crate::LONG_VERSION.into())),
             Op::Sessions => return Ok(Reply::Sessions(self.sessions(&peer, false).await)),
             Op::ListAbout => return Ok(Reply::Sessions(self.sessions(&peer, true).await)),
@@ -373,8 +381,8 @@ impl Desk {
             .lock()
             .await
             .get(&req.target.session)
-            .map(|o| (o.row.incarnation.clone(), o.queue.clone()));
-        let Some((current, queue)) = queue else {
+            .map(|o| (o.row.incarnation.clone(), o.queue.clone(), o.continues));
+        let Some((current, queue, continues)) = queue else {
             return Ok(Reply::Rejected(Reject::Missing));
         };
         if let Op::Attached { incarnation, op } = req.op {
@@ -392,6 +400,19 @@ impl Desk {
                 return Ok(Reply::Rejected(Reject::Invalid));
             }
             req.op = *op;
+        }
+        // An old session cannot parse the extra field. Never turn a continuation
+        // silently into an ordinary send, which would also change its receipt.
+        if !continues
+            && matches!(
+                &req.op,
+                Op::Submit {
+                    continues: Some(_),
+                    ..
+                }
+            )
+        {
+            return Ok(Reply::Rejected(Reject::Invalid));
         }
         // Attribute scripted input at the receiver using the authenticated pairing.
         if let Op::Submit {
@@ -412,8 +433,19 @@ impl Desk {
             *name = format!("rig node json from {source}");
         }
         let (tx, rx) = oneshot::channel();
+        let spoke = matches!(
+            req.op,
+            Op::Submit {
+                from: rig_nodes::Origin::Person,
+                ..
+            }
+        );
+        let session = req.target.session.clone();
         if queue.try_send((peer, req, tx)).is_err() {
             return Ok(Reply::Rejected(Reject::Busy));
+        }
+        if spoke {
+            self.foxes.like(&session, 1);
         }
         Ok(timeout(Duration::from_secs(8), rx).await??)
     }
@@ -663,7 +695,13 @@ impl Desk {
         self.news.send_modify(|at| *at += 1);
         result
     }
-    pub(super) async fn owner(&self, w: &mut Wire, row: SessionRow, about: bool) -> Result<()> {
+    pub(super) async fn owner(
+        &self,
+        w: &mut Wire,
+        row: SessionRow,
+        about: bool,
+        continues: bool,
+    ) -> Result<()> {
         let id = row.id.clone();
         if let Some(first) = row.agents.first() {
             let target = Target {
@@ -679,10 +717,15 @@ impl Desk {
         }
         let (queue, mut rx) = mpsc::channel(8);
         let handle = queue.clone();
-        self.owners
-            .lock()
-            .await
-            .insert(id.clone(), Owner { row, about, queue });
+        self.owners.lock().await.insert(
+            id.clone(),
+            Owner {
+                row,
+                queue,
+                about,
+                continues,
+            },
+        );
         let result = async {
             loop {
                 tokio::select! {
@@ -767,8 +810,9 @@ impl Desk {
         let response = if let Some(row) = v.get("owner") {
             ensure!(super::compatible(&v), "incompatible owner protocol");
             let about = v.get("about") == Some(&Value::Bool(true));
+            let continues = v.get("continues") == Some(&Value::Bool(true));
             return self
-                .owner(w, serde_json::from_value(row.clone())?, about)
+                .owner(w, serde_json::from_value(row.clone())?, about, continues)
                 .await;
         } else if v.get("companion").is_some() {
             return self.companion(w).await;
@@ -785,6 +829,8 @@ impl Desk {
             let revision = set.get("revision").and_then(Value::as_u64);
             let target = serde_json::from_value(set.get("target").context("target")?.clone())?;
             self.turn(revision.context("revision")?, target, false)?
+        } else if let Some(said) = self.foxes.answer(&v) {
+            said?
         } else if let Some(call) = v.get("call") {
             self.call(call.clone()).await?
         } else if let Some(open) = v.get("open") {

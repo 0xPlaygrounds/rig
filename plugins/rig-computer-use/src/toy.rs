@@ -11,6 +11,7 @@ pub mod body;
 
 use bevy::math::{Rect, Vec2};
 use bevy_ecs::prelude::*;
+use rig_ink::Genome;
 
 use crate::fox::{Look, SCALE, SIDE};
 
@@ -49,9 +50,22 @@ pub enum ToySystems {
 #[derive(Component, Debug, Default)]
 pub struct FoxWindow;
 
+/// Which fox she is. Another one comes with a short change.
+#[derive(Resource, Debug, Clone, PartialEq, Eq, Default)]
+pub struct Hers(pub Genome);
+
+/// What she says by herself, for as long as she does. It is for beside her while nothing else is, and
+/// never spoken. Set by `toy::body` alone.
+#[derive(Resource, Debug, Clone, PartialEq, Eq, Default)]
+pub struct Mused(pub Option<String>);
+
 /// What there is to see of her. Set by `face` alone.
 #[derive(Resource, Debug, Clone, PartialEq, Eq)]
 pub struct Shown(pub Look);
+
+/// There for who can keep a call open once she is let go of.
+#[derive(Resource, Debug, Default)]
+pub struct CanCall;
 
 /// Where her window takes the mouse, in logical pixels from its top left. Clicks elsewhere reach what
 /// is under it. Set by `toy::body` alone.
@@ -68,6 +82,8 @@ pub struct Mouse(pub Option<Vec2>);
 pub enum Did {
     /// Clicked her, which a drag is not, or pressed her key.
     Called,
+    /// Let go of her on the small microphone, so the call stays open.
+    Stays,
     /// Ended the line, once the key that ended it is up: with what was written, or none for Escape.
     Wrote(Option<String>),
 }

@@ -8,8 +8,10 @@ pub mod echo;
 pub mod engine;
 mod pipeline;
 mod plugin;
+mod sentence;
 mod sentences;
 pub mod trace;
+mod trial;
 
-pub use pipeline::{SttSettings, TtsSettings};
+pub use pipeline::{SttSettings, TtsSettings, call};
 pub use plugin::{VoicePlugin, VoiceSettings, VoiceWanted};

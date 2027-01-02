@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 use rig_harness_test_support::MemoryStore;
 
 use super::*;
+mod desktop;
 mod session;
 use session::Running;
 fn need<T>(value: Option<T>, what: &str) -> T {
@@ -94,8 +95,9 @@ impl Seat {
                 .is_ok()
         );
         assert!(stream.write_all(text.as_bytes()).is_ok());
-        let mut answer = String::new();
-        let _ = stream.read_to_string(&mut answer);
+        let mut bytes = Vec::new();
+        let _ = stream.read_to_end(&mut bytes);
+        let answer = String::from_utf8_lossy(&bytes);
         let status = answer.split(' ').nth(1).and_then(|it| it.parse().ok());
         let body = answer
             .split_once("\r\n\r\n")
@@ -701,4 +703,35 @@ fn shown(seat: &mut Seat) -> String {
         assert!(began.elapsed() < Duration::from_secs(20), "no agent");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn a_continuation_is_refused_before_it_can_disconnect_an_older_owner() {
+    let mut seat = seat();
+    let _news = listen(&seat);
+    let key = shown(&mut seat);
+    let (target, incarnation) = need(seat.tab.lock().page.listing(&key), "no session");
+    let router = seat.tab.lock().choice.clone();
+    let op = Op::Submit {
+        id: "b".into(),
+        continues: Some("a".into()),
+        text: "rest".into(),
+        from: rig_nodes::Origin::Person,
+        queue: false,
+    };
+    for op in [
+        op.clone(),
+        Op::Attached {
+            incarnation,
+            op: Box::new(op),
+        },
+    ] {
+        let request = rig_nodes::Request {
+            target: target.clone(),
+            op,
+        };
+        let answer = seat.running.runtime.block_on(router.ask(request));
+        assert_eq!(answer, Ok(Reply::Rejected(Reject::Invalid)));
+    }
+    assert_eq!(shown(&mut seat), key);
 }

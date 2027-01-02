@@ -14,6 +14,11 @@ impl Home {
         self.root().join("node")
     }
 
+    /// The private socket for a running agent process's virtual desktop pictures.
+    pub fn desktop_socket(&self, pid: u32) -> PathBuf {
+        self.node().join(format!("desktop-{pid}"))
+    }
+
     /// The daemon socket for local clients and owners.
     pub fn node_socket(&self) -> PathBuf {
         self.node().join("control.sock")

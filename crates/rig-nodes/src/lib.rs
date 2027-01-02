@@ -56,6 +56,12 @@ pub enum Op {
     /// The running node's build, independent of the builds of its sessions.
     Version,
     Sessions,
+    /// The latest virtual desktop picture for this agent and session run. A
+    /// matching cursor waits for a change for up to a second. Zero asks anew.
+    Desktop {
+        incarnation: String,
+        after: u64,
+    },
     /// Route a conversation operation only to this live session incarnation.
     Attached {
         incarnation: String,
@@ -115,6 +121,9 @@ pub enum Op {
     /// it with `queue`, as in the terminal at the machine.
     Submit {
         id: String,
+        /// A previous submission by this peer to this agent that the person continues.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continues: Option<String>,
         text: String,
         from: Origin,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -305,6 +314,16 @@ pub struct SessionRow {
     /// Where it works.
     #[serde(default)]
     pub folder: Option<String>,
+    /// The fox that it has for good. A node of an older build tells none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fox: Option<FoxRow>,
+}
+
+/// What a fox is called, and its genes as `rig_ink::Genome` reads them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoxRow {
+    pub name: String,
+    pub genes: String,
 }
 
 impl SessionRow {
@@ -348,6 +367,11 @@ impl SessionRow {
 #[serde(deny_unknown_fields)]
 pub enum Reply {
     Version(String),
+    /// A complete base64 PNG, or empty when the frame hasn't changed.
+    Picture {
+        frame: u64,
+        png: String,
+    },
     Sessions(Vec<SessionRow>),
     Starting,
     /// The session that was started is there.

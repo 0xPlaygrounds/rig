@@ -1510,6 +1510,10 @@ fn rebuild(
     let staging = staged
         .as_deref()
         .map_or(Staging::Never, |path| startup_staging(path, first_run));
+    if cfg!(feature = "prebuilt-agent") {
+        build::stage(launch, staging)?;
+        return Ok(None);
+    }
     match build::compile(launch, staging, output, Some(header)) {
         Ok(()) => {
             if let Some(staged) = staged {

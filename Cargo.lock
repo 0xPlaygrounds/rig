@@ -14848,6 +14848,7 @@ version = "0.48.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.23.1",
  "crossterm",
  "ctrlc",
  "futures",
@@ -14859,6 +14860,7 @@ dependencies = [
  "rig-harness",
  "rig-harness-protocol",
  "rig-harness-test-support",
+ "rig-ink",
  "rig-node",
  "rig-nodes",
  "rig-workspaces",
@@ -14903,11 +14905,13 @@ dependencies = [
  "rig-core",
  "rig-harness",
  "rig-harness-test-support",
+ "rig-ink",
  "rig-nodes",
  "rig-tui",
  "schemars 1.2.1",
  "serde",
  "serde_json",
+ "tokio",
  "uuid",
  "wayland-client",
  "wayland-protocols",
@@ -15172,6 +15176,14 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.29.0",
  "url",
+]
+
+[[package]]
+name = "rig-ink"
+version = "0.48.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

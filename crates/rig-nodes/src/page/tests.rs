@@ -952,6 +952,7 @@ fn a_second_session_with_the_same_agent_id_does_not_replace_the_first() {
     let session = |name: &str| crate::SessionRow {
         first: None,
         folder: None,
+        fox: None,
         name: None,
         id: name.into(),
         start: name.into(),
@@ -975,6 +976,32 @@ fn a_second_session_with_the_same_agent_id_does_not_replace_the_first() {
 }
 
 #[test]
+fn a_sessions_fox_follows_every_agent_even_when_it_changes() {
+    let mut page = Page::default();
+    page.machines(machine("n"));
+    let ink = FoxRow {
+        name: "Ink".into(),
+        genes: "5150".into(),
+    };
+    for fox in [None, Some(ink), None] {
+        let session = SessionRow {
+            id: "s".into(),
+            start: "s".into(),
+            incarnation: "s".into(),
+            pid: 1,
+            agents: vec![agent_row("one"), agent_row("two")],
+            name: None,
+            first: None,
+            folder: None,
+            fox: fox.clone(),
+        };
+        page.listed("n", Ok(Reply::Sessions(vec![session])));
+        assert!(matches!(page.world(), Tell::World { agents, .. }
+            if agents.len() == 2 && agents.iter().all(|it| it.fox == fox)));
+    }
+}
+
+#[test]
 fn a_session_goes_by_its_name_or_its_folder_and_first_words() {
     let row = |id: &str, name: Option<&str>, folder: Option<&str>, first: Option<&str>| {
         crate::SessionRow {
@@ -989,6 +1016,7 @@ fn a_session_goes_by_its_name_or_its_folder_and_first_words() {
             name: name.map(str::to_owned),
             first: first.map(str::to_owned),
             folder: folder.map(str::to_owned),
+            fox: None,
         }
     };
     let rows = vec![

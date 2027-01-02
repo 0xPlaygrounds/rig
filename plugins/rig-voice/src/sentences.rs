@@ -19,6 +19,16 @@ static MARKUP: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
     compiled.into_iter().flatten().collect()
 });
 
+/// How many letters an opening has at least: less is no faster to make.
+const OPENING: usize = 12;
+/// How many letters come after a word of [`JOINS`], for a sentence without a comma to be
+/// worth breaking before it.
+const REST: usize = 24;
+/// Words that one takes breath before.
+const JOINS: [&str; 10] = [
+    "and", "but", "or", "so", "because", "which", "while", "when", "if", "where",
+];
+
 /// The sentences to say of `text`, which grows until it is `done`. Code
 /// blocks and tables are left out. More text only adds sentences after these,
 /// so a caller says those past the ones it said before.
@@ -41,6 +51,43 @@ pub(crate) fn sentences(text: &str, done: bool) -> Vec<String> {
         }
     }
     said
+}
+
+/// The first part of the first sentence of `text`, up to a comma or a word such as "and", so
+/// that the voice can begin before all of a long one is made. None where that sentence is
+/// short, has no such place or is over before it. More text never changes it.
+pub(crate) fn opening(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    if ["|", "```", "~~~"]
+        .iter()
+        .any(|mark| line.starts_with(mark))
+    {
+        return None;
+    }
+    let plain = plain(line, false);
+    let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = plain.char_indices().enumerate().peekable();
+    while let Some((count, (at, c))) = chars.next() {
+        let spaced = chars.peek().is_some_and(|(_, (_, next))| *next == ' ');
+        match c {
+            '.' | '!' | '?' | '…' if spaced => return None,
+            ',' | ';' | ':' | '—' | '–' if spaced && count >= OPENING => {
+                return plain.get(..at + c.len_utf8()).map(str::to_owned);
+            }
+            ' ' if count >= OPENING => {
+                let rest = plain.get(at + 1..)?;
+                let word = rest.split_once(' ').map(|(word, _)| word);
+                if word.is_some_and(|word| JOINS.contains(&word)) {
+                    let next = || rest.chars().take(REST);
+                    let ends = next().any(|c| matches!(c, '.' | '!' | '?' | '…'));
+                    let worth = !ends && next().count() == REST;
+                    return plain.get(..at).filter(|_| worth).map(str::to_owned);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// `line` without its Markdown. One not yet `whole` ends before a link that

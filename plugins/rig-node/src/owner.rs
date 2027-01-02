@@ -180,11 +180,12 @@ pub(super) fn install(app: &mut App) {
                     name: None,
                     first: None,
                     folder: folder.clone(),
+                    fox: None,
                 };
                 writeln!(
                     reader.get_mut(),
                     "{}",
-                    serde_json::json!({"owner":row,"about":true,"protocol":1})
+                    serde_json::json!({"owner":row,"about":true,"continues":true,"protocol":1})
                 )?;
                 loop {
                     let mut line = String::new();

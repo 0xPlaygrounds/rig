@@ -6,14 +6,16 @@
 #[path = "../src"]
 #[allow(dead_code)]
 mod src {
+    pub mod figure;
     pub mod fox;
     pub mod macos {
         pub mod toy;
     }
+    pub mod sense;
     pub mod toy;
 }
 #[cfg(target_os = "macos")]
-use src::{fox, macos::toy as system, toy};
+use src::{figure, fox, macos::toy as system, sense, toy};
 
 #[cfg(not(target_os = "macos"))]
 fn main() {}
@@ -66,6 +68,8 @@ mod mac {
     pub fn run(own: bool) -> AppExit {
         let resting = Look {
             mood: Mood::Resting,
+            talk: crate::figure::Talk::None,
+            reached: true,
             hears: true,
             number: None,
             line: false,
