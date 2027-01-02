@@ -1,6 +1,6 @@
 // The menu and session controls live beside the message box. Choosing a command
 // opens its field before the browser delivers the next key.
-import { asked } from './asked.js'
+import { asked, stands } from './asked.js'
 import { element, form } from './list.js'
 
 export function controls(page, commands, hear, prefix) {
@@ -9,9 +9,9 @@ export function controls(page, commands, hear, prefix) {
   const menu = $('commands'), list = $('list'), bar = $('confirmation')
   const current = () => page.agent?.group && page.agent
   const listed = () => page.agents.filter(agent => agent.number)
-  let before, back
+  let before, back, offer
   function send(action) {
-    if (action.t === 'show') before = page.target
+    if (action.t === 'show') { before = page.target; withdraw(action.target) }
     rig.send(action)
   }
   function note(text, ...buttons) {
@@ -19,6 +19,7 @@ export function controls(page, commands, hear, prefix) {
     bar.replaceChildren(text, ...buttons.map(([textContent, run]) => element('button', {
       textContent, onclick() { close(); run?.() },
     })))
+    offer = null
     form(bar, null, null, close)
     // Only a question is one that Esc answers. What is merely said goes by itself.
     if (buttons.length) return
@@ -26,8 +27,14 @@ export function controls(page, commands, hear, prefix) {
     setTimeout(() => { if (bar.textContent === text) bar.hidden = true }, 6000)
   }
   const asks = () => !bar.hidden && !!bar.oncancel
-  /** What comes by itself does not take away a question that waits for its answer. */
-  const tell = (text, ...buttons) => asks() ? page.notice(text) : note(text, ...buttons)
+  /** What comes by itself does not take away a question that waits for its answer. An offer goes for a newer one. */
+  const tell = (text, ...buttons) => asks() && !(offer && buttons.length) ? page.notice(text) : note(text, ...buttons)
+  function withdraw(sight) {
+    if (!offer || stands(page, offer, sight)) return
+    offer = null
+    bar.hidden = true
+    page.rest()
+  }
   const ask = (action, fields, target = null) => page.call(target, { op: 'session', action, ...fields })
     .catch(error => error.why === 'uncertain' ? { unknown: true } : { failed: error.text })
 
@@ -35,7 +42,10 @@ export function controls(page, commands, hear, prefix) {
   function leads(still, agent, text, always) {
     const goes = agent && still()
     if (goes) show(agent)
-    if (always || !goes) tell(text, ...agent && !goes ? [[always ? `Show ${agent.name}` : 'Show it', () => show(agent)]] : [])
+    if (!agent || goes) return always && tell(text)
+    const free = !asks() || offer
+    tell(text, [always ? `Show ${agent.name}` : 'Show it', () => show(agent)])
+    if (free) offer = agent.target
   }
   /** What was asked for and is not in the list yet, or not gone from it. */
   const coming = new Map(), ending = new Map()
@@ -45,6 +55,7 @@ export function controls(page, commands, hear, prefix) {
     arrivals()
   }
   function arrivals() {
+    withdraw()
     for (const [target, { still, node, done }] of coming) {
       const agent = page.agents.find(agent => agent.group && agent.target === target)
       if (!agent) continue

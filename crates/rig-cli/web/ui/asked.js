@@ -21,3 +21,6 @@ export function asked() {
   const [at, by] = [touched, last]
   return () => at === touched && !composing && [...held].every(code => code === by)
 }
+
+/** Whether an offer to show the agent `target` still stands: it is there, and not in `sight`. */
+export const stands = (page, target, sight = page.target) => target !== sight && page.agents.some(agent => agent.group && agent.target === target)

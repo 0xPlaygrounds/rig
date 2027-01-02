@@ -282,6 +282,7 @@ def news():
         ('the list of agents', lambda: command('T'), lambda: over('.agent-switch'), True),
         ('the question', lambda: command('E'), lambda: control('Confirmation').get_by_role('button', name='End the session', exact=True), False),
     ]
+    offers = lambda: control('Confirmation').get_by_role('button', name=re.compile('^Show '))
     told = lambda: frame().locator('#notices').inner_text()
     writes = lambda: frame().locator('body').evaluate("() => document.activeElement.value ?? ''")
     wrong = []
@@ -308,6 +309,8 @@ def news():
                 # It is held still until something is open, as one is that has much to put away.
                 held, = [row['pid'] for row in roster() if row['id'] != first['id']]
                 frame().locator('#agents button').filter(has_not_text='homestead').click()
+                # Who got there by himself needs no offer any more.
+                expect(offers()).to_have_count(0)
                 sure = control('Confirmation').get_by_role('button', name='End the session', exact=True)
                 # A busy machine may have to be asked again, and the page says so.
                 for _ in range(5):
@@ -392,8 +395,8 @@ def news():
             if row['id'] != first['id']:
                 sp.run([a.env['CROSS_RIG'], 'node', 'stop', row['id'], '--yes'], env=a.env, check=True, stdout=sp.DEVNULL)
         expect(tabs()).to_have_count(1, timeout=20000)
-        if control('Confirmation').is_visible():
-            press('Escape')
+        # Nor does anybody for what is gone.
+        expect(offers()).to_have_count(0)
     name.unlink()
     assert not wrong, wrong
     print('PASS news that comes by itself leaves a list, a form and a question as they are')
