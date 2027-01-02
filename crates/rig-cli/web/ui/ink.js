@@ -193,6 +193,34 @@ export function fox(canvas, g, tones, { touch = false } = {}) {
   return its
 }
 
+/** Her head on `canvas`, as small as a letter: her ears, her face and her eyes are from her genes, and they are shut while she sleeps. */
+export function head(canvas, g, ink, ground, awake) {
+  const [W, H] = [17, 14]
+  const G = read(g)
+  const is = new Uint8Array(W * H)
+  const fill = (y, from, to) => { for (let x = Math.max(0, from); x <= Math.min(W - 1, to); x++) is[y * W + x] = 1 }
+  const ear = G.eh > 12 ? 5 : G.eh < 9 ? 3 : 4
+  const wide = G.hw > 9.8 ? 7 : 6
+  const top = 5
+  for (const side of [-1, 1]) for (let j = 0; j < ear; j++) { const at = 8 + side * (wide - 2), half = Math.floor((j * (G.ew > 4 ? 2.6 : 2)) / ear); fill(top - ear + j + 1, at - half, at + half) }
+  const faces = [wide - 1, wide, wide, wide, wide - 1, G.chin > .28 ? wide - 2 : wide - 3, G.chin > .28 ? 3 : 2]
+  faces.forEach((half, j) => fill(top + j + 1, 8 - half, 8 + half))
+  canvas.width = W; canvas.height = H
+  const pen = canvas.getContext('2d')
+  const at = (x, y) => x >= 0 && y >= 0 && x < W && y < H && is[y * W + x]
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (at(x, y)) { pen.fillStyle = at(x - 1, y) && at(x + 1, y) && at(x, y - 1) && at(x, y + 1) ? ground : ink; pen.fillRect(x, y, 1, 1) }
+  pen.fillStyle = ink
+  for (const side of [-1, 1]) {
+    const x = 8 + side * 3
+    if (!awake) pen.fillRect(x - 1, top + 4, 3, 1)
+    else if (G.eye === 'dot') pen.fillRect(x, top + 3, 1, 1)
+    else if (['anime', 'ring', 'spark'].includes(G.eye)) pen.fillRect(x - (side < 0 ? 1 : 0), top + 2, 2, 2)
+    else if (G.eye === 'sleepy') pen.fillRect(x - 1, top + 3, 3, 1)
+    else pen.fillRect(x, top + 2, 1, 2)
+  }
+  pen.fillRect(8, top + 5, 1, 1)
+}
+
 /** The kit of `parent` that the session with this seed has, always the same one: of some that could be hers the one that looks least like her, so that one knows them apart. */
 export function kitOf(parent, random) {
   const [look, found] = [portrait(parent), []]

@@ -1,150 +1,141 @@
-/* Ink's look: black, white lines of one pixel, grey, and one warm color for what matters now. */
+/* The terminal's order in Ink's look: what is said, the line to write in, one line of status, and the row of names. Black, white, grey, and one warm color for what needs the person. */
 @font-face { font-family: "JetBrains Mono"; src: url(JetBrainsMono-Regular.woff2); font-weight: 400; }
 @font-face { font-family: "JetBrains Mono"; src: url(JetBrainsMono-Bold.woff2); font-weight: 700; }
 :root {
   color-scheme: dark;
-  --back: #000000; --tint: #15161a; --line: #2c2e35; --rim: #7d818c;
+  --back: #000000; --band: #1b1c21; --bar: #101114; --line: #2c2e35; --rim: #7d818c;
   --text: #ffffff; --grey: #a3a7b1; --warm: #f08a4b; --red: #ff9a86;
-  /* How far what is said keeps from the border, and how high a button is at least. */
-  --edge: 56px; --touch: 30px;
-  scrollbar-color: var(--rim) var(--back);
+  /* One line of text, and how far the words keep from the sides. */
+  --row: 1.36rem; --edge: 26px;
+  /* 11 points, as in a terminal. Ctrl and + or - change it. */
+  font: 14.67px/1.36 "JetBrains Mono", "DejaVu Sans Mono", monospace;
+  scrollbar-color: var(--line) var(--back);
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html, body { height: 100%; margin: 0; }
-body { display: flex; flex-direction: column; background: var(--back); color: var(--text); font: 15px/1.6 "JetBrains Mono", "DejaVu Sans Mono", monospace; }
-button, textarea { font: inherit; color: inherit; background: none; border: 0; border-radius: 0; }
-button { min-height: var(--touch); cursor: pointer; }
+body { display: flex; flex-direction: column; background: var(--back); color: var(--text); }
+button, textarea, input { font: inherit; color: inherit; background: none; border: 0; border-radius: 0; padding: 0; margin: 0; }
+button { cursor: pointer; }
 button:hover { color: var(--warm); }
-:focus-visible { outline: 2px solid var(--warm); outline-offset: 2px; }
-a:any-link { color: var(--text); text-decoration-color: var(--warm); text-underline-offset: .2em; }
+:focus-visible { outline: 1px solid var(--warm); }
+a:any-link { color: var(--text); text-decoration-color: var(--rim); text-underline-offset: .2em; }
+canvas { display: block; image-rendering: pixelated; }
 
-/* --- the agents. Each has its place, whatever the others say: a click lands where it was aimed. */
-
-#agents { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 6px; padding: 8px 12px; max-height: 40%; overflow-y: auto; }
-#agents button { position: relative; min-height: 48px; padding: 2px 50px 2px 30px; text-align: left; font-size: 13px; line-height: 18px; background: var(--back); border: 1px solid var(--line); }
-#agents .name, #agents .status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#agents .status { color: var(--grey); font-size: 12px; line-height: 16px; }
-#agents [aria-current=true] { border-color: var(--text); background: var(--tint); }
-#agents [aria-current=true] .name { font-weight: 700; }
-/* A mark and a word for what each does. A color is never all there is. */
-#agents button::before { content: "·"; position: absolute; left: 9px; top: 50%; transform: translateY(-50%); font-size: 15px; color: var(--grey); }
-#agents [data-state=Working]::before, #agents [data-state=Starting]::before { content: "▶"; font-size: 12px; color: var(--warm); }
-#agents [data-state=Working] .status { color: var(--warm); }
-#agents [data-state=Done]::before { content: "✓"; color: var(--text); }
-#agents [data-state=Waiting] { border-style: double; border-width: 3px; padding: 0 48px 0 28px; border-color: var(--warm); }
-#agents [data-state=Waiting]::before { content: "?"; font-weight: 700; color: var(--warm); }
-#agents [data-state=Waiting] .status { color: var(--text); font-weight: 700; }
-#agents [data-state=Stopped]::before { content: "■"; font-size: 11px; }
-#agents [data-state=Failed]::before, #agents [data-state=Uncertain]::before { content: "✗"; color: var(--red); }
-#agents [data-state=Failed] .status, #agents [data-state=Uncertain] .status { color: var(--red); }
-#agents [data-state=Unknown], #agents .old { border-style: dashed; }
-#agents [data-state=Unknown]::before { content: "–"; }
-#agents [data-state=Unknown] .name { color: var(--grey); }
-
-/* The kit of the session: her head and back are in sight, and a hop goes out of it. */
-#agents button { overflow: hidden; }
-#agents canvas { position: absolute; right: -7px; bottom: 0; width: 58px; height: 54px; pointer-events: none; }
-
-/* --- the foxes, to breed one's own */
-
-#foxes { flex: 1; min-height: 0; max-width: none !important; display: flex; flex-direction: column; padding: 34px 0 44px; }
-.foxes #stage > :not(#trim, #foxes) { display: none; }
-#foxes header, #foxes footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 4px 0; font-size: 13px; }
-#foxes h2 { flex: 1; margin: 0; font-size: 16px; }
-#foxes header button, #foxes footer button, #foxes article button { padding: 2px 12px; border: 1px solid var(--rim); background: var(--back); font-size: 13px; }
-#foxes footer .win, #foxes .kept button { border-color: var(--warm); color: var(--warm); font-weight: 700; }
-#foxes button:disabled { opacity: .45; cursor: default; }
-#foxes footer small { flex: 1; min-width: 200px; color: var(--grey); }
-#foxes label { display: flex; align-items: center; gap: 8px; color: var(--grey); }
-#foxes input { accent-color: var(--warm); }
-.arena { flex: 1; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(max(240px, 30%), 1fr)); gap: 8px; align-content: start; }
-#foxes article { display: grid; grid-template-columns: 116px 1fr; grid-template-rows: 1fr auto; gap: 2px 10px; align-items: center; padding: 8px 10px; background: var(--back); border: 1px solid var(--line); }
-#foxes article.kept { border-color: var(--warm); }
-#foxes article canvas { grid-row: 1 / 3; width: 116px; height: 108px; cursor: pointer; touch-action: manipulation; }
-#foxes article b, #foxes article small { display: block; }
-#foxes article small { color: var(--grey); font-size: 12px; line-height: 16px; }
-#foxes article button { justify-self: start; }
-
-/* --- the border round what is said. app.js sews it. */
+/* --- what is said, up to the upper edge. app.js sews the thin lines at its sides. */
 
 #stage { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; padding: 0 var(--edge); }
-#trim { position: absolute; left: 10px; top: 0; width: calc(100% - 20px); height: calc(100% - 10px); pointer-events: none; }
-/* In a conversation only its sides are seen, so that nothing scrolls over the hems. */
-body:not(.home) #trim { top: -64px; height: calc(100% + 128px); }
-#stage > :not(#trim) { position: relative; width: 100%; max-width: 54rem; margin-left: auto; margin-right: auto; }
-canvas { display: block; image-rendering: pixelated; }
-#intro, #none { display: none; }
-.home #intro { display: block; margin-top: auto; }
-.home #none { display: block; margin-top: 24px; margin-bottom: auto; text-align: center; color: var(--grey); }
+#trim { position: absolute; left: 4px; top: -40px; width: calc(100% - 8px); height: calc(100% + 80px); pointer-events: none; }
+.home #trim { top: 4px; height: calc(100% - 8px); }
+#stage > :not(#trim) { position: relative; }
+#intro { display: none; margin: auto; text-align: center; }
+.home #intro { display: block; }
 #fox { width: 232px; height: 216px; margin: -40px auto 12px; touch-action: manipulation; cursor: pointer; }
-#foxes-open { display: block; margin: 12px auto 0; padding: 0 12px; font-size: 13px; color: var(--grey); }
 #name { width: 280px; height: 133px; margin: 0 auto; }
+#none { margin: var(--row) 0 0; color: var(--grey); }
 .home #log { display: none; }
-.home #composer { margin-top: 28px; margin-bottom: auto; }
-
-/* --- what is said. app.js keeps the place itself, in every browser the same way. */
-
-#log { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 12px 4px 0; overflow-anchor: none; }
+/* app.js keeps the place itself, in every browser the same way. */
+#log { flex: 1; min-height: 0; overflow-y: auto; padding: 0 2px 0 0; margin-right: calc(4px - var(--edge) + 18px); overflow-anchor: none; scrollbar-width: thin; }
 /* Out of the layout until near, and still found, selected, copied and read aloud. */
-.chat > * { content-visibility: auto; contain-intrinsic-size: auto 200px; }
-.chat > * { margin: 0 0 14px; overflow-wrap: anywhere; }
+.chat > * { content-visibility: auto; contain-intrinsic-size: auto 120px; margin: var(--row) 0; overflow-wrap: anywhere; }
 .user, .thought, .tool { white-space: pre-wrap; }
-.user { margin-top: 26px; padding-left: 24px; font-weight: 700; }
-.user::before { content: "◆"; float: left; margin-left: -24px; color: var(--warm); font-weight: 400; }
-.user .by { margin-left: 0; font-weight: 400; }
-.answer > :first-child { margin-top: 0; }
+/* The person's own words, as a band over the whole width. */
+.user { padding: 0 1ch 0 3ch; background: var(--band); font-weight: 700; }
+.user::before { content: "›"; float: left; margin-left: -2ch; color: var(--grey); font-weight: 400; }
+.user .by { font-weight: 400; }
+.answer > * { max-width: 120ch; }
+.answer > :first-child, .tool > :first-child { margin-top: 0; }
 .answer > :last-child { margin-bottom: 0; }
-.answer :is(h1, h2, h3, h4) { margin: 1.2em 0 .5em; font-size: 1em; line-height: 1.4; }
-.answer h1 { font-size: 1.25em; }
-.answer h2 { font-size: 1.12em; }
-.answer ul, .answer ol { padding-left: 24px; }
-.answer li::marker { color: var(--warm); }
-pre, code { font: 13px/1.55 "JetBrains Mono", "DejaVu Sans Mono", monospace; }
-pre { margin: 12px 0; padding: 10px 14px; background: var(--back); border-left: 1px solid var(--rim); overflow-x: auto; }
-:not(pre) > code { padding: 1px 4px; background: var(--tint); }
-.tool { padding-left: 24px; font-size: 13px; line-height: 1.55; color: var(--grey); }
-.tool + .tool { margin-top: -6px; }
-.tool::before { content: "·"; float: left; margin-left: -24px; }
-.tool.running { color: var(--text); }
-.tool.running::before { content: "▶"; color: var(--warm); }
-.tool.running .output { color: var(--grey); }
+.answer :is(h1, h2, h3, h4) { margin: var(--row) 0 0; font-size: 1em; }
+.answer :is(h1, h2) { text-decoration: underline; text-decoration-color: var(--rim); text-underline-offset: .25em; }
+.answer p { margin: var(--row) 0; }
+.answer ul, .answer ol { margin: var(--row) 0; padding-left: 3ch; }
+.answer li::marker { color: var(--grey); }
+pre, code { font: inherit; }
+pre { margin: var(--row) 0; padding: 0 1ch; background: var(--bar); border-left: 1px solid var(--rim); overflow-x: auto; }
+.answer > pre { max-width: none; }
+:not(pre) > code { background: var(--band); }
+.tool { padding-left: 2ch; color: var(--grey); }
+.tool + .tool { margin-top: calc(-.5 * var(--row)); }
+.tool::before { content: "·"; float: left; margin-left: -2ch; }
+.tool.running::before { content: "●"; color: var(--text); }
 .tool.done::before { content: "✓"; }
 .tool.failed::before, .tool.refused::before { content: "✗"; color: var(--red); }
 .tool.uncertain::before, .tool.unclear::before { content: "?"; color: var(--red); font-weight: 700; }
-.tool .head { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; color: var(--text); }
-.tool .head:hover { background: var(--tint); }
-.tool .output { max-height: 4.65em; overflow: hidden; }
+.tool .head { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; color: var(--text); font-weight: 700; }
+.tool .head:hover { background: var(--band); }
+.tool .output { max-height: calc(5 * var(--row)); overflow: hidden; padding-left: 1ch; border-left: 1px solid var(--line); }
+.tool .output:empty { display: none; }
 .tool.open .head { white-space: pre-wrap; }
 .tool.open .output { max-height: none; }
-.thought, #nodes, #pending, #notices { color: var(--grey); }
-.thought { font-size: 13px; }
-#nodes:not(:empty) { padding-top: 12px; }
-#older:not([hidden]) { display: block; margin: 0 auto 12px; }
-#older, .whole, #pending button { padding: 2px 12px; font-size: 13px; color: var(--warm); border: 1px solid var(--rim); background: var(--back); }
-.whole { display: block; margin-top: 6px; }
-.by { color: var(--grey); font-size: 12px; }
+.thought, #nodes, #pending, #notices, .by { color: var(--grey); }
+#older:not([hidden]) { display: block; margin: 0 auto; }
+#older, .whole, #pending button { padding: 0 1ch; color: var(--text); background: var(--band); }
 #pending { max-height: 30%; overflow-y: auto; overflow-wrap: anywhere; }
 
-/* --- the message box */
+/* --- the line to write in, and the status under it, on one band */
 
-#composer { flex: none; margin: 8px 0 14px; padding: 10px 14px 6px; background: var(--back); border: 1px solid var(--rim); }
-#composer:focus-within { border-color: var(--warm); }
-#composer textarea { display: block; width: 100%; max-height: 40vh; padding: 0; resize: none; outline: 0; caret-color: var(--warm); }
-#composer textarea::placeholder { color: var(--grey); opacity: 1; }
-#acts { display: flex; align-items: center; gap: 18px; font-size: 13px; color: var(--grey); }
-#acts button { padding: 0 2px; }
-#stop { color: var(--red); }
-#send { margin-left: auto; color: var(--warm); font-weight: 700; }
+#composer { flex: none; background: var(--band); }
+#hints { height: var(--row); padding: 0 1ch 0 3ch; color: var(--rim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.writes #hints { visibility: hidden; }
+#line { display: flex; gap: 1ch; padding: 0 1ch; }
+#line > span { color: var(--grey); }
+#composer:focus-within #line > span { color: var(--warm); font-weight: 700; }
+#line textarea { flex: 1; min-width: 0; max-height: 40vh; resize: none; outline: 0; caret-color: var(--warm); }
+#send { display: none; }
+#status { flex: none; display: flex; gap: 2ch; height: var(--row); padding: 0 1ch; background: var(--band); color: var(--grey); white-space: nowrap; overflow: hidden; }
+#status b { color: var(--text); }
+#status > * { flex: none; }
+#status :empty:not(#rest) { display: none; }
+#doing.asks { color: var(--warm); font-weight: 700; }
+#rest { flex: 1; }
+#status button { color: var(--grey); text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: .25em; }
+#status button:hover { color: var(--warm); }
 
-/* A finger needs more room than a mouse. */
-@media (any-pointer: coarse) { :root { --touch: 44px; } }
-@media (max-width: 1100px) { :root { --edge: 44px; --touch: 40px; } #agents { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); } }
-@media (max-width: 560px) { :root { --edge: 14px; } #trim { display: none; } }
-@media (max-height: 640px) {
-  #fox { width: 116px; height: 108px; margin: -16px auto 8px; }
-  #foxes-open { margin-top: 4px; }
-  #name { width: 160px; height: 76px; }
-  .home #composer { margin-top: 16px; }
+/* --- the row of names, one line high, as the last one. A second line only when one does not hold them. */
+
+#agents { flex: none; display: flex; flex-wrap: wrap; max-height: calc(2 * var(--row)); overflow-y: auto; background: var(--bar); scrollbar-width: none; }
+#agents button { position: relative; display: flex; align-items: center; gap: .6ch; height: var(--row); max-width: 34ch; padding: 0 1ch; color: var(--grey); }
+#agents .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#agents .mark { color: var(--text); }
+#agents button:hover { color: var(--text); background: var(--band); }
+#agents [aria-current=true], #agents [aria-current=true]:hover { background: var(--text); color: var(--back); font-weight: 700; }
+#agents [aria-current=true] .mark { color: var(--back); }
+#agents [data-state=Waiting] .mark, #agents [data-state=Failed] .mark, #agents [data-state=Uncertain] .mark { color: var(--warm); font-weight: 700; }
+#agents [aria-current=true][data-state] .mark { color: #a34a12; }
+#agents [data-state=Unknown], #agents .old { font-style: italic; text-decoration: line-through; text-decoration-color: var(--rim); }
+#agents [aria-current=true]:is([data-state=Waiting], [data-state=Failed]) .mark { color: #a34a12; }
+#agents canvas { flex: none; width: 17px; height: 14px; }
+
+/* --- the foxes, to breed one's own */
+
+#foxes { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 12px 0; }
+.foxes #stage > :not(#trim, #foxes) { display: none; }
+#foxes header, #foxes footer { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 2ch; padding: 4px 0; }
+#foxes h2 { flex: 1; margin: 0; font-size: 1em; }
+#foxes header button, #foxes footer button, #foxes article button { padding: 2px 1ch; border: 1px solid var(--rim); }
+#foxes footer .win, #foxes .kept button { border-color: var(--warm); color: var(--warm); font-weight: 700; }
+#foxes button:disabled { opacity: .45; cursor: default; }
+#foxes footer small { flex: 1; min-width: 200px; color: var(--grey); font-size: 1em; }
+#foxes label { display: flex; align-items: center; gap: 1ch; color: var(--grey); }
+#foxes input { accent-color: var(--warm); }
+.arena { flex: 1; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(max(240px, 30%), 1fr)); gap: 8px; align-content: start; }
+#foxes article { display: grid; grid-template-columns: 116px 1fr; grid-template-rows: 1fr auto; gap: 2px 10px; align-items: center; padding: 8px 10px; border: 1px solid var(--line); }
+#foxes article.kept { border-color: var(--warm); }
+#foxes article canvas { grid-row: 1 / 3; width: 116px; height: 108px; cursor: pointer; touch-action: manipulation; }
+#foxes article b, #foxes article small { display: block; }
+#foxes article small { color: var(--grey); font-size: .85em; }
+#foxes article button { justify-self: start; }
+
+/* A finger hits more than what is seen of a line, and has no Enter at hand. */
+@media (any-pointer: coarse) {
+  #send { display: block; padding: 0 1ch; color: var(--warm); font-weight: 700; }
+  #agents { overflow: visible; padding-bottom: 6px; }
+  #agents button::after { content: ""; position: absolute; inset: -8px 0 -10px; }
+  #status { overflow: visible; }
+  #status button { position: relative; }
+  #status button::after { content: ""; position: absolute; inset: -10px -1ch -6px; }
 }
+@media (max-width: 800px) { #talk { display: none; } }
+@media (max-height: 640px) { #fox { width: 116px; height: 108px; margin: -16px auto 8px; } #name { width: 160px; height: 76px; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }

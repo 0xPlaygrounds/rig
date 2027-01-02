@@ -61,6 +61,7 @@ fn agent_row(agent: &str) -> AgentRow {
         state: AgentState::Idle,
         kept: false,
         tool: None,
+        about: None,
     }
 }
 
@@ -1027,4 +1028,39 @@ fn a_session_goes_by_its_name_or_its_folder_and_first_words() {
     };
     let shown: Vec<_> = agents.iter().map(|it| it.name.as_str()).collect();
     assert_eq!(shown, ["roof / main", "roof / title b"]);
+}
+
+/// As the marks of the terminal: a number for good, and a sign for what ended unseen.
+#[test]
+fn an_agent_keeps_its_number_and_says_that_it_ended_out_of_sight() {
+    let mut page = Page::default();
+    page.machines(machine("n"));
+    let agents = |rows: &[(&str, AgentState)]| Reply::Agents {
+        session: "s".into(),
+        agents: (rows.iter())
+            .map(|(agent, state)| AgentRow {
+                state: *state,
+                ..agent_row(agent)
+            })
+            .collect(),
+    };
+    let told = |page: &mut Page| match page.world() {
+        Tell::World { agents, .. } => (agents.iter())
+            .map(|it| (it.number, it.unseen))
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    use AgentState::{Done, Idle, Working};
+    answer(
+        &mut page,
+        agents(&[("a", Idle), ("b", Working), ("c", Idle)]),
+    );
+    assert_eq!(told(&mut page), [(1, false), (2, false), (3, false)]);
+    page.listed("n", Ok(agents(&[("b", Done), ("c", Idle)])));
+    assert_eq!(told(&mut page), [(2, true), (3, false)]);
+    page.listed("n", Ok(agents(&[("b", Done), ("c", Idle), ("d", Idle)])));
+    assert_eq!(told(&mut page), [(2, true), (3, false), (4, false)]);
+    let target = page.key(&target("b")).map(str::to_owned);
+    assert!(target.is_some_and(|target| page.act(Action::Show { target }, "1".into())));
+    assert_eq!(told(&mut page), [(2, false), (3, false), (4, false)]);
 }

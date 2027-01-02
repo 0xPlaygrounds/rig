@@ -8,23 +8,26 @@
 <script type="module" src="app.js"></script>
 </head>
 <body>
-<nav id="agents" aria-label="Agents"></nav>
 <div id="stage">
   <canvas id="trim" aria-hidden="true"></canvas>
   <div id="nodes" role="status"></div>
-  <div id="intro"><canvas id="fox" role="img" aria-label="The fox of Rig"></canvas><canvas id="name" role="img" aria-label="Rig"></canvas><button id="foxes-open" type="button">Foxes</button></div>
-  <p id="none" hidden>No session is open. Start one with New session, above.</p>
+  <div id="intro"><canvas id="fox" role="img" aria-label="The fox of this session"></canvas><canvas id="name" role="img" aria-label="Rig"></canvas><p id="none" hidden>No session is open. Ctrl+B, then n starts one.</p></div>
   <main id="log"></main>
+  <section id="foxes" aria-label="Foxes" hidden></section>
   <div id="pending" role="status"></div>
   <div id="notices" role="status"></div>
-  <section id="foxes" aria-label="Foxes" hidden></section>
-  <form id="composer">
-    <div id="acts">
-      <button id="talk" type="button" hidden>Talk to this one</button>
-      <button id="stop" type="button" hidden>Stop turn</button>
-      <button id="send">Send ↵</button>
-    </div>
-  </form>
 </div>
+<form id="composer">
+  <div id="hints" aria-hidden="true"></div>
+  <div id="line"><span aria-hidden="true">›</span><button id="send" title="Send">⏎</button></div>
+</form>
+<div id="status">
+  <b id="model"></b><span id="effort"></span><span id="doing" role="status"></span>
+  <button id="stop" type="button" title="Stop turn" hidden>Stop turn</button>
+  <span id="rest"></span><span id="others"></span><span id="context"></span>
+  <button id="talk" type="button" title="Talk to this one" hidden>Talk to this one</button>
+  <button id="menu" type="button" title="Commands, Ctrl+B">≡</button>
+</div>
+<nav id="agents" aria-label="Agents"></nav>
 </body>
 </html>
