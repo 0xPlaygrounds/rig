@@ -16,6 +16,7 @@ More information about this crate can be found in the [crate documentation](http
 ## Features
 - Portable contracts for agent runtimes, including completions, messages, conversations, and tools
 - `tool::DynamicTool::typed` takes a runtime name, description and async callback. Its input type determines the parameter schema and decoder. `tool::RegisteredTool` binds a tool to its handler and dispatch key.
+- `tool::RegisteredTool::layered` adds an interceptor while keeping the tool's definition, dispatch key, embedding and liveness probe.
 - `tool::Review`: accept one local decision before a deadline on the session clock. Cancellation and expiry are checked when someone answers, even if the waiter has not run.
 - `conversation`: one conversation type with stable message ids, authors, asides, branches and a change log a store replays; `rig-memory` saves it
 - Provider facts a host acts on: calls a provider cut off, prefill support, foreign reasoning

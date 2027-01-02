@@ -1118,12 +1118,8 @@ mod span_safety_net {
             }
         }
         let capture = capture_blocking(|| async {
-            let adder = rig_core::serve::ErasedHandler::new(
-                rig_core::serve::adapters::ToolAdapter::new(MockAddTool),
-            )
-            .layered(DenyLayer);
             let server = crate::tool::server::ToolServer::new()
-                .tool(crate::tool::RegisteredTool::from_handler(adder).expect("a tool handler"))
+                .tool(crate::tool::RegisteredTool::from(MockAddTool).layered(DenyLayer))
                 .run();
             AgentBuilder::new(tool_then_text_model())
                 .tool_server_handle(server)
