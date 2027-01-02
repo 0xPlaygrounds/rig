@@ -18,15 +18,15 @@ impl Plugin for RigNodePlugin {
         if std::env::var_os(env::DESCRIBE).is_some() {
             return;
         }
-        let world = app.world();
         if app.runs_front("node-owner")
-            || world
+            || app
+                .world()
                 .get_resource::<Invoked>()
                 .is_some_and(Invoked::interactive)
         {
             crate::owner::install(app);
         } else {
-            let dir = RigHome::of(world).node();
+            let dir = RigHome::of(app.world()).node();
             crate::go_on_apart(app, dir);
         }
     }

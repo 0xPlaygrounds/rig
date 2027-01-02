@@ -189,6 +189,25 @@ def crossing():
     for node,_ in nodes:
         wait(lambda:cli('Sessions',node)=={'Sessions':[]})
     print('PASS stopped all four')
+    # Give each plain invocation a real terminal, no front flags or node command.
+    terminals=[]
+    for name in ('plain1','plain2'):
+        work=a.work/name
+        work.mkdir()
+        log=a.home/(name+'.log')
+        terminals.append(sp.Popen(['script','-qec',a.env['CROSS_RIG'],log],
+            env={**a.env,'TERM':'xterm-256color'},cwd=work,stdin=sp.PIPE,stdout=sp.DEVNULL))
+    wait(lambda:len(roster('local'))==2,90)
+    plain=roster('local')
+    assert len({s['id'] for s in plain})==2
+    for s in plain:
+        select(s)
+    print('PASS two plain rig invocations visible on the page', [s['id'] for s in plain])
+    for s in plain:
+        sp.run([a.env['CROSS_RIG'],'node','stop',s['id'],'--yes'],env=a.env,check=True)
+    for p in terminals:
+        assert p.wait(15)==0
+
     from wake import wake
     wake(a,b,lambda:cli('Sessions',peer)=={'Sessions':[]})
 

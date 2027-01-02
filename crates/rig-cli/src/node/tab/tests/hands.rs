@@ -8,16 +8,10 @@ use super::*;
 
 /// The tab on a runtime of its own, so that it can end while the session and
 /// the links go on, as when Rig is updated.
-fn open(home: &Path, node: &PairedNode, reach: &Reach) -> (Runtime, Tab) {
+fn open(home: &Path, node: &PairedNode, reach: &Arc<Router>) -> (Runtime, Tab) {
     let web = need(Runtime::new().ok(), "no runtime");
     let (node, reach) = (node.clone(), reach.clone());
-    let tab = Tab::open(
-        home.to_owned(),
-        node,
-        reach,
-        web.handle(),
-        Choice::default(),
-    );
+    let tab = Tab::open(home.to_owned(), node, reach, web.handle());
     (web, need(tab.ok(), "no tab"))
 }
 
@@ -35,13 +29,9 @@ fn the_tab_works_under_the_hands_of_a_person() {
     let work = calls("same", "act", json!({"how": "work"}));
     let answers = ["finished"].into_iter().chain(["and more"; 60]);
     let model = Model::from_stream_turns([work].into_iter().chain(answers.map(reply)));
-    let runs = Runs::default();
     let store = MemoryStore::default();
-    let mut running = Running::start(&store, &model, &runs);
-    let node = running.runtime.block_on(PairedNode::open(&home, "test"));
-    let node = need(node.ok(), "no node");
-    let client = running.called(&node.id());
-    let reach = Reach::new(node.clone(), client, running.runtime.handle().clone());
+    let (running, node) = Running::start(&store, &model, &home);
+    let reach = running.route(&node, &home);
     let (web, tab) = open(&home, &node, &reach);
     let mut web = Some(web);
     let mut seat = Seat {

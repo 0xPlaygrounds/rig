@@ -322,8 +322,8 @@ the terminal view, and draws with the GPU. Adds agent 33.";
             off rig_node::RigNodePlugin, "rig-node", "Your other machines",
                 ["linux", "macos"], None,
                 "Your other machines: pair them with `rig node invite` and `rig node pair`, and read, \
-write to and stop the agents of this one from any of them. `rig node start` keeps the agents going \
-with no window open, and `rig node open` shows all of them in a tab of your browser.";
+write to and stop the agents of this one from any of them. Plain `rig` shares each session \
+with the node. `rig node open` shows them in your browser.";
         }
     };
 }

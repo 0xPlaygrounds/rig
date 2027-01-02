@@ -44,6 +44,7 @@ pub(super) struct Desk {
     dir: PathBuf,
     owners: Mutex<BTreeMap<String, Owner>>,
     start: Mutex<()>,
+    shutdown: tokio::sync::Notify,
 }
 async fn read(w: &mut Wire) -> Result<Value> {
     let mut s = String::new();
@@ -61,6 +62,24 @@ fn safe(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 impl Desk {
+    pub(super) fn open(node: PairedNode, dir: PathBuf) -> Result<Arc<Self>> {
+        let pick = match fs::read(dir.join("pick")) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Pick::default(),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Arc::new(Self {
+            pick: std::sync::Mutex::new(pick),
+            show: Mutex::default(),
+            news: tokio::sync::watch::channel(0).0,
+            node,
+            dir,
+            owners: Mutex::default(),
+            start: Mutex::new(()),
+            shutdown: tokio::sync::Notify::new(),
+        }))
+    }
+
     fn publish(&self, session: &str, agent: &str) -> Result<()> {
         self.node.publish(Target {
             node: self.node.id(),
@@ -114,19 +133,49 @@ impl Desk {
         });
         Ok(Reply::Starting)
     }
+    /// Refresh live agent lists concurrently. A stalled session must not hide
+    /// the others or make the page throw away its drafts.
+    async fn sessions(&self, peer: &str) -> Vec<SessionRow> {
+        let owners: Vec<_> = self
+            .owners
+            .lock()
+            .await
+            .values()
+            .map(|owner| (owner.row.clone(), owner.queue.clone()))
+            .collect();
+        futures::future::join_all(owners.into_iter().map(|(mut row, queue)| async move {
+            let target = Target {
+                node: self.node.id(),
+                session: row.id.clone(),
+                agent: String::new(),
+            };
+            let (tx, rx) = oneshot::channel();
+            if queue.capacity() > 1
+                && queue
+                    .try_send((
+                        peer.to_owned(),
+                        Request {
+                            target,
+                            op: Op::List,
+                        },
+                        tx,
+                    ))
+                    .is_ok()
+                && let Ok(Ok(Reply::Agents { session, agents })) =
+                    timeout(Duration::from_millis(500), rx).await
+                && row.id == session
+            {
+                row.agents = agents;
+            }
+            row
+        }))
+        .await
+    }
+
     async fn dispatch(&self, peer: String, req: Request) -> Result<Reply> {
         ensure!(req.target.node == self.node.id(), "wrong node");
         match &req.op {
-            Op::Sessions => {
-                return Ok(Reply::Sessions(
-                    self.owners
-                        .lock()
-                        .await
-                        .values()
-                        .map(|o| o.row.clone())
-                        .collect(),
-                ));
-            }
+            Op::Sessions => return Ok(Reply::Sessions(self.sessions(&peer).await)),
             Op::Start { .. } => return self.launch(&peer, &req.op).await,
             _ => {}
         }
@@ -324,7 +373,7 @@ impl Desk {
         self.news.send_modify(|at| *at += 1);
         result
     }
-    async fn owner(&self, w: &mut Wire, row: SessionRow) -> Result<()> {
+    pub(super) async fn owner(&self, w: &mut Wire, row: SessionRow) -> Result<()> {
         let id = row.id.clone();
         let first = row.agents.iter().find(|it| it.agent != "orchestrator");
         // The first ordinary agent, where nobody ever picked one.
@@ -354,7 +403,15 @@ impl Desk {
                         let Some((peer,req,answer))=job else {break};
                         write(w,json!([peer,req])).await?;
                         let reply=serde_json::from_value(read(w).await?)?;
-                        if let Reply::Agent(made) = &reply {
+                        if let Reply::Agents{agents,..} = &reply {
+                            if let Some(owner) = self.owners.lock().await.get_mut(&id)
+                                && owner.queue.same_channel(&handle) {
+                                for agent in agents.iter().filter(|agent|!owner.row.agents.iter().any(|a| a.agent==agent.agent)) {
+                                    self.publish(&id,&agent.agent)?;
+                                }
+                                owner.row.agents.clone_from(agents);
+                            }
+                        } else if let Reply::Agent(made) = &reply {
                             self.publish(&id, &made.agent)?;
                             if let Some(owner) = self.owners.lock().await.get_mut(&id)
                                 && !owner.row.agents.iter().any(|it| it.agent == made.agent)
@@ -404,6 +461,10 @@ impl Desk {
                 tab.built_in()?;
             }
             json!(tab.invite()?)
+        } else if v.get("shutdown") == Some(&Value::Bool(true)) {
+            write(w, json!(true)).await?;
+            self.shutdown.notify_one();
+            return Ok(());
         } else if v.get("status").is_some() {
             json!({"id":self.node.id(),"peers":self.node.peers(),"pid":std::process::id(),"protocol":1,"status":self.node.status()?})
         } else if let Some(name) = v.get("unpair").and_then(Value::as_str) {
@@ -426,6 +487,7 @@ impl Desk {
         write(w, response).await
     }
 }
+#[cfg(not(feature = "isolated-node"))]
 fn machine() -> String {
     let name = rustix::system::uname();
     let name = name.nodename().to_string_lossy();
@@ -480,20 +542,7 @@ pub(super) async fn serve(home: &Home) -> Result<()> {
     }
     let listener = UnixListener::bind(&socket)?;
     fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
-    let pick = match fs::read(dir.join("pick")) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Pick::default(),
-        Err(e) => return Err(e.into()),
-    };
-    let desk = Arc::new(Desk {
-        pick: std::sync::Mutex::new(pick),
-        show: Mutex::default(),
-        news: tokio::sync::watch::channel(0).0,
-        node: node.clone(),
-        dir,
-        owners: Mutex::default(),
-        start: Mutex::new(()),
-    });
+    let desk = Desk::open(node.clone(), dir)?;
     desk.publish("", "")?;
     let service = desk.clone();
     tokio::spawn(async move {
@@ -518,7 +567,14 @@ pub(super) async fn serve(home: &Home) -> Result<()> {
         &tokio::runtime::Handle::current(),
     )?;
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = tokio::select! {
+            incoming = listener.accept()=>incoming?,
+            () = desk.shutdown.notified()=>{
+                tab.keep();
+                desk.node.close().await;
+                return Ok(());
+            }
+        };
         let d = desk.clone();
         let tab = tab.clone();
         tokio::spawn(async move {

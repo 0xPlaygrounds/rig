@@ -940,3 +940,34 @@ fn nothing_later_rules_out_that_the_first_try_arrived() {
         }
     }
 }
+
+#[test]
+fn a_second_session_with_the_same_agent_id_does_not_replace_the_first() {
+    let mut page = Page::default();
+    page.machines(machine("n"));
+    let session = |name: &str| {
+        let Reply::Agents { agents, .. } = listed(&["same"]) else {
+            unreachable!()
+        };
+        crate::SessionRow {
+            id: name.into(),
+            start: name.into(),
+            incarnation: name.into(),
+            pid: 1,
+            agents,
+        }
+    };
+    let first = target("same");
+    let second = Target {
+        session: "other".into(),
+        ..first.clone()
+    };
+    answer(
+        &mut page,
+        Reply::Sessions(vec![session("s"), session("other")]),
+    );
+    assert!(page.key(&first).is_some() && page.key(&second).is_some());
+    assert_ne!(page.key(&first), page.key(&second));
+    page.listed("n", Ok(Reply::Sessions(vec![session("other")])));
+    assert!(page.key(&first).is_none() && page.key(&second).is_some());
+}

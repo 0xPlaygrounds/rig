@@ -5,7 +5,22 @@ use std::process::{Command, Stdio};
 use rig_harness_test_support::MemoryStore;
 
 use super::*;
-use crate::tests::{Running, Runs, calling, need, submit};
+mod session;
+use session::Running;
+fn need<T>(value: Option<T>, what: &str) -> T {
+    assert!(value.is_some(), "{what}");
+    value.unwrap_or_else(|| std::process::abort())
+}
+fn calling() -> rig_harness::rig_core::Model<
+    rig_harness::rig_core::test_utils::MockScript,
+    rig_harness::rig_core::test_utils::MockRuntime,
+> {
+    use rig_harness_test_support::{calls, reply};
+    rig_harness::rig_core::Model::from_stream_turns([
+        calls("same", "act", json!({"how":"work"})),
+        reply("finished"),
+    ])
+}
 
 mod hands;
 
@@ -20,16 +35,11 @@ pub(crate) struct Seat {
 
 pub(crate) fn seat() -> Seat {
     let dir = need(tempfile::tempdir().ok(), "no directory");
-    let (model, runs) = (calling("work"), Runs::default());
     let store = MemoryStore::default();
-    let mut running = Running::start(&store, &model, &runs);
     let home = dir.path().join("node");
-    let node = running.runtime.block_on(PairedNode::open(&home, "test"));
-    let node = need(node.ok(), "no node");
-    let client = running.called(&node.id());
-    let runtime = running.runtime.handle();
-    let reach = Reach::new(node.clone(), client, runtime.clone());
-    let tab = Tab::open(home, node.clone(), reach, runtime, Choice::default());
+    let (running, node) = Running::start(&store, &calling(), &home);
+    let reach = running.route(&node, &home);
+    let tab = Tab::open(home, node.clone(), reach, running.runtime.handle());
     let tab = need(tab.ok(), "no tab");
     Seat {
         store,
@@ -270,11 +280,8 @@ fn the_tab_is_found_again_and_drafts_with_it() {
     let node = seat.running.runtime.block_on(PairedNode::open(&other, "b"));
     let node = need(node.ok(), "no node");
     assert!(fs::copy(home.join("tab"), other.join("tab")).is_ok());
-    let reach = Reach::new(node.clone(), seat.running.client(), runtime.clone());
-    let tab = need(
-        Tab::open(other, node, reach, runtime, Choice::default()).ok(),
-        "no tab",
-    );
+    let reach = seat.running.route(&node, &other);
+    let tab = need(Tab::open(other, node, reach, runtime).ok(), "no tab");
     let mut inner = tab.lock();
     assert_ne!(inner.kept.port, port, "it is taken by the first");
     assert_eq!(drafts(&mut inner), ["half"]);
@@ -444,8 +451,7 @@ fn what_the_disk_does_not_have_was_not_taken() {
 fn a_machine_that_was_never_paired_is_the_same_after_a_restart() {
     let mut seat = seat();
     // An agent that nobody spoke with is not saved.
-    seat.running.take(submit("1", "go"));
-    seat.running.says("finished");
+    seat.running.speak();
     let home = seat.dir.path().join("node");
     let _lines = listen(&seat);
     let target = shown(&mut seat);
@@ -455,8 +461,7 @@ fn a_machine_that_was_never_paired_is_the_same_after_a_restart() {
     };
     seat.tab.lock().page.act(draft, String::new());
     seat.tab.keep();
-    let node = seat.running.app.world().resource::<crate::Node>();
-    let id = node.node.clone();
+    let id = seat.node.id();
     let Seat {
         store,
         node,
@@ -466,13 +471,9 @@ fn a_machine_that_was_never_paired_is_the_same_after_a_restart() {
     } = seat;
     drop((running, tab, node));
 
-    let (model, runs) = (calling("work"), Runs::default());
-    let mut running = Running::start(&store, &model, &runs);
+    let (running, again) = Running::start(&store, &calling(), &home);
     let runtime = running.runtime.handle().clone();
-    let again = runtime.block_on(PairedNode::open(&home, "another-name"));
-    let again = need(again.ok(), "it does not start again");
     assert_eq!((again.id(), again.name()), (id, "test".to_owned()));
-    let client = running.called(&again.id());
     // Whom the person had picked is saved by the machine's id, so the page
     // still marks the same agent.
     let picked = rig_nodes::Target {
@@ -480,8 +481,8 @@ fn a_machine_that_was_never_paired_is_the_same_after_a_restart() {
         session: "session".to_owned(),
         agent: running.agent.clone(),
     };
-    let reach = Reach::new(again.clone(), client, runtime.clone());
-    let tab = Tab::open(home, again, reach, &runtime, Choice::default());
+    let reach = running.route(&again, &home);
+    let tab = Tab::open(home, again, reach, &runtime);
     let tab = need(tab.ok(), "no tab");
     let world = {
         // In one go, as the tab says itself who is picked, which here is nobody.
@@ -496,59 +497,20 @@ fn a_machine_that_was_never_paired_is_the_same_after_a_restart() {
     assert_eq!(drafts(&mut tab.lock()), ["half a thought"]);
 }
 
-/// The page warns of an agent that it is told of and that is not in the list. So
-/// it is told of nobody while nobody is picked and there is no agent 33.
+/// A lost pick never silently falls back to another agent.
 #[test]
-fn the_page_is_told_of_a_picked_agent_that_is_gone_and_of_33_only_if_it_is_there() {
+fn pick_survives_a_missing_target() {
     let mut seat = seat();
-    let choice = seat.tab.lock().choice.clone();
-    crate::companion::add(&mut seat.running.app);
-    seat.running.app.insert_resource(choice.clone());
     let _lines = listen(&seat);
     shown(&mut seat);
-    // Whom the page is told of, and whether the list has it.
-    let told = |seat: &mut Seat| {
-        seat.running.app.update();
-        let told = seat.tab.lock().page.all().into_iter();
-        let mut told = told.filter_map(|tell| match tell {
-            Tell::World {
-                agents, companion, ..
-            } => {
-                let listed = |it: &String| agents.iter().any(|agent| agent.target == *it);
-                companion.map(|it| listed(&it))
-            }
-            _ => None,
-        });
-        told.next()
-    };
-    let until = |seat: &mut Seat, wanted: Option<bool>| {
-        let began = Instant::now();
-        while told(seat) != wanted {
-            let waited = began.elapsed();
-            assert!(waited < Duration::from_secs(20), "never {wanted:?}");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    };
-    let began = Instant::now();
-    while began.elapsed() < ROUND * 2 {
-        assert_eq!(told(&mut seat), None, "nobody is picked");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-
-    let own = |agent: &str| rig_nodes::Target {
+    let choice = seat.tab.lock().choice.clone();
+    let gone = rig_nodes::Target {
         node: seat.node.id(),
-        session: "session".to_owned(),
-        agent: agent.to_owned(),
+        session: "gone".into(),
+        agent: "gone".into(),
     };
-    let (gone, agent_33) = (own("gone"), own("orchestrator"));
-    choice.pick(gone, "gone on here".to_owned());
-    until(&mut seat, Some(false));
-    // Back to 33, which is not there, and then is.
-    choice.pick(agent_33, "33 on here".to_owned());
-    until(&mut seat, None);
-    let id = rig_harness::roster::ORCHESTRATOR_ID.clone();
-    rig_harness::prelude::spawn_root(seat.running.app.world_mut(), id);
-    until(&mut seat, Some(true));
+    choice.pick(gone.clone());
+    assert_eq!(choice.now(), Some(gone));
 }
 
 /// Lets a tab in, and gives its token.
@@ -688,8 +650,8 @@ fn a_damaged_file_is_put_aside_and_told() {
     let text = r#"{"port":1,"words":{"k1":{"draft":"half of it"#;
     assert!(fs::write(other.join("tab"), text).is_ok());
     let runtime = seat.running.runtime.handle();
-    let reach = Reach::new(node.clone(), seat.running.client(), runtime.clone());
-    let tab = Tab::open(other.clone(), node, reach, runtime, Choice::default());
+    let reach = seat.running.route(&node, &other);
+    let tab = Tab::open(other.clone(), node, reach, runtime);
     seat.tab = need(tab.ok(), "no tab");
     let kept = fs::read_to_string(other.join("tab.damaged"));
     assert_eq!(kept.ok().as_deref(), Some(text));

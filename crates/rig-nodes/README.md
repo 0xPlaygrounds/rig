@@ -8,8 +8,8 @@ on Unix.
 
 What whoever serves agents has to keep to:
 
-- **Pass `Pending` on whole**, and call `Pending::accept` as the session takes it
-  from its queue, right before it is done. A right that was taken away ends what
+- **Call `Pending::accept` before dispatch**. Across a process boundary recheck
+  the pairing ID when the owner dequeues and before taking any waiting turn. A right that was taken away ends what
   waits under it, also if it is given again.
 - **Save the id of a command with what it asked** before it is accepted. The same
   id with the same words is the same command, and with others a conflict.
@@ -18,4 +18,4 @@ What whoever serves agents has to keep to:
 - **Answer within the limits**: 64 KiB for a request, 512 KiB for a reply, 8
   requests at once on a link and 20 links.
 
-The plugin [`rig-node`](https://crates.io/crates/rig-node) is the one user of it.
+The launcher daemon routes requests to the session plugin [`rig-node`](https://crates.io/crates/rig-node).

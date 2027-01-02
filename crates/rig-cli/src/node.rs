@@ -1,6 +1,8 @@
 //! Local clients of the per-user node. Only `serve` owns the links.
 mod daemon;
 mod tab;
+#[cfg(test)]
+mod tests;
 
 use crate::run::{ask_secret, refused};
 use rig_harness_protocol::{DescribedSecret, Home, config, launch::Launch};
@@ -15,9 +17,11 @@ use std::{
 };
 
 pub(crate) const USAGE: &str =
-    "Usage: rig node serve | status | open [--built-in] | invite | pair | unpair <name>
+    "Usage: rig node serve | shutdown | status | stop ID [--yes] | open [--built-in] | invite | pair | unpair <name>
   serve     Run this user's node in the foreground. Sessions reconnect on restart.
-  status    Show the node and its pairings.
+  status    Show the node, sessions and pairings.
+  stop ID   Stop just the named session after confirmation.
+  shutdown  Disconnect the node without stopping its sessions.
   open      Open the session page in your browser. This also starts the node.
   invite    Show a one-time code for another machine.
   pair      Enter a code from the other machine.
@@ -109,17 +113,50 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
                 .map_err(|why| format!("{why:#}"))?;
         }
         ["status"] => match request(&home, json!({"status":true})) {
-            Ok((_, v)) => println!(
-                "Node {}: {}",
-                v["pid"],
-                v["status"].as_str().unwrap_or_default()
-            ),
+            Ok((_, v)) => {
+                println!(
+                    "Node {}: {}",
+                    v["pid"],
+                    v["status"].as_str().unwrap_or_default()
+                );
+                for row in sessions(&home)? {
+                    println!("{}: {} agents", row.id, row.agents.len());
+                }
+            }
             Err(e) if absent(&e) => println!(
                 "Stopped. {}",
                 PairedNode::status_stopped(&home.node()).map_err(|e| e.to_string())?
             ),
             Err(e) => return Err(e.into()),
         },
+        ["shutdown"] => {
+            request(&home, json!({"shutdown":true}))?;
+        }
+        ["stop", id] | ["stop", id, "--yes"] => {
+            let row = sessions(&home)?
+                .into_iter()
+                .find(|row| row.id == *id)
+                .ok_or("no such session")?;
+            if words.len() == 2 {
+                if !launch.terminal {
+                    return Ok(refused("use --yes to stop without a terminal"));
+                }
+                eprint!("Stop session {id} and any work in progress? [y/N] ");
+                let mut answer = String::new();
+                io::stdin().read_line(&mut answer)?;
+                if !answer.trim().eq_ignore_ascii_case("y") {
+                    return Ok(refused("not stopped"));
+                }
+            }
+            let op = rig_nodes::Op::Stop {
+                id: uuid::Uuid::new_v4().to_string(),
+                incarnation: row.incarnation,
+            };
+            if local(&home, id, op)? != rig_nodes::Reply::Stopping {
+                return Err("not stopped".into());
+            }
+            println!("Stopping {id}.");
+        }
         ["unpair", name] => match request(&home, json!({"unpair":name})) {
             Ok(_) => println!("{name} removed. Waiting messages are fenced."),
             Err(e) if absent(&e) => {
@@ -190,4 +227,19 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
         _ => return Ok(refused(USAGE)),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn local(home: &Home, session: &str, op: rig_nodes::Op) -> io::Result<rig_nodes::Reply> {
+    let (_, v) = request(
+        home,
+        json!({"call":{"node":"local","session":session,"agent":"","op":op}}),
+    )?;
+    Ok(serde_json::from_value(v)?)
+}
+
+fn sessions(home: &Home) -> io::Result<Vec<rig_nodes::SessionRow>> {
+    let rig_nodes::Reply::Sessions(rows) = local(home, "", rig_nodes::Op::Sessions)? else {
+        return Err(io::Error::other("could not list sessions"));
+    };
+    Ok(rows)
 }

@@ -38,3 +38,8 @@ Piped input alone does not open a window.
 [agent guide](https://github.com/0xPlaygrounds/rig/blob/main/docs/agent.md)
 describes using it, from the
 [quick start](https://github.com/0xPlaygrounds/rig/blob/main/docs/agent.md#install-and-run) on.
+
+On Linux and macOS, `rig node serve` hosts pairing, session routing and the
+browser page. `rig node open` starts it if needed. Enable
+`rig_node::RigNodePlugin` on each machine to register interactive sessions and
+start sessions from the page. See [Your other machines](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-node/README.md).

@@ -46,3 +46,9 @@ ctrlc = { workspace = true }
 
 [dev-dependencies]
 rig-harness-protocol = { path = "../rig-harness-protocol", features = ["test-utils"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+rig-node = { path = "../../plugins/rig-node", features = ["test-utils"] }
+rig-harness = { path = "../rig-harness" }
+rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }
+schemars.workspace = true

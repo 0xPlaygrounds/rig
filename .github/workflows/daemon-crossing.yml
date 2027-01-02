@@ -22,3 +22,14 @@ jobs:
             find "$LAB" -name "*.log" -exec tail -30 {} \;
             exit 1
           }
+  session-and-page:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - run: |
+          export RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
+          cargo test --locked --no-fail-fast -p rig-cli -p rig-nodes -p rig-node --lib --features rig-nodes/test-utils

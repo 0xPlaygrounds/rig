@@ -8,18 +8,16 @@ tab of your browser. It needs Linux or macOS. It is off until you turn it on.
 
 ```sh
 rig plugin enable rig_node::RigNodePlugin
-rig node start
+rig
 ```
 
-The first start builds Rig, which takes minutes. Then you see Rig as usual. Press
-`Ctrl+\` twice, or close the window, and the agents go on. `rig node attach` shows
-them again.
+Run `rig` in each project. Each session appears on the same machine in the
+browser. `rig -r <id or name>` resumes a saved session. The first start builds
+the agent. The launcher starts the node for you.
 
-**To go on with a session you have open now**, quit that Rig first, with Ctrl+D on
-an empty line. Then run `rig node start -r <its id or name>`.
-
-**In the browser:** `rig node open` shows, in a tab, the agents of the session that
-each of your machines has open to the others. Enter sends what you typed now, and
+`rig node open` opens the page. Choose **New session**, select a machine, and
+give a folder name under the directory its daemon was started in. These sessions
+run without a window. Closing the browser does not stop them. Enter sends what you typed now, and
 Tab once the agent's turn is over. Rig keeps what you write, for each agent apart, also
 when it restarts or you load the tab again. What you write while Rig is away is lost if
 you close the tab before Rig is back; your browser asks first. Messages to one
@@ -28,17 +26,14 @@ Later, or if nobody knows whether one arrived, the page asks you. Opening anothe
 ends the one before. If an agent changed the page and
 it is no good, `rig node open --built-in` brings back the one that Rig came with.
 
-**After `rig update` in another terminal**, the running Rig still uses the old
-version. Run `rig node attach` if needed and type `/reload` in Rig. It builds
-with the new launcher, which can take several minutes, then restarts on the same
-session. Leave the browser tab open. It reconnects on its own.
-
-**To end it:** `rig node stop`. It asks first if agents are working. In a script,
-add `--yes`.
+`rig node status` shows the running local session IDs. `rig node stop ID` asks
+before stopping a session. In a script append `--yes`. `rig node shutdown`
+ends the daemon, not the sessions. `rig node serve` starts it in the foreground.
+After updating the launcher restart the daemon to load the new version.
 
 ## Another machine
 
-Turn the plugin on there too, and start Rig on both. Then:
+Turn the plugin on there too. Pairing works even before the first session:
 
 1. On one machine, run `rig node invite`. It shows a code that works once, for ten
    minutes.
@@ -63,42 +58,15 @@ Machines speak directly where they can, and otherwise through the public relays 
 Iroh. All of it is encrypted from one machine to the other. A relay can see which
 machines speak and how much, but not what.
 
-## Talk to one of them
+## Picking an agent
 
-The [fox](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-computer-use/README.md#the-fox)
-and the [voice](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-voice/README.md)
-are for agent 33 until you pick another agent, on any of your machines. In the
-browser, choose it and click "Talk to this one". "(fox)" is then next to its name.
-
-- **What you say goes to whoever was picked as you began**, also if you pick another
-  while you speak. What you type to the fox goes to whoever was picked as the line
-  opened. While you do either she says "To", the agent and its machine.
-- You hear and see its answer to what you said. Once you pick another agent, nothing
-  more of it is spoken.
-- **Hold the talk key or the fox while you speak**, or tap the key before and after.
-  The microphone is closed in between. Your speech is transcribed first, as
-  [without a live model](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-voice/README.md#without-a-live-model),
-  which needs an OpenAI key or speech services of your own.
-- **To go back to 33, pick it the same way.** It is called "orchestrator". Or type
-  `/talk-to-33` in Rig, which also works where the page does not show that Rig. Its live
-  call stays closed until you press the key. If you pick another agent during a call,
-  words that you were just saying may not have reached 33.
-- If 33 asks you something meanwhile, the fox says so. You answer it once you picked
-  33 again.
-- **If your words cannot be sent, she says so** and does not send them later. They are
-  in `$RIG_HOME/node/not-sent.txt`, which you can delete. If several fail at once she
-  shows only the last, and the file has them all. If she does not know whether
-  they arrived, look there before you say them again.
-- If its machine restarts before it began with your words, they wait there and go
-  with its next message. Once you picked another agent, she does not tell you that.
-- An agent that cannot be reached stays picked, also after a restart. Nothing goes to
-  33 in its place.
-- When Rig ends or restarts, words that were not sent yet can be lost without a word.
-  Wait until they are in the conversation.
+Choose an agent in the browser and click **Talk to this one**. The daemon saves the
+pick separately from the conversation you are viewing. If its machine goes away,
+the pick does not switch to another agent. Picking an agent does not open a microphone.
 
 ## After a crash or a power cut
 
-- **Nothing starts by itself.** Run `rig node start -r <id or name>` again.
+- **Nothing starts by itself.** Run `rig -r <id or name>` again.
 - **Rig repeats nothing by itself.** A message that is sent again is recognized and
   runs once. An agent can still decide to do something again when you have it go on.
 - **A tool that was cut off is marked as uncertain.** It may have done its work, or
@@ -113,20 +81,16 @@ browser, choose it and click "Talk to this one". "(fox)" is then next to its nam
 
 ## Limits
 
-- One Rig on a machine can be reached: the first that starts with the plugin. Others
-  work as usual and say so once.
 - A Rig that you start with plain `rig` ends with its window. Nothing starts when
   you log in.
 - A question that an agent asks is answered at its own machine.
 - Images are not shown elsewhere. A very long text is shortened. Up to 8 MiB of it are
   shown if you ask for it. A message can have about 60,000 plain letters, and fewer
   with line breaks, quotes, accents or emoji.
-- Up to 16 machines. Terminals that are attached at the same time share one size.
+- Up to 16 machines.
 
 ## If it does not work
 
-- **"Another rig has the links":** `rig node status` says which process. Quit that
-  one first.
 - **"The identity of this machine is damaged":** Rig changed nothing. Put
   `$RIG_HOME/node/self` back from a backup, or move it away and pair every machine
   again. Until then what other machines sent and no agent began waits.
@@ -143,4 +107,4 @@ browser, choose it and click "Talk to this one". "(fox)" is then next to its nam
 - **The tab says that it is not connected:** run `rig node open` again.
 
 `rig help node` lists every command. How an agent can change the page is in
-[web/README.md](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-node/web/README.md).
+[web/README.md](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-cli/web/README.md).
