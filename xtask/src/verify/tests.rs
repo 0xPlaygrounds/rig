@@ -1169,6 +1169,9 @@ fn guard_agent_stepper_seeds_its_lockfile_from_the_workspace_root() {
         .unwrap()
         .into_iter()
         .filter(|path| path.ends_with("/Cargo.lock"))
+        // It names no crate of rig's, so no release leaves it stale, and
+        // Servo's thousand crates are not in the root lockfile.
+        .filter(|path| path != "plugins/rig-servo/shell/Cargo.lock")
         .collect();
     assert!(
         extra_locks.is_empty(),

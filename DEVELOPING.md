@@ -69,7 +69,7 @@ failed job's ID. A truncated log is not evidence that later errors are absent.
   files at the root (but README.md), `docs/` and `prompts/` run only the tree
   guards. Workspace packages under `test-support/` follow normal ownership;
   the standalone crates (the arbitrary-precision fixture and
-  `plugins/rig-voice`) each select the check that builds them, and
+  `plugins/rig-voice` and `plugins/rig-servo`) each select the check that builds them, and
   an edit to their `Cargo.toml` also selects the dependency floors and every
   compile guard, as a member manifest does.
 - The root `Cargo.toml` is compared with its merge-base version. Edits to

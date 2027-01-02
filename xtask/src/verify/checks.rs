@@ -84,6 +84,11 @@ const LAWS_SEEDS: &str = "10000";
 /// The voice plugin's manifest: a workspace of its own, built as a plugin
 /// copied out of the checkout is, so no workspace command reaches it.
 const VOICE: &str = "plugins/rig-voice/Cargo.toml";
+/// The Servo window's plugin, built the same way, and the program it starts,
+/// which `.github/workflows/rig-servo.yaml` builds: Servo takes too long for
+/// the gate.
+const SERVO: &str = "plugins/rig-servo/Cargo.toml";
+const SERVO_SHELL: &str = "plugins/rig-servo/shell/Cargo.toml";
 
 fn guard_step(package: &str, module: &str) -> Step {
     let filter = format!("test(/^{module}/)");
@@ -102,6 +107,26 @@ fn guard_step(package: &str, module: &str) -> Step {
         "-E",
         &filter,
     ])
+}
+
+/// Lints and tests a plugin that is a workspace of its own, with Clippy's
+/// defaults and `plugins/clippy.toml`, not the workspace lints.
+fn standalone_plugin(manifest: &str, target: &str) -> Vec<Step> {
+    let run = |head: &[&str], tail: &[&str]| {
+        let mut args = head.to_vec();
+        args.extend(["--manifest-path", manifest, "--target-dir", target]);
+        args.extend(tail);
+        cargo(&args)
+    };
+    let lock = manifest.replace("Cargo.toml", "Cargo.lock");
+    vec![
+        Step::new("@copy", &["Cargo.lock", &lock]),
+        run(&["clippy"], &["--all-targets", "--", "-D", "warnings"]),
+        run(
+            &["nextest", "run"],
+            &["--retries", "2", "--no-tests", "fail"],
+        ),
+    ]
 }
 
 /// The ignored tests of `package`'s integration binary under `module`, run
@@ -123,6 +148,8 @@ pub(super) fn all() -> Vec<Check> {
             vec![
                 cargo(&["fmt", "--all", "--", "--check"]),
                 cargo(&["fmt", "--manifest-path", VOICE, "--", "--check"]),
+                cargo(&["fmt", "--manifest-path", SERVO, "--", "--check"]),
+                cargo(&["fmt", "--manifest-path", SERVO_SHELL, "--", "--check"]),
             ],
         ),
         check(
@@ -445,25 +472,13 @@ pub(super) fn all() -> Vec<Check> {
                 ]),
             ],
         ),
-        // Clippy's defaults and `plugins/clippy.toml`, not the workspace lints.
-        // The examples need a sound device or a key: they compile here and
-        // run nowhere in CI.
-        check("guard-voice", {
-            let voice = |head: &[&str], tail: &[&str]| {
-                let mut args = head.to_vec();
-                args.extend(["--manifest-path", VOICE, "--target-dir", "target/voice"]);
-                args.extend(tail);
-                cargo(&args)
-            };
-            vec![
-                Step::new("@copy", &["Cargo.lock", "plugins/rig-voice/Cargo.lock"]),
-                voice(&["clippy"], &["--all-targets", "--", "-D", "warnings"]),
-                voice(
-                    &["nextest", "run"],
-                    &["--retries", "2", "--no-tests", "fail"],
-                ),
-            ]
-        }),
+        // The examples of rig-voice need a sound device or a key: they compile
+        // here and run nowhere in CI.
+        check("guard-voice", standalone_plugin(VOICE, "target/voice")),
+        check(
+            "guard-servo",
+            standalone_plugin(SERVO, "target/servo-plugin"),
+        ),
         guard(
             "guard-middleware-features",
             "rig-reqwest",
