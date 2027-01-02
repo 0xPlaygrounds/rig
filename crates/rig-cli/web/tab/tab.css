@@ -22,3 +22,9 @@ iframe.shown { z-index: 1; pointer-events: auto; }
 #left:empty { display: none; }
 /* A finger needs more room than a mouse. */
 @media (any-pointer: coarse), (max-width: 1100px) { #top button, #top input, #top select, #bar button { min-height: 40px; } }
+/* Ink's own look. */
+[data-look=ink], [data-look=ink] body { background: #000000; color: #ffffff; }
+[data-look=ink] #top { background: #000000; border-bottom: 1px solid #2c2e35; }
+[data-look=ink] :is(#top button, #top input, #top select, #bar button) { background: #000000; border: 1px solid #7d818c; }
+[data-look=ink] :is(#top button:hover, #bar button:hover, #top [aria-expanded=true], #top :focus-visible, #bar :focus-visible), [data-look=ink] #launch button { border-color: #f08a4b; color: #f08a4b; }
+[data-look=ink] #bar { background: #000000; border: 1px solid #f08a4b; box-shadow: 0 0 0 6px #000000; }
