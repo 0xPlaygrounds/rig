@@ -122,7 +122,7 @@ impl Running {
                 name: None,
                 id: session,
                 agents,
-                pid: 1,
+                pid: std::process::id(),
                 incarnation: "first".into(),
                 start: "first".into(),
             };

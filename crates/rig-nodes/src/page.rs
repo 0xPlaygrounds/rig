@@ -591,6 +591,14 @@ impl Page {
         key(target)
     }
 
+    /// The agent and run that are both listed and in sight.
+    pub fn visible(&self, key: &str) -> Option<(Target, String)> {
+        if self.desk.shown.as_deref()? != key {
+            return None;
+        }
+        self.listing(key)
+    }
+
     /// The agent with this key, and the run of its session, if it is in the list.
     pub fn listing(&self, key: &str) -> Option<(Target, String)> {
         let view = self.views.iter().find(|view| view.key == key)?;

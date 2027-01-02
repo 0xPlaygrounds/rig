@@ -36,6 +36,7 @@ use subtle::ConstantTimeEq;
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc};
 
+mod desktop;
 use super::daemon::Desk as Router;
 
 /// How long the code of `rig node open` can be used.
@@ -670,6 +671,9 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
     let Ok(body) = to_bytes(body, LARGEST).await else {
         return no(StatusCode::PAYLOAD_TOO_LARGE, "Too long");
     };
+    if path == "/desktop" {
+        return desktop::picture(&tab, &head.headers, &body).await;
+    }
     let answer = match path.as_str() {
         "/session" => match session(&tab, &head.headers, &body).await {
             Ok(answer) => Some(answer),

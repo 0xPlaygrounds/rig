@@ -56,6 +56,12 @@ pub enum Op {
     /// The running node's build, independent of the builds of its sessions.
     Version,
     Sessions,
+    /// The latest virtual desktop picture for this agent and session run. A
+    /// matching cursor waits for a change for up to a second. Zero asks anew.
+    Desktop {
+        incarnation: String,
+        after: u64,
+    },
     /// Route a conversation operation only to this live session incarnation.
     Attached {
         incarnation: String,
@@ -322,6 +328,11 @@ impl SessionRow {
 #[serde(deny_unknown_fields)]
 pub enum Reply {
     Version(String),
+    /// A complete base64 PNG, or empty when the frame hasn't changed.
+    Picture {
+        frame: u64,
+        png: String,
+    },
     Sessions(Vec<SessionRow>),
     Starting,
     /// The session that was started is there.

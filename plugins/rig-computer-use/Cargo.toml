@@ -46,6 +46,7 @@ serde_json = { workspace = true }
 wgpu = { version = "30", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+tokio = { workspace = true, features = ["net", "io-util", "rt", "time"] }
 bevy = { workspace = true, features = ["bevy_winit"] }
 # What a graphics driver draws the fox on.
 raw-window-handle = "0.6"

@@ -1,4 +1,5 @@
 //! One identity and page per private Rig home. Owners connect back after a restart.
+mod desktop;
 use super::tab::Tab;
 use anyhow::{Context, Result, ensure};
 use rig_harness_protocol::{
@@ -320,6 +321,9 @@ impl Desk {
             return Ok(Reply::Rejected(Reject::Invalid));
         }
         match &req.op {
+            Op::Desktop { incarnation, after } => {
+                return Ok(self.picture(&req.target, incarnation, *after).await);
+            }
             Op::Version => return Ok(Reply::Version(crate::LONG_VERSION.into())),
             Op::Sessions => return Ok(Reply::Sessions(self.sessions(&peer).await)),
             Op::Start { .. } => return self.launch(&peer, &req.op).await,

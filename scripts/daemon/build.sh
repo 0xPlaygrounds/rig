@@ -3,6 +3,9 @@ set -euo pipefail
 : "${LAB:?}" "${GITHUB_WORKSPACE:?}" "${GITHUB_ACTIONS:?}"
 export RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
 plugins='"rig_node::RigNodePlugin"'
+if [ -n "${VIRTUAL:-}" ]; then
+    plugins="$plugins, \"rig_computer_use::VirtualDesktopPlugin\""
+fi
 if [ -n "${COMPANION:-}" ]; then
   plugins="$plugins, \"rig_computer_use::ComputerPlugin\""
   RUSTFLAGS='-Copt-level=2 -Cdebuginfo=0' cargo build --locked -p rig-computer-use \

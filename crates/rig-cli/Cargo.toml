@@ -23,6 +23,7 @@ rig-harness-protocol = { path = "../rig-harness-protocol", version = "0.48.0" }
 libc = { workspace = true }
 anyhow.workspace = true
 axum.workspace = true
+base64.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true
 futures.workspace = true
