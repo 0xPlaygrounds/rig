@@ -36,6 +36,7 @@ Most examples expect provider API keys in the environment (e.g. `OPENAI_API_KEY`
 | `agent_with_retry_hook` (bin of `agent`) | Shows a response-retry hook with corrective feedback and a per-run retry limit, within the run's model-call budget. |
 | `agent_with_tools_otel` | Agent multi-turn with tools, but with a tracing subscriber that sends all logs/traces to an OTel collector; `-- --stream` streams the answer. |
 | `agent_with_tools` | Demonstrates registering runtime-defined tools on an agent. |
+| `agent_with_text_stats_tool` | Demonstrates a purely local Rig tool: exact word/character/sentence counts and reading-time estimate, unit-tested without network. |
 | `agent` | Demonstrates the smallest useful agent setup with OpenAI. |
 | `calculator_chatbot` | See source. |
 | `candle_local` | Streams a local GGUF model's reply and prints its token counts and generation timings. |
