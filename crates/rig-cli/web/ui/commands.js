@@ -27,7 +27,11 @@ export function sessionCommands(page) {
       page.commandsChanged()
       page.older.delete(target)
       // Nobody asked for the list but the page itself. An older session has none.
-    }, error => { if (error.why === 'refused') page.older.add(target) })
+    }, error => {
+      if (error.why !== 'refused') return
+      page.older.add(target)
+      page.commandsChanged()
+    })
   }
 
   function open(target, { name, args, help }) {

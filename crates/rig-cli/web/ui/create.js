@@ -6,7 +6,6 @@ export function create(page) {
   function open() {
     const target = page.target
     if (!target) return page.notice('Choose an agent first.')
-    if (page.tooOld()) return
     active?.close()
     const panel = page.row('new-agent', '')
     const remove = page.over(panel)
@@ -42,5 +41,7 @@ export function create(page) {
     const agent = page.agents.find(agent => agent.target === made.key)
     if (agent) { made = null; page.show(agent) }
   }
-  return { commands: [{ key: 't', name: 'new agent in this session', group: 'Sessions', does: open }], mark }
+  const commands = [{ key: 't', name: 'new agent in this session', group: 'Sessions', does: open }]
+  // An older session takes no name or folder. There the window's own command makes a plain one.
+  return { get commands() { return page.older.has(page.target) ? [] : commands }, mark }
 }
