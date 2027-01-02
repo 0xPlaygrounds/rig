@@ -376,7 +376,11 @@ fn see(
     }
     for did in did.read() {
         if let Some(log) = &mut mind.log {
-            writeln!(log, "{}", json!({"did":format!("{did:?}")})).ok();
+            let at = std::time::UNIX_EPOCH
+                .elapsed()
+                .unwrap_or_default()
+                .as_millis();
+            writeln!(log, "{}", json!({"did":format!("{did:?}"),"at":at})).ok();
         }
         match did {
             Did::Called if mind.pick.target.is_none() => {

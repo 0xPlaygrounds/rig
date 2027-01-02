@@ -107,7 +107,8 @@ class Fox:
         Fox.hand.stdin.write(what + '\n'); Fox.hand.stdin.flush()
         assert Fox.hand.stdout.readline() == 'done\n'
 
-    def write(self, text, send=True):
+    def write(self, text, send=True, rest=2.0):
+        time.sleep(rest)
         at = len(self.seen())
         for _ in range(4):
             self.does('click 1244 684')
@@ -115,11 +116,16 @@ class Fox:
                 break
         else:
             raise AssertionError('the line never opens')
+        opened = int(time.time() * 1000)
         time.sleep(.7)
         self.does('text ' + text)
+        typed = int(time.time() * 1000)
         time.sleep(.2)
         self.does('key Return' if send else 'key Escape')
-        check('the line closed after ' + text[:20], bool(self.until('closed', lambda s: not s['line'], 10, at + 1)))
+        closed = bool(self.until('closed', lambda s: not s['line'], 10, at + 1))
+        did = [x for x in self.seen()[at:] if 'Wrote' in x.get('did', '')]
+        right = closed and len(did) == 1 and did[0]['did'] == ('Wrote(Some(\"%s\"))' % text if send else 'Wrote(None)').replace('\\', '')
+        check(f'the line says {text[:20]}', right, did, 'opened', opened, 'typed', typed)
         return at
 
 
@@ -171,6 +177,15 @@ def scenario():
     time.sleep(1)
     print('windows of the desktop:', sp.check_output(['swaymsg', '-t', 'get_tree', '-r'], text=True).count('"app_id"'))
     sp.run(['grim', str(LAB / 'first.png')])
+
+    # How soon a line can be opened after another, and what a slash or an agent at work has to do with it.
+    pick(targets[0]); time.sleep(1)
+    for name, first, second, rest in (('soon', 'Soon-1', 'Soon-2', .2), ('later', 'Later-1', 'Later-2', 3),
+                                      ('later with a slash', 'Later-3', '/later', 3), ('soon while it works', 'Slow-soon', 'Soon-3', .2),
+                                      ('later while it works', 'Slow-later', 'Later-4', 3)):
+        print('TWO LINES', name)
+        fox.write(first); fox.write(second, rest=rest)
+        release.set(); time.sleep(3); release.clear()
 
     # 8. Start fresh, here and on the other machine, while the old one works.
     for i in (1, 2):
