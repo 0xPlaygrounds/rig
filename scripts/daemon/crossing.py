@@ -290,7 +290,7 @@ def crossing():
     assert (work/'effects').read_text().splitlines()==['done']
     assert (work/'began').read_text().splitlines()==[str(work)]
     print('PASS terminal hangup mid-tool, same owner, exactly once, draft retained across half key')
-    view.send(b'/quit\r')
+    view.quit()
     wait(lambda:len(roster('local'))==1)
     assert view.close()
     assert second.close()
