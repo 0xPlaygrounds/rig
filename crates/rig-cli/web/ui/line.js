@@ -18,9 +18,6 @@ export function isKey(event, name) {
 /** The keys of the terminal, where settings.toml has no others. Ctrl+B is the window's own. */
 const USUAL = { next: 'f7', prev: 'f6', sub_next: 'shift+f7', sub_prev: 'shift+f6', attention: 'f8', last: 'shift+f8', close: 'f9' }
 
-/** Goes through `all`, the newest last, from `at` steps back; 0 is what the person had written. */
-export const back = (all, at, by) => Math.max(0, Math.min(all.length, at + by))
-
 /** Right after the window opened Rig does not know its agents yet, and says of each that it is gone. */
 export async function patient(page, request, whose) {
   for (let again = 10; ; again--) {
@@ -165,8 +162,6 @@ export const line = page => {
     if (now.keys) keys = now.keys
     return now.comes
   }
-  /** Where the person is in it, with which agent, and what they had written. */
-  let walk = null
   const written = () => {
     const { rows } = page
     const own = thrown.get(page.target) ?? []
@@ -174,12 +169,7 @@ export const line = page => {
     const here = rows.flatMap(({ id, kind, by, text }) => [...kind === 'user' && !by ? [text] : [], ...after(id)])
     const loose = own.filter(one => rows.every(({ id }) => id !== one.after)).map(({ text }) => text)
     const all = [...before(), ...loose, ...here]
-    return all.filter((text, i) => all.lastIndexOf(text) === i)
-  }
-  /** One who changes a text that came back goes on with that. What they had written before is kept. */
-  function leaves() {
-    if (walk?.at) keep(walk.own, walk.whose)
-    walk = null
+    return [...new Set(all.reverse())]
   }
   function go(by) {
     const box = page.line
@@ -190,13 +180,7 @@ export const line = page => {
       Promise.resolve(learn()).then(() => { if (page.target === target && page.line.value === text) go(by) })
       return
     }
-    if (walk?.shows !== box.value) { leaves(); walk = { whose: target, all: written(), at: 0, own: box.value, shows: box.value } }
-    const { all } = walk
-    const at = back(all, walk.at, by)
-    if (at === walk.at) return
-    const text = at ? all[all.length - at] : walk.own
-    Object.assign(walk, { at, shows: text })
-    page.write(text, 0, box.value.length)
+    page.recall(by, written)
     close()
   }
   /** Puts `text` in the history of `whose` project, who need not be in sight any more as it is thrown away. */
@@ -204,7 +188,9 @@ export const line = page => {
   /** Empties the line. What was in it can be had back with Up. */
   function empty() {
     const text = page.line.value
-    if (walk?.shows !== text) { leaves(); keep(text, page.target) } else leaves()
+    const recalled = page.recalling
+    page.leaveHistory()
+    if (!recalled) keep(text, page.target)
     page.write('', 0, text.length)
   }
   /** What was said to be no command. Sent once more as it is, it is a message. */
@@ -212,7 +198,6 @@ export const line = page => {
   page.$('composer').addEventListener('input', () => {
     const { line: box } = page
     if (box?.value !== refused) refused = null
-    if (walk && box?.value !== walk.shows) leaves()
   })
   // --- words that no model got yet
   const waits = () => page.rows.some(({ kind }) => kind === 'waiting')
@@ -245,7 +230,7 @@ export const line = page => {
     hear: { chat: learn },
     mark() {
       // Where the caret is matters when the person comes back.
-      if (page.target !== last) { leave(); leaves(); last = page.target; refused = null; close(); keys = known.get(page.target)?.keys ?? keys }
+      if (page.target !== last) { leave(); last = page.target; refused = null; close(); keys = known.get(page.target)?.keys ?? keys }
       learn()
     },
     /** A command is run when its whole name is there. What only looks like one is said by a second Enter, and all else as it is written. */
@@ -300,7 +285,7 @@ export const line = page => {
       if (only === 'j') return done(() => page.write('\n'))
       // With something selected it copies, as anywhere in a browser.
       if (only === 'c' && box.value && box.selectionStart === box.selectionEnd && getSelection().isCollapsed) return done(empty)
-      if (way && (walk?.shows === box.value || edge(box, way) && (only || box.value === ''))) return done(() => go(way))
+      if (way && (page.recalling || edge(box, way) && (only || box.value === ''))) return done(() => go(way))
       return false
     },
   }
