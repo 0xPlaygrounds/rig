@@ -1,7 +1,7 @@
 // Makes crates/rig-ink/cases.txt: what genomes look like, so that ink.js and the desktop's fox in
 // Rust draw the same. `node ink-cases.js` prints it, `--check` compares.
 import { readFileSync } from "node:fs";
-import { BOX, GENES, INK, Pix, drawInk, read } from "./ink.js";
+import { BOX, GENES, INK, Pix, drawInk, read } from "./ui/ink.js";
 
 const [LINE, REST] = ["#aaaaaa", "#bbbbbb"];
 const still = { tones: [[LINE, REST]], t: 0, look: [0, 0], eyes: "open", wag: 0, lift: 0, twitch: 0, blush: 0, energy: 0, mood: "idle", s: { cpu: 0, mem: 0, hot: 0, low: 0 } };

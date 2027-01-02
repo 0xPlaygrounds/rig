@@ -164,10 +164,15 @@ impl Desk {
 /// Whether something answers the call `op`, whatever else it needs.
 #[cfg(test)]
 pub(in crate::node) fn is_answered(op: &str) -> bool {
-    let asked = json!({"op": op});
-    let knows = |why: Option<serde_json::Error>| {
-        why.is_none_or(|why| !why.to_string().contains("unknown variant"))
-    };
-    knows(serde_json::from_value::<Call>(asked.clone()).err())
-        || knows(serde_json::from_value::<rig_nodes::SessionCommand>(asked).err())
+    fn knows<T: serde::de::DeserializeOwned>(op: &str) -> bool {
+        let Err(why) = serde_json::from_value::<T>(json!({"op": op})) else {
+            return true;
+        };
+        // What the last, untagged variant says of a name that it does not know either.
+        let why = why.to_string();
+        !why.contains("unknown variant") && !why.contains("did not match any variant")
+    }
+    knows::<Call>(op)
+        || knows::<rig_nodes::SettingsEdit>(op)
+        || knows::<rig_nodes::SessionCommand>(op)
 }

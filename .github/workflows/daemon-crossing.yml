@@ -122,7 +122,7 @@ jobs:
       - if: ${{ !cancelled() }}
         run: |
           node crates/rig-cli/web/run.js
-          node crates/rig-cli/web/ui/ink-cases.js --check
+          node crates/rig-cli/web/ink-cases.js --check
       - if: ${{ !cancelled() }}
         run: cargo clippy --locked --no-deps --all-targets -p rig-cli -p rig-node -p rig-nodes -p rig-harness-protocol -- -D warnings
   views:
