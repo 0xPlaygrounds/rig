@@ -1,15 +1,15 @@
-// The page of the tab, which no agent edits. It proves itself to Rig and has Rig
-// do the same, shows versions of the interface in frames that reach neither it
-// nor the network, and passes JSON between them and Rig. What the person did is
-// Rig's to keep. Until Rig has it, it is here in `stream`, and nowhere else.
+// The tab authenticates itself and Rig to each other, hosts the editable
+// interface in a separate frame and passes JSON between it and Rig. Until
+// Rig has what the person did, it is here in `stream`, and nowhere else.
 import { desktop } from './desktop.js'
 import { open } from './page.js'
 import { rehearse, sleep } from './play.js'
 import { Stream } from './stream.js'
 import { trial } from './trial.js'
 
-const bar = document.getElementById('bar')
-bar.onmousedown = event => event.preventDefault()
+const bar = document.getElementById('bar'), strip = document.getElementById('strip')
+document.getElementById('back').onclick = goBack
+strip.onmousedown = bar.onmousedown = event => event.preventDefault()
 /** Says something above the page, with a button for each thing one can do: [what it says, what it does]. */
 function note(text, ...acts) {
   bar.replaceChildren(text, ...acts.map(([textContent, onclick]) => Object.assign(document.createElement('button'), { textContent, onclick, tabIndex: -1 })))
@@ -123,6 +123,7 @@ const hear = {
     // It sends nothing any more.
     live?.close()
     live = null
+    strip.hidden = true
   },
 }
 let moved = false
@@ -288,6 +289,7 @@ async function first(messages) {
     }
     live = opened
     live.digest = page.digest
+    strip.hidden = live.digest === pages.at(-1).digest
     live.frame.className = 'shown'
     live.frame.focus()
     if (machines) tell([machines])

@@ -1,8 +1,8 @@
 # The page
 
 One small HTML, CSS and JavaScript client for the agents of several machines.
-It knows no protocol and no network. `Page` of `rig-nodes` does: it says what to
-tell the page and takes what the page asks for. `rig node open` shows it
+`Page` in `rig-nodes` handles the session protocol. It tells the page what
+to show and takes what the page asks for. `rig node open` shows it
 in a tab of the browser the person has. `tab/` is the page of that tab, which
 holds versions of this one in frames and says what it hears to Rig.
 
@@ -10,10 +10,18 @@ An agent can edit the page: files in `$RIG_HOME/node/page` take the place of
 those in `ui/`. A change is tried in the tab on made-up data, out of sight, and
 offered only if it passed `traces/trial.js`, which is short. Scrolling, long chats
 and the keyboard are tested for the shipped page alone. `$RIG_HOME/node/page-verdict.txt` says what
-came of it. The person changes to it with a click, which
-loads the tab anew. Ctrl+B then `b` goes back to another page, and so does `rig node open
---built-in`. This catches accidents, and not a page that means harm: one
-that is in use can send messages to every agent and start or end sessions as the person.
+came of it. **Change to it** reloads the tab with the edited page.
+
+**Only accept a page you trust.** The trial catches mistakes, not malicious
+code. A page in use can read conversations, send messages and start or end
+sessions as you. The browser's frame policy does not rule out network traffic,
+including DNS, preconnect and WebRTC. In its own Chromium window, Rig also
+restricts name resolution to its local addresses and disables non-proxied
+WebRTC UDP. These switches do not apply to your browser.
+
+Choose **Go back** above an edited page or press Ctrl+B then `b` to switch
+versions. `rig node open --built-in` opens the shipped page independently
+of the edited one. Going back does not undo anything the page already did.
 
 ```sh
 node run.js                       # the client without a browser

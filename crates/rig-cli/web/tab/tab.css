@@ -10,7 +10,17 @@ iframe { grid-area: 1 / 1; width: 100%; height: 100%; border: 0; z-index: 0; poi
 iframe.shown { z-index: 1; pointer-events: auto; }
 #left { grid-area: 1 / 1; z-index: 1; overflow: auto; padding: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 #left:empty { display: none; }
-#bar { position: absolute; z-index: 2; right: 0; bottom: 5.5rem; max-width: 100%; background: #000; border: 1px solid #f08a4b; padding: 4px 1ch; }
+/* The recovery strip has its own space, even when the page covers all of its frame. */
+body:has(#strip:not([hidden])) { box-sizing: border-box; padding-top: var(--strip); }
+#strip { position: absolute; z-index: 3; inset: 0 0 auto; height: var(--strip); display: flex; align-items: center; justify-content: end; gap: 2ch; color: #a3a7b1; background: #101114; }
+:root { --strip: max(28px, 1.65rem); }
+#back { height: 100%; border: 0; border-left: 1px solid #2c2e35; padding: 0 2ch; background: #1b1c21; color: #fff; font: inherit; cursor: pointer; }
+#back:hover, #back:focus-visible { color: #f08a4b; }
+@media (any-pointer: coarse) {
+  :root { --strip: max(44px, 1.65rem); }
+  #bar button { min-height: 44px; }
+}
+#bar { position: absolute; z-index: 2; right: 0; bottom: min(5.5rem, 25vh); max-width: 100%; max-height: 55vh; overflow: auto; overflow-wrap: anywhere; background: #000; border: 1px solid #f08a4b; padding: 4px 1ch; }
 #bar button { margin-left: 1ch; font: inherit; color: inherit; background: #1b1c21; border: 1px solid #7d818c; padding: 1px 1ch; cursor: pointer; }
 #bar button:hover { border-color: #f08a4b; color: #f08a4b; }
 

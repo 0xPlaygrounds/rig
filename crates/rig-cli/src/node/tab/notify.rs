@@ -88,7 +88,7 @@ impl Notifications {
     }
 }
 
-fn deliver(message: &str) {
+fn notification(message: &str) -> std::process::Command {
     #[cfg(target_os = "macos")]
     let args = [
         "/usr/bin/osascript",
@@ -101,15 +101,29 @@ fn deliver(message: &str) {
         "--",
         message,
     ];
+    // Freedesktop notification bodies can contain markup. AppleScript takes plain text.
     #[cfg(not(target_os = "macos"))]
-    let args = ["notify-send", "--", "Rig", message];
+    let body = message
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    #[cfg(not(target_os = "macos"))]
+    let args = ["notify-send", "--", "Rig", body.as_str()];
     let [program, args @ ..] = args;
     #[allow(
         clippy::disallowed_methods,
         reason = "desktop notifications run outside the tool session"
     )]
-    let _ = rig_harness_protocol::without_secrets(&mut std::process::Command::new(program))
+    let mut command = std::process::Command::new(program);
+    rig_harness_protocol::without_secrets(&mut command)
         .args(args)
-        .stdin(std::process::Stdio::null())
-        .status();
+        .stdin(std::process::Stdio::null());
+    command
 }
+
+fn deliver(message: &str) {
+    let _ = notification(message).status();
+}
+
+#[cfg(test)]
+mod tests;
