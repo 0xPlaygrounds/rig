@@ -13,7 +13,7 @@ use rig_harness_protocol::{
     DescribedSecret, Home, config, fs,
     launch::{Launch, Purpose},
 };
-use rig_nodes::{PAIRING_DEFAULT, PairedNode, SessionRow};
+use rig_nodes::{PairedNode, SessionRow};
 use serde_json::{Value, json};
 use std::{
     error::Error,
@@ -170,6 +170,18 @@ pub(super) fn ensure(launch: &Launch) -> io::Result<()> {
     }
 }
 
+fn version_notice(machine: &str, here: &str, there: Option<&str>) -> Option<String> {
+    match there {
+        Some(version) if version == here => None,
+        Some(version) => Some(format!(
+            "{machine} runs Rig {version}, this node runs {here}. Some commands may need both machines updated."
+        )),
+        None => Some(format!(
+            "{machine} did not report its Rig version. It may be older or unreachable."
+        )),
+    }
+}
+
 pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn Error>> {
     let home = launch.home();
     match words {
@@ -190,7 +202,7 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
                 .block_on(daemon::serve(launch))
                 .map_err(|why| format!("{why:#}"))?;
         }
-        ["status"] => match request(&home, json!({"status":true})) {
+        ["status"] => match request(&home, json!({"status":true,"versions":true})) {
             Ok((_, v)) => {
                 println!(
                     "Node {}: {}",
@@ -201,6 +213,11 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
                         .and_then(Value::as_str)
                         .ok_or("missing node status")?
                 );
+                if v.get("version").and_then(Value::as_str) != Some(crate::LONG_VERSION) {
+                    println!(
+                        "The local node may be from an older build. Restart it to use this launcher’s version."
+                    );
+                }
                 let rows = sessions(&home)?;
                 for (row, name) in rows.iter().zip(SessionRow::names(&rows)) {
                     println!("{name}: {} agents", row.agents.len());
@@ -265,7 +282,6 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
         ["invite" | "pair"] if !launch.terminal => return Ok(refused("pair at a terminal")),
         ["invite"] => {
             ensure(launch)?;
-            println!("{PAIRING_DEFAULT}");
             let (mut w, code) = request(&home, json!({"invite":true}))?;
             println!(
                 "Enter on the other machine with rig node pair:\n{}",
@@ -286,7 +302,6 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
         }
         ["pair"] => {
             ensure(launch)?;
-            println!("{PAIRING_DEFAULT}");
             let secret = DescribedSecret {
                 name: "not shown as you type".into(),
                 help: "The other machine's code".into(),

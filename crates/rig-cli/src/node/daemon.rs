@@ -330,13 +330,14 @@ impl Desk {
         ensure!(req.target.node == self.node.id(), "wrong node");
         if matches!(
             req.op,
-            Op::Start { .. } | Op::Started { .. } | Op::Choices | Op::Sessions
+            Op::Start { .. } | Op::Started { .. } | Op::Choices | Op::Sessions | Op::Version
         ) && (!req.target.session.is_empty() || !req.target.agent.is_empty())
             || matches!(req.op, Op::Stop { .. }) && !req.target.agent.is_empty()
         {
             return Ok(Reply::Rejected(Reject::Invalid));
         }
         match &req.op {
+            Op::Version => return Ok(Reply::Version(crate::LONG_VERSION.into())),
             Op::Sessions => return Ok(Reply::Sessions(self.sessions(&peer).await)),
             Op::Start { .. } => return self.launch(&peer, &req.op).await,
             Op::Started { id } => return self.started(&peer, id).await,
@@ -680,6 +681,43 @@ impl Desk {
         }
         result
     }
+    /// Only a person asking for status waits for a peer, never a startup probe.
+    async fn versions(&self) -> String {
+        let connected = self
+            .node
+            .connected()
+            .into_iter()
+            .map(|(name, link)| async move {
+                let target = Target {
+                    node: link.peer(),
+                    session: String::new(),
+                    agent: String::new(),
+                };
+                let ask = link.request(Request {
+                    target,
+                    op: Op::Version,
+                });
+                let got = timeout(Duration::from_secs(2), ask).await;
+                let version = match got {
+                    Ok(Ok(Reply::Version(v)))
+                        if v.len() <= 80
+                            && v.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+                            && !v.is_empty() =>
+                    {
+                        Some(v)
+                    }
+                    _ => None,
+                };
+                super::version_notice(&name, crate::LONG_VERSION, version.as_deref())
+            });
+        futures::future::join_all(connected)
+            .await
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     async fn client(&self, w: &mut Wire, tab: &Tab) -> Result<()> {
         let v = read(w).await?;
         let response = if let Some(row) = v.get("owner") {
@@ -712,7 +750,15 @@ impl Desk {
             self.shutdown.notify_one();
             return Ok(());
         } else if v.get("status").is_some() {
-            json!({"id":self.node.id(),"peers":self.node.peers(),"pid":std::process::id(),"protocol":1,"status":self.node.status()?})
+            let mut status = self.node.status()?;
+            if v.get("versions") == Some(&Value::Bool(true)) {
+                let notes = self.versions().await;
+                if !notes.is_empty() {
+                    status.push('\n');
+                    status.push_str(&notes);
+                }
+            }
+            json!({"id":self.node.id(),"peers":self.node.peers(),"pid":std::process::id(),"protocol":1,"status":status,"version":crate::LONG_VERSION})
         } else if let Some(name) = v.get("unpair").and_then(Value::as_str) {
             json!({"removed":self.node.unpair(name)?})
         } else if v.get("invite").is_some() {
