@@ -322,10 +322,11 @@ with sync_playwright() as play:
         world(many, *(agent(f'n{i}', f'an agent with a long name, number {i}', i) for i in range(1, 31)))
         many.evaluate('message => hear([message])', {'t': 'chat', 'target': 'n1', 'rows': [], 'first': 0, 'place': '', 'pending': []})
         row = many.locator('#agents')
-        for way in ('[', ']'):
+        for way, which in (('[', 30), (']', 1)):
             many.keyboard.press('Control+b')
             many.keyboard.press(way)
             here = many.locator('#agents [aria-current=true]')
+            check(f'{way} goes round to number {which}', here.inner_text().startswith(f'{which}:'), here.inner_text())
             inside, around = here.bounding_box(), row.bounding_box()
             check(f'of thirty agents the one in sight is in the row that is seen, after {way}', around['y'] <= inside['y'] and inside['y'] + inside['height'] <= around['y'] + around['height'] + 1, (here.inner_text(), inside, around))
         waits = lambda does, before=lambda: None: (before(), many.evaluate("import('./asked.js').then(({ asked }) => { window.still = asked() })"), does(), many.evaluate('still()'))[3]

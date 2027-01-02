@@ -657,7 +657,7 @@ def picks(first):
     page.route('**/call', late)
     begins('house')
     expect(control('New session')).to_be_hidden(timeout=90000)
-    page.unroute('**/call')
+    page.unroute_all(behavior='wait')
     second, = roster()
     expect(frame().locator('#agents button').filter(has_text='house · new')).to_have_attribute('aria-current', 'true', timeout=15000)
     expect(control('Confirmation')).not_to_contain_text('Show it')
