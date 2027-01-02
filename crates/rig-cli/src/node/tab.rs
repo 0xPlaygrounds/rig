@@ -11,7 +11,7 @@
 //! and not a page that means harm: one that is in use can send messages to every
 //! agent as the person.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::DirBuilder;
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -23,6 +23,7 @@ use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use futures::future::{BoxFuture, FutureExt, Shared};
 use futures::stream;
 use hmac::{Hmac, KeyInit, Mac};
 use rig_harness_protocol::fs::{self, replace};
@@ -170,6 +171,8 @@ struct Inner {
     refused: Option<String>,
     peers: Option<Vec<(String, String)>>,
     page: Page,
+    /// The last things asked of sessions, by the id of the call.
+    asks: VecDeque<(String, Asked)>,
     choice: Arc<Router>,
     /// What the person is told of this start, each time a page is loaded.
     notice: Option<String>,
@@ -498,6 +501,7 @@ impl Tab {
             refused: None,
             peers: None,
             page,
+            asks: VecDeque::new(),
             choice: reach.clone(),
             notice,
         };
@@ -750,6 +754,9 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
     )
 }
 
+/// What comes of a call, for each who waits for it.
+type Asked = Shared<BoxFuture<'static, Result<Value, StatusCode>>>;
+
 /// What a page asks the node for: `request` for the agent `target`, or for this machine.
 /// The same `id` is the same call, and `page` is the version that asks.
 #[derive(Deserialize)]
@@ -763,6 +770,9 @@ struct Called {
 
 /// How long a call can be.
 const CALL: usize = 64 * 1024;
+
+/// How many answers are kept for a tab that did not get them.
+const ASKS: usize = 16;
 
 /// Counts only. A question or a draft can contain private words.
 fn describe(draft: &Unsent) -> String {
@@ -797,12 +807,49 @@ async fn call(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, Stat
     if body.len() > CALL {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
+    let called: Called = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if called.request.get("op").and_then(Value::as_str) != Some("session") {
+        return once(tab, headers, called).await;
+    }
+    // Starting, closing and ending go on though the tab is cut off. One that asks again
+    // under the same id gets what came of it, as the session can be gone by then.
+    let id = called.id.clone();
+    let asked = {
+        let mut inner = tab.lock();
+        if !allowed(&inner, headers) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let before = inner.asks.iter().find(|(asked, _)| *asked == id);
+        if let Some((_, before)) = before {
+            before.clone()
+        } else {
+            let (tab, headers) = (tab.clone(), headers.clone());
+            let done = tokio::spawn(async move { once(&tab, &headers, called).await });
+            let done = done.map(|it| it.unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR)));
+            let done = done.boxed().shared();
+            inner.asks.push_back((id.clone(), done.clone()));
+            if inner.asks.len() > ASKS {
+                inner.asks.pop_front();
+            }
+            done
+        }
+    };
+    let said = asked.await;
+    if said.is_err() {
+        // Nothing was done, and the tab tries it again.
+        tab.lock().asks.retain(|(asked, _)| *asked != id);
+    }
+    said
+}
+
+/// What comes of a call, each time it is made.
+async fn once(tab: &Tab, headers: &HeaderMap, called: Called) -> Result<Value, StatusCode> {
     let Called {
         id,
         page,
         target,
         mut request,
-    } = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    } = called;
     // Words that no model got are their agent's draft before the page knows, as it can be
     // gone by then, or with another agent.
     let takes_back = request.get("op").and_then(Value::as_str) == Some("unsent");

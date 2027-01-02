@@ -846,14 +846,22 @@ fn closing_from_an_earlier_listing_cannot_reach_the_replacement_owner() {
         inner.news = None;
         inner.page = page;
     }
-    let close = json!({
-        "target":key, "id":"close", "page":"test",
-        "request":{"op":"session", "action":"close"}
-    });
-    let (status, answer) = seat.own("/call", Some(&token), &close);
+    let close = |id: &str| {
+        json!({
+            "target":key, "id":id, "page":"test",
+            "request":{"op":"session", "action":"close"}
+        })
+    };
+    let (status, answer) = seat.own("/call", Some(&token), &close("close"));
     assert_eq!(status, 200);
     assert_eq!(
         answer,
         json!({"ok":{"failed":"The session restarted. Choose the agent again."}})
     );
+    // The tab did not get that, and asks again. The session is gone from the list by now.
+    seat.tab.lock().page = Page::default();
+    let again = seat.own("/call", Some(&token), &close("close"));
+    assert_eq!(again, (200, answer));
+    let (_, gone) = seat.own("/call", Some(&token), &close("another"));
+    assert_eq!(gone.pointer("/error/why"), Some(&json!("gone")));
 }
