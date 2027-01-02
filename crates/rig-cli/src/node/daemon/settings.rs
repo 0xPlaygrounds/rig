@@ -20,6 +20,30 @@ impl Desk {
         if id.is_empty() || id.len() > 128 || page.len() > 128 {
             return refused("invalid", "This call has an invalid ID or source.");
         }
+        if let Ok(command) = serde_json::from_value::<rig_nodes::SessionCommand>(request.clone()) {
+            let Some((target, incarnation)) = target else {
+                return refused("gone", "Pick an agent first.");
+            };
+            let op = Op::Command {
+                incarnation,
+                id,
+                command,
+            };
+            return match self.ask(Request { target, op }).await {
+                Ok(Reply::Command(data)) => Ok(data),
+                Ok(Reply::Rejected(Reject::Missing | Reject::Stale)) => {
+                    refused("gone", "Pick the agent again.")
+                }
+                Ok(Reply::Rejected(Reject::Conflict)) => {
+                    refused("conflict", "That request ID is already in use.")
+                }
+                Ok(Reply::Rejected(Reject::Uncertain)) | Err(Lost::Unknown) => {
+                    refused("uncertain", "This command may have run.")
+                }
+                Ok(Reply::Rejected(Reject::Busy)) | Err(Lost::Unsent) => Err(Lost::Unsent),
+                _ => refused("refused", "This session cannot take that command."),
+            };
+        }
         let Ok(call) = serde_json::from_value::<Call>(request) else {
             return refused(
                 "invalid",

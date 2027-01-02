@@ -48,6 +48,27 @@ pub struct Cursor {
     pub at: u64,
 }
 
+/// Operations provided by the live session's plugins.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SessionCommand {
+    Commands,
+    Run { line: String },
+}
+
+impl SessionCommand {
+    /// Capability bit an owner advertises if it can decode this operation.
+    pub fn capability(&self) -> u64 {
+        match self {
+            Self::Commands | Self::Run { .. } => 1,
+        }
+    }
+
+    pub fn reads(&self) -> bool {
+        matches!(self, Self::Commands)
+    }
+}
+
 /// Retry a command with the same ID and identical arguments. It is done once
 /// for each peer and target.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +76,11 @@ pub struct Cursor {
 pub enum Op {
     /// The running node's build, independent of the builds of its sessions.
     Version,
+    Command {
+        incarnation: String,
+        id: String,
+        command: SessionCommand,
+    },
     /// The running plugins' settings. A known revision asks only for a change.
     Settings {
         incarnation: String,
@@ -144,6 +170,9 @@ pub enum Op {
 impl Op {
     /// Whether it only asks, and changes nothing.
     pub fn reads(&self) -> bool {
+        if let Self::Command { command, .. } = self {
+            return command.reads();
+        }
         if let Self::Attached { op, .. } = self {
             return matches!(
                 **op,
@@ -379,6 +408,7 @@ pub enum Reply {
     },
     /// Public descriptions and values, or just the unchanged revision.
     Settings(serde_json::Value),
+    Command(serde_json::Value),
     Sessions(Vec<SessionRow>),
     Starting,
     /// The session that was started is there.

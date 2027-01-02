@@ -1,4 +1,5 @@
 //! One outgoing connection from the session. Losing it never ends the app.
+mod commands;
 mod settings;
 use super::*;
 use rig_nodes::{PairedNode, SessionRow};
@@ -132,6 +133,7 @@ pub(super) fn install(app: &mut App) {
             commands.trigger(Exit(ExitReason::Quit));
         }
     });
+    let actions = commands::install(app);
     let (wish, wishes) = std::sync::mpsc::channel::<Wish>();
     let wishes = Mutex::new(wishes);
     app.init_resource::<Made>()
@@ -191,7 +193,7 @@ pub(super) fn install(app: &mut App) {
                 writeln!(
                     reader.get_mut(),
                     "{}",
-                    serde_json::json!({"owner":row,"about":true,"continues":true,"settings":true,"protocol":1})
+                    serde_json::json!({"owner":row,"about":true,"continues":true,"settings":true,"commands":1,"protocol":1})
                 )?;
                 loop {
                     let mut line = String::new();
@@ -208,7 +210,21 @@ pub(super) fn install(app: &mut App) {
                             .flatten()
                             .is_some_and(|v| v.contains(&sender))
                     };
-                    let reply = if let Op::Settings {
+                    let reply = if let Op::Command {
+                        incarnation: expected,
+                        id,
+                        command,
+                    } = request.op
+                    {
+                        if expected != incarnation
+                            || request.target.session != session
+                            || request.target.node != node
+                        {
+                            Reply::Rejected(Reject::Stale)
+                        } else {
+                            actions.ask(&wake, peer, request.target.agent, id, command)
+                        }
+                    } else if let Op::Settings {
                         incarnation: expected,
                         revision,
                     } = &request.op
