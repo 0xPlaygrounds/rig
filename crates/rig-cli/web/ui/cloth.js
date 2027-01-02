@@ -1,4 +1,4 @@
-// The needlework: a border of its own for each session, the name, and the fox. The
+// The needlework: a border of its own for each session, the name. The
 // borders and the strokes of the letters come from szczja (MIT), whose files
 // these were. Everything is counted in stitches, and drawn once.
 
@@ -15,7 +15,13 @@ function stream(seed) {
 
 // --- borders. Each pattern works one straight edge; v counts inwards from the selvedge.
 
-const BONE = '#e8e2d2', GOLD = '#dcba67', COPPER = '#c5824f', SHADE = '#69503a', BLACK = '#050404';
+/** The threads: the cloth's own, or those of Ink, who is a white line on black. */
+const THREADS = {
+  cloth: ['#e8e2d2', '#dcba67', '#c5824f', '#69503a', '#050404'],
+  ink: ['#ffffff', '#c9ccd4', '#7d818c', '#3a3d45', '#000000'],
+}
+const LOOK = document.documentElement.dataset.look === 'ink' ? 'ink' : 'cloth'
+const [BONE, GOLD, COPPER, SHADE, BLACK] = THREADS[LOOK];
 const SIGNS = [-1, 1];
 
 // Work a symmetric motif from one quadrant. Return no ink to expose the ground.
@@ -295,7 +301,7 @@ const patterns = [
 function border(canvas, seed, family) {
   const [work, depth, device, pitches] = patterns[family - 1] ?? patterns[0];
   // Use a finer border on phones so the outer stitches don't crowd the controls.
-  const compact = Math.min(canvas.clientWidth, canvas.clientHeight) < 600;
+  const compact = LOOK === 'ink' || Math.min(canvas.clientWidth, canvas.clientHeight) < 600;
   const scale = (depth === 7 ? 2 : 1) * (compact ? 1 : 2);
   // In pixels of the screen, so that it need not be stretched, which would lose stitches.
   const stitch = Math.max(1, Math.round(scale * devicePixelRatio));
@@ -356,36 +362,18 @@ export function cutName(canvas) {
     stroke(x, 13, x + 5, 17); stroke(x + 5, 17, x + 10, 14); stem(x + 9, 11, 14); box(x + 4, 6, 1, 8)
   }
   r(1); ink = BONE; i(19); g(26)
-}
-
-// --- the fox of Rig, as she sits in the corner of the screen
-
-const FOX = `
-.K............K.
-.KRK........KRK.
-.KRPK......KPRK.
-.KRPRKKKKKKRPRK.
-.KRRRRRRRRRRRRK.
-KRRRRRRRRRRRRRRK
-KRRReeRRRReeRRRK
-KRRReeRRRReeRRRK
-KRWWRRRRRRRRWWRK
-.KWWWWRRRRWWWWK.
-..KWWWWnnWWWWK..
-...KKWWWWWWKK...
-.....KKKKKK.....`.trim().split('\n')
-const FUR = { K: '#3a1d10', R: '#e2703a', P: '#ffb096', W: '#fff1dc', n: '#1e100c', e: '#1e100c' }
-
-/** Draws her into `canvas`, one pixel for each of hers. */
-export function drawFox(canvas) {
-  [canvas.width, canvas.height] = [16, FOX.length]
-  const pen = canvas.getContext('2d')
-  const dot = (x, y, ink) => { pen.fillStyle = ink; pen.fillRect(x, y, 1, 1) }
-  FOX.forEach((row, y) => [...row].forEach((part, x) => { if (FUR[part]) dot(x, y, FUR[part]) }))
-  for (const x of [4, 10]) dot(x, 6, '#fff')
+  if (LOOK !== 'ink') return
+  // Hers is an outline too.
+  const { data } = pen.getImageData(0, 0, 40, 19)
+  const is = (x, y) => x >= 0 && y >= 0 && x < 40 && y < 19 && data[(y * 40 + x) * 4 + 3] > 0
+  for (let y = 0; y < 19; y++) for (let x = 0; x < 40; x++) if (is(x, y) && is(x - 1, y) && is(x + 1, y) && is(x, y - 1) && is(x, y + 1)) pen.clearRect(x, y, 1, 1)
+  pen.globalCompositeOperation = 'source-in'; pen.fillStyle = BONE; pen.fillRect(0, 0, 40, 19)
 }
 
 // --- the border of a session
+
+/** The number that a session's border and its kit are made from. */
+export const seedOf = id => [...id].reduce((sum, letter) => Math.imul(sum ^ letter.codePointAt(0), 16777619) >>> 0, 2166136261)
 
 /** Embroiders `canvas` for whatever `id` names, always the same. It is drawn once, and again when its size changes. Gives what changes the id. */
 export function embroider(canvas) {
@@ -394,9 +382,11 @@ export function embroider(canvas) {
     const now = `${id} ${canvas.clientWidth} ${canvas.clientHeight} ${devicePixelRatio}`
     if (id === null || now === drawn || !canvas.clientWidth) return
     drawn = now
-    const seed = [...id].reduce((sum, letter) => Math.imul(sum ^ letter.codePointAt(0), 16777619) >>> 0, 2166136261)
+    const seed = seedOf(id)
     border(canvas, seed, seed % 10 + 1)
   }
   new ResizeObserver(sew).observe(canvas)
   return next => { id = next; sew() }
 }
+
+export { LOOK, stream }

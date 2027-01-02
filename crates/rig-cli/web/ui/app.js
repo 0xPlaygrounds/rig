@@ -3,7 +3,9 @@
 // that the person did is told to Rig at once, and a replacement is told everything
 // again. ../README.md lists the messages.
 import { boxes } from './boxes.js'
-import { cutName, drawFox, embroider } from './cloth.js'
+import { LOOK, cutName, embroider, seedOf, stream } from './cloth.js'
+import { foxes } from './foxes.js'
+import { INK, fox, kitOf } from './ink.js'
 import { called, lined, render } from './markdown.js'
 
 const $ = id => document.getElementById(id)
@@ -248,6 +250,25 @@ function dress() {
   $('none').hidden = agents.length > 0 || target !== null
   $('composer').hidden = target === null
 }
+/** The colors of a fox: of her line, and of the rest. Which pair it is her genes say. */
+const TONES = LOOK === 'ink' ? [['#ffffff', '#7d818c'], ['#ffffff', '#e8793a'], ['#c9ccd4', '#7d818c']] : [['#e8e2d2', '#b8b0a0'], ['#e8e2d2', '#c5824f'], ['#dcba67', '#b8b0a0']]
+/** The person's own, and the kits of her that the sessions have. */
+let mine = INK
+let her = fox($('fox'), mine, TONES, { touch: true })
+const kits = new Map()
+function kit(button, { group, state }) {
+  const canvas = button.lastChild
+  const known = kits.get(canvas)
+  if (known?.mine !== mine || known.group !== group) kits.set(canvas, { mine, group, its: fox(canvas, group ? kitOf(mine, stream(seedOf(group) ^ 0x1f0c)) : mine, TONES) })
+  const { its } = kits.get(canvas)
+  its.state(state === 'Working', !['Working', 'Waiting', 'Starting'].includes(state))
+}
+addEventListener('pointermove', event => { if (document.body.classList.contains('home')) her.sees(event.clientX, event.clientY) }, { passive: true })
+addEventListener('keydown', event => { if (document.body.classList.contains('home') && $('composer').contains(event.target)) { const at = event.target.getBoundingClientRect(); her.sees(at.x + at.width / 2, at.y) } })
+// Who works wags now and then. Without anyone who does nothing runs.
+setInterval(() => { if (document.visibilityState === 'visible') for (const { its } of kits.values()) its.wags() }, 2600)
+const view9 = foxes($('foxes'), TONES, chosen => { mine = chosen; her = fox($('fox'), mine, TONES, { touch: true }); her.love(); for (const agent of agents) kit(buttons.get(agent.target), agent) }, shown => document.body.classList.toggle('foxes', shown))
+$('foxes-open').onclick = () => view9.open(mine)
 /** Whether Rig said which agents there are. */
 let told = false
 
@@ -279,11 +300,11 @@ const hear = {
       views.delete(key)
     }
     const bar = $('agents')
-    for (const [key, button] of buttons) if (!agents.some(agent => agent.target === key)) { button.remove(); buttons.delete(key) }
+    for (const [key, button] of buttons) if (!agents.some(agent => agent.target === key)) { button.remove(); buttons.delete(key); kits.delete(button.lastChild) }
     for (const [i, agent] of agents.entries()) {
       if (!buttons.has(agent.target)) {
         const button = Object.assign(document.createElement('button'), { type: 'button' })
-        button.append(row('name', ''), row('status', ''))
+        button.append(row('name', ''), row('status', ''), Object.assign(document.createElement('canvas'), { ariaHidden: true }))
         buttons.set(agent.target, button)
       }
       const name = `${agent.name}${agent.target === fox ? ' (fox)' : ''}`
@@ -296,6 +317,7 @@ const hear = {
       button.title = `${full}, ${agent.status}`
       button.dataset.state = agent.state
       button.classList.toggle('old', !!agent.old)
+      kit(button, agent)
       button.onclick = () => show(agent)
     }
     $('nodes').replaceChildren(...nodes.filter(node => node.why).map(node => row('', `${node.name}: ${node.why}`)))
@@ -380,7 +402,6 @@ addEventListener('keydown', event => {
 })
 
 cutName($('name'))
-drawFox($('fox'))
 rig.listen(messages => {
   look() // or go() would undo a scroll that was not told of yet
   for (const message of messages) hear[message.t]?.(message)

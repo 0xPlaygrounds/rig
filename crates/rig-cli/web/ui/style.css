@@ -9,6 +9,11 @@
   --edge: 56px; --touch: 30px;
   scrollbar-color: var(--hem) var(--back);
 }
+/* Ink's own: black, white lines, grey, and one warm color for what matters now. */
+:root[data-look=ink] {
+  --back: #000000; --card: #000000; --tint: #15161a; --line: #2c2e35; --hem: #7d818c;
+  --text: #ffffff; --grey: #a3a7b1; --gold: #f08a4b; --copper: #f08a4b; --red: #ff9a86;
+}
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html, body { height: 100%; margin: 0; }
@@ -22,7 +27,7 @@ a:any-link { color: var(--text); text-decoration-color: var(--copper); text-unde
 /* --- the agents. Each has its place, whatever the others say: a click lands where it was aimed. */
 
 #agents { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 6px; padding: 8px 12px; max-height: 40%; overflow-y: auto; }
-#agents button { position: relative; min-height: 44px; padding: 2px 8px 2px 30px; text-align: left; font-size: 13px; line-height: 18px; background: var(--card); border: 2px solid var(--line); }
+#agents button { position: relative; min-height: 48px; padding: 2px 62px 2px 30px; text-align: left; font-size: 13px; line-height: 18px; background: var(--card); border: 2px solid var(--line); }
 #agents .name, #agents .status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #agents .status { color: var(--grey); font-size: 12px; line-height: 16px; }
 #agents [aria-current=true] { border-color: var(--gold); background: var(--tint); }
@@ -32,7 +37,7 @@ a:any-link { color: var(--text); text-decoration-color: var(--copper); text-unde
 #agents [data-state=Working]::before, #agents [data-state=Starting]::before { content: "▶"; font-size: 12px; color: var(--gold); }
 #agents [data-state=Working] .status { color: var(--gold); }
 #agents [data-state=Done]::before { content: "✓"; color: var(--text); }
-#agents [data-state=Waiting] { border-style: double; border-width: 4px; padding: 0 6px 0 28px; border-color: var(--copper); }
+#agents [data-state=Waiting] { border-style: double; border-width: 4px; padding: 0 60px 0 28px; border-color: var(--copper); }
 #agents [data-state=Waiting]::before { content: "?"; font-weight: 700; color: var(--copper); }
 #agents [data-state=Waiting] .status { color: var(--text); font-weight: 700; }
 #agents [data-state=Stopped]::before { content: "■"; font-size: 11px; }
@@ -41,6 +46,30 @@ a:any-link { color: var(--text); text-decoration-color: var(--copper); text-unde
 #agents [data-state=Unknown], #agents .old { border-style: dashed; }
 #agents [data-state=Unknown]::before { content: "–"; }
 #agents [data-state=Unknown] .name { color: var(--grey); }
+
+/* The kit of the session: her head and back are in sight, and a hop goes out of it. */
+#agents button { overflow: hidden; }
+#agents canvas { position: absolute; right: 0; bottom: 0; width: 58px; height: 54px; pointer-events: none; }
+
+/* --- the foxes, to breed one's own */
+
+#foxes { flex: 1; min-height: 0; max-width: none !important; display: flex; flex-direction: column; padding: 12px 0; }
+.foxes #stage > :not(#trim, #foxes) { display: none; }
+#foxes header, #foxes footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 4px 0; font-size: 13px; }
+#foxes h2 { flex: 1; margin: 0; font-size: 16px; }
+#foxes header button, #foxes footer button, #foxes article button { padding: 2px 12px; border: 2px solid var(--hem); background: var(--card); font-size: 13px; }
+#foxes footer .win, #foxes .kept button { border-color: var(--gold); color: var(--gold); font-weight: 700; }
+#foxes button:disabled { opacity: .45; cursor: default; }
+#foxes footer small { flex: 1; min-width: 200px; color: var(--grey); }
+#foxes label { display: flex; align-items: center; gap: 8px; color: var(--grey); }
+#foxes input { accent-color: var(--gold); }
+.arena { flex: 1; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 8px; align-content: start; }
+#foxes article { display: grid; grid-template-columns: 116px 1fr; grid-template-rows: 1fr auto; gap: 2px 10px; align-items: center; padding: 8px 10px; background: var(--card); border: 2px solid var(--line); }
+#foxes article.kept { border-color: var(--gold); }
+#foxes article canvas { grid-row: 1 / 3; width: 116px; height: 108px; cursor: pointer; touch-action: manipulation; }
+#foxes article b, #foxes article small { display: block; }
+#foxes article small { color: var(--grey); font-size: 12px; line-height: 16px; }
+#foxes article button { justify-self: start; }
 
 /* --- the border round what is said. app.js sews it. */
 
@@ -53,7 +82,8 @@ canvas { display: block; image-rendering: pixelated; }
 #intro, #none { display: none; }
 .home #intro { display: block; margin-top: auto; }
 .home #none { display: block; margin-top: 24px; margin-bottom: auto; text-align: center; color: var(--grey); }
-#fox { width: 128px; height: 104px; margin: 0 auto 20px; }
+#fox { width: 232px; height: 216px; margin: -40px auto 12px; touch-action: manipulation; cursor: pointer; }
+#foxes-open { display: block; margin: 12px auto 0; padding: 0 12px; font-size: 13px; color: var(--grey); }
 #name { width: 280px; height: 133px; margin: 0 auto; }
 .home #log { display: none; }
 .home #composer { margin-top: 28px; margin-bottom: auto; }
@@ -117,8 +147,18 @@ pre { margin: 12px 0; padding: 10px 14px; background: var(--card); border-left: 
 @media (max-width: 1100px) { :root { --edge: 44px; --touch: 40px; } #agents { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); } }
 @media (max-width: 560px) { :root { --edge: 14px; } #trim { display: none; } }
 @media (max-height: 640px) {
-  #fox { width: 80px; height: 65px; margin-bottom: 12px; }
+  #fox { width: 116px; height: 108px; margin: -16px auto 8px; }
+  #foxes-open { margin-top: 4px; }
   #name { width: 160px; height: 76px; }
   .home #composer { margin-top: 16px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+
+/* --- Ink's own look: no cloth, and lines of one pixel */
+
+[data-look=ink] body { background: #000000; }
+[data-look=ink] :is(#agents button, #composer, #foxes article, #foxes header button, #foxes footer button, #foxes article button) { border-width: 1px; }
+[data-look=ink] #agents [data-state=Waiting] { border-width: 3px; }
+[data-look=ink] .user { color: var(--text); }
+[data-look=ink] .tool.done::before { color: var(--grey); }
+[data-look=ink] pre { border-left-width: 1px; }

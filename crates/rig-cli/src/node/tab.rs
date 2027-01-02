@@ -86,12 +86,14 @@ const FONTS: [(&str, &[u8]); 2] = [
 ];
 /// What goes into each version of the page.
 const FRAME: &str = web!("tab/frame.js");
-const PAGE: [(&str, &str); 6] = [
+const PAGE: [(&str, &str); 8] = [
     ("index.html", web!("ui/index.html")),
     ("style.css", web!("ui/style.css")),
     ("app.js", web!("ui/app.js")),
     ("boxes.js", web!("ui/boxes.js")),
     ("cloth.js", web!("ui/cloth.js")),
+    ("foxes.js", web!("ui/foxes.js")),
+    ("ink.js", web!("ui/ink.js")),
     ("markdown.js", web!("ui/markdown.js")),
 ];
 

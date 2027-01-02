@@ -12,11 +12,12 @@
 <div id="stage">
   <canvas id="trim" aria-hidden="true"></canvas>
   <div id="nodes" role="status"></div>
-  <div id="intro" role="img" aria-label="Rig"><canvas id="fox"></canvas><canvas id="name"></canvas></div>
+  <div id="intro"><canvas id="fox" role="img" aria-label="The fox of Rig"></canvas><canvas id="name" role="img" aria-label="Rig"></canvas><button id="foxes-open" type="button">Foxes</button></div>
   <p id="none" hidden>No session is open. Start one with New session, above.</p>
   <main id="log"></main>
   <div id="pending" role="status"></div>
   <div id="notices" role="status"></div>
+  <section id="foxes" aria-label="Foxes" hidden></section>
   <form id="composer">
     <div id="acts">
       <button id="talk" type="button" hidden>Talk to this one</button>
