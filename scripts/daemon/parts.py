@@ -383,7 +383,8 @@ with sync_playwright() as play:
         reply = [{'kind': 'agent', 'id': f'm2.{i}', 'text': text} for i, text in enumerate(('one', 'two'))]
         page.evaluate("rows => hear([{t:'rows', target:'a', at:2, rows}])", reply)
         line.press('Alt+ArrowUp')
-        check('a reply with two blocks has one mark', selected.all_inner_texts() == ['one', 'two'], selected.all_inner_texts())
+        blocks = selected.all_text_contents()
+        check('a reply with two blocks has one mark', blocks == ['one', 'two'], blocks)
         line.press('Alt+ArrowUp')
         check('the preceding mark is the question', selected.all_inner_texts() == ['oldest'])
         line.press('Escape')
