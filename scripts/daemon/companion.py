@@ -111,7 +111,7 @@ class Fox:
         time.sleep(rest)
         at = len(self.seen())
         for _ in range(4):
-            self.does('click 1244 684')
+            self.does('click 1244 611')
             if self.until('the line', lambda s: s['line'], 5, at):
                 break
         else:
@@ -221,6 +221,15 @@ def scenario():
         check(f'the answer of {i} is shown', bool(hit))
         check(f'once, and only there {i}', everywhere(f'Words-{i}') == [int(j == i) for j in range(4)],
               everywhere(f'Words-{i}'))
+
+    # The edit keys are those of Rig's own input.
+    at = len(fox.seen())
+    fox.does('click 1244 611')
+    fox.until('the line', lambda s: s['line'], 5, at); time.sleep(.5)
+    for key in ('text dited and more', 'key ctrl+a', 'text E', 'key ctrl+e', 'key ctrl+w', 'key ctrl+w', 'key BackSpace', 'key Return'):
+        fox.does(key)
+    fox.until('the answer', lambda s: 'Answered Edited' in (s['said'] or ''), 40, at)
+    check('a line is edited with the keys of Rig', times(targets[3], 'Edited') == 1, [r['text'] for r in read(targets[3])][-4:])
 
     # 3. She turns while an answer is on its way.
     pick(targets[0]); fox.until('pick', lambda s: s['pick'] == targets[0]); time.sleep(.3)

@@ -150,8 +150,11 @@ def sentence(path):
     sounds = told and until('speaker', at, lambda e: e['more'] == 'sounds')
     if not sounds:
         return None
-    assert until('speaker', at, lambda e: e['more'] == 'silent', 40)
-    time.sleep(1.2)
+    # On a busy machine she can pause between two pieces, which is not the end of her answer.
+    def over():
+        last = [e for e in log()[at:] if e['what'] in ('speaker', 'sentence')][-1]
+        return last['more'] == 'silent' and time.time() * 1000 - last['at'] > 1200 + 2000 * (not Near.paced)
+    wait(over, 60)
     now = log()[at:]
     last = next(e['at'] for e in now if e['what'] == 'last sound')
     end = [e['at'] for e in now if e['what'] == 'cut' and e['more'].startswith('Ends')][-1]
@@ -199,7 +202,7 @@ def paced(look):
     time.sleep(1)
 
 
-HER, MARK = (1244, 684), (1244, 603)
+HER, MARK = (1244, 611), (1244, 530)
 
 
 def by_hand():
@@ -236,6 +239,31 @@ def by_hand():
     session = next(s for s in a.ask({'call': dict(node='local', session='', agent='', op='Sessions')})['Sessions']
                    if s['id'] == seen()[-1]['pick']['session'])
     check("she is the fox of the picked agent's session", session['fox']['name'] == fox, session.get('fox'), fox)
+
+
+def late():
+    """How long the agent's first words take, and where, also while the disk is busy."""
+    Near.made['Yes.', False] = bytes(4800)
+    does('key f9')
+    wait(lambda: seen()[-1]['mood'] == 'Listening')
+    sentence(clips[0])
+    Near.paced = True
+    for name, hog in (('QUIET DISK', None), ('BUSY DISK', f'while :; do dd if=/dev/zero of={LAB}/hog bs=1M count=300 conv=fsync 2>/dev/null; done')):
+        busy = hog and sp.Popen(['sh', '-c', hog], start_new_session=True)
+        times = []
+        for n in range(16):
+            Near.hears = SENTENCES[n % 4][1]
+            at = len(log())
+            got = sentence(clips[n % 4])
+            if got:
+                times.append(got)
+                told = until('told', at, is_said)['at']
+                trace = [l.split(' ', 2)[1:] for l in (LAB / 'companion.log').read_text().split('\n') if l.startswith('TRACE') and 'say:' in l]
+                print('WAY', name, got['agent'], 'ms:', *(f'{what[5:]} {int(t) - told};' for t, what in trace if 0 <= int(t) - told < got['agent'] + 60),
+                      'model asked', *(round(t - told) for t in Model.asked if 0 < t - told < got['agent'] + 60), flush=True)
+        parts(name, times)
+        if busy:
+            os.killpg(busy.pid, 9)
 
 
 def quits():
@@ -351,6 +379,8 @@ def scenario():
     until_seen = lambda holds, n=30: wait(lambda: any(holds(s) for s in seen()[-4:]), n)
     until_seen(lambda s: s['pick'] == mine, 60)
     time.sleep(1)
+    if 'LATE' in os.environ:
+        return late()
     check('at rest the microphone is closed', not [e for e in log() if e['what'] == 'microphone'])
 
     does('key f9')

@@ -76,6 +76,12 @@ pub struct Due;
 #[reflect(Component, Clone, Debug)]
 pub struct KeepAwake(pub Duration);
 
+/// The longest that the loop sleeps when nothing asks for a frame, in place of a second. For an app in
+/// which whatever can happen wakes it: what polls without a wake is seen only within this time. At
+/// most a minute, as Bevy's clock counts no longer pause in full.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct LongestSleep(pub Duration);
+
 /// Marks what is [`Due`].
 pub struct ClockPlugin;
 

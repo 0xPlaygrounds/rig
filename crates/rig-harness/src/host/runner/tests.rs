@@ -77,3 +77,51 @@ fn the_loop_wakes_at_a_wall_clock_time() {
         "{ran:?}"
     );
 }
+
+#[test]
+fn an_app_says_how_long_the_loop_may_sleep() {
+    use crate::clock::{KeepAwake, LongestSleep};
+    let mut world = World::new();
+    let mut due = super::NextFrame::from_world(&mut world);
+    assert_eq!(due.after(&world), IDLE);
+    world.insert_resource(LongestSleep(Duration::from_secs(30)));
+    assert_eq!(due.after(&world), Duration::from_secs(30));
+    let awake = world.spawn(KeepAwake(Duration::from_secs(4))).id();
+    assert_eq!(due.after(&world), Duration::from_secs(4));
+    world.insert_resource(LongestSleep(Duration::from_secs(900)));
+    world.despawn(awake);
+    assert_eq!(due.after(&world), super::MAX_FRAME_GAP);
+}
+
+#[test]
+fn a_wake_from_a_thread_ends_a_long_sleep_at_once() {
+    use crate::clock::LongestSleep;
+    let (sender, woke) = mpsc::channel();
+    let mut app = App::new();
+    app.add_plugins((TimePlugin, RunnerPlugin))
+        .insert_resource(LongestSleep(Duration::from_secs(30)))
+        .add_systems(Startup, move |wake: Res<rig_ecs::tasks::Wake>| {
+            let (wake, sender) = (wake.clone(), sender.clone());
+            std::thread::spawn(move || {
+                // Well after the frames that follow the start.
+                std::thread::sleep(Duration::from_millis(700));
+                sender.send(Instant::now()).ok();
+                wake.wake();
+            });
+        })
+        .add_systems(
+            Update,
+            |mut frames: Local<Option<Instant>>, mut exit: MessageWriter<AppExit>| {
+                let last = frames.replace(Instant::now());
+                if last.is_some_and(|last| last.elapsed() > Duration::from_millis(300)) {
+                    exit.write(AppExit::Success);
+                }
+            },
+        );
+    app.run();
+    let late = woke.try_recv().map(|woke| woke.elapsed());
+    assert!(
+        late.is_ok_and(|late| late < Duration::from_millis(300)),
+        "{late:?}"
+    );
+}
