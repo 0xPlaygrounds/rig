@@ -65,6 +65,14 @@ fn what_a_build_does_not_know_is_neither_told_nor_asked() {
             assert!(began.elapsed() < Duration::from_secs(10), "no session");
         }
         assert_eq!(running.listed(&desk, Op::ListAbout), [knows]);
+        let response = running.runtime.block_on(desk.invoke(
+            None,
+            "one".into(),
+            "test".into(),
+            json!({"op":"settings"}),
+        ));
+        let refused = need(response.ok(), "no reply");
+        assert_eq!(refused.pointer("/error/why"), Some(&json!("refused")));
         assert_eq!(running.listed(&desk, Op::Sessions), [false]);
         assert_eq!(running.listed(&desk, Op::ListAbout), [knows]);
     }

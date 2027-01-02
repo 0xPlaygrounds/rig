@@ -22,7 +22,8 @@
 //! use serde::Deserialize;
 //!
 //! /// `[confirm]` in `settings.toml`.
-//! #[derive(Resource, Deserialize, Default)]
+//! #[derive(Resource, Deserialize, Default, schemars::JsonSchema)]
+//! #[schemars(extend("x-rig-public" = true))]
 //! #[serde(default, deny_unknown_fields)]
 //! struct Confirm {
 //!     patterns: Vec<String>,
@@ -35,14 +36,19 @@
 //! assert_eq!(app.world().resource::<Confirm>().patterns, ["rm -rf"]);
 //! ```
 
-use std::collections::BTreeSet;
+mod form;
+
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use bevy_log::warn;
+use form::Registration;
+pub use form::{Field, Section};
 use rig_core::catalog::closest_name;
+use rig_core::schemars::JsonSchema;
 use rig_ecs::agent::Notice;
 use rig_harness_protocol::config::{self, SettingsFile};
 use serde::de::DeserializeOwned;
@@ -59,7 +65,7 @@ pub struct Settings {
     tables: toml::Table,
     problems: Vec<String>,
     /// The tables a plugin read.
-    read: BTreeSet<String>,
+    read: BTreeMap<String, Registration>,
     /// Why a plugin read a table too late, once the run's front was chosen.
     late: Vec<String>,
 }
@@ -101,7 +107,7 @@ impl Settings {
             file,
             tables: toml::Table::new(),
             problems: Vec::new(),
-            read: BTreeSet::new(),
+            read: BTreeMap::new(),
             late: Vec::new(),
         }
     }
@@ -202,10 +208,10 @@ impl Settings {
     /// the read table it likely misspells, within a quarter of its length
     /// (at least one edit), else an info notice.
     pub fn unread(&self) -> Vec<Notice> {
-        let read = self.read.iter().map(String::as_str);
+        let read = self.read.keys().map(String::as_str);
         // `[plugins]` is the launcher's and the agent's own.
-        let unread =
-            (self.tables.keys()).filter(|table| *table != "plugins" && !self.read.contains(*table));
+        let unread = (self.tables.keys())
+            .filter(|table| *table != "plugins" && !self.read.contains_key(*table));
         unread
             .map(|table| match closest_name(table, read.clone()) {
                 Some(meant) => Notice::error(
@@ -245,13 +251,16 @@ pub trait AppSettingsExt {
     /// inserts `T::default()` and is one of [`Settings::problems`], which
     /// refuse the run. Call it in the plugin's `build`: a table read once
     /// the run's front is chosen, which in practice is any read in a
-    /// `finish`, refuses the run.
-    fn add_setting<T: Resource + DeserializeOwned + Default>(&mut self, section: &str)
-    -> &mut Self;
+    /// `finish`, refuses the run. The same registration supplies the schema for
+    /// [`Settings::sections`] and the reader for [`Settings::accepts`].
+    fn add_setting<T: Resource + DeserializeOwned + Default + JsonSchema>(
+        &mut self,
+        section: &str,
+    ) -> &mut Self;
 }
 
 impl AppSettingsExt for App {
-    fn add_setting<T: Resource + DeserializeOwned + Default>(
+    fn add_setting<T: Resource + DeserializeOwned + Default + JsonSchema>(
         &mut self,
         section: &str,
     ) -> &mut Self {
@@ -264,7 +273,9 @@ impl AppSettingsExt for App {
                 "a plugin read [{section}] once the run's front was chosen; it must read it in its `build`, so a build describing itself checks it"
             ));
         }
-        settings.read.insert(section.to_owned());
+        settings
+            .read
+            .insert(section.to_owned(), Registration::of::<T>());
         let value = settings.get::<T>(section).unwrap_or_else(|problem| {
             warn!("{problem}");
             settings.problems.push(problem.to_string());

@@ -2248,7 +2248,10 @@ fn a_refused_run_says_why_in_its_exit_line() {
 /// is piped in, so a stdin that stays open never holds the refusal.
 #[test]
 fn a_run_refused_for_its_settings_never_waits_for_stdin() {
-    #[derive(Resource, serde::Deserialize, Default)]
+    #[derive(
+        rig_harness::rig_core::schemars::JsonSchema, Resource, serde::Deserialize, Default,
+    )]
+    #[schemars(crate = "rig_harness::rig_core::schemars")]
     #[serde(default, deny_unknown_fields)]
     struct Table {
         #[allow(dead_code, reason = "read only to be checked")]

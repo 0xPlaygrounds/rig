@@ -83,7 +83,8 @@ mod plugin {
     const LISTING: Duration = Duration::from_secs(5);
 
     /// `[bridge]` in `settings.toml`.
-    #[derive(Resource, Deserialize, Debug, Clone)]
+    #[derive(rig_harness::rig_core::schemars::JsonSchema, Resource, Deserialize, Debug, Clone)]
+    #[schemars(crate = "rig_harness::rig_core::schemars", extend("x-rig-public" = true))]
     #[serde(default, deny_unknown_fields)]
     pub struct BridgeSettings {
         /// The Claude Code program: a name on `PATH` or a path.

@@ -9,14 +9,16 @@ use crate::host::launcher::Invoked;
 use crate::services::RigHome;
 use rig_ecs::agent::NoticeLevel;
 
-#[derive(Resource, Deserialize, Default, Debug, PartialEq)]
+#[derive(rig_core::schemars::JsonSchema, Resource, Deserialize, Default, Debug, PartialEq)]
+#[schemars(crate = "rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default, deny_unknown_fields)]
 struct Limits {
     calls: u32,
     tools: Vec<String>,
 }
 
-#[derive(Resource, Deserialize, Default, Debug, PartialEq)]
+#[derive(rig_core::schemars::JsonSchema, Resource, Deserialize, Default, Debug, PartialEq)]
+#[schemars(crate = "rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default)]
 struct Quiet {
     on: bool,
@@ -230,5 +232,78 @@ fn a_table_read_once_the_front_is_chosen_refuses_the_run() {
             .as_deref()
             .is_some_and(|why| why.contains("[limits]") && why.contains("`build`")),
         "{refusal:?}"
+    );
+}
+
+#[test]
+fn a_plugins_form_uses_its_reader_and_keeps_secrets_out_of_values_and_defaults() {
+    #[derive(schemars::JsonSchema, Deserialize, serde::Serialize, Default)]
+    #[serde(rename_all = "snake_case")]
+    enum Mode {
+        #[default]
+        Manual,
+        Automatic,
+    }
+    #[derive(schemars::JsonSchema, Deserialize, Default)]
+    #[serde(default, deny_unknown_fields)]
+    #[schemars(extend("x-rig-public"=true))]
+    struct Nested {
+        /// How to start.
+        mode: Mode,
+    }
+    #[derive(Resource, schemars::JsonSchema, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    #[schemars(extend("x-rig-public"=true))]
+    struct Plugin {
+        /// How long to wait.
+        #[serde(rename = "wait")]
+        delay: std::num::NonZeroU32,
+        #[schemars(extend("x-rig-secret"=true))]
+        credential: String,
+        nested: Nested,
+    }
+    impl Default for Plugin {
+        fn default() -> Self {
+            Self {
+                delay: std::num::NonZeroU32::MIN,
+                credential: "DEFAULT_CANARY".into(),
+                nested: Nested::default(),
+            }
+        }
+    }
+    let mut app = App::new();
+    app.insert_resource(Settings::from_toml(""))
+        .add_setting::<Plugin>("custom");
+    let readers = app.world().resource::<Settings>();
+    let file = Settings::from_toml(
+        "[custom]\nwait=7\ncredential='PRIVATE_CANARY'\n[custom.nested]\nmode='automatic'\n[other]\nunknown='UNKNOWN_CANARY'",
+    );
+    assert!(readers.accepts(&file, "custom"));
+    assert!(!readers.accepts(&Settings::from_toml("[custom]\nwait=0"), "custom"));
+    let form = readers.sections(&file);
+    let json = serde_json::to_string(&form).unwrap_or_default();
+    assert!(!json.contains("CANARY"), "{json}");
+    let fields: Vec<_> = form.iter().flat_map(|s| s.fields.iter()).collect();
+    assert!(
+        fields.iter().any(|f| f.path == ["custom", "wait"]
+            && f.description == "How long to wait."
+            && f.default == 1
+            && f.value == Some(7.into())
+            && f.apply == "reload"),
+        "{json}"
+    );
+    assert!(
+        fields.iter().any(|f| f.path == ["custom", "credential"]
+            && f.secret
+            && f.value.is_none()
+            && f.default.is_null()
+            && f.set == Some(true)),
+        "{json}"
+    );
+    assert!(
+        fields.iter().any(|f| f.path == ["custom", "nested", "mode"]
+            && f.default == "manual"
+            && f.choices.len() == 2),
+        "{json}"
     );
 }

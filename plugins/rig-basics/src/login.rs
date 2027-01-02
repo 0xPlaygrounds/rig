@@ -123,10 +123,12 @@ impl Plugin for LoginPlugin {
 }
 
 /// `[login]` in `settings.toml`.
-#[derive(Resource, Deserialize, Default)]
+#[derive(rig_harness::rig_core::schemars::JsonSchema, Resource, Deserialize, Default)]
+#[schemars(crate = "rig_harness::rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default, deny_unknown_fields)]
 struct LoginSettings {
     /// The app the browser sign-in pages send the user back to.
+    #[schemars(with = "Option<String>")]
     app_name: Option<AppName>,
 }
 

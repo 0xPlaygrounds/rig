@@ -41,6 +41,7 @@ pub(super) fn run(launch: &Launch, args: &[&str]) -> Result<Value, Box<dyn Error
     };
     let (session, agent) = match args {
         ["list"] => return Ok(json!(rows)),
+        ["call", session, rest @ ..] if rest.len() <= 1 => (*session, rest.first()),
         ["stop", session, "--yes"] => (*session, None),
         ["send" | "wait", session, _, rest @ ..] if rest.len() <= 1 => (*session, rest.first()),
         _ => return Err(super::USAGE.into()),
@@ -61,6 +62,24 @@ pub(super) fn run(launch: &Launch, args: &[&str]) -> Result<Value, Box<dyn Error
         .ok_or("no such live agent")?
         .agent
         .clone();
+    if let ["call", ..] = args {
+        use std::io::Read;
+        let mut body = Vec::new();
+        std::io::stdin().take(65537).read_to_end(&mut body)?;
+        if body.len() > 65536 {
+            return Err("call exceeds 64 KiB".into());
+        }
+        let request: Value =
+            serde_json::from_slice(&body).map_err(|_| "expected a JSON call on stdin")?;
+        let (_, mut answer) = super::request(
+            &launch.home(),
+            json!({"invoke":[[target,incarnation],id,request]}),
+        )?;
+        return Ok(answer
+            .get_mut("response")
+            .ok_or("missing call response")?
+            .take());
+    }
     let scoped = |op| {
         call(
             launch,

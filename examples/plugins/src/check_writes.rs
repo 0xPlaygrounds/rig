@@ -15,7 +15,10 @@ use serde::Deserialize;
 const SECONDS: u64 = 30;
 
 /// The `[check_writes]` table of `settings.toml`.
-#[derive(Resource, Deserialize, Clone, Debug, Default)]
+#[derive(
+    rig_harness::rig_core::schemars::JsonSchema, Resource, Deserialize, Clone, Debug, Default,
+)]
+#[schemars(crate = "rig_harness::rig_core::schemars")]
 #[serde(default, deny_unknown_fields)]
 pub struct CheckWrites {
     /// The command that checks a file; without one nothing is checked.

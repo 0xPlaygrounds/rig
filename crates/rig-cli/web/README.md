@@ -47,3 +47,31 @@ whole PNG and `x-rig-size` gives the original desktop dimensions. The image can
 be smaller to fit the link. An unchanged screen waits up to a second and returns
 204. A missing or stale view returns 404. A replaced tab gets 403. The stream
 accepts no keyboard or pointer input and does not show the person's screen.
+
+## Reading settings
+
+A settings request names a live agent by its opaque `world` key. The owner
+reports the tables read by its installed plugins, not raw TOML. The frame
+bridge calls the same operation as the command below. A `null` target asks
+for the first local session. Without a local session the result is `gone`.
+
+```js
+const form = await rig.call(target, {op: 'settings'})
+const update = await rig.call(target, {op: 'settings', revision: form.revision})
+if (update.sections) render(update.sections)
+```
+
+```sh
+printf '%s\n' '{"op":"settings"}' | rig node json call "$session"
+printf '%s\n' '{"op":"settings"}' | rig node json --node "$machine" call "$session" "$agent"
+```
+
+Scripts pass JSON on stdin, at most 64 KiB. The result has `ok` with the
+form or `error` with `why` and `text`. The page gets the form directly, or
+its promise rejects with the error. An unchanged revision returns only
+`revision`. Otherwise `sections` lists `{name, description, fields}`. Each
+field has a `path` of literal keys, a `description`, `kind`, `choices`
+(value and label pairs), `default`, `apply` (`now` or `reload`) and `secret`.
+A missing `value` means the file has no public override. A null `default`
+means no literal default is available. Secrets report only `set`, never a
+stored value or default. Do not construct inputs for `unsupported` shapes.

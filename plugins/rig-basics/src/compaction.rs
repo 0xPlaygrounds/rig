@@ -82,7 +82,18 @@ impl Plugin for CompactionPlugin {
 }
 
 /// `[compaction]` configuration from `settings.toml`.
-#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(
+    rig_harness::rig_core::schemars::JsonSchema,
+    Resource,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Deserialize,
+)]
+#[schemars(crate = "rig_harness::rig_core::schemars")]
 #[serde(transparent)]
 pub struct CompactionDefault(pub CompactionSettings);
 

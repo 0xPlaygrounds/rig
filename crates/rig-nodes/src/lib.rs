@@ -55,6 +55,11 @@ pub struct Cursor {
 pub enum Op {
     /// The running node's build, independent of the builds of its sessions.
     Version,
+    /// The running plugins' settings. A known revision asks only for a change.
+    Settings {
+        incarnation: String,
+        revision: Option<String>,
+    },
     Sessions,
     /// The latest virtual desktop picture for this agent and session run. A
     /// matching cursor waits for a change for up to a second. Zero asks anew.
@@ -372,6 +377,8 @@ pub enum Reply {
         frame: u64,
         png: String,
     },
+    /// Public descriptions and values, or just the unchanged revision.
+    Settings(serde_json::Value),
     Sessions(Vec<SessionRow>),
     Starting,
     /// The session that was started is there.

@@ -31,6 +31,7 @@ pub(crate) const USAGE: &str =
   attach --node MACHINE [SESSION [AGENT]]  Open a paired conversation here.
   json [--node MACHINE] list | start FOLDER | send SESSION TEXT [AGENT]
                         | wait SESSION MESSAGE_ID [AGENT] | stop SESSION --yes
+                        | call SESSION [AGENT] (JSON request on stdin)
   status    Show the node, sessions and pairings.
   stop      Stop just that session after confirmation.
   shutdown  Disconnect the node without stopping its sessions.

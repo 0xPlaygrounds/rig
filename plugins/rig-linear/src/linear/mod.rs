@@ -181,11 +181,15 @@ Call it once, as the last thing you do.";
 pub struct LinearPlugin;
 
 /// `[linear]` in `settings.toml`.
-#[derive(Resource, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(
+    rig_harness::rig_core::schemars::JsonSchema, Resource, Deserialize, Clone, Debug, PartialEq, Eq,
+)]
+#[schemars(crate = "rig_harness::rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default, deny_unknown_fields)]
 pub struct LinearSettings {
     /// The GraphQL endpoint; the OAuth token endpoint is `/oauth/token` on
     /// its origin. [`DEFAULT_API_URL`] by default.
+    #[schemars(extend("x-rig-secret" = true))]
     pub api_url: String,
     /// Minutes without a request after which a heartbeat thought goes, so
     /// the session does not go stale; 10 by default.
