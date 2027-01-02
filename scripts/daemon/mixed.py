@@ -1,6 +1,7 @@
 """Sessions of an older build under a new node and page: mixed.py, with the older `rig` and its agent in LAB and the new one as LAB/new.
 
 Nothing may put a notice up by itself, and what the older session cannot do says so or is not offered."""
+import os
 from pathlib import Path
 import sys
 from playwright.sync_api import expect, sync_playwright
@@ -9,6 +10,8 @@ from model import serve
 
 serve()
 a = Machine('alpha')
+# Else the launcher builds their agent anew, from the newer source.
+a.env['RIG_SOURCE'] = os.environ['OLDER']
 a.start()
 for name in ('house', 'barn'):
     (a.work/name).mkdir()
@@ -28,6 +31,8 @@ a.proc.wait(10)
 a.start()
 wait(lambda: len(rows()) == 2, 60)
 assert sorted(row['pid'] for row in rows()) == pids
+said = a.ask({'call': dict(node='local', session=rows()[0]['id'], agent=rows()[0]['agents'][0]['agent'], op={'CloseAgent': {'id': 'asks'}})})
+assert 'older Rig' in str(said), f'these sessions are not of the older build: {said}'
 print('PASS two sessions of the older build are under the new node', flush=True)
 
 wrong = []
