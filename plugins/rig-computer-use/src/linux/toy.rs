@@ -7,7 +7,12 @@
 mod kwin;
 mod layer;
 mod listen;
+#[cfg(feature = "companion")]
+mod locks;
 mod places;
+
+#[cfg(feature = "companion")]
+pub use locks::follow as tell_locks;
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
@@ -41,7 +46,7 @@ pub use self::places::KeptIn;
 use self::places::Places;
 use crate::fox::{SCALE, SIDE};
 use crate::screen::lock;
-use crate::toy::{Did, FoxWindow, Mouse, Shown, Solid, ToySystems, WINDOW};
+use crate::toy::{Did, FoxWindow, KeyName, Mouse, Shown, Solid, ToySystems, WINDOW};
 
 /// How long until she looks for a place again when the compositor took hers.
 const AGAIN: Duration = Duration::from_secs(1);
@@ -322,6 +327,10 @@ fn hear(world: &mut World) {
                     world.write_message(key);
                     continue;
                 }
+                Told::TalkIs(name) => {
+                    world.insert_resource(KeyName(Some(name)));
+                    continue;
+                }
                 Told::LetGo => {
                     let window = her.and_then(|her| world.get::<Window>(her));
                     if !line(world.get_resource::<Shown>()) {
@@ -470,6 +479,7 @@ fn hear_one(world: &mut World, toy: &mut Toy, window: Entity, told: Told) {
         | Told::Reads(_)
         | Told::Called
         | Told::Talk(_)
+        | Told::TalkIs(_)
         | Told::LetGo => {}
     }
 }

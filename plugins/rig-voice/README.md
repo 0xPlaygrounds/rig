@@ -30,7 +30,8 @@ chooses the provider. The key is read from
 
 `[voice]` in `settings.toml`: `provider`, `openai_model`, `gemini_model`,
 `xai_model`, `voice` (each provider speaks in a female voice unless one is
-named: marin, Kore, Ara), `barge_in` (keep listening while a reply plays:
+named: marin, Kore, Ara), `talk` (`hold`, the default: she listens for as long as the key to talk is down; `toggle`: a short press opens the
+microphone until the next one), `barge_in` (keep listening while a reply plays:
 headphones), `echo_cancel` (the same on loudspeakers, below), `gate` (how loud the microphone must be to send, default 350),
 `instructions`, `mute`, `debug`, `record`, and `clip` (a WAV
 file in the microphone's place, for tests).

@@ -39,6 +39,15 @@ impl Default for Pauses {
     }
 }
 
+impl Pauses {
+    /// None ends it: who holds a key says with it when they are done.
+    pub(crate) const HELD: Self = Self {
+        look: u32::MAX,
+        end: u32::MAX,
+        most: u32::MAX,
+    };
+}
+
 /// What a frame brought.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Cut {
@@ -154,6 +163,16 @@ impl Sentences {
         (self.now.as_ref()).is_some_and(|now| now.loud >= SHORTEST)
     }
 
+    /// From here on these count.
+    pub(crate) fn wait(&mut self, pauses: Pauses) {
+        self.pauses = pauses;
+    }
+
+    /// Whether somebody speaks in this frame, or something is as loud.
+    pub(crate) fn is_loud(&self) -> bool {
+        (self.now.as_ref()).is_some_and(|now| now.quiet == 0)
+    }
+
     /// Ends what was begun, and gives it if it is more than noise.
     pub(crate) fn finish(&mut self) -> Option<Vec<i16>> {
         let now = self.now.take()?;
@@ -170,6 +189,11 @@ impl Sentences {
         self.now = None;
         self.before.clear();
     }
+}
+
+/// Whether that is louder than a quiet room.
+pub(crate) fn is_heard(samples: &[i16]) -> bool {
+    loudness(samples) >= LEAST
 }
 
 fn loudness(frame: &[i16]) -> u32 {

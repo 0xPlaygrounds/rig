@@ -34,7 +34,7 @@ use bevy_ecs::prelude::*;
 use rig_basics::orchestrator::TalkKey;
 use rig_harness::prelude::*;
 
-use super::{FoxWindow, Hers, Mouse, Mused, Shown, Solid, ToySystems, WINDOW, her};
+use super::{FoxWindow, Hers, KeyName, Mouse, Mused, Shown, Solid, ToySystems, WINDOW, her};
 use crate::figure::{Around, CELL as OWN, Figure, Hand, Picture, STAGE, Talk};
 use crate::sense::Feeler;
 use frame::Seen;
@@ -113,6 +113,7 @@ pub fn add(app: &mut App) {
         .init_resource::<Mouse>()
         .init_resource::<Hers>()
         .init_resource::<Mused>()
+        .init_resource::<KeyName>()
         .add_message::<TalkKey>()
         .add_observer(appear)
         .add_observer(leave)

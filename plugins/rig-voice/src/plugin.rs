@@ -7,7 +7,6 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::Instant;
 
 use rig_harness::companion::Companion;
 use rig_harness::prelude::*;
@@ -77,9 +76,31 @@ pub struct VoiceSettings {
     /// Keep everything the microphone takes in as WAV files in the
     /// session's `voice` directory. Off unless set: it records the room.
     pub record: bool,
+    /// What the key to talk does. `hold`: she listens for as long as it is down, and a short press ends
+    /// what goes on. `toggle`: a short press opens the microphone until the next one.
+    pub talk: Talk,
     /// The two services of the provider `pipeline`.
     pub stt: SttSettings,
     pub tts: TtsSettings,
+}
+
+/// What the key to talk does.
+#[derive(
+    Deserialize,
+    rig_harness::rig_core::schemars::JsonSchema,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+)]
+#[schemars(crate = "rig_harness::rig_core::schemars", extend("x-rig-public" = true))]
+#[serde(rename_all = "lowercase")]
+pub enum Talk {
+    #[default]
+    Hold,
+    Toggle,
 }
 
 /// The provider survives a restart. Opening the microphone requires a fresh request.
@@ -352,6 +373,7 @@ fn follow_key(
     settings: Res<VoiceSettings>,
     mut wanted: ResMut<VoiceWanted>,
     mut pipeline: ResMut<Pipeline>,
+    mut notices: MessageWriter<Notice>,
 ) {
     for &key in keys.read() {
         let (TalkKey::Down(at) | TalkKey::Up(at)) = key;
@@ -363,19 +385,21 @@ fn follow_key(
         }
         if pipeline::chosen(&wanted, &settings, &pipeline.picked) {
             wanted.open |= pipeline.picked.is_33() && matches!(key, TalkKey::Down(_));
-            pipeline.follow(key);
+            if pipeline.follow(key, settings.talk) {
+                notices.write(Notice::info(None, "Voice: hold the key while you speak."));
+            }
         } else if matches!(key, TalkKey::Down(_)) {
             wanted.open = !wanted.open;
         }
     }
 }
 
-/// `/voice [on|off|openai|gemini|xai|pipeline]`; alone it is a tap of the key.
+/// `/voice [on|off|openai|gemini|xai|pipeline]`; alone it opens the microphone, or closes it.
 fn voice(
     In(args): In<CommandArgs>,
     mut wanted: ResMut<VoiceWanted>,
     mut pipeline: ResMut<Pipeline>,
-    mut keys: MessageWriter<TalkKey>,
+    settings: Res<VoiceSettings>,
     mut notices: MessageWriter<Notice>,
 ) {
     let mut open = |wanted: &mut VoiceWanted, open| match pipeline.picked.is_33() {
@@ -384,8 +408,12 @@ fn voice(
     };
     match args.args.trim() {
         "" => {
-            let now = Instant::now();
-            keys.write_batch([TalkKey::Down(now), TalkKey::Up(now)]);
+            if pipeline::chosen(&wanted, &settings, &pipeline.picked) {
+                wanted.open |= pipeline.picked.is_33();
+                pipeline.press(false);
+            } else {
+                wanted.open = !wanted.open;
+            }
         }
         "on" => open(&mut wanted, true),
         "off" => {

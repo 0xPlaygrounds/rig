@@ -266,6 +266,86 @@ def late():
             os.killpg(busy.pid, 9)
 
 
+def held():
+    """The talk key: she listens for as long as it is down, and a short press opens nothing."""
+    global fox
+    fox.kill(); fox.wait()
+    Near.paced, since = False, len(log())
+    fox = companion()
+    wait(lambda: seen()[-1]['pick'] and seen()[-1]['mood'] == 'Resting' and seen()[-1]['name'])
+    time.sleep(2)
+    mine = seen()[-1]['pick']
+    key = lambda what: sp.run([LAB / 'rig-companion', 'talk', what], env=env, check=True)
+    said = lambda at: [said_by(e)[1] for e in log()[at:] if e['what'] == 'told' and is_said(e)]
+    closed = lambda at: bool(until('microphone', at, lambda e: e['more'] == 'closed', 8))
+
+    def hold(path, more=.4, seconds=None):
+        at = len(log())
+        key('down')
+        until('microphone', at, lambda e: e['more'] == 'open')
+        play(path)
+        if seconds is None:
+            until('last sound', at); time.sleep(more)
+        else:
+            time.sleep(seconds)
+        key('up')
+        return at
+
+    at, before = len(log()), len(persons(mine))
+    key('down'); time.sleep(.1); key('up')
+    check('a short press closes the microphone again', closed(at))
+    time.sleep(3)
+    check('and sends nothing', said(at) == [] and len(persons(mine)) == before, log()[at:])
+    check('and she says that one holds it', 'Hold ' in (seen()[-1]['said'] or ''), seen()[-1])
+
+    at = hold(clips[0])
+    check('let go of, it closes', closed(at))
+    until('told', at, is_said)
+    check('a held sentence arrives', 'build' in ' '.join(said(at)).lower() and len(said(at)) == 1, said(at))
+    until('speaker', at, lambda e: e['more'] == 'sounds')
+
+    # Over a sentence of hers: she is silent at once.
+    two = len(log())
+    key('down')
+    check('she is silent as he holds it', bool(until('speaker', two, lambda e: e['more'] in ('silent', 'pauses'), 2)))
+    until('microphone', two, lambda e: e['more'] == 'open')
+    play(clips[3]); until('last sound', two); time.sleep(.4); key('up')
+    until('told', two, is_said)
+    check('and hears what he says over her', 'tests' in ' '.join(said(two)).lower(), said(two))
+    until('speaker', two, lambda e: e['more'] == 'sounds'); time.sleep(8)
+
+    # A pause of 3 s in the middle.
+    long = voice / 'long.wav'
+    with wave.open(str(long), 'wb') as out:
+        out.setparams((1, 2, 24000, 0, 'NONE', ''))
+        for n, clip in enumerate((clips[2], clips[3])):
+            out.writeframes(bytes(24000 * 2 * 3) if n else b'')
+            out.writeframes(wave.open(str(clip)).readframes(1 << 30))
+    at = hold(long)
+    until('told', at, is_said, 40); time.sleep(2)
+    heard = ' '.join(said(at)).lower()
+    check('with a long pause in it, it is one message', len(said(at)) == 1 and 'session' in heard and 'tests' in heard, said(at))
+    time.sleep(8)
+
+    # Twice in a row.
+    at, before = len(log()), len(persons(mine))
+    hold(clips[2], .3); hold(clips[3], .3)
+    wait(lambda: len(said(at)) == 2, 30)
+    check('two quick ones both arrive, in order', 'session' in said(at)[0].lower() and 'tests' in said(at)[1].lower(), said(at))
+    check('each once', wait(lambda: len(persons(mine)) == before + 2, 15) and True, persons(mine)[before:])
+    time.sleep(10)
+
+    # Its release never comes.
+    at = len(log())
+    key('down'); until('microphone', at, lambda e: e['more'] == 'open')
+    play(clips[0])
+    check('a lost release: after a while she stops listening', bool(until('microphone', at, lambda e: e['more'] == 'closed', 35)))
+    until('told', at, is_said)
+    check('what he said is sent all the same', len(said(at)) == 1, said(at))
+    check('and she says so', wait(lambda: any('stopped listening' in (s['said'] or '') for s in seen()[-8:]), 5) and True, seen()[-4:])
+    time.sleep(6)
+
+
 def quits():
     """Asked to, as at the end of a desktop session, she goes."""
     wait(seen)
@@ -439,6 +519,7 @@ def scenario():
     wait(lambda: seen()[-1]['mood'] != 'Listening')
     Near.made['Yes.', False] = Near.made['Yes.', True] = bytes(4800)
     by_hand()
+    held()
     goes_on()
     if SPEEDS:
         for look in (480, 240):

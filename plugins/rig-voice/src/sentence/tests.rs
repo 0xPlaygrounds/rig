@@ -152,6 +152,18 @@ fn transcript(samples: &[i16], file: &std::path::Path) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
+/// However long they pause: letting go of the key is what ends it.
+#[test]
+fn what_is_held_is_one_thing_until_it_is_let_go_of() {
+    let mut ears = Sentences::new(Pauses::HELD, None);
+    assert_eq!(sound(&mut ears, 600, 20), []);
+    assert_eq!(sound(&mut ears, 500, 3_000).len(), 1, "it begins");
+    assert_eq!(sound(&mut ears, 4_000, 20), [], "a long pause");
+    assert_eq!(sound(&mut ears, 500, 3_000), []);
+    let all = ears.finish().unwrap_or_default();
+    assert!(all.len() >= 16 * 5_000, "{}", all.len());
+}
+
 /// Recordings of people who speak, in the folder `SPEECH_CLIPS`: how soon a sentence is sent
 /// after its last sound and how often it is cut in the middle, for some pauses, where the
 /// service takes `SPEECH_MS` for each and does one after the other. A `.words` file beside a
