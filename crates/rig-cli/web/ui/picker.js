@@ -2,7 +2,7 @@
 import { element, finds, keyed, marked, text } from './list.js'
 
 /** Show a plugin picker and answer with the chosen ids or the line that was typed. */
-export function picker(root, data, choose, cancel) {
+export function picker(root, data, choose, cancel, takes = true) {
   const { title, items, multiple, free_text: free, secret } = data
   const search = element('input', { type: secret ? 'password' : 'text', placeholder: free ? 'Enter a value' : 'Type to narrow', spellcheck: false, autocomplete: 'off', aria: { 'aria-label': title } })
   const list = element('div', { className: 'rows', aria: { role: 'listbox', 'aria-multiselectable': !!multiple } })
@@ -80,5 +80,5 @@ export function picker(root, data, choose, cancel) {
   keys.draw()
   keys.at = Math.max(0, shown.findIndex(it => it.id === data.selected))
   keys.draw()
-  search.focus()
+  if (takes) search.focus()
 }

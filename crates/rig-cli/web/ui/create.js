@@ -1,4 +1,5 @@
 // The new agent starts on the selected agent's machine, not where the window is.
+import { asked } from './asked.js'
 import { form } from './list.js'
 
 export function create(page) {
@@ -21,11 +22,14 @@ export function create(page) {
     submit.onclick = async () => {
       if (active !== opened || target !== page.target || submit.disabled) return
       submit.disabled = true
+      const still = asked()
       try {
         const reply = await page.call(target, { op: 'create_agent', name: name.value, folder: folder.value })
-        if (active !== opened) return
-        close()
-        page.born(reply.made)
+        page.comes(still, reply.made, panel, stays => {
+          if (active !== opened) return
+          submit.disabled = false
+          if (!stays) close()
+        })
       } catch (why) {
         error.textContent = why.text
         submit.disabled = why.why === 'uncertain'

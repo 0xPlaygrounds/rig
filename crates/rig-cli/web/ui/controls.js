@@ -1,5 +1,6 @@
 // The menu and session controls live beside the message box. Choosing a command
 // opens its field before the browser delivers the next key.
+import { asked } from './asked.js'
 import { element, form } from './list.js'
 
 export function controls(page, commands, hear, prefix) {
@@ -8,14 +9,13 @@ export function controls(page, commands, hear, prefix) {
   const menu = $('commands'), list = $('list'), bar = $('confirmation')
   const current = () => page.agent?.group && page.agent
   const listed = () => page.agents.filter(agent => agent.number)
-  let before, acts = 0, made, ending, back, later
+  let before, back
   function send(action) {
     if (action.t === 'show') before = page.target
-    if (['show', 'prompt', 'draft'].includes(action.t)) acts++
     rig.send(action)
   }
   function note(text, ...buttons) {
-    const close = () => { bar.hidden = true; page.line?.focus() }
+    const close = () => { bar.hidden = true; page.rest() }
     bar.replaceChildren(text, ...buttons.map(([textContent, run]) => element('button', {
       textContent, onclick() { close(); run?.() },
     })))
@@ -26,41 +26,42 @@ export function controls(page, commands, hear, prefix) {
     setTimeout(() => { if (bar.textContent === text) bar.hidden = true }, 6000)
   }
   const asks = () => !bar.hidden && !!bar.oncancel
-  /** Whether it is about the agent in sight, and no mere offer. */
-  const chooses = () => asks() && bar.querySelectorAll('button').length > 1
   /** What comes by itself does not take away a question that waits for its answer. */
   const tell = (text, ...buttons) => asks() ? page.notice(text) : note(text, ...buttons)
   const ask = (action, fields, target = null) => page.call(target, { op: 'session', action, ...fields })
     .catch(error => error.why === 'uncertain' ? { unknown: true } : { failed: error.text })
 
-  // A new agent may arrive after its answer. Don't take someone away from a new draft, nor from
-  // a list or a form: what is open is for the agent in sight, and news waits until it is closed.
+  /** Something led to `agent`. Who still waits for that gets to see it, and anyone else an offer. `always` says the text to both. */
+  function leads(still, agent, text, always) {
+    const goes = agent && still()
+    if (goes) show(agent)
+    if (always || !goes) tell(text, ...agent && !goes ? [[always ? `Show ${agent.name}` : 'Show it', () => show(agent)]] : [])
+  }
+  /** What was asked for and is not in the list yet, or not gone from it. */
+  const coming = new Map(), ending = new Map()
+  /** The agent `target` was made. `done` is for the form that asked for it, and hears whether the person is busy in it again. */
+  function comes(still, target, node, done) {
+    coming.set(target, { still, node, done })
+    arrivals()
+  }
   function arrivals() {
-    clearTimeout(later)
-    if (!made && !ending) return
-    if (!menu.hidden || !launch.hidden || document.querySelector('.over, dialog[open]')) {
-      if (made) made.since = -1
-      later = setTimeout(arrivals, 300)
-      return
+    for (const [target, { still, node, done }] of coming) {
+      const agent = page.agents.find(agent => agent.group && agent.target === target)
+      if (!agent) continue
+      coming.delete(target)
+      done?.(!still() && node.contains(menu.hidden ? document.activeElement : returnTo))
+      leads(still, agent, `${agent.name} is ready.`)
     }
-    if (ending && !page.agents.some(agent => agent.group === ending.group)) {
-      const { name, since } = ending
-      ending = null
-      tell(`${name} has ended.`)
-      // The one that the person just made is about to come into sight.
-      if (!made && since === acts && !current()) show(page.agents.find(agent => agent.group))
+    for (const [group, { name, still }] of ending) {
+      if (page.agents.some(agent => agent.group === group)) continue
+      ending.delete(group)
+      leads(still, !current() && page.agents.find(agent => agent.group), `${name} has ended.`, true)
     }
-    const agent = made && page.agents.find(agent => agent.group && agent.target === made.target)
-    if (!agent) return
-    const { since } = made
-    made = null
-    if (since === acts && !chooses()) show(agent)
-    else tell(`${agent.name} is ready.`, ['Show it', () => show(agent)])
   }
   async function act(action, agent = current(), sure = false) {
     if (!agent) return
     const { target, group, session: name } = agent
-    const since = acts
+    const still = asked()
     const answer = await ask(action, { sure }, target)
     const again = () => act(action, agent, true)
     if (answer.asks) {
@@ -70,18 +71,16 @@ export function controls(page, commands, hear, prefix) {
     } else if (action === 'end') {
       if (answer.failed) return tell(`${name} was not ended. ${answer.failed}`)
       tell(answer.unknown ? `It is not known whether ${name} ends. If it does, it goes from the list.` : `${name} is ending.`)
-      ending = { group, name, since }
+      ending.set(group, { name, still })
     } else if (action === 'close') {
       if (answer.failed) return tell(`${agent.name} was not closed. ${answer.failed}`, ['All right'])
-      if (!answer.unknown && page.target === target) {
-        const all = listed(), at = all.findIndex(one => one.target === target)
-        const near = [...all.slice(at + 1), ...all.slice(0, at).reverse()]
-        show(near.find(one => one.group === group) ?? near[0])
-      }
-      tell(answer.unknown ? `It is not known whether ${agent.name} was closed. If it was, it goes from the list.` : `${agent.name} was closed. What was said stays saved.`)
+      const all = listed(), at = all.findIndex(one => one.target === target)
+      const near = [...all.slice(at + 1), ...all.slice(0, at).reverse()]
+      const next = !answer.unknown && page.target === target && (near.find(one => one.group === group) ?? near[0])
+      leads(still, next, answer.unknown ? `It is not known whether ${agent.name} was closed. If it was, it goes from the list.` : `${agent.name} was closed. What was said stays saved.`, true)
     } else if (answer.busy) {
       note(`${agent.name} is still working. It goes on beside the new agent.`, ['Start a new agent', again], ['Leave it'])
-    } else if (answer.made) made = { target: answer.made, since }
+    } else if (answer.made) comes(still, answer.made)
     else note(answer.failed ? `No new agent. ${answer.failed}` : 'It is not known whether there is a new agent. If there is, it comes into the list.')
     arrivals()
   }
@@ -107,7 +106,8 @@ export function controls(page, commands, hear, prefix) {
   const button = launch.querySelector('button')
   button.onclick = async () => {
     if (button.disabled || !launch.reportValidity()) return
-    const node = machine.value, id = crypto.randomUUID(), since = acts
+    const node = machine.value, id = crypto.randomUUID(), still = asked(), mine = opening
+    const open = () => mine === opening && !launch.hidden
     button.disabled = true
     result.value = 'Starting. The first time on a machine this takes some minutes.'
     let answer = await ask('start', { node, id, folder: folder.value.trim(), model: model.value || null })
@@ -115,13 +115,20 @@ export function controls(page, commands, hear, prefix) {
       await new Promise(done => setTimeout(done, 500))
       answer = await ask('started', { node, id })
     }
-    button.disabled = false
-    result.value = answer.failed ? `Not started. ${answer.failed}` : ''
-    if (answer.failed) return away() ? launch.hidden = false : start()
-    folder.value = ''
-    made = { target: answer.made, since }
-    leave()
-    arrivals()
+    if (mine === opening) button.disabled = false
+    if (answer.failed) {
+      const text = `Not started. ${answer.failed}`
+      if (!open()) return tell(text)
+      result.value = text
+      return page.rest(folder)
+    }
+    comes(still, answer.made, launch, stays => {
+      if (!open()) return
+      result.value = ''
+      if (stays) return
+      folder.value = ''
+      leave()
+    })
   }
 
   const step = by => {
@@ -159,19 +166,19 @@ export function controls(page, commands, hear, prefix) {
   ].map(([key, name, does, why, group = 'Sessions']) => ({ key, name, does, why, group }))
 
   const command = key => own.find(one => one.key === key).does()
-  let chosen, rows, field, returnTo
+  let chosen, rows, field, returnTo, opening
+  /** Each opening is one of its own: a start that was asked for in an earlier one leaves it alone. */
   function start() {
+    opening = {}
+    button.disabled = false
+    result.value = ''
     field = folder
     form(launch, folder, () => button.click(), leave)
   }
-  /** Whether the keys are with something else than the form, which may end while nobody looks at it. */
-  const away = () => !menu.hidden || document.activeElement !== document.body && !launch.contains(document.activeElement)
   function leave() {
-    const stays = away()
     launch.hidden = true
-    if (stays) return
-    field = null
-    page.line?.focus()
+    if (menu.hidden) field = null
+    page.rest()
   }
   function shut() {
     const to = returnTo
@@ -251,7 +258,5 @@ export function controls(page, commands, hear, prefix) {
     event.stopImmediatePropagation()
   }, true)
   $('menu').onclick = () => open()
-  /** The agent that the person just made comes into sight once it is listed. */
-  const born = target => { made = { target, since: acts }; arrivals() }
-  return { send, arrivals, born, menu: open, commands: all, end: () => command('E'), commandsChanged() { if (!menu.hidden) draw() } }
+  return { send, arrivals, comes, leads, menu: open, commands: all, end: () => command('E'), commandsChanged() { if (!menu.hidden) draw() } }
 }

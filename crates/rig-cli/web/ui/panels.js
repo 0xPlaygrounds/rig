@@ -66,7 +66,7 @@ export function panels(page) {
       // Rig says whether this session can change them; nobody finds out by trying.
       const reads = result.changes === true ? '' : 'This session runs an older Rig. You can read its settings here; changing them needs a newer session.'
       form = settings(root, { groups, machine, reads, history: result.history, undo: result.undo, ...place }, act, close)
-      root.focus()
+      page.rest(root)
     }
     async function read() {
       if (!current() || saving || reading || document.hidden || root.querySelector('.field:focus-within,.field button:not([hidden]),.wrong')) return
@@ -105,11 +105,11 @@ export function panels(page) {
         } else {
           Object.assign(item, issue)
           form.draw()
-          root.focus()
+          page.rest(root)
         }
       } finally { saving = false }
     }
-    const refresh = name === 'plugins' ? plugins(root, { machine, call, current, close, problem }) : read
+    const refresh = name === 'plugins' ? plugins(root, { machine, call, current, close, problem, rest: page.rest }) : read
     timer = setInterval(refresh, 1500)
     refresh()
   }
