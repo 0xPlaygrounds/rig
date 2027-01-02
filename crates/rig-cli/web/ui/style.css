@@ -216,3 +216,6 @@ pre, code, .tool { font-variant-ligatures: none; }
 .agent-profile .title { color: var(--warm); }
 .agent-profile .error { color: var(--red); }
 .agent-profile input { min-width: 10ch; flex: 1; background: var(--band); }
+
+.work-warning .by { color: var(--warm); }
+.work-error .by { color: var(--red); }

@@ -103,6 +103,15 @@ def scenario():
             (work/'release').touch()
             wait(lambda: len(background()) == 1)
             print('PASS', machine.name, 'detached command clock, output and age', flush=True)
+            reply = call('run', line='/help')
+            assert '/help' in str(reply), reply
+            receipt = run('send', row['id'], 'after-notice')
+            run('wait', row['id'], receipt['id'], receipt['agent'])
+            rows = chat()['rows']
+            help_at = [i for i, r in enumerate(rows) if r['kind']=='notice' and '/help' in r['text']]
+            sent_at = next(i for i, r in enumerate(rows) if r.get('sent') == receipt['id'])
+            assert help_at and 0 < help_at[-1] < sent_at, (help_at, sent_at)
+            print('PASS', machine.name, 'command notice retained at original position', flush=True)
             model.COMMAND = 'interrupted'
             paused.clear()
             run('send', row['id'], 'PleaseRunInterrupted')
