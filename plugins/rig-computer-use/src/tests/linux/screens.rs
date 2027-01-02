@@ -27,10 +27,10 @@ struct Two {
 
 impl Two {
     fn start(name: &str) -> Option<Self> {
-        Self::laid_out(name, "default")
+        Self::laid_out(name, "splith")
     }
 
-    /// With sway's layout of this name for what is opened.
+    /// With sway's layout of this name for what is opened beside each.
     fn laid_out(name: &str, layout: &str) -> Option<Self> {
         if !installed() {
             println!("skipped: needs a virtual desktop's programs");
@@ -46,11 +46,11 @@ impl Two {
         two.sway("output HEADLESS-1 mode --custom 3024x1964 scale 2 position 0 0");
         two.sway("output HEADLESS-2 mode --custom 1920x1080 scale 1 position -96 -1080");
         two.sway("focus_follows_mouse yes");
-        two.sway(&format!("workspace_layout {layout}"));
         for (kind, (screen, _)) in [("red", LOW), ("green", HIGH)] {
             two.sway(&format!("focus output {screen}"));
             assert_eq!(open(&two.desktop, &two.pad(kind).argv()), Ok(None));
             let [width, height] = if kind == "red" { LOW.1 } else { [1920, 1080] };
+            two.sway(&format!("[title={kind}] layout {layout}"));
             until("the pad to fill its screen", || {
                 (two.size(kind)? == [width, height]).then_some(())
             });
