@@ -138,6 +138,10 @@ pub enum Tell {
         agents: Vec<Agent>,
         /// Whom the person talks to.
         companion: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ended: Option<serde_json::Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next: Option<serde_json::Value>,
     },
     /// The page is to show this agent, as the one it shows is gone.
     Turn {
@@ -469,6 +473,8 @@ pub struct Page {
     waits: Vec<Message>,
     world: Option<Tell>,
     companion: Option<Target>,
+    ended: Option<String>,
+    next: Option<(Target, String)>,
     picked: Option<(Target, String)>,
     /// The agent to go to instead of one that is gone since before this run. Once.
     turn: Option<Option<String>>,
@@ -658,6 +664,20 @@ impl Page {
         !self.under.is_empty() || self.desk.waits(self.now)
     }
 
+    /// The agent actually in sight, if still reachable.
+    pub fn in_sight(&self) -> Option<(Target, String)> {
+        let key = self.desk.shown.as_deref()?;
+        let view = self.views.iter().find(|view| view.key == key)?;
+        (self.stale(key).is_none() && view.why.is_none())
+            .then(|| (view.target.clone(), view.row.title.clone()))
+    }
+
+    /// The confirmed end of the selected session and an optional replacement to offer.
+    pub fn ended(&mut self, name: Option<String>, next: Option<(Target, String)>) {
+        self.ended = name;
+        self.next = next;
+    }
+
     /// Whom the person talks to now.
     pub fn companion(&mut self, target: Option<Target>) {
         self.companion = target;
@@ -694,7 +714,7 @@ impl Page {
         Some((view.target.clone(), view.incarnation.clone()))
     }
 
-    /// Why this listing cannot be used to close an agent or end the session.
+    /// Why this view shows the last known roster instead of a fresh one.
     pub fn stale(&self, key: &str) -> Option<&str> {
         let view = self.views.iter().find(|view| view.key == key)?;
         view.stale
@@ -731,7 +751,7 @@ impl Page {
     }
 
     /// Removes only the drafts that were kept before a successful stop.
-    pub fn ended(&mut self, drafts: &[Unsent]) {
+    pub fn forget(&mut self, drafts: &[Unsent]) {
         for draft in drafts {
             let Some(it) = self.desk.all.get_mut(&draft.key) else {
                 continue;
@@ -925,6 +945,14 @@ impl Page {
             nodes: nodes.collect(),
             agents,
             companion: self.companion.as_ref().map(key),
+            ended: self
+                .ended
+                .as_ref()
+                .map(|name| serde_json::json!({"name":name})),
+            next: self
+                .next
+                .as_ref()
+                .map(|(t, name)| serde_json::json!({"name":name,"target":key(t)})),
         }
     }
 
@@ -935,7 +963,12 @@ impl Page {
         let mut keys: BTreeSet<_> = with_words.map(|(key, _)| key.clone()).collect();
         keys.extend(self.desk.shown.clone());
         let companion = self.companion.as_ref().map(key);
-        keys.extend(companion.filter(|key| self.names.contains_key(key)));
+        keys.extend(
+            companion
+                .iter()
+                .filter(|key| self.names.contains_key(*key))
+                .cloned(),
+        );
         keys.retain(|key| self.views.iter().all(|view| view.key != *key));
         let agents = keys.into_iter().filter_map(|key| {
             let letters = self.desk.all.get(&key);
@@ -949,6 +982,16 @@ impl Page {
                 }
                 Some(_) => "its machine is not reachable",
                 None if self.sessions.is_empty() => return None,
+                None if companion.as_ref() == Some(&key)
+                    && self.ended.is_none()
+                    && !self.companion.as_ref().is_some_and(|target| {
+                        self.views.iter().any(|it| {
+                            it.target.node == target.node && it.target.session == target.session
+                        })
+                    }) =>
+                {
+                    "cannot be reached now"
+                }
                 None => "no longer there",
             };
             let name = letters.map(|it| &it.name).filter(|name| !name.is_empty());

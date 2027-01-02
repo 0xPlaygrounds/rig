@@ -11,7 +11,7 @@ globalThis.rig = { send: message => sent.push(structuredClone(message)), listen:
   asked.push([target, request])
   if (globalThis.unknown > performance.now()) throw { why: 'gone', text: 'That agent is not there any more.' }
   if (request.op === 'writing' && globalThis.late) await new Promise(resolve => setTimeout(resolve, late))
-  if (request.op === 'writing') return { keys: { next: 'f7', sub_next: 'f8' }, before: target === 'a' ? ['oldest', 'older\\nof two lines'] : [] }
+  if (request.op === 'writing') return { keys: { next: 'f7', sub_next: 'f8', close: 'alt+shift+x' }, before: target === 'a' ? ['oldest', 'older\\nof two lines'] : [] }
   if (request.op === 'unsent' && globalThis.lag) await new Promise(resolve => setTimeout(resolve, lag))
   if (request.op === 'unsent') return { texts: request.newest ? [globalThis.waiting?.pop()].filter(Boolean) : (globalThis.waiting ?? []).splice(0) }
   if (request.op === 'complete') {
@@ -350,6 +350,20 @@ with sync_playwright() as play:
         check('what settings.toml does not name has its usual key', page.evaluate("sent.findLast(it => it.t === 'show')?.target") == 'a')
         page.keyboard.press('Shift+F8')
         check('Shift+F8 goes back to the last one', page.evaluate("sent.findLast(it => it.t === 'show')?.target") == 'b')
+        names.first.click()
+
+        kin.nth(2).click()
+        page.keyboard.press('Control+b')
+        page.keyboard.press(']')
+        shown = page.evaluate("sent.findLast(it => it.t === 'show')?.target")
+        check('next from a nested helper goes past its top agent, like F7', shown == 'b', shown)
+        names.first.click()
+        closes = lambda: page.evaluate("asked.filter(([, it]) => it.action === 'close').map(([target]) => target)")
+        page.keyboard.press('F9')
+        check('F9 no longer closes when rebound', not closes(), closes())
+        names.first.click()
+        page.keyboard.press('Alt+Shift+x')
+        check('the configured key closes just the agent in sight', closes() == ['a'] and names.nth(1).get_attribute('aria-current') == 'true', closes())
         names.first.click()
 
         line.press_sequentially('see @in')

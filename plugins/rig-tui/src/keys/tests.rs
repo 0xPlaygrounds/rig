@@ -356,3 +356,93 @@ fn a_paste_a_picker_takes_ends_a_sequence_begun_before_it() {
     press(&mut app, "ctrl+e");
     assert_eq!(heard_count(&app), 0);
 }
+
+#[test]
+fn editing_shortcuts_move_and_cut_at_the_cursor() {
+    use crate::tests::{edit, input};
+
+    let (mut app, _) = view_app();
+    let draft = "one abcd two";
+    for (aliases, text, cursor) in [
+        ("home", draft, 0),
+        ("ctrl+b", draft, 5),
+        ("ctrl+f right", draft, 7),
+        ("alt+b ctrl+left alt+left", draft, 4),
+        ("alt+f ctrl+right alt+right", draft, 8),
+        ("delete", "one abd two", 6),
+        ("ctrl+w ctrl+backspace alt+backspace", "one cd two", 4),
+        ("alt+d ctrl+delete alt+delete", "one ab two", 6),
+        ("ctrl+u", "cd two", 0),
+        ("ctrl+k", "one ab", 6),
+        ("ctrl+j alt+enter", "one ab\ncd two", 7),
+    ] {
+        for key in aliases.split_whitespace() {
+            edit(&mut app, |editor| {
+                editor.set(draft);
+                editor.set_cursor(6);
+            });
+            press(&mut app, key);
+            assert_eq!(input(&app).text(), text, "{key}");
+            assert_eq!(input(&app).cursor(), cursor, "{key}");
+        }
+    }
+}
+
+#[test]
+fn page_keys_and_image_paste_resolve_in_the_input() {
+    let (mut app, _) = view_app();
+    let world = app.world_mut();
+    let mut bindings = world.query::<(Entity, &KeyBinding)>();
+    for (key, action) in [
+        ("pageup", InputAction::PageUp),
+        ("pagedown", InputAction::PageDown),
+        ("ctrl+v", InputAction::PasteImage),
+    ] {
+        let keys: Keys = need_ok!(key.parse());
+        let found = lookup(bindings.iter(world), keys.presses(), KeyScope::Input);
+        let bound = match found {
+            Found::Binding(entity) => world.get::<InputAction>(entity),
+            _ => None,
+        };
+        assert_eq!(bound, Some(&action), "{key}");
+    }
+}
+
+#[test]
+fn alt_zero_refuses_the_inline_question_without_losing_the_draft() {
+    use rig_ecs::stage::{ForAgent, Outcome};
+    use rig_harness::ask::Ask;
+
+    let (mut app, agent) = view_app();
+    type_text(&mut app, "keep this");
+    let question = Ask::yes_no("Save?").inline();
+    let ask = app.world_mut().spawn((question, ForAgent(agent))).id();
+    app.update();
+    assert!(app.world().get::<Outcome>(ask).is_none());
+    press(&mut app, "alt+0");
+    let outcome = crate::tests::need!(app.world().get::<Outcome>(ask));
+    assert!(outcome.0.is_err());
+    assert_eq!(typed(&app), "keep this");
+}
+
+#[test]
+fn pane_arrows_scroll_and_alt_arrows_select() {
+    let (mut app, _) = view_app();
+    let world = app.world_mut();
+    let pane = world.spawn(crate::PaneKeys).id();
+    let mut bindings = world.query::<(Entity, &KeyBinding)>();
+    for (key, action) in [
+        ("up", InputAction::ScrollUp),
+        ("down", InputAction::ScrollDown),
+        ("alt+up", InputAction::SelectUp),
+        ("alt+down", InputAction::SelectDown),
+    ] {
+        let keys: Keys = need_ok!(key.parse());
+        let found = lookup(bindings.iter(world), keys.presses(), KeyScope::Panel(pane));
+        let bound = match found {
+            Found::Binding(entity) => world.get::<InputAction>(entity),
+            _ => None,
+        };
+        assert_eq!(bound, Some(&action), "{key}");
+    }
+}

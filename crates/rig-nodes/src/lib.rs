@@ -310,6 +310,8 @@ pub enum Op {
     /// As [`Op::List`], with what the status line of each agent says. A build
     /// that does not know this refuses it, and refuses an [`AgentRow`] with
     /// more than it knows, so only who asks for it gets it.
+    /// A node asked for one session (session set, agent empty) answers with that
+    /// session or a confirmed empty list. An error is not evidence of absence.
     ListAbout,
     /// The rows above the row `before`, for a reader that stands at `at`.
     Older {

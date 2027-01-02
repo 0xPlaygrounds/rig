@@ -1,6 +1,7 @@
 // The menu and session controls live beside the message box. Choosing a command
 // opens its field before the browser delivers the next key.
 import { asked, stands } from './asked.js'
+import { family } from './kin.js'
 import { element, form } from './list.js'
 
 export function controls(page, commands, hear, prefix) {
@@ -145,11 +146,11 @@ export function controls(page, commands, hear, prefix) {
   }
 
   const step = by => {
-    const all = listed(), at = all.findIndex(agent => agent.target === page.target)
+    const all = listed(), at = all.indexOf(family(page.agents).top(page.agent))
     show(all[(at + by + all.length) % all.length])
   }
   const needs = () => {
-    const others = listed().filter(agent => agent.target !== page.target)
+    const others = page.agents.filter(agent => agent.target !== page.target)
     return others.find(agent => agent.state === 'Waiting') ?? others.find(agent => agent.unseen)
   }
   const previous = () => page.agents.find(agent => agent.target === before)
@@ -186,6 +187,8 @@ export function controls(page, commands, hear, prefix) {
     result.value = ''
     field = folder
     form(launch, folder, () => button.click(), leave)
+    // What is typed takes the place of the last one. End keeps it.
+    folder.select()
   }
   function leave() {
     launch.hidden = true
@@ -241,7 +244,8 @@ export function controls(page, commands, hear, prefix) {
     field = null
     one.does()
   }
-  function keys({ key, ctrlKey, altKey, metaKey }) {
+  function keys(event) {
+    let { key, ctrlKey, altKey, metaKey } = event
     const number = /^[1-9]$/.test(key)
     const by = { ArrowUp: -1, ArrowDown: 1, PageUp: -8, PageDown: 8 }[key]
     if (key === '=') key = '+'
@@ -254,10 +258,10 @@ export function controls(page, commands, hear, prefix) {
       else if (ctrlKey || altKey || metaKey) return false
       else if (number) { shut(); show(listed().find(agent => agent.number === Number(key))) }
       else run(rows.find(row => row.one.key === key)?.one)
-    } else if (altKey || metaKey) return false
+    } else if (page.closes?.(event)) command('x')
+    else if (altKey || metaKey) return false
     else if (ctrlKey && number) show(listed().find(agent => agent.number === Number(key)))
     else if (ctrlKey && ['+', '-', '0'].includes(key)) command(key)
-    else if (!ctrlKey && key === 'F9') command('x')
     else return false
     return true
   }
@@ -267,5 +271,5 @@ export function controls(page, commands, hear, prefix) {
     event.stopImmediatePropagation()
   }, true)
   $('menu').onclick = () => open()
-  return { send, arrivals, comes, leads, menu: open, commands: all, end: () => command('E'), fresh: () => act('fresh'), commandsChanged() { if (!menu.hidden) draw() } }
+  return { send, arrivals, comes, leads, menu: open, command, commands: all, end: () => command('E'), fresh: () => act('fresh'), commandsChanged() { if (!menu.hidden) draw() } }
 }

@@ -3,7 +3,7 @@ from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
 import os
 import time
-from lab import Machine, pair, wait
+from lab import Machine, pair, running, wait
 from model import desktops, serve
 
 
@@ -57,12 +57,7 @@ def desktop():
 
 serve()
 a,b=Machine('alpha'),Machine('bravo')
-a.start(); b.start()
-try:
+with running(a, b):
     pair(a,b)
     peer=a.ask({'status':True})['peers'][0][0]
     desktop()
-finally:
-    for machine in (a,b):
-        machine.proc.terminate()
-        machine.proc.wait(5)

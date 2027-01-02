@@ -1,7 +1,7 @@
 """Window calls against a local owner and one reached through the paired link."""
 import json
 import subprocess as sp
-from lab import Machine, pair, wait
+from lab import Machine, pair, running, wait
 import model
 import time
 import threading
@@ -145,11 +145,5 @@ a, b = Machine('alpha'), Machine('bravo')
 for machine in (a, b):
     with (machine.home/'settings.toml').open('a') as settings:
         settings.write('\n[tools]\npatience_secs = 4\n')
-a.start()
-b.start()
-try:
+with running(a, b):
     scenario()
-finally:
-    for m in (a, b):
-        m.proc.terminate()
-        m.proc.wait(5)

@@ -6,7 +6,7 @@ import os
 import subprocess as sp
 from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
-from lab import Machine, pair, wait
+from lab import Machine, pair, running, wait
 from model import serve
 
 
@@ -95,11 +95,5 @@ def scenario():
 
 serve()
 a, b = Machine('alpha'), Machine('bravo')
-a.start()
-b.start()
-try:
+with running(a, b):
     scenario()
-finally:
-    for m in (a, b):
-        m.proc.terminate()
-        m.proc.wait(5)

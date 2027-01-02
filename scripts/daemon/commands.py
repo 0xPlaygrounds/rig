@@ -2,7 +2,7 @@
 import json
 import os
 import subprocess as sp
-from lab import LAB, Machine, pair, wait
+from lab import LAB, Machine, pair, running, wait
 from pathlib import Path
 from model import offers, requests, serve
 
@@ -336,6 +336,8 @@ def ending(machine, run):
             for anyway in (False, True):
                 start()
                 page.goto(Path(a.ask({'open': 'current'})).as_uri(), wait_until='commit')
+                # The session before it may be in the row for a moment yet.
+                expect(tabs).to_have_count(1, timeout=15000)
                 tabs.first.click(timeout=15000)
                 command('t')
                 page.keyboard.type('Copper')
@@ -535,11 +537,5 @@ notify = LAB/'notify-send'
 notify.write_text(f'#!/bin/sh\necho "$*" >> "{LAB}/notified"\n')
 notify.chmod(0o700)
 a.env['PATH'] = f"{LAB}:{a.env['PATH']}"
-a.start()
-b.start()
-try:
+with running(a, b):
     scenario()
-finally:
-    for m in (a, b):
-        m.proc.terminate()
-        m.proc.wait(5)

@@ -10,7 +10,7 @@ use rig_harness_protocol::{
     launch::{Launch, Purpose},
 };
 use rig_nodes::{Op, PairedNode, Reject, Reply, Request, SessionCommand, SessionRow, Target};
-use rig_workspaces::hold::{HoldLayout, list_sessions};
+use rig_workspaces::hold::HoldLayout;
 use serde_json::{Value, json};
 #[cfg(test)]
 pub(super) use settings::is_answered;
@@ -20,11 +20,8 @@ use std::{
     io::Write,
     os::unix::fs::{FileTypeExt, PermissionsExt},
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
-    },
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -34,23 +31,13 @@ use tokio::{
 };
 use uuid::Uuid;
 
-fn not_answering() -> String {
-    let now = std::time::SystemTime::UNIX_EPOCH
-        .elapsed()
-        .unwrap_or_default()
-        .as_secs();
-    format!(
-        "not answering since {:02}:{:02}:{:02} UTC",
-        now / 3600 % 24,
-        now / 60 % 60,
-        now % 60
-    )
-}
+const ROSTER_AGE: Duration = Duration::from_secs(4);
 
 type Wire = BufReader<UnixStream>;
 type Work = (String, Request, oneshot::Sender<Reply>);
 struct Owner {
     row: SessionRow,
+    answered: (Instant, SystemTime),
     tree_known: bool,
     continues: bool,
     about: bool,
@@ -60,6 +47,31 @@ struct Owner {
     commands: u64,
     queue: mpsc::Sender<Work>,
 }
+impl Owner {
+    fn old(&self) -> bool {
+        self.answered.0.elapsed() > ROSTER_AGE
+    }
+
+    fn listing(&self) -> SessionRow {
+        let mut row = self.row.clone();
+        row.why = self.old().then(|| {
+            let then = self
+                .answered
+                .1
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            format!(
+                "not answering since {:02}:{:02}:{:02} UTC",
+                then / 3600 % 24,
+                then / 60 % 60,
+                then % 60
+            )
+        });
+        row
+    }
+}
+
 /// Whom the companion of this desktop is for. Written by this process alone.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct Pick {
@@ -68,6 +80,19 @@ struct Pick {
     /// Nobody picked it: it is only the first agent there was.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     automatic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip)]
+    misses: u8,
+    #[serde(skip)]
+    next: Option<(Target, String)>,
+}
+
+impl Pick {
+    fn ended(&self) -> Option<String> {
+        let target = self.target.as_ref()?;
+        (self.misses >= 3).then(|| self.name.clone().unwrap_or_else(|| target.agent.clone()))
+    }
 }
 /// What the companion and the session that has the computer are told of each other.
 #[derive(Default)]
@@ -82,8 +107,6 @@ pub(super) struct Desk {
     pick: std::sync::Mutex<Pick>,
     /// The fox of each session.
     pub(super) foxes: Foxes,
-    /// For how many rounds the session of an automatic pick seemed to have ended.
-    gone: AtomicU8,
     /// The machines whose build does not know [`Op::ListAbout`], and when that showed.
     plain: Mutex<BTreeMap<String, std::time::Instant>>,
     show: Mutex<Show>,
@@ -140,7 +163,6 @@ impl Desk {
             launcher,
             pick: std::sync::Mutex::new(pick),
             foxes: Foxes::open(dir.join("foxes")),
-            gone: AtomicU8::new(0),
             plain: Mutex::default(),
             show: Mutex::default(),
             news: tokio::sync::watch::channel(0).0,
@@ -194,7 +216,7 @@ impl Desk {
         let owners = self.owners.lock().await;
         let row = owners.values().find(|it| it.row.incarnation == run);
         if let Some(owner) = row {
-            return Ok(Reply::Started(self.known(owner.row.clone())));
+            return Ok(Reply::Started(self.known(owner.listing())));
         }
         drop(owners);
         Ok(match fs::optional(fs::read_to_string(self.ended(run)))? {
@@ -386,7 +408,7 @@ impl Desk {
             })
             .collect();
         futures::future::join_all(owners.into_iter().map(
-            |(mut row, (knows, commands, tree_known), queue)| async move {
+            |(row, (knows, commands, tree_known), queue)| async move {
                 let target = Target {
                     node: self.node.id(),
                     session: row.id.clone(),
@@ -429,34 +451,32 @@ impl Desk {
                     Some((agents, tree))
                 }
                 .await;
-                // Cache state and parentage together. A late reply alone is not a refresh.
-                if let Some(owner) = self.owners.lock().await.get_mut(&row.id)
-                    && owner.queue.same_channel(&queue)
-                {
-                    match fresh {
-                        Some((agents, tree)) => {
-                            owner.row.agents = agents;
-                            owner.row.tree = tree;
-                            owner.tree_known = true;
-                            owner.row.why = None;
-                        }
-                        None => {
-                            owner.row.why.get_or_insert_with(not_answering);
-                        }
+                // Keep parentage and agents from one complete answer, never a replaced owner.
+                let mut row = {
+                    let mut owners = self.owners.lock().await;
+                    let owner = owners.get_mut(&row.id)?;
+                    if owner.queue.same_channel(&queue)
+                        && let Some((agents, tree)) = fresh
+                    {
+                        owner.row.agents = agents;
+                        owner.row.tree = tree;
+                        owner.tree_known = true;
+                        owner.answered = (Instant::now(), SystemTime::now());
                     }
-                    row.clone_from(&owner.row);
-                } else {
-                    row.why = Some(not_answering());
-                }
+                    owner.listing()
+                };
                 if !about {
                     for agent in &mut row.agents {
                         agent.about = None;
                     }
                 }
-                self.known(row)
+                Some(self.known(row))
             },
         ))
         .await
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// Whose each helper of a session is. None if it did not say.
@@ -495,6 +515,10 @@ impl Desk {
 
     async fn dispatch(&self, peer: String, mut req: Request) -> Result<Reply> {
         ensure!(req.target.node == self.node.id(), "wrong node");
+        if req.op == Op::ListAbout && !req.target.session.is_empty() && req.target.agent.is_empty()
+        {
+            return self.list_one(&req.target.session).await;
+        }
         if matches!(
             req.op,
             Op::Start { .. }
@@ -521,10 +545,10 @@ impl Desk {
             _ => {}
         }
         let queue = self.owners.lock().await.get(&req.target.session).map(|o| {
-            let knows = (o.continues, o.closes, o.row.why.clone());
+            let knows = (o.continues, o.closes);
             (o.row.incarnation.clone(), o.queue.clone(), knows)
         });
-        let Some((current, queue, (continues, closes, stale))) = queue else {
+        let Some((current, queue, (continues, closes))) = queue else {
             return Ok(Reply::Rejected(Reject::Missing));
         };
         if let Op::Attached { incarnation, op } = req.op {
@@ -543,13 +567,6 @@ impl Desk {
                 return Ok(Reply::Rejected(Reject::Invalid));
             }
             req.op = *op;
-        }
-        if matches!(req.op, Op::Stop { .. } | Op::CloseAgent { .. })
-            && let Some(why) = stale
-        {
-            return Ok(Reply::Failed(format!(
-                "Session {why}. Try again when it answers."
-            )));
         }
         // An old session cannot parse the extra field. Never turn a continuation
         // silently into an ordinary send, which would also change its receipt.
@@ -645,6 +662,10 @@ impl Desk {
                 if !plain && let Ok(reply) = link.request(request.clone()).await {
                     return Ok(reply);
                 }
+                // The old listing cannot confirm that a particular session ended.
+                if !request.target.session.is_empty() {
+                    return Err(Lost::Unknown);
+                }
                 request.op = Op::Sessions;
                 let reply = link.request(request).await.map_err(|_| Lost::Unknown)?;
                 // The link is there, so it was the question that it did not know.
@@ -658,91 +679,168 @@ impl Desk {
         }
     }
 
-    pub(super) fn pick(&self, mut target: Target) {
+    pub(super) fn pick(&self, mut target: Target, name: String) {
         if target.node == self.node.id() {
             target.node = "local".into();
         }
-        let revision = self
-            .pick
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .revision;
-        let _ = self.turn(revision, Some(target), false);
+        let revision = self.picked().revision;
+        let _ = self.turn(revision, Some(target), false, Some(name));
     }
 
-    /// Moves an automatic pick whose session has ended to the first agent of the oldest
-    /// session that is connected. One that a person made stays. It is called each round.
-    pub(super) async fn settle(&self) {
-        let before = self.gone.swap(0, Ordering::Relaxed);
-        let pick = self
-            .pick
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let Some(target) = pick.target.filter(|_| pick.automatic) else {
-            return;
+    /// A scoped listing is empty only when this machine can vouch for the absence.
+    async fn list_one(&self, session: &str) -> Result<Reply> {
+        let Ok(id) = session.parse() else {
+            return Ok(Reply::Rejected(Reject::Invalid));
+        };
+        let Ok(_guard) = self.start.try_lock() else {
+            return Ok(Reply::Rejected(Reject::Busy));
         };
         let owners = self.owners.lock().await;
-        if owners.contains_key(&target.session) {
-            return;
+        if let Some(owner) = owners.get(session) {
+            return Ok(Reply::Sessions(vec![owner.listing()]));
         }
-        let first = owners.values().find_map(|owner| {
-            Some(Target {
-                node: "local".into(),
-                session: owner.row.id.clone(),
-                agent: owner.row.agents.first()?.agent.clone(),
-            })
-        });
-        let known: BTreeSet<_> = (owners.values())
-            .map(|owner| owner.row.incarnation.clone())
-            .collect();
+        let known: BTreeSet<_> = owners.values().map(|o| o.row.incarnation.clone()).collect();
         drop(owners);
         let home = self.launcher.home();
-        let Some(first) = first else {
+        // During reload the session lock can be free. Even an unresponsive holder
+        // keeps its own lock while waiting for the launcher to return.
+        let free = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+            let layout = HoldLayout::new(home.root()).launcher();
+            if let Some(entries) = fs::optional(fs::read_dir(layout.hold_dir()))? {
+                for entry in entries {
+                    let path = entry?.path();
+                    if path.extension().is_some_and(|ext| ext == "lock")
+                        && !path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|key| known.contains(key))
+                        && !rig_harness_protocol::is_free(&path)
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(!home.session(&id).runs_elsewhere())
+        })
+        .await??;
+        Ok(if free && !self.owners.lock().await.contains_key(session) {
+            Reply::Sessions(Vec::new())
+        } else {
+            Reply::Rejected(Reject::Busy)
+        })
+    }
+
+    fn picked(&self) -> Pick {
+        self.pick
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Three successive confirmations of absence. A failure to answer is never one.
+    pub(super) async fn settle(&self, shown: Option<(Target, String)>) {
+        let pick = self.picked();
+        let Some(mut target) = pick.target.clone() else {
             return;
         };
-        // A launcher holds the lock of its session but for a moment of a reload. Then it is
-        // still in its holder, which like one that has not come back yet is not known here.
-        let ended = tokio::task::spawn_blocking(move || {
-            let free = (target.session.parse()).is_ok_and(|id| !home.session(&id).runs_elsewhere());
-            let layout = HoldLayout::new(home.root()).launcher();
-            free && list_sessions(&layout)
-                .is_ok_and(|held| held.iter().all(|it| known.contains(&it.name)))
+        target.agent.clear();
+        let query = self.ask(Request {
+            target,
+            op: Op::ListAbout,
         });
-        if !ended.await.unwrap_or(false) {
-            return;
+        // Let the link observe its own no-traffic deadline and reconnect a sleeping peer.
+        let ended = matches!(query.await, Ok(Reply::Sessions(rows)) if rows.is_empty());
+        let misses = if ended { (pick.misses + 1).min(3) } else { 0 };
+        let mut next = None;
+        if misses == 3 {
+            // A companion without a page does not otherwise refresh local rosters.
+            if self.owners.lock().await.values().any(Owner::old) {
+                self.sessions(&self.node.id(), false).await;
+            }
+            let first = self.owners.lock().await.values().find_map(|owner| {
+                let row = &owner.row;
+                if owner.old() {
+                    return None;
+                }
+                let agent = row
+                    .agents
+                    .iter()
+                    .find(|a| !row.tree.contains_key(&a.agent) && a.agent != "orchestrator")?;
+                let target = Target {
+                    node: "local".into(),
+                    session: row.id.clone(),
+                    agent: agent.agent.clone(),
+                };
+                Some((target, agent.title.clone()))
+            });
+            if pick.automatic
+                && let Some((target, name)) = first
+            {
+                let _ = self.turn(pick.revision, Some(target), true, Some(name));
+                return;
+            }
+            next = shown
+                .filter(|(it, _)| {
+                    pick.target.as_ref().is_some_and(|prev| {
+                        let node = if prev.node == "local" {
+                            self.node.id()
+                        } else {
+                            prev.node.clone()
+                        };
+                        it.node != node || it.session != prev.session
+                    })
+                })
+                .or(first);
         }
-        if before < 2 {
-            self.gone.store(before + 1, Ordering::Relaxed);
-        } else {
-            let _ = self.turn(pick.revision, Some(first), true);
+        let mut current = self
+            .pick
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if current.revision == pick.revision {
+            let changed = (current.misses == 3) != (misses == 3) || current.next != next;
+            current.misses = misses;
+            current.next = next;
+            if changed {
+                self.news.send_modify(|at| *at += 1);
+            }
         }
     }
 
-    pub(super) fn now(&self) -> Option<Target> {
-        let mut target = self
-            .pick
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .target
-            .clone()?;
-        if target.node == "local" {
-            target.node = self.node.id();
-        }
-        Some(target)
+    pub(super) fn tell_page(&self, page: &mut rig_nodes::Page) {
+        let pick = self.picked();
+        let local = |mut target: Target| {
+            if target.node == "local" {
+                target.node = self.node.id();
+            }
+            target
+        };
+        page.ended(pick.ended(), pick.next.map(|(t, n)| (local(t), n)));
+        page.companion(pick.target.map(local));
     }
 
     /// Turns the companion to `target`, if nobody did since `revision`.
-    fn turn(&self, revision: u64, target: Option<Target>, automatic: bool) -> Result<Value> {
+    fn turn(
+        &self,
+        revision: u64,
+        target: Option<Target>,
+        automatic: bool,
+        name: Option<String>,
+    ) -> Result<Value> {
         let mut pick = self
             .pick
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         ensure!(pick.revision == revision, "changed");
+        let name = name.or_else(|| {
+            let (suggested, name) = pick.next.as_ref()?;
+            (target.as_ref() == Some(suggested)).then(|| name.clone())
+        });
         let next = Pick {
             revision: revision.checked_add(1).context("revision exhausted")?,
             target,
             automatic,
+            name,
+            ..Pick::default()
         };
         fs::replace(&self.dir.join("pick"), &serde_json::to_vec(&next)?)?;
         *pick = next;
@@ -773,11 +871,7 @@ impl Desk {
         let result = async {
             loop {
                 news.mark_unchanged();
-                let pick = self
-                    .pick
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
+                let pick = self.picked();
                 let mood = self
                     .show
                     .lock()
@@ -785,7 +879,15 @@ impl Desk {
                     .computer
                     .as_ref()
                     .map(|it| it.1.clone());
-                write(w, json!({"pick":pick,"computer":mood})).await?;
+                let mut line = json!({"pick":pick,"computer":mood});
+                if let Some(name) = pick.ended() {
+                    let fields = line.as_object_mut().context("companion line")?;
+                    fields.insert("ended".into(), json!({"name":name}));
+                    if let Some((target, name)) = pick.next {
+                        fields.insert("next".into(), json!({"target":target,"name":name}));
+                    }
+                }
+                write(w, line).await?;
                 tokio::select! {
                     _ = w.fill_buf() => break,
                     _ = news.changed() => {}
@@ -866,7 +968,7 @@ impl Desk {
                 session: id.clone(),
                 agent: first.agent.clone(),
             };
-            let _ = self.turn(0, Some(target), true);
+            let _ = self.turn(0, Some(target), true, Some(first.title.clone()));
         }
         self.publish(&id, "")?;
         for a in &row.agents {
@@ -878,6 +980,7 @@ impl Desk {
             id.clone(),
             Owner {
                 row,
+                answered: (Instant::now(), SystemTime::now()),
                 tree_known: false,
                 queue,
                 about,
@@ -1000,16 +1103,16 @@ impl Desk {
         } else if v.get("computer").is_some() {
             return self.computer(w).await;
         } else if v.get("pick").is_some() {
-            json!(
-                *self
-                    .pick
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            )
+            json!(self.picked())
         } else if let Some(set) = v.get("set_pick") {
             let revision = set.get("revision").and_then(Value::as_u64);
             let target = serde_json::from_value(set.get("target").context("target")?.clone())?;
-            self.turn(revision.context("revision")?, target, false)?
+            self.turn(
+                revision.context("revision")?,
+                target,
+                false,
+                set.get("name").and_then(Value::as_str).map(str::to_owned),
+            )?
         } else if let Some(said) = self.foxes.answer(&v) {
             said?
         } else if let Some(call) = v.get("invoke") {

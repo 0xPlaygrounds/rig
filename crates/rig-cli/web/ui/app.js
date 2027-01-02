@@ -9,7 +9,7 @@ import * as code from './code.js'
 import { cutName, embroider } from './cloth.js'
 import { foxes } from './foxes.js'
 import { INK, fox as foxOn, head, genesOf } from './ink.js'
-import { called, changes, lined, render } from './markdown.js'
+import { called, lined, render } from './markdown.js'
 import { parts } from './parts.js'
 
 code.start(rig.send)
@@ -41,19 +41,17 @@ const draw = {
   notice: ({ text }) => long('thought', text),
   /** One line and a little of its output, until it is opened. All of it is there to be found. */
   tool({ text, call: { tool, arguments: args, status } }) {
+    const { label, given, edits } = called(tool, args)
     const node = row(`tool ${status}`, '')
     // No <button>, as what is in one cannot be selected.
-    const head = row('head', `${ENDED[status] ?? 'how it ended was not understood:'} ${called(tool, args)}`.trim())
+    const head = row('head', `${ENDED[status] ?? 'how it ended was not understood:'} ${label}`.trim())
     const toggle = () => head.setAttribute('aria-expanded', node.classList.toggle('open'))
     for (const [attribute, value] of Object.entries({ role: 'button', tabindex: 0, 'aria-expanded': false })) head.setAttribute(attribute, value)
     head.onclick = () => { if (getSelection().isCollapsed) toggle() }
     head.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle() } }
-    let given = null
-    try { given = JSON.parse(args) } catch { /* shortened */ }
     const command = given?.command
     if (typeof command === 'string' && head.textContent.includes(command)) code.paint(head, 'bash', command, [[head.firstChild, -head.textContent.indexOf(command)]])
     node.append(head)
-    const edits = changes(args)
     if (edits.length) { const box = row('output edits', ''); code.change(box, edits, given.path); node.append(box) }
     const diff = code.unified(text)
     if (diff) { const box = row('output edits', ''); code.change(box, diff); node.append(box); return node }
@@ -230,13 +228,14 @@ function grow(node) {
 }
 const box = boxes(whose => {
   const node = Object.assign(document.createElement('textarea'), { rows: 1, ariaLabel: 'Message', hidden: true })
-  node.oninput = () => { box.typed(whose); grow(node); recalled = -1 }
+  node.oninput = () => { box.typed(whose); grow(node); if (walk && walk.shows !== node.value) leaveHistory() }
   node.onkeydown = event => press(event, whose)
   $('line').insertBefore(node, $('send'))
   return node
 }, action => page.send(action))
 /** Has the conversation and the box of the agent in sight take the place of the others. */
 function turn() {
+  leaveHistory()
   ;({ target } = box)
   lookAt(target)
   box.of(target).hidden = false
@@ -436,18 +435,27 @@ const hear = {
 
 // --- what the person does
 
-/** How far back the words in the box are of those the person sent here, or -1 for their own. */
-let recalled = -1
-const sent = () => view.seen.map(told => JSON.parse(told)).filter(({ kind, by }) => kind === 'user' && !by).map(({ text }) => text).reverse()
-function recall(step, whose) {
-  const [all, node] = [sent(), box.of(whose)]
-  if (recalled < 0 && node.value !== '' || recalled < 0 && step < 0) return false
-  const next = Math.min(recalled + step, all.length - 1)
-  if (next === recalled) return true
-  node.value = next < 0 ? '' : all[next]
-  node.dispatchEvent(new InputEvent('input', { bubbles: true }))
-  recalled = next
-  node.setSelectionRange(node.value.length, node.value.length)
+/** Without the line part, only words sent in this conversation are available. */
+let walk = null
+function leaveHistory() {
+  if (walk?.at) page.keep?.(walk.own, walk.target)
+  walk = null
+}
+function recall(by, written) {
+  const { value } = page.line
+  if (walk && walk.shows !== value) leaveHistory()
+  if (!written && !walk && (value || by < 0)) return false
+  if (!walk) {
+    const all = written ? written() : page.rows.filter(({ kind, by }) => kind === 'user' && !by).map(({ text }) => text).reverse()
+    if (!all.length) return true
+    walk = { all, target, at: 0, own: value, shows: value }
+  }
+  const { all, own } = walk
+  const at = Math.max(0, Math.min(all.length, walk.at + by))
+  if (at === walk.at) return true
+  const shows = at ? all[at - 1] : own
+  Object.assign(walk, { at, shows })
+  page.write(shows, 0, value.length)
   return true
 }
 function press(event, whose) {
@@ -460,7 +468,7 @@ function press(event, whose) {
   const plain = !event.isComposing && !event.ctrlKey && !event.altKey && !event.metaKey
   if (plain && event.key === 'Escape') { event.preventDefault(); if (runs !== null) rig.send({ t: 'stop', target, turn: runs }); return }
   const edge = { ArrowUp: 1, ArrowDown: -1 }[event.key]
-  if (plain && edge && !event.shiftKey && recall(edge, whose)) return event.preventDefault()
+  if (plain && edge && !event.shiftKey && recall(edge)) return event.preventDefault()
   // As in the terminal: Enter says it now, and Tab once the turn is over. Without a turn, Tab goes on to the next control.
   const later = event.key === 'Tab' && box.of(whose).value.trim() !== '' && busy
   if (event.key !== 'Enter' && !later || event.shiftKey || event.isComposing) return
@@ -470,6 +478,7 @@ function press(event, whose) {
 /** Says what is in the line, unless a part takes it, such as a command. */
 function submit(whose, later) {
   if (hooks.some(part => part.takes?.(box.of(whose))) || !box.enter(whose, later ? { queue: true } : {})) return
+  leaveHistory()
   grow(box.of(whose))
   place = ''
   keep()
@@ -515,7 +524,8 @@ addEventListener('keydown', event => {
 
 /** What a part can use. It asks for what is now, and keeps nothing of it. */
 const page = {
-  $, row, show,
+  $, row, show, recall, leaveHistory,
+  get recalling() { return walk?.shows === this.line.value },
   /** Asks the node: `page.call(page.target, { op: 'commands' })`. Gives its answer, or fails with `{ text, why }`. */
   call: rig.call,
   /** The key of the agent in sight, the agent, and all of them. */

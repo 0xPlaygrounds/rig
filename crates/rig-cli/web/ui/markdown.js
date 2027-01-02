@@ -162,11 +162,11 @@ export function render(node, source) {
   for (const block of blocks(source.split(/\r?\n/))) node.append(block)
 }
 
-/** What a tool was told to do, as a person would say it: a command as it is, else the tool and what it is for, and then the rest. `args` is JSON, unless it was shortened. */
+/** The label and parsed arguments of a tool call. Show shortened JSON as it came. */
 export function called(tool, args) {
   let given = null
   try { given = JSON.parse(args) } catch { /* shortened, and shown as it came */ }
-  if (Object(given) !== given || Array.isArray(given)) return `${tool} ${args}`.trim()
+  if (Object(given) !== given || Array.isArray(given)) return { label: `${tool} ${args}`.trim(), edits: [] }
   const main = ['command', 'pattern', 'path'].find(name => typeof given[name] === 'string')
   // These are arguments, not a record of what was applied. Keep options such as replace_all.
   const proposal = proposed(given)
@@ -176,7 +176,8 @@ export function called(tool, args) {
     if (Object.keys(options).length) rest.push(`edit ${i + 1}: ${plain(options)}`)
   })
   if (proposal) rest.push(`proposed ${proposal}`)
-  return [main === 'command' ? '' : tool, given[main], rest.length ? `(${rest.join(', ')})` : ''].filter(Boolean).join(' ')
+  const label = [main === 'command' ? '' : tool, given[main], rest.length ? `(${rest.join(', ')})` : ''].filter(Boolean).join(' ')
+  return { label, given, edits: changes(given, proposal) }
 }
 
 function proposed(given) {
@@ -187,11 +188,9 @@ function proposed(given) {
 }
 
 /** The lines that an edit takes out and puts in, each with its sign, or that a new file has. */
-export function changes(args) {
-  let given
-  try { given = JSON.parse(args) } catch { return [] }
+function changes(given, proposal) {
   const lines = (sign, text) => text ? text.split('\n').map(line => [sign, line]) : []
-  switch (proposed(given)) {
+  switch (proposal) {
     case 'edits': return given.edits.flatMap(one => [...lines('-', one.old_text), ...lines('+', one.new_text)])
     case 'content': return lines('+', given.content)
     default: return []

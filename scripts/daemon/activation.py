@@ -9,7 +9,7 @@ import sys
 from playwright.sync_api import sync_playwright
 from Xlib import X, XK, display
 from Xlib.ext import xtest
-from lab import LAB, Machine, wait
+from lab import LAB, Machine, running, wait
 from model import serve
 sys.path.insert(0, str(Path('window/demo').resolve()))
 from measure import PORT, Tool, targets, until
@@ -155,8 +155,7 @@ def firefox(url):
 serve()
 a = Machine('alpha')
 (a.work/'keys').mkdir()
-a.start()
-try:
+with running(a):
     def call(op):
         return a.ask({'call': dict(node='local', session='', agent='', op=op)})
     assert call({'Start': dict(id='keys', folder='keys', resume=None)}) == 'Starting'
@@ -166,6 +165,3 @@ try:
         for fault in ('hang', 'crash'):
             chromium(pw.chromium.executable_path, url(), fault)
         firefox(url())
-finally:
-    a.proc.terminate()
-    a.proc.wait(5)

@@ -652,3 +652,27 @@ fn the_command_prefix_is_one_key_and_a_sequence_is_refused() {
     assert_eq!(prefix, None);
     assert!(said.contains("multiplexer.prefix"), "{said}");
 }
+
+#[test]
+fn the_prefix_routes_each_shortcut_to_its_action() {
+    use crate::multiplexer::menu::{Asks, Does, named};
+
+    assert_eq!(multiplexer::Keys::default().close, "f9");
+    for (id, key, action) in [
+        ("prev", "[", Does::Agent { forward: false }),
+        ("last", "backspace", Does::Last),
+        ("attention", "a", Does::Attention),
+        ("send", "s", Does::Ask(Asks::Send)),
+        ("ws-prev", "{", Does::Command("workspace prev")),
+        ("ws-next", "}", Does::Command("workspace next")),
+        ("agents", "A", Does::Command("agents --all")),
+        ("model", "m", Does::Command("model")),
+        ("reload", "R", Does::Command("reload")),
+    ] {
+        assert_eq!(
+            named(id).map(|a| (a.key, a.does)),
+            Some((key, action)),
+            "{id}"
+        );
+    }
+}

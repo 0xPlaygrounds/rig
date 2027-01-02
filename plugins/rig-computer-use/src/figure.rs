@@ -67,6 +67,8 @@ pub struct Around {
     pub talk: Talk,
     /// Whether the session she is for can be reached.
     pub reached: bool,
+    /// She waits for the person to choose somebody.
+    pub waits: bool,
     /// Something is written beside her.
     pub beside: bool,
     pub hand: Hand,
@@ -83,6 +85,7 @@ impl Default for Around {
             mood: Mood::Resting,
             talk: Talk::None,
             reached: true,
+            waits: false,
             beside: false,
             hand: Hand::None,
             stroked: 0.0,
@@ -108,6 +111,8 @@ enum Sign {
     /// Of something that is paused.
     Bars,
     Sleeps,
+    /// Of a choice that is the person's.
+    Asks,
 }
 
 /// One picture of her, before it is drawn.
@@ -524,6 +529,9 @@ impl Figure {
         if asleep {
             scene.sign = Sign::Sleeps;
         }
+        if around.waits && scene.sign != Sign::Bars {
+            scene.sign = Sign::Asks;
+        }
         scene.pose = pose;
         scene.lift = self.height.round().min(12.0) as i32;
         scene.squash = match &self.next {
@@ -667,7 +675,7 @@ fn beside(stage: &mut Canvas, build: &Build, fox: &Canvas, scene: &Scene, mood: 
         }
     };
     match scene.sign {
-        Sign::None => {}
+        Sign::None | Sign::Asks => {}
         Sign::Dots(count) => {
             (0..count).for_each(|i| block(middle - 5 + i * 4, top - 4, [2, 2], colour));
         }
@@ -688,6 +696,17 @@ fn beside(stage: &mut Canvas, build: &Build, fox: &Canvas, scene: &Scene, mood: 
                 (4, 2),
             ] {
                 block(middle - 12 + x, top - 7 + y, [1, 1], colour);
+            }
+        }
+    }
+    if scene.sign == Sign::Asks {
+        // White without a light too, as it stays when the words are gone.
+        let rows = [
+            ".###.", "#...#", "....#", "..##.", "..#..", ".....", "..#..",
+        ];
+        for (y, row) in (0..).zip(rows) {
+            for (x, _) in (0..).zip(row.chars()).filter(|(_, dot)| *dot == '#') {
+                block(middle - 2 + x, top - 8 + y, [1, 1], LINE);
             }
         }
     }

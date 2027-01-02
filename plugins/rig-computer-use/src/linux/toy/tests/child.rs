@@ -186,6 +186,7 @@ impl Plugin for Stand {
             reached: true,
             hears: true,
             number: None,
+            waits: false,
             line: false,
             said: None,
         };
@@ -351,6 +352,7 @@ fn moods(mood: Mood) -> Look {
         reached: true,
         hears: mood == Mood::Resting,
         number: None,
+        waits: false,
         line: false,
         said: None,
     }

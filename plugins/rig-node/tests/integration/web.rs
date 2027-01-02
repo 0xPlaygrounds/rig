@@ -33,7 +33,10 @@ impl Window {
         reason = "a test starts a program that no session owns"
     )]
     fn open(page: Page) -> Result<Self> {
-        let serve = concat!(env!("CARGO_MANIFEST_DIR"), "/web/serve.js");
+        let serve = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/rig-cli/web/serve.js"
+        );
         let mut child = Command::new("node")
             .arg(serve)
             .stdin(Stdio::piped())
@@ -136,13 +139,11 @@ fn through_the_page(trial: &mut Trial, world: &World) -> Result<usize> {
     let (writes, _) = network.watch("server").context("no session")?;
     let mut page = Page::default();
     page.machines(vec![(target.node.clone(), "server".to_owned())]);
+    // Select before the first chat. The client ignores chats for other agents.
+    page.companion(Some(target));
     let mut window = Window::open(page)?;
     let mut lose = 1;
     window.until(network, &mut lose, |seen| seen.matches("idle").count() == 2)?;
-    let key = window.page.key(&target).context("it is not listed")?;
-    let show = serde_json::from_value(json!({"t": "show", "target": key}))?;
-    ensure!(window.page.act(show, String::new()));
-    window.step(network, &mut lose)?;
     let text = world.token("said a");
     window.ask(json!({"do": "write", "text": text}))?;
     window.ask(json!({"do": "enter"}))?;

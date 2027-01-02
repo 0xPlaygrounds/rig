@@ -156,6 +156,44 @@ fn legacy_grants_are_not_repeated_after_revocation() {
 }
 
 #[test]
+fn commands_cannot_change_grants_on_either_agent() -> Result<(), String> {
+    let store = MemoryStore::default();
+    let (mut app, _) = session(&store, StartReason::New, vec![], vec![]);
+    let world = app.world_mut();
+    let me = boss(world)?;
+    let worker = roster::resolve(world, Some(1))?;
+    world.insert_resource(Screen);
+    for args in [
+        json!({"line":" /controls screen on"}),
+        json!({"line":"controls agents on", "agent":1}),
+    ] {
+        assert!(call(world, me, "run_command", &args).contains("Only the user"));
+    }
+    assert!(!allowed(world, me, "look"));
+    assert!(!allowed(world, worker, "send_prompt"));
+    for group in ["agents", "rig"] {
+        controls(
+            In(CommandArgs {
+                agent: me,
+                args: format!("{group} off"),
+                mode: DeliveryMode::Steer,
+            }),
+            world,
+        );
+    }
+    app.update();
+    drop(app);
+    let (mut app, _) = session(&store, StartReason::Resumed, vec![], vec![]);
+    let me = boss(app.world_mut())?;
+    assert!(
+        app.world()
+            .get::<Controls>(me)
+            .is_some_and(|s| !s.agents && !s.rig && !s.screen)
+    );
+    Ok(())
+}
+
+#[test]
 fn it_gives_work_and_is_told_how_it_ends() -> Result<(), String> {
     let order = calls("a", "send_prompt", json!({"agent": 1, "text": "build it"}));
     let (mut app, wakes) = session(
@@ -454,7 +492,8 @@ fn it_reaches_sub_agents_and_hears_their_questions_once() -> Result<(), String> 
     }
     assert!(status(world, "nobody").contains("Fix the parser (id "));
 
-    world.entity_mut(main).insert(Directed(vec![me]));
+    let sender = world.get::<AgentId>(me).cloned().into_iter().collect();
+    world.entity_mut(main).insert(Directed(sender));
     world.spawn((Ask::yes_no("rewrite it?"), ForAgent(child)));
     run_until(&mut app, &wakes, |world| {
         said(world, me).contains("I will ask")

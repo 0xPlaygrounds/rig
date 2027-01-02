@@ -1,7 +1,7 @@
 """Settings over the same paired link and the same JSON command as a custom client."""
 import json
 import subprocess as sp
-from lab import Machine, pair, wait
+from lab import Machine, pair, running, wait
 from model import serve
 
 
@@ -67,10 +67,5 @@ def scenario():
 
 serve()
 a,b=Machine('alpha'),Machine('bravo')
-a.start(); b.start()
-try:
+with running(a, b):
     scenario()
-finally:
-    for m in (a,b):
-        m.proc.terminate()
-        m.proc.wait(5)
