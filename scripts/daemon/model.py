@@ -3,6 +3,7 @@ from http.server import BaseHTTPRequestHandler
 import json
 
 requests=[]
+offers={}
 class Model(BaseHTTPRequestHandler):
     def do_GET(self):
         self.respond({'models': [{'name': 'qwen3', 'model': 'qwen3'}]})
@@ -30,6 +31,7 @@ class Model(BaseHTTPRequestHandler):
         turns = [text_of(m['content']) for m in messages if m['role'] == 'user']
         print('model turns:', turns)
         requests.append(turns)
+        offers[turns[-1]] = {t['function']['name'] for t in req.get('tools', [])}
         finish = 'stop'
         message = {'role': 'assistant', 'content': 'Answered ' + turns[-1]}
         if 'PleaseRun' in turns[-1] and messages[-1]['role'] == 'user':

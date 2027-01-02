@@ -1,12 +1,13 @@
 """Replace the installed launcher while one session works and another reloads."""
 from http.server import ThreadingHTTPServer
 import os
+import shutil
 from pathlib import Path
 import subprocess as sp
 import threading
 from types import SimpleNamespace
 from lab import LAB, wait
-from model import Model
+from model import Model, offers
 from terminal import ask
 from view import Terminal
 
@@ -49,13 +50,30 @@ def launcher(pid):
 
 
 assert 'd948c41a8' in command('--version')
+# Generate the fixture with the old executable, then open only a copy.
+legacy=Terminal(machine,work)
+legacy.until(b'qwen3')
+old_row,=wait(sessions).values()
+legacy_id=old_row['id']
+def former(row):
+    return dict(row,agents=[next(a for a in row['agents'] if a['agent']=='orchestrator')])
+submit(former(old_row),'SyntheticHistory')
+wait(lambda:answers(former(old_row))==['Answered SyntheticHistory'])
+sets=set('list_agents new_agent close_agent rename_agent send_prompt stop_turn read_conversation agent_status answer_question run_command list_commands look type_text press_keys switch_agent'.split())
+assert sets <= offers['SyntheticHistory']
+command('node','stop',legacy_id,'--yes')
+wait(lambda:not sessions())
+assert legacy.close()
+fixture=home/'sessions'/legacy_id
+fixture.rename(LAB/'original')
+shutil.copytree(LAB/'original',fixture)
 first=Terminal(machine,work)
 first.until(b'qwen3')
 busy,=wait(sessions).values()
 second=Terminal(machine,work)
 second.until(b'qwen3')
 wait(lambda:len(sessions())==2)
-other,=[r for r in sessions().values() if r['id']!=busy['id']]
+other,=[former(r) for r in sessions().values() if r['id']!=busy['id']]
 submit(other,'BeforeUpgrade')
 wait(lambda:answers(other)==['Answered BeforeUpgrade'])
 submit(busy,'PleaseRunUpgrade')
@@ -73,7 +91,7 @@ assert {r['pid'] for r in sessions().values()}=={busy['pid'],other['pid']}
 print('PASS real rig update replaced installed launcher, both owners still running')
 second.send(b'/reload\r')
 wait(lambda:sessions().get(other['id'],{}).get('pid',other['pid'])!=other['pid'],180)
-new=sessions()[other['id']]
+new=former(sessions()[other['id']])
 assert new['incarnation']==other['incarnation']
 assert launcher(new['pid'])==leader and Path(f'/proc/{leader}/exe').stat().st_ino==rig.stat().st_ino
 assert sessions()[busy['id']]['pid']==busy['pid']
@@ -92,4 +110,15 @@ for row in (busy,new):
     command('node','stop',row['id'],'--yes')
 wait(lambda:not sessions())
 assert first.close() and second.close()
+copy=Terminal(machine,work,'-r',legacy_id)
+copy.until(b'qwen3')
+restored=former(wait(lambda:sessions().get(legacy_id)))
+assert answers(restored)==['Answered SyntheticHistory']
+submit(restored,'AfterMigration')
+wait(lambda:answers(restored)==['Answered SyntheticHistory','Answered AfterMigration'])
+assert sets <= offers['AfterMigration']
+print('PASS copy of old session kept orchestrator history and all three tool sets')
+command('node','stop',legacy_id,'--yes')
+wait(lambda:not sessions())
+assert copy.close()
 command('node','shutdown')

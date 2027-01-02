@@ -81,7 +81,7 @@ jobs:
           export CARGO_PROFILE_RELEASE_OPT_LEVEL=0 CARGO_PROFILE_RELEASE_LTO=false
           export CARGO_TARGET_DIR="$LAB/install"
           mkdir -p "$RIG_HOME" "$LAB/work"
-          printf '[model]\ndefault = "ollama/qwen3"\n[tools]\npatience_secs = 1200\n[plugins]\nenable = ["rig_node::RigNodePlugin"]\n' >"$RIG_HOME/settings.toml"
+          printf '[model]\ndefault = "ollama/qwen3"\n[tools]\npatience_secs = 1200\n[plugins]\nenable = ["rig_node::RigNodePlugin", "rig_basics::orchestrator::OrchestratorPlugin"]\n' >"$RIG_HOME/settings.toml"
           cargo install --locked --path before --root "$LAB"
           "$LAB/bin/rig" build || { tail -50 "$RIG_HOME/build.log"; exit 1; }
           timeout 1200 python3 -u scripts/daemon/update.py || {
