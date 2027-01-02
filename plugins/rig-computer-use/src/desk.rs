@@ -25,7 +25,7 @@ pub struct Window {
     pub app: String,
     pub title: String,
     pub focused: bool,
-    /// The screens it is on, none if it is hidden.
+    /// The screens it is on, as far as the computer tells.
     pub on: Vec<u32>,
 }
 
@@ -224,7 +224,7 @@ impl Desk {
         ))
     }
 
-    /// Where a window is, where that is not clear.
+    /// On which screen a window is, as far as the computer tells. It can be there and not be seen.
     pub fn place(&self, window: &Window) -> Result<String, String> {
         let (all, on) = self.monitors()?;
         if all.len() < 2 {
@@ -236,7 +236,9 @@ impl Desk {
             window.on.first()
         };
         let there = all.iter().find(|it| Some(&it.id) == on);
-        Ok(there.map_or(", hidden".to_owned(), |it| format!(" on {}", it.name)))
+        Ok(there
+            .map(|it| format!(" on {}", it.name))
+            .unwrap_or_default())
     }
 
     /// Brings a window to the front.
