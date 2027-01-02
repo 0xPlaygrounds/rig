@@ -26,6 +26,7 @@ use rig_harness::roster::Seats;
 
 use crate::computer::{Control, lock_out};
 use crate::desk::Window;
+use crate::figure::Talk;
 use crate::fox::{Look, Mood};
 use crate::screen::{folder, lock};
 use crate::system::Host;
@@ -278,7 +279,10 @@ impl Face {
                 true => Mood::Listening,
                 false => worn.unwrap_or(own),
             },
-            talk: crate::figure::Talk::None,
+            talk: match self.listening.is_some() {
+                true => Talk::Held,
+                false => Talk::None,
+            },
             reached: true,
             hears: hears(mood),
             number: self.number.filter(|_| worn.is_some()),
@@ -346,7 +350,7 @@ pub fn add(app: &mut App, host: Host) {
     add_near(app);
     let resting = Look {
         mood: Mood::Resting,
-        talk: crate::figure::Talk::None,
+        talk: Talk::None,
         reached: true,
         hears: true,
         number: None,

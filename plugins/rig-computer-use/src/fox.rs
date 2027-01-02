@@ -48,6 +48,7 @@ pub enum Mood {
 }
 
 impl Mood {
+    #[cfg(any(test, target_os = "macos"))]
     pub const ALL: [Self; 6] = [
         Self::Resting,
         Self::Looking,

@@ -642,9 +642,7 @@ fn every_fox_shows_every_mood_on_a_desktop() {
     const LOOKS: usize = 8;
     const TILE: [u32; 2] = [180, 150];
     let mut sheets = Vec::new();
-    for (ground, rings) in [("#0b0b0f", false), ("#d8d2c4", false), ("#0b0b0f", true)] {
-        let rings = if rings { "rings" } else { "dots" };
-        rig.after(|| rig.order(rings), &[rings]);
+    for ground in ["#0b0b0f", "#d8d2c4"] {
         rig.sway(&["output", "*", "bg", ground, "solid_color"]);
         let (mut sheet, mut seen) = (Vec::new(), Vec::new());
         for fox in 0..6 {
@@ -676,14 +674,8 @@ fn every_fox_shows_every_mood_on_a_desktop() {
         }
         sheets.push(Picture::new(sheet, [TILE[0] * LOOKS as u32, TILE[1] * 6]));
     }
-    for (name, sheet) in [
-        "50-foxes-dark.png",
-        "51-foxes-light.png",
-        "52-foxes-rings.png",
-    ]
-    .iter()
-    .zip(&sheets)
-    {
+    let names = ["50-foxes-dark.png", "51-foxes-light.png"];
+    for (name, sheet) in names.iter().zip(&sheets) {
         keep(name, sheet);
     }
     println!("{}", rig.log());

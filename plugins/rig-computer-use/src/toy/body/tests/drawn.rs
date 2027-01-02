@@ -149,6 +149,7 @@ fn she_looks_like_a_fox_in_every_mood() {
                 send. Anything else?";
     // Told once every sheet is kept to look at.
     let mut wrong = Vec::new();
+    let her = head();
     for scale in [1.0, 1.5, 2.0] {
         let mut fox = Drawn::new(scale);
         // The graphics card's programs are made meanwhile.
@@ -162,7 +163,7 @@ fn she_looks_like_a_fox_in_every_mood() {
             // Only where her head is: the box beside her has an edge of the same colour.
             let within = |at: usize| {
                 let x = (at % width) as f32 / scale;
-                (head().min.x..head().max.x).contains(&x)
+                (her.min.x..her.max.x).contains(&x)
             };
             let pixel = pixels.as_chunks::<4>().0.iter().enumerate();
             let lines = pixel.filter(|(at, pixel)| within(*at) && **pixel == [255, 255, 255, 255]);

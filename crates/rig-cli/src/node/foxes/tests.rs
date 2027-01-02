@@ -1,3 +1,7 @@
+#![allow(clippy::disallowed_methods, reason = "test fixtures")]
+
+use std::fs as files;
+
 use super::*;
 
 fn scratch() -> PathBuf {

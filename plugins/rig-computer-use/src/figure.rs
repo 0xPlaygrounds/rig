@@ -44,6 +44,7 @@ pub enum Talk {
     /// As long as she or the key is held.
     Held,
     /// Until the call is ended.
+    #[allow(dead_code, reason = "a call without hands says so")]
     Open,
 }
 
@@ -207,21 +208,23 @@ impl Figure {
             for (at, pixel) in canvas.pixels.iter().enumerate() {
                 if pixel.is_some() {
                     let (x, y) = ((at % wide) as i32, (at / wide) as i32);
-                    all = [all[0].min(x), all[1].min(y), all[2].max(x), all[3].max(y)];
+                    let [left, top, right, bottom] = all;
+                    all = [left.min(x), top.min(y), right.max(x), bottom.max(y)];
                 }
             }
         }
         let [left, top, right, bottom] = all;
-        let place = |at: i32, side: usize| {
-            let corner = (window[side] - (STAGE[side] * CELL) as f32) / 2.0;
-            corner + ((at + AT[side]) * CELL as i32) as f32
+        let place = |at: [i32; 2]| {
+            let sides = [
+                (at[0], window[0], STAGE[0], AT[0]),
+                (at[1], window[1], STAGE[1], AT[1]),
+            ];
+            sides.map(|(at, window, stage, from)| {
+                (window - (stage * CELL) as f32) / 2.0 + ((at + from) * CELL as i32) as f32
+            })
         };
-        [
-            place(left, 0),
-            place(top, 1),
-            place(right + 1, 0),
-            place(bottom + 1, 1),
-        ]
+        let ([left, top], [right, bottom]) = (place([left, top]), place([right + 1, bottom + 1]));
+        [left, top, right, bottom]
     }
 
     /// What she says by herself now.
@@ -466,7 +469,12 @@ impl Figure {
         match self.mood {
             Mood::Resting => {}
             Mood::Looking => {
-                pose.look = [[-0.9, 0.0, 0.9, 0.0][turn as usize % 4], 0.0];
+                let right = match turn {
+                    0 => -0.9,
+                    2 => 0.9,
+                    _ => 0.0,
+                };
+                pose.look = [right, 0.0];
                 pose.eyes = Eyes::Wide;
             }
             Mood::Acting => {
@@ -615,10 +623,6 @@ fn stage(build: &Build, scene: &Scene, mood: Mood) -> Canvas {
 /// How far her light goes, in her own pixels: to the edge of the screen from her corner.
 const SHINES: i32 = 23;
 
-/// For a picture of both.
-#[cfg(test)]
-pub static RINGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// Puts the light of her mood behind her, as dots that grow fewer on their way out. An open call has
 /// a ring around it all, whatever the mood is.
 fn shine(stage: &mut Canvas, scene: &Scene, mood: Mood) {
@@ -627,10 +631,6 @@ fn shine(stage: &mut Canvas, scene: &Scene, mood: Mood) {
     let listens = Mood::Listening.light();
     let call = scene.arcs > 1;
     let light = mood.light().or(listens.filter(|_| call));
-    #[cfg(test)]
-    let rings = RINGS.load(std::sync::atomic::Ordering::Relaxed);
-    #[cfg(not(test))]
-    let rings = false;
     let [x, y] = STAGE.map(|side| side as i32 / 2);
     for (j, i) in (-SHINES..=SHINES).flat_map(|j| (-SHINES..=SHINES).map(move |i| (j, i))) {
         if stage.get(x + i, y + j).is_some() {
@@ -639,12 +639,7 @@ fn shine(stage: &mut Canvas, scene: &Scene, mood: Mood) {
         let far = f64::from(i * i + j * j).sqrt();
         let order = ORDER.get((j.rem_euclid(4) * 4 + i.rem_euclid(4)) as usize);
         let order = order.copied().unwrap_or_default();
-        let lit = match rings {
-            true => [19.0, 15.0, 11.0]
-                .iter()
-                .any(|ring| (far - ring).abs() < 0.5),
-            false => f64::from(order) + 0.5 < (1.0 - far / 21.0) * 11.0,
-        };
+        let lit = f64::from(order) + 0.5 < (1.0 - far / 21.0) * 11.0;
         let colour = match call && (far - 22.0).abs() < 0.9 {
             true => listens,
             false => light.filter(|_| lit),
@@ -657,7 +652,8 @@ fn shine(stage: &mut Canvas, scene: &Scene, mood: Mood) {
 
 /// Draws what is over her and at her sides.
 fn beside(stage: &mut Canvas, build: &Build, fox: &Canvas, scene: &Scene, mood: Mood) {
-    let colour = mood.light().unwrap_or(REST);
+    // White before her light, and quiet where there is none.
+    let colour = mood.light().map_or(REST, |_| LINE);
     let wide = fox.size[0] as i32;
     let row_of = |y: i32| (0..wide).filter(move |x| fox.get(*x, y).is_some());
     let top = (0..FEET).find(|y| row_of(*y).next().is_some()).unwrap_or(0);
