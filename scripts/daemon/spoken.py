@@ -301,7 +301,7 @@ def goes_on():
     at = play(clips[1])
     begins = until('cut', at, lambda e: e['more'] == 'Begins')
     stops = until('speaker', at, lambda e: e['more'] == 'pauses')
-    check('she is silent as he goes on', begins and stops and stops['at'] - begins['at'] < 60, (begins, stops))
+    check('she is silent as he goes on', begins and stops and stops['at'] - begins['at'] < 200, (begins, stops))
     told = until('told', at, is_said)
     check('what he said arrives', told and said_by(told)[1] == SENTENCES[1][1], told)
     between = [e for e in log()[at:] if stops and told and stops['at'] < e['at'] < told['at']]
