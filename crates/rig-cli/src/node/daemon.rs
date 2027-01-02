@@ -703,6 +703,7 @@ impl Desk {
         about: bool,
         continues: bool,
         settings: bool,
+        commands: u64,
     ) -> Result<()> {
         let id = row.id.clone();
         if let Some(first) = row.agents.first() {
@@ -736,7 +737,8 @@ impl Desk {
                         let Some((peer,req,answer))=job else {break};
                         if answer.is_closed() { continue; }
                         // Older owners hang up on an operation they cannot decode.
-                        if !settings && matches!(req.op, Op::Settings { .. }) {
+                        if !settings && matches!(req.op, Op::Settings { .. })
+                            || matches!(&req.op, Op::Command {command,..} if command.capability() & commands == 0) {
                             let _ = answer.send(Reply::Rejected(Reject::Denied));
                             continue;
                         }
@@ -826,6 +828,9 @@ impl Desk {
                     about,
                     continues,
                     settings,
+                    v.get("commands")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default(),
                 )
                 .await;
         } else if v.get("companion").is_some() {

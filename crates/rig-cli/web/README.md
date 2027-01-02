@@ -111,3 +111,24 @@ Ask it each time, as all of it changes. Its looks go into `style.css` under a na
 
 What a part sends, Rig has to know: an action is added in `Did` of `src/node/tab.rs`, and is
 only sent by what the person did. The names of Rig's own commands and keys stay as they are.
+
+## Session commands
+
+Press `/` to search the session's commands. Select one and, if it takes
+arguments, edit the line and press Enter. Escape closes its reply. Commands
+run as the person, on the selected agent's own machine. Sending an ordinary
+message beginning with `/` still sends literal text.
+
+```js
+const { commands } = await rig.call(target, { op: 'commands' })
+const { notices } = await rig.call(target, { op: 'run', line: '/help' })
+```
+
+```sh
+printf '%s\n' '{"op":"commands"}' | rig node json call "$session" "$agent"
+printf '%s\n' '{"op":"run","line":"/help"}' | rig node json --node "$machine" call "$session" "$agent"
+```
+
+Each command has `name` (including the slash), `help`, and `args` (whether
+it accepts text). `notices` contains immediate replies, not the eventual
+result of background work. A lost reply may leave the result uncertain.

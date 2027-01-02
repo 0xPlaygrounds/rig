@@ -73,6 +73,19 @@ fn what_a_build_does_not_know_is_neither_told_nor_asked() {
         ));
         let refused = need(response.ok(), "no reply");
         assert_eq!(refused.pointer("/error/why"), Some(&json!("refused")));
+        let target = rig_nodes::Target {
+            node: "local".into(),
+            session: "session".into(),
+            agent: running.agent.clone(),
+        };
+        let response = running.runtime.block_on(desk.invoke(
+            Some((target, "first".into())),
+            "two".into(),
+            "test".into(),
+            json!({"op":"commands"}),
+        ));
+        let refused = need(response.ok(), "no command reply");
+        assert_eq!(refused.pointer("/error/why"), Some(&json!("refused")));
         assert_eq!(running.listed(&desk, Op::Sessions), [false]);
         assert_eq!(running.listed(&desk, Op::ListAbout), [knows]);
     }

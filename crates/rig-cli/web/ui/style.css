@@ -145,3 +145,7 @@ pre { margin: var(--row) 0; padding: 0 1ch; background: var(--bar); border-left:
 @media (max-width: 40rem) { #effort, #context { display: none; } }
 @media (max-height: 640px) { #fox { width: 116px; height: 108px; margin: -16px auto 8px; } #name { width: 160px; height: 76px; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+
+.session-command { display: grid; grid-template-columns: 1fr auto auto; gap: 1ch; padding: 1ch var(--edge); }
+.session-command input { min-width: 0; color: var(--warm); }
+.session-command .reply { grid-column: 1 / -1; white-space: pre-wrap; overflow-wrap: anywhere; }
