@@ -41,7 +41,6 @@ uuid = { workspace = true, features = ["v4"], optional = true }
 zeroize = { version = "1", optional = true }
 
 [dev-dependencies]
-tracing-subscriber = { workspace = true, features = ["env-filter"] }
 axum.workspace = true
 iroh = { version = "=1.7.0", default-features = false, features = ["test-utils", "tls-ring"] }
 iroh-relay = { version = "=1.7.0", default-features = false, features = ["test-utils", "tls-ring"] }

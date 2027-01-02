@@ -149,23 +149,9 @@ def crossing():
     b.proc.kill()
     assert b.proc.wait(5)==-9
     b.env['CROSS_PORT']='42103'
-    mark=trace.stat().st_size
     b.start()
-    print('first read after address change',cli('Sessions',peer))
-    # Observe the original outbound redial without trying the reverse link yet.
-    threading.Event().wait(13)
-    print('outbound after one dial deadline',a.ask({'status':True})['outgoing'])
     recovered.last=None
-    try:
-        wait(recovered,75)
-    finally:
-        with trace.open() as f:
-            f.seek(mark)
-            for line in f:
-                if any(key in line for key in ('sending datagram to selected path',
-                        'sending datagram to all known paths','clearing selected_path',
-                        'iroh::_events::conn::closed','iroh::_events::path::selected')):
-                    print('alpha transport',line[:24],line.rstrip()[-225:])
+    wait(recovered,75)
     for s,target,label,_ in owners:
         if target[0]!=peer:
             continue
@@ -173,6 +159,29 @@ def crossing():
         rows=cli({'Read':{'after':None}},*target)['Snapshot']['rows']
         assert [r['text'] for r in rows if r['kind']=='agent']==['Answered '+label]
     print('PASS changed UDP port, same pairing and remote owners')
+    before=[m.ask({'status':True}) for m in (a,b)]
+    for m in (a,b):
+        m.proc.kill()
+    for m in (a,b):
+        assert m.proc.wait(5)==-9
+    # Leave stale discovery records in place until each replacement publishes.
+    a.env['CROSS_PORT']='42104'
+    b.env['CROSS_PORT']='42105'
+    a.start(); b.start()
+    for m,old in zip((a,b),before):
+        now=m.ask({'status':True})
+        assert now['id']==old['id'] and now['peers']==old['peers']
+    recovered.last=None
+    wait(recovered,75)
+    wait(lambda:len(roster('local'))==2)
+    page.goto((a.home/'node/page').read_text())
+    for s,target,label,work in owners:
+        assert s['pid'] in [r['pid'] for r in roster(target[0]) if r['id']==s['id']]
+        select(target[0],s)
+        rows=click('read')['Snapshot']['rows']
+        assert [r['text'] for r in rows if r['kind']=='agent']==['Answered '+label]
+        assert (work/'effects').read_text().splitlines()==['done']
+    print('PASS both UDP ports changed, same pairings, owners and answers')
     for s,target,*_ in owners:
         assert cli({'Stop':dict(id='stop',incarnation=s['incarnation'])},*target[:2])=='Stopping'
     for node,_ in nodes:
@@ -183,8 +192,6 @@ def crossing():
 model=ThreadingHTTPServer(('127.0.0.1',11434),Model)
 threading.Thread(target=model.serve_forever,daemon=True).start()
 a,b=Machine('alpha'),Machine('bravo')
-trace=a.home/'paths.txt'
-a.env['CROSS_TRACE']=str(trace)
 a.start(); b.start()
 try:
     with sync_playwright() as pw:
