@@ -138,7 +138,10 @@
   /** Gives them back, and with them what was typed meanwhile. */
   const keys = (held = []) => {
     handing = -1e9
-    const to = had?.isConnected && had.getClientRects().length ? had : typed()
+    // A page without the keys can have chosen who gets them, and no event says so. Else it is who had them last.
+    const [chosen, seen] = [document.activeElement, it => it?.isConnected && it.getClientRects().length]
+    const to = chosen !== document.body && seen(chosen) ? chosen : seen(had) ? had : typed()
+    to?.blur()
     to?.focus()
     for (const key of held) {
       const at = document.activeElement

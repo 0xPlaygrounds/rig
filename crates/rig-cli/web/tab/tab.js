@@ -583,18 +583,22 @@ function shut() {
 let held = null
 async function hands(name) {
   const page = live
-  if (!page || held) return
-  held = []
+  if (!page) return
+  const mine = held = []
   // The list has the keys until the page did it, so that none of them comes into the message box.
   await page.tell([{ t: 'command', name }]).catch(() => {})
+  // Somebody opened the list again meanwhile.
+  if (held !== mine) return
   menu.hidden = true
   page.frame.focus()
-  do await page.ask('keys', held.splice(0)).catch(() => {}); while (held.length)
+  do await page.ask('keys', mine.splice(0)).catch(() => {}); while (held === mine && mine.length)
+  if (held !== mine) return
   held = null
   keys()
 }
 addEventListener('keydown', event => {
-  if (!held || event.isComposing || event.ctrlKey || event.altKey || event.metaKey) return
+  if (!held || event.isComposing || ['Control', 'Shift', 'Alt', 'Meta'].includes(event.key)) return
+  if (event.ctrlKey || event.altKey || event.metaKey) { held = null; return }
   event.preventDefault()
   event.stopImmediatePropagation()
   held.push(event.key)
@@ -623,6 +627,7 @@ function pressed({ key, ctrlKey = false, altKey = false, metaKey = false }) {
 addEventListener('pointerdown', event => { if (!menu.hidden && !menu.contains(event.target)) shut() })
 /** A key that the window keeps for Rig, pressed in the page or here. */
 function command(key) {
+  held = null
   if (key === 'b') return menu.hidden ? commands(false) : shut()
   if (key === 'F9') return closes(inSight())
   if (/^[1-9]$/.test(key)) return go(listed().find(({ number }) => number === Number(key)))
