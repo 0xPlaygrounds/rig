@@ -66,7 +66,6 @@ elif kind in ("red", "green"):
     )
     inside = Gtk.EventBox(can_focus=True)
     inside.add_events(Gdk.EventMask.ALL_EVENTS_MASK)
-    window.fullscreen()
 
     def note(*what):
         with open(file, "a") as notes:
