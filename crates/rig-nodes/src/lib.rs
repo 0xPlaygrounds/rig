@@ -62,6 +62,18 @@ pub enum SessionCommand {
         #[serde(default)]
         session: bool,
     },
+    Picker,
+    Choose {
+        id: String,
+        revision: String,
+        #[serde(default)]
+        items: Vec<String>,
+        text: Option<String>,
+    },
+    Cancel {
+        id: String,
+        revision: String,
+    },
     ModelOptions,
     Model {
         model: Option<String>,
@@ -82,6 +94,7 @@ impl SessionCommand {
         match self {
             Self::Commands | Self::Run { .. } => 1,
             Self::Work => 64,
+            Self::Picker | Self::Choose { .. } | Self::Cancel { .. } => 4,
             Self::Question | Self::Answer { .. } => 8,
             Self::Rename { .. } | Self::ModelOptions | Self::Model { .. } => 16,
         }
@@ -90,7 +103,7 @@ impl SessionCommand {
     pub fn reads(&self) -> bool {
         matches!(
             self,
-            Self::Commands | Self::Work | Self::Question | Self::ModelOptions
+            Self::Commands | Self::Work | Self::Question | Self::ModelOptions | Self::Picker
         )
     }
 }
