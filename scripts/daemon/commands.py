@@ -258,9 +258,14 @@ def types(machine, run, session, agent):
             page.wait_for_timeout(700)
             page.reload(wait_until='commit')
             expect(line).to_have_value('', timeout=20000)
-            line.press('Control+p')
-            expect(line).to_have_value(dropped, timeout=10000)
-            page.keyboard.press('Control+c')
+            # As in the terminal what was said in this conversation comes first, and then the project.
+            found = []
+            for _ in range(12):
+                line.press('Control+p')
+                page.wait_for_timeout(300)
+                found.append(line.input_value())
+            assert dropped in found, found
+            line.fill('')
             # Somebody takes one back and is with the next agent before it has come.
             run('send', session, 'PleaseRun and wait', agent)
             expect(tab).to_have_attribute('data-state', 'Working', timeout=15000)
