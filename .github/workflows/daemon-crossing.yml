@@ -1,7 +1,7 @@
 name: Daemon crossing
 on:
   push:
-    branches: [nodes/daemon, nodes/daemon-page, nodes/page-looks]
+    branches: [nodes/daemon, nodes/daemon-page, nodes/page-looks, nodes/page-szczja]
 permissions:
   contents: read
 jobs:

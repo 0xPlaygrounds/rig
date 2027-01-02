@@ -193,6 +193,7 @@ def crossing():
     print('PASS paired terminal sent by name, detached during shell, returned after restart and UDP change')
     initial=a.ask({'pick':True})
     assert initial['revision']==1 and initial['target']['node']=='local'
+    assert initial['automatic']
     remote=next(target for _,target,*_ in owners if target[0]==peer)
     chosen=dict(zip(('node','session','agent'),remote))
     change={'set_pick':dict(revision=initial['revision'],target=chosen)}
@@ -306,7 +307,8 @@ a,b=Machine('alpha'),Machine('bravo')
 a.start(); b.start()
 try:
     with sync_playwright() as pw:
-        browser=pw.chromium.launch(channel='chrome', headless=True)
+        channel='chrome' if Path('/opt/google/chrome/chrome').exists() else None
+        browser=pw.chromium.launch(channel=channel, headless=True)
         page=browser.new_page()
         page.on('pageerror',lambda why: print('browser error',why))
         crossing()

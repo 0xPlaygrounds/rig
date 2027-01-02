@@ -133,9 +133,24 @@ async function tell(messages) {
   if (!page) return
   try { await page.tell(messages) } catch (error) {
     if (error.silent && await page.ask('alive').catch(() => false)) return
-    if (page === live) fails(error)
+    if (page === live) { if (error.silent) revive(error); else fails(error) }
   }
 }
+
+/** A page that says nothing any more: its process may have died, which no browser tells. The tab is loaded anew, and only one that is silent again soon after is taken for broken. */
+function revive(error) {
+  const last = Number(sessionStorage.getItem('revived'))
+  if (Date.now() - last < 60_000) return fails(error)
+  sessionStorage.setItem('revived', Date.now())
+  location.reload()
+}
+setInterval(async () => {
+  const page = live
+  if (!page || !visible()) return
+  const lives = () => page.ask('alive').catch(() => false)
+  // Twice, as the machine may just have been asleep.
+  if (!await lives() && !await lives() && page === live && visible()) revive(new Error('The page did not answer'))
+}, 5000)
 
 /** The agent in sight, and what Rig said last of the messages to it. */
 let [target, pending] = [null, []]

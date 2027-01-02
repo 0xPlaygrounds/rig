@@ -1,40 +1,124 @@
+/* Black cloth, bone for what is said, and gold and copper for a few small things. The look is that of szczja. */
+@font-face { font-family: "JetBrains Mono"; src: url(JetBrainsMono-Regular.woff2); font-weight: 400; }
+@font-face { font-family: "JetBrains Mono"; src: url(JetBrainsMono-Bold.woff2); font-weight: 700; }
+:root {
+  color-scheme: dark;
+  --back: #050404; --card: #0e0d0c; --tint: #1a1613; --line: #3d3b38; --hem: #816044;
+  --text: #e8e2d2; --grey: #b8b0a0; --gold: #dcba67; --copper: #c5824f; --red: #e08a6a;
+  /* How far what is said keeps from the border, and how high a button is at least. */
+  --edge: 56px; --touch: 30px;
+  scrollbar-color: var(--hem) var(--back);
+}
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html, body { height: 100%; margin: 0; }
-body { display: flex; flex-direction: column; background: #16181d; color: #dfe2ea; font: 15px/1.5 system-ui, "DejaVu Sans", sans-serif; }
-button, textarea { font: inherit; color: inherit; background: #1f222a; border: 1px solid #2d313c; border-radius: 6px; }
-/* Each has its place, whatever the others say: a click lands where it was aimed. */
-#agents { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 4px; padding: 6px 12px; }
-/* The one in sight is lighter all over. The left edge says what each does, and nothing else has its colors. */
-#agents [aria-current=true] { background: #2b3040; border-color: #aab1c3; }
-/* The words say it too: a color is never all there is. */
-#agents [data-state=Working] { border-left: 3px solid #7aa2ff; }
-#agents [data-state=Done] { border-left: 3px solid #7bd88f; }
-#agents [data-state=Waiting] { border-left: 3px solid #ffd866; }
-#agents [data-state=Failed], #agents [data-state=Uncertain] { border-left: 3px solid #ff8080; }
-#agents button { padding: 2px 8px; text-align: left; font-size: 13px; line-height: 1.3; }
+body { display: flex; flex-direction: column; background: repeating-linear-gradient(135deg, #0e0b0a 0 3px, #050404 3px 12px) var(--back); color: var(--text); font: 15px/1.6 "JetBrains Mono", "DejaVu Sans Mono", monospace; }
+button, textarea { font: inherit; color: inherit; background: none; border: 0; border-radius: 0; }
+button { min-height: var(--touch); cursor: pointer; }
+button:hover { color: var(--gold); }
+:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+a:any-link { color: var(--text); text-decoration-color: var(--copper); text-underline-offset: .2em; }
+
+/* --- the agents. Each has its place, whatever the others say: a click lands where it was aimed. */
+
+#agents { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 6px; padding: 8px 12px; max-height: 40%; overflow-y: auto; }
+#agents button { position: relative; min-height: 44px; padding: 2px 8px 2px 30px; text-align: left; font-size: 13px; line-height: 18px; background: var(--card); border: 2px solid var(--line); }
 #agents .name, #agents .status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#agents .status { color: #8f96a8; font-size: 12px; }
-/* app.js keeps the place itself, in every browser the same way. */
-#log { flex: 1; min-height: 0; overflow-y: auto; padding: 12px; overflow-anchor: none; }
+#agents .status { color: var(--grey); font-size: 12px; line-height: 16px; }
+#agents [aria-current=true] { border-color: var(--gold); background: var(--tint); }
+#agents [aria-current=true] .name { font-weight: 700; }
+/* A mark and a word for what each does. A color is never all there is. */
+#agents button::before { content: "·"; position: absolute; left: 9px; top: 50%; transform: translateY(-50%); font-size: 15px; color: var(--grey); }
+#agents [data-state=Working]::before, #agents [data-state=Starting]::before { content: "▶"; font-size: 12px; color: var(--gold); }
+#agents [data-state=Working] .status { color: var(--gold); }
+#agents [data-state=Done]::before { content: "✓"; color: var(--text); }
+#agents [data-state=Waiting] { border-style: double; border-width: 4px; padding: 0 6px 0 28px; border-color: var(--copper); }
+#agents [data-state=Waiting]::before { content: "?"; font-weight: 700; color: var(--copper); }
+#agents [data-state=Waiting] .status { color: var(--text); font-weight: 700; }
+#agents [data-state=Stopped]::before { content: "■"; font-size: 11px; }
+#agents [data-state=Failed]::before, #agents [data-state=Uncertain]::before { content: "✗"; color: var(--red); }
+#agents [data-state=Failed] .status, #agents [data-state=Uncertain] .status { color: var(--red); }
+#agents [data-state=Unknown], #agents .old { border-style: dashed; }
+#agents [data-state=Unknown]::before { content: "–"; }
+#agents [data-state=Unknown] .name { color: var(--grey); }
+
+/* --- the border round what is said. app.js sews it. */
+
+#stage { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; padding: 0 var(--edge); }
+#trim { position: absolute; left: 10px; top: 0; width: calc(100% - 20px); height: calc(100% - 10px); pointer-events: none; }
+/* In a conversation only its sides are seen, so that nothing scrolls over the hems. */
+body:not(.home) #trim { top: -64px; height: calc(100% + 128px); }
+#stage > :not(#trim) { position: relative; width: 100%; max-width: 54rem; margin-left: auto; margin-right: auto; }
+canvas { display: block; image-rendering: pixelated; }
+#intro, #none { display: none; }
+.home #intro { display: block; margin-top: auto; }
+.home #none { display: block; margin-top: 24px; margin-bottom: auto; text-align: center; color: var(--grey); }
+#fox { width: 128px; height: 104px; margin: 0 auto 20px; }
+#name { width: 280px; height: 133px; margin: 0 auto; }
+.home #log { display: none; }
+.home #composer { margin-top: 28px; margin-bottom: auto; }
+
+/* --- what is said. app.js keeps the place itself, in every browser the same way. */
+
+#log { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 12px 4px 0; overflow-anchor: none; }
 /* Out of the layout until near, and still found, selected, copied and read aloud. */
 .chat > * { content-visibility: auto; contain-intrinsic-size: auto 200px; }
-.chat > * { margin: 0 0 12px; overflow-wrap: anywhere; }
+.chat > * { margin: 0 0 14px; overflow-wrap: anywhere; }
 .user, .thought, .tool { white-space: pre-wrap; }
-pre { margin: 8px 0; padding: 8px 12px; border-radius: 6px; background: #1f222a; overflow-x: auto; }
-pre, code { font: 13px/1.45 "DejaVu Sans Mono", monospace; }
-.tool .head { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
-.tool .output { max-height: 4.35em; overflow: hidden; }
+.user { margin-top: 26px; padding-left: 24px; color: var(--gold); font-weight: 700; }
+.user::before { content: "◆"; float: left; margin-left: -24px; color: var(--copper); font-weight: 400; }
+.user .by { margin-left: 0; font-weight: 400; }
+.answer > :first-child { margin-top: 0; }
+.answer > :last-child { margin-bottom: 0; }
+.answer :is(h1, h2, h3, h4) { margin: 1.2em 0 .5em; font-size: 1em; line-height: 1.4; }
+.answer h1 { font-size: 1.25em; }
+.answer h2 { font-size: 1.12em; }
+.answer ul, .answer ol { padding-left: 24px; }
+.answer li::marker { color: var(--copper); }
+pre, code { font: 13px/1.55 "JetBrains Mono", "DejaVu Sans Mono", monospace; }
+pre { margin: 12px 0; padding: 10px 14px; background: var(--card); border-left: 3px solid var(--hem); overflow-x: auto; }
+:not(pre) > code { padding: 1px 4px; background: var(--tint); }
+.tool { padding-left: 24px; font-size: 13px; line-height: 1.55; color: var(--grey); }
+.tool + .tool { margin-top: -6px; }
+.tool::before { content: "·"; float: left; margin-left: -24px; }
+.tool.running { color: var(--text); }
+.tool.running::before { content: "▶"; color: var(--gold); }
+.tool.running .output { color: var(--grey); }
+.tool.done::before { content: "✓"; color: var(--gold); }
+.tool.failed::before, .tool.refused::before { content: "✗"; color: var(--red); }
+.tool.uncertain::before, .tool.unclear::before { content: "?"; color: var(--red); font-weight: 700; }
+.tool .head { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; color: var(--text); }
+.tool .head:hover { background: var(--tint); }
+.tool .output { max-height: 4.65em; overflow: hidden; }
 .tool.open .head { white-space: pre-wrap; }
 .tool.open .output { max-height: none; }
-.tool.running { border-color: #7aa2ff; color: #dfe2ea; }
-.tool.failed, .tool.refused, .tool.uncertain, .tool.unclear { border-color: #ff8080; }
-.tool { font: 13px/1.45 "DejaVu Sans Mono", monospace; border-left: 2px solid #2d313c; padding-left: 12px; }
-.user { padding: 8px 12px; border-radius: 8px; background: #1f222a; }
-.thought, .tool, #nodes, #pending, #notices { color: #8f96a8; }
-#nodes, #pending, #notices { padding: 0 12px; }
+.thought, #nodes, #pending, #notices { color: var(--grey); }
+.thought { font-size: 13px; }
+#nodes:not(:empty) { padding-top: 12px; }
 #older:not([hidden]) { display: block; margin: 0 auto 12px; }
-.whole { display: block; margin-top: 6px; font-size: 13px; }
-.by { color: #8f96a8; font-size: 12px; }
+#older, .whole, #pending button { padding: 2px 12px; font-size: 13px; color: var(--gold); border: 1px solid var(--hem); background: var(--card); }
+.whole { display: block; margin-top: 6px; }
+.by { color: var(--grey); font-size: 12px; }
 #pending { max-height: 30%; overflow-y: auto; overflow-wrap: anywhere; }
-#composer { display: flex; gap: 8px; padding: 8px 12px 12px; }
-#composer textarea { flex: 1; resize: none; }
+
+/* --- the message box */
+
+#composer { flex: none; margin: 8px 0 14px; padding: 10px 14px 6px; background: var(--card); border: 2px solid var(--hem); }
+#composer:focus-within { border-color: var(--gold); }
+#composer textarea { display: block; width: 100%; max-height: 40vh; padding: 0; resize: none; outline: 0; caret-color: var(--gold); }
+#composer textarea::placeholder { color: var(--grey); opacity: 1; }
+#acts { display: flex; align-items: center; gap: 18px; font-size: 13px; color: var(--grey); }
+#acts button { padding: 0 2px; }
+#stop { color: var(--red); }
+#send { margin-left: auto; color: var(--gold); font-weight: 700; }
+
+/* A finger needs more room than a mouse. */
+@media (any-pointer: coarse) { :root { --touch: 44px; } }
+@media (max-width: 1100px) { :root { --edge: 44px; --touch: 40px; } #agents { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); } }
+@media (max-width: 560px) { :root { --edge: 14px; } #trim { display: none; } }
+@media (max-height: 640px) {
+  #fox { width: 80px; height: 65px; margin-bottom: 12px; }
+  #name { width: 160px; height: 76px; }
+  .home #composer { margin-top: 16px; }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }

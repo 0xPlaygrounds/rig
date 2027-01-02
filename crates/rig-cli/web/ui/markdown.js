@@ -24,16 +24,16 @@ function next(text, what) {
   }
 }
 
-/** `code`, **weight** and [links](https://a.b), each on one line but for the words of a link. Code ends with as many marks as it began with. */
+/** `code`, **weight**, *stress* and [links](https://a.b), each on one line but for the words of a link. Code ends with as many marks as it began with. */
 function inline(text, weighs = true) {
-  const [line, weight, close, stop] = [/\n/g, /\*\*/g, /\]/g, /[\s)]/g].map(what => next(text, what))
+  const [line, weight, close, stop, stress] = [/\n/g, /\*\*/g, /\]/g, /[\s)]/g, /(?<=[^\s*])\*(?![\w*])/g].map(what => next(text, what))
   /** The places of the marks of code, by how many there are in a row. */
   const marks = new Map()
   for (const { 0: { length }, index } of text.matchAll(/`+/g)) { if (!marks.has(length)) marks.set(length, { passed: 0, places: [] }); marks.get(length).places.push(index) }
   const nodes = []
   let at = 0
   const put = (from, to, node) => { nodes.push(text.slice(at, from), node); at = to }
-  const begins = /`+|\*\*|\[/g
+  const begins = /`+|\*\*|(?<![\w*])\*(?=[^\s*])|\[/g
   for (let match; (match = begins.exec(text));) {
     const { 0: mark, index } = match
     const from = index + mark.length
@@ -45,6 +45,9 @@ function inline(text, weighs = true) {
     } else if (mark === '**' && weighs) {
       const end = weight(from + 1)
       if (end < line(index)) put(index, end + 2, element('strong', {}, ...inline(text.slice(from, end), false)))
+    } else if (mark === '*') {
+      const end = stress(from)
+      if (end < line(index)) put(index, end + 1, element('em', {}, ...inline(text.slice(from, end), weighs)))
     } else if (mark === '[') {
       const label = close(from)
       const address = label + 2
