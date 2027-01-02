@@ -24,7 +24,7 @@ use rig_harness::companion::{Companion, Reply, Words, add_near};
 use rig_harness::prelude::*;
 use rig_harness::roster::Seats;
 
-use crate::computer::{Control, lock_out};
+use crate::computer::{ComputerLock, Control, lock_out};
 use crate::desk::Window;
 use crate::figure::Talk;
 use crate::fox::{Look, Mood};
@@ -156,10 +156,10 @@ pub struct Face {
     fox: Option<Fox>,
     number: Option<usize>,
     /// The line is about to open, once it is known what is in front.
-    pinning: Option<Task<Option<(Option<Window>, File)>>>,
+    pinning: Option<Task<Option<(Option<Window>, ComputerLock)>>>,
     /// The line is open: the window that was in front, and what keeps the agents of every Rig from
     /// typing into it.
-    line: Option<(Option<Window>, Option<File>)>,
+    line: Option<(Option<Window>, Option<ComputerLock>)>,
     /// Written, and sent once the keys are back, or at this time.
     sending: Option<(Wrote, Instant)>,
     /// Her last answer, until the person called her and was done, or went on elsewhere.
@@ -215,7 +215,7 @@ impl Face {
 
     /// Opens the line, unless an agent has the computer. She may be called as soon as the person took
     /// it back.
-    fn open(&mut self, window: Option<Window>, only: Option<File>) {
+    fn open(&mut self, window: Option<Window>, only: Option<ComputerLock>) {
         let Some(fox) = &self.fox else {
             return;
         };

@@ -162,7 +162,7 @@ pub struct Computer {
     fox: Shows,
     _ear: Ear,
     /// Held against every other Rig.
-    only: Mutex<Option<File>>,
+    only: Mutex<Option<ComputerLock>>,
 }
 
 impl Computer {
@@ -192,7 +192,7 @@ impl Computer {
         hers: Option<Worn>,
         taken: impl Fn() + Send + Sync + 'static,
         dir: PathBuf,
-        only: File,
+        only: ComputerLock,
     ) -> Result<Self, String> {
         let person = Arc::new(Person::new(TOLD_APART, taken));
         let ear = host.ear(person.clone())?;
@@ -308,11 +308,21 @@ impl Place for Computer {
     }
 }
 
+/// Exclusive access until the owner gives back the computer.
+pub(crate) struct ComputerLock(File);
+
+impl Drop for ComputerLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep a duplicate open until exec.
+        self.0.unlock().ok();
+    }
+}
+
 /// Locks every other Rig out of the computer, by a file in `shared`. None if one has it.
-pub fn lock_out(shared: &Path) -> Result<Option<File>, String> {
+pub(crate) fn lock_out(shared: &Path) -> Result<Option<ComputerLock>, String> {
     let only = File::create(shared.join("rig-computer.lock")).map_err(text)?;
     match only.try_lock() {
-        Ok(()) => Ok(Some(only)),
+        Ok(()) => Ok(Some(ComputerLock(only))),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(why)) => Err(why.to_string()),
     }
@@ -471,3 +481,6 @@ fn give_back(
         control.held = None;
     }
 }
+
+#[cfg(test)]
+mod tests;

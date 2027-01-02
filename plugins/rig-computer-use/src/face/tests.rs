@@ -278,7 +278,8 @@ fn a_line_that_is_not_sent_yet_keeps_its_agent_when_the_next_one_opens() {
         face.sending = wrote.map(|wrote| (wrote, Instant::now() + BACK));
     };
     write(&mut app, "for a");
-    let this = std::env::current_exe().and_then(File::open).ok();
+    let dir = rig_harness_test_support::scratch_dir("pinning");
+    let this = lock_out(&dir).ok().flatten();
     let mut face = app.world_mut().resource_mut::<Face>();
     face.pinning = this.map(|file| IoTaskPool::get().spawn(async move { Some((None, file)) }));
     turns(&mut app, "b");
@@ -291,6 +292,7 @@ fn a_line_that_is_not_sent_yet_keeps_its_agent_when_the_next_one_opens() {
     assert!(began.elapsed() >= BACK / 2, "it waits for the last one");
     let mut face = app.world_mut().resource_mut::<Face>();
     let wrote = face.close(Some("for b".to_owned()));
+    std::fs::remove_dir_all(dir).ok();
     face.sending = wrote.map(|wrote| (wrote, Instant::now()));
     app.update();
     let world = app.world_mut();
