@@ -120,6 +120,10 @@ mod unix {
             })
         }
 
+        pub(crate) fn leader(&self) -> u32 {
+            self.child.id()
+        }
+
         /// Raw file descriptor of the non-blocking PTY master.
         pub(crate) fn master_fd(&self) -> RawFd {
             self.master.as_raw_fd()
@@ -170,6 +174,10 @@ mod unix {
             {
                 false
             }
+        }
+
+        pub(crate) fn repaint(&self) {
+            let _ = process::kill_process_group(Pid::from_child(&self.child), Signal::WINCH);
         }
 
         pub(crate) fn hang_up(&self) {

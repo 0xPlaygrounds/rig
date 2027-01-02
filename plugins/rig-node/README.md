@@ -11,7 +11,14 @@ rig
 ```
 
 Run `rig` in each project. Each session appears on the same machine in the
-browser. `rig -r <id or name>` resumes a saved session. The first start builds
+browser. With the plugin enabled, plain `rig` starts a fresh terminal session.
+Once Rig says it is held, closing the terminal or losing SSH disconnects only
+that view. Press Ctrl+\ twice to detach, or `/quit` to end the session.
+Use `rig node attach` for a numbered list or `rig node attach <id or name>`
+to move a live local terminal view here, including one started from the page.
+`rig --window` starts a separate native window with the window plugin. Use
+`rig node attach` on that desktop to show it again. For a stopped session,
+`rig -r <id or name>` resumes saved history. The first start builds
 the agent. The launcher starts the node for you.
 
 `rig node open` opens the page. Choose **New session**, select a machine, and

@@ -133,20 +133,19 @@ impl Desk {
         ensure!(fs::symlink_metadata(&work)?.is_dir(), "not directory");
         let run = Uuid::new_v4().to_string();
         let mut cmd = self.launcher.build_child(Purpose::Node);
-        super::detach(&mut cmd);
         cmd.current_dir(work)
             .env("RIG_NODE_START", id)
-            .env("RIG_NODE_RUN", &run)
-            .arg("--node-owner");
+            .env_remove(rig_workspaces::hold::holder::DESKTOP);
+        let mut args = vec!["--node-owner".into()];
         if let Some(saved) = resume {
-            cmd.arg("-r").arg(saved);
+            args.extend(["-r".into(), saved.into()]);
         }
         let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
         writeln!(tmp, "{}", json!({"op":op,"run":run}))?;
         tmp.as_file().sync_all()?;
         tmp.persist_noclobber(key)?;
         fs::open(OpenOptions::new().read(true), &self.dir)?.sync_all()?;
-        let mut child = cmd.spawn()?;
+        let (mut child, _, _) = super::held::start(&self.launcher.home(), &run, cmd, false, args)?;
         std::thread::spawn(move || {
             eprintln!("launcher {} exit {:?}", child.id(), child.wait());
         });

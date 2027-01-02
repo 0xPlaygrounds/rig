@@ -54,6 +54,10 @@ pub(crate) fn described_settings() -> Option<PathBuf> {
 #[derive(Resource)]
 pub struct WindowRunner(pub fn(&mut App));
 
+/// A window plugin that can stay resident on the launcher control channel.
+#[derive(Resource)]
+pub struct ResidentWindow;
+
 /// Runs the app, or, when the launcher asks ([`env::DESCRIBE`]), builds it,
 /// writes its [`report`] to the file the launcher named and exits without
 /// running a frame: with code 2 and the reason on stderr when the report
@@ -118,7 +122,10 @@ pub enum BuildRefused {
 /// cannot take, such as `build`, or settings a start would refuse.
 pub fn report(world: &mut World) -> Result<AgentDescription, BuildRefused> {
     let fronts = declared::<Front>(world);
-    let mut described = AgentDescription::default();
+    let mut described = AgentDescription {
+        resident_window: world.contains_resource::<ResidentWindow>(),
+        ..AgentDescription::default()
+    };
     let mut owners = std::collections::HashMap::new();
     for (_, entity, front) in &fronts {
         let Some(command) = &front.command else {

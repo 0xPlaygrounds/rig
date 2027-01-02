@@ -66,6 +66,7 @@ fn open(store: &MemoryStore, fresh: bool, seated: bool) -> (App, Receiver<()>) {
         AskPlugin,
         AttachPlugin,
     ))
+    .register_type::<VoiceWanted>()
     .register_type::<Unwritten>();
     connect(&mut app);
     if seated {
@@ -91,7 +92,7 @@ fn open(store: &MemoryStore, fresh: bool, seated: bool) -> (App, Receiver<()>) {
     app.finish();
     app.update();
     let current = roster::selected(app.world());
-    let (handle, ups, downs) = Handle::channels();
+    let (handle, ups, downs, _) = Handle::channels();
     app.insert_resource(Line(ups, Mutex::new(downs)));
     let mut live = app.world_mut().resource_mut::<Live>();
     live.session = Some((Provider::OpenAi, Mutex::new(handle)));
@@ -215,4 +216,25 @@ fn a_message_a_restart_brings_back_is_not_spoken() {
     let said = format!("{:?}", conversation.map(|it| it.messages()));
     assert_eq!(said.matches("BROUGHT_BACK").count(), 1, "{said}");
     assert!(app.world().get::<ActiveTurn>(me).is_none());
+}
+
+#[test]
+fn restored_voice_preferences_do_not_open_the_microphone() {
+    let store = MemoryStore::default();
+    let (mut app, _) = open(&store, true, true);
+    // Resource changes alone do not start a session log.
+    let me = orchestrator::find(app.world_mut()).expect("33");
+    let message = Incoming::new("save this session", DeliveryMode::Steer);
+    app.world_mut().spawn((message, ForAgent(me), Restored));
+    app.update();
+    app.insert_resource(VoiceWanted {
+        open: true,
+        provider: Some("gemini".into()),
+    });
+    app.update();
+    drop(app);
+    let (app, _) = open(&store, false, true);
+    let wanted = app.world().resource::<VoiceWanted>();
+    assert_eq!(wanted.provider.as_deref(), Some("gemini"));
+    assert!(!wanted.open);
 }

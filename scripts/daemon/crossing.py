@@ -7,6 +7,7 @@ import sys
 import threading
 from playwright.sync_api import expect, sync_playwright
 from lab import Machine, pair, wait
+from view import Terminal
 
 requests=[]
 class Model(BaseHTTPRequestHandler):
@@ -151,6 +152,11 @@ def crossing():
         assert (work/'began').read_text().splitlines()==[str(work)]
         assert (work/'effects').read_text().splitlines()==['done']
         print('PASS same owner, one shell effect and one answer',label)
+        if target[0]=='local' and s['start']=='page':
+            view=Terminal(a,a.work,'node','attach',s['id'])
+            view.until(b'Answered')
+            assert view.close()
+            print('PASS terminal attached to browser start')
     b.proc.kill()
     assert b.proc.wait(5)==-9
     b.env['CROSS_PORT']='42103'
@@ -210,11 +216,8 @@ def crossing():
     for name in ('plain1','plain2'):
         work=a.work/name
         work.mkdir()
-        log=a.home/(name+'.log')
-        terminals.append(sp.Popen(['script','-qec',a.env['CROSS_RIG'],log],
-            env={**a.env,'TERM':'xterm-256color'},cwd=work,stdin=sp.PIPE,stdout=sp.DEVNULL))
+        terminals.append(Terminal(a,work))
     def autostarted():
-        assert all(p.poll() is None for p in terminals), 'plain rig exited'
         try:
             return a.ask({'status':True})['pid'] != a.proc.pid
         except (FileNotFoundError, ConnectionRefusedError):
@@ -227,10 +230,42 @@ def crossing():
     for s in plain:
         select(s)
     print('PASS two plain rig invocations visible on the page', [s['id'] for s in plain])
-    for s in plain:
-        sp.run([a.env['CROSS_RIG'],'node','stop',s['id'],'--yes'],env=a.env,check=True)
-    for p in terminals:
-        assert p.wait(15)==0
+    first,second=terminals
+    first.until(b'qwen3')
+    first.send(b'PleaseRunHangup\r')
+    work=a.work/'plain1'
+    wait(lambda:(work/'began').exists())
+    assert first.close()
+    (work/'release').touch()
+    wait(lambda:(work/'effects').exists())
+    def result_after_close():
+        for row in plain:
+            answer=cli({'Read':{'after':None}},'local',row['id'],row['agents'][0]['agent'])
+            rows=answer.get('Snapshot',{}).get('rows',[])
+            if any(r['text']=='Answered PleaseRunHangup' for r in rows):
+                return row
+    row=wait(result_after_close)
+    assert row['pid']==next(r['pid'] for r in roster('local') if r['id']==row['id'])
+    view=Terminal(a,a.work,'node','attach',row['id'])
+    view.until(b'Answered')
+    view.send(b'Draft')
+    view.until(b'Draft')
+    view.send(b'\x1b[20')
+    assert view.close()
+    view=Terminal(a,a.work,'node','attach',row['id'])
+    view.until(b'Draft')
+    view.send(b'Kept\r')
+    wait(lambda:any(turns[-1]=='DraftKept' for turns in requests))
+    assert (work/'effects').read_text().splitlines()==['done']
+    assert (work/'began').read_text().splitlines()==[str(work)]
+    print('PASS terminal hangup mid-tool, same owner, exactly once, draft retained across half key')
+    view.send(b'/quit\r')
+    wait(lambda:len(roster('local'))==1)
+    assert view.close()
+    assert second.close()
+    other,=roster('local')
+    assert other['id']!=row['id']
+    sp.run([a.env['CROSS_RIG'],'node','stop',other['id'],'--yes'],env=a.env,check=True)
 
     sp.run([a.env['CROSS_RIG'],'node','shutdown'],env=a.env,check=True)
 

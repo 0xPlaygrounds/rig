@@ -1,5 +1,7 @@
 //! Local clients of the per-user node. Only `serve` owns the links.
 mod daemon;
+mod held;
+pub(crate) use held::{UNATTENDED, channel, enable_input, launch, view_control};
 mod tab;
 #[cfg(test)]
 mod tests;
@@ -20,8 +22,9 @@ use std::{
 };
 
 pub(crate) const USAGE: &str =
-    "Usage: rig node serve | shutdown | status | stop ID [--yes] | open [--built-in] | invite | pair | unpair <name>
+    "Usage: rig node serve | shutdown | status | attach [ID|NAME] | stop ID [--yes] | open [--built-in] | invite | pair | unpair <name>
   serve     Run this user's node in the foreground. Sessions reconnect on restart.
+  attach    Return to a local session by id, name or numbered list.
   status    Show the node, sessions and pairings.
   stop ID   Stop just the named session after confirmation.
   shutdown  Disconnect the node without stopping its sessions.
@@ -112,6 +115,7 @@ pub(super) fn ensure(launch: &Launch) -> io::Result<()> {
 pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn Error>> {
     let home = launch.home();
     match words {
+        ["attach"] | ["attach", _] => return held::choose(launch, words.get(1).copied()),
         ["serve"] => {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)

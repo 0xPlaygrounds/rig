@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use bevy::window::PrimaryWindow;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::tool::ToolOutput;
 
@@ -37,7 +36,7 @@ fn on_call(
     places: Query<&InReply>,
     desktops: Query<&AgentDesktop>,
     wake: Res<Wake>,
-    windows: Query<(), With<PrimaryWindow>>,
+    windows: Query<(), With<rig_tui::RigWindow>>,
     mut decisions: Query<&mut Decision>,
     mut commands: Commands,
 ) {

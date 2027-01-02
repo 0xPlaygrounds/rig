@@ -40,6 +40,27 @@ jobs:
         run: node crates/rig-cli/web/run.js
       - if: ${{ !cancelled() }}
         run: cargo clippy --locked --no-deps --all-targets -p rig-cli -p rig-node -p rig-nodes -p rig-harness-protocol -- -D warnings
+  views:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          nextest: "true"
+          components: clippy
+          alsa: 'true'
+      - run: |
+          export RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
+          cargo nextest run --locked --no-fail-fast --retries 0 -p rig-workspaces -p rig-tui --lib
+      - if: ${{ !cancelled() }}
+        run: cargo test --manifest-path plugins/rig-voice/Cargo.toml --lib
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p rig-tui --features window --lib --no-deps -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked -p xtask holder_process_tests_run_on_macos_beside_the_normal_linux_suite
   rejection:
     strategy:
       fail-fast: false

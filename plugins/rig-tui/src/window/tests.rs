@@ -85,6 +85,7 @@ fn headless_surface_app(width: u32, height: u32) -> App {
             ..Default::default()
         },
         PrimaryWindow,
+        RigWindow,
     ));
     app
 }

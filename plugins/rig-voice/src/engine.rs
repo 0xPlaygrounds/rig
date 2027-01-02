@@ -9,7 +9,7 @@ use std::pin::pin;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use futures::future::{Either, select};
+use futures::future::{AbortHandle, AbortRegistration, Abortable, Either, select};
 use rig_harness::rig_core::completion::ToolDefinition;
 use rig_harness::rig_core::http_client::{NoBody, Request};
 use rig_harness::rig_core::link::socket::Sockets;
@@ -26,7 +26,7 @@ use crate::audio::{self, Device, LowPass, WavWriter};
 use crate::echo::EchoCancel;
 use crate::trace::Trace;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Whose live model answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,23 +173,41 @@ pub enum Down {
 pub struct Handle {
     pub up: Receiver<Up>,
     down: Sender<Down>,
+    pub(crate) interrupt: Arc<Mutex<AbortHandle>>,
 }
 
 impl Handle {
-    pub(crate) fn channels() -> (Self, Sender<Up>, Receiver<Down>) {
+    pub(crate) fn channels() -> (Self, Sender<Up>, Receiver<Down>, AbortRegistration) {
+        let (interrupt, stop) = AbortHandle::new_pair();
         let (up, ups) = channel();
         let (down, downs) = channel();
-        (Self { up: ups, down }, up, downs)
+        (
+            Self {
+                up: ups,
+                down,
+                interrupt: Arc::new(Mutex::new(interrupt)),
+            },
+            up,
+            downs,
+            stop,
+        )
     }
 
     pub fn send(&self, down: Down) {
-        let _ = self.down.send(down);
+        if matches!(down, Down::Stop) {
+            self.interrupt
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .abort();
+        } else {
+            let _ = self.down.send(down);
+        }
     }
 }
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        let _ = self.down.send(Down::Stop);
+        self.send(Down::Stop);
     }
 }
 
@@ -213,7 +231,8 @@ fn start(
     wake: impl Fn() + Send + 'static,
     deadline: Option<Instant>,
 ) -> std::io::Result<Handle> {
-    let (handle, up, downs) = Handle::channels();
+    let (handle, up, downs, stop) = Handle::channels();
+    let interrupt = handle.interrupt.clone();
     std::thread::Builder::new()
         .name("rig-voice".to_owned())
         .spawn(move || {
@@ -228,8 +247,24 @@ fn start(
             tell(Up::Connecting);
             let over = match runtime {
                 Ok(runtime) => runtime.block_on(async {
-                    let mut io = Io::open(&config)?;
-                    bounded(deadline, dial(&config, &mut io, &downs, &tell)).await
+                    let call = async {
+                        let mut io = Io::open(&config)?;
+                        // Never hold the lock during device discovery. Serialize only
+                        // stream activation with hanging up while discovery was blocked.
+                        {
+                            let guard = interrupt.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.is_aborted() {
+                                return Ok(Over::Stopped);
+                            }
+                            if let Some(microphone) = &io.microphone {
+                                microphone.start()?;
+                            }
+                        }
+                        bounded(deadline, dial(&config, &mut io, &downs, &tell)).await
+                    };
+                    Abortable::new(call, stop)
+                        .await
+                        .unwrap_or(Ok(Over::Stopped))
                 }),
                 Err(error) => Err(error.to_string()),
             };
@@ -358,7 +393,7 @@ impl Io {
                     .ok_or("missing wire output path")?;
                 wire = Some(audio::Wire::open(input, output)?);
             }
-            Source::Microphone => microphone = Some(audio::microphone()?),
+            Source::Microphone => microphone = Some(audio::prepare_microphone()?),
             Source::Clip(path) => {
                 let (samples, rate) = audio::read_wav(path)?;
                 clip = Some((samples.into(), rate));
@@ -744,6 +779,9 @@ where
                 stopping = true;
                 over = Some(Over::Stopped);
                 let _ = session.control(now, LiveControl::Close);
+            }
+            if stopping {
+                io.microphone = None;
             }
             let playing = io.playing();
             let mut samples = io.frame(input_rate, frame_len)?;

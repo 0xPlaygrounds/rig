@@ -390,10 +390,15 @@ impl Row {
     }
 }
 
+/// A picker covered by a higher-priority choice stays with its entity.
+#[derive(Component)]
+struct Covered(PickerInput);
+
 /// The pickers and open questions the view can show.
 #[derive(SystemParam)]
 pub(crate) struct Choices<'w, 's> {
     pickers: Query<'w, 's, &'static Picker>,
+    covered: Query<'w, 's, &'static Covered>,
     asks: Query<'w, 's, &'static Ask, (Without<Outcome>, Without<Settled>, Without<SupersededBy>)>,
     keys: Query<'w, 's, &'static ChoiceKeys>,
     agents: Query<'w, 's, &'static ForAgent>,
@@ -599,6 +604,9 @@ pub(crate) fn queue_choices(
         let Some(entity) = editor.answering() else {
             continue;
         };
+        if before.is_some() && view.queue.contains(&entity) {
+            continue;
+        }
         before = Some(entity);
         if let Ok((_, by)) = superseded.get(entity)
             && Some(by.0) == front
@@ -621,7 +629,10 @@ pub(crate) fn queue_choices(
     }
     // No editor keeps the answer to one taken down, a panel's neither.
     for (mut editor, _) in &mut editors {
-        if editor.answering().is_some() {
+        if editor
+            .answering()
+            .is_some_and(|ask| !view.queue.contains(&ask))
+        {
             editor.drop_question();
         }
     }
@@ -723,10 +734,18 @@ pub(crate) fn show_first(
     (showing, input): (&Query<(Entity, &mut PickerInput)>, &mut Editor),
     commands: &mut Commands,
 ) {
-    for (entity, _) in showing {
+    for (entity, state) in showing {
+        if view.queue.contains(&entity) {
+            commands.entity(entity).try_insert(Covered(state.clone()));
+        }
         take_down(entity, commands);
     }
-    input.drop_question();
+    if input
+        .answering()
+        .is_some_and(|ask| !view.queue.contains(&ask))
+    {
+        input.drop_question();
+    }
     let Some((entity, shown)) = view
         .queue
         .iter()
@@ -735,7 +754,20 @@ pub(crate) fn show_first(
         return;
     };
     if let Some(initial) = shown.edit {
-        input.answer(entity, initial);
+        if input.answering() != Some(entity) {
+            input.answer(entity, initial);
+        }
+        return;
+    }
+    if let Ok(Covered(saved)) = choices.covered.get(entity) {
+        let mut state = saved.clone();
+        if state.listed != listed(&shown) {
+            refill(&mut state, &shown);
+        }
+        commands
+            .entity(entity)
+            .try_remove::<Covered>()
+            .try_insert(state);
         return;
     }
     let items = shown.items.iter().enumerate();

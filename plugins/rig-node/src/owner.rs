@@ -91,7 +91,11 @@ pub(super) fn install(app: &mut App) {
     let rt = world.resource::<TokioRuntime>().0.clone();
     let client = join(app, node.clone(), id.to_string(), vec![]);
     let_in(app, Senders::Saved(path.clone()));
-    if app.runs_front("node-owner") {
+    if app
+        .world()
+        .get_resource::<Invoked>()
+        .is_some_and(|run| run.args.has_flag("node-owner"))
+    {
         wait_for_tools(app);
     }
     // A new agent's initial components alone do not start its log. Persist its

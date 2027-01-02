@@ -209,7 +209,8 @@ impl Plugin for LauncherPlugin {
             && let Some(run) = world.get_resource::<LauncherRun>()
             && let Err(failure) = run.0.say_screen()
         {
-            warn!("the launcher will not put the terminal back after the agent: {failure}");
+            warn!("could not mark the screen taken, retrying: {failure}");
+            app.insert_resource(RetryScreen);
         }
     }
 }
@@ -475,6 +476,9 @@ fn deliver_build_failure(
     commands.remove_resource::<StartBuildFailure>();
 }
 
+#[derive(Resource)]
+struct RetryScreen;
+
 /// Tells the launcher, if one started this agent, that this build started:
 /// every plugin built, the session restored and the first frame drawn
 /// without a plain `AppExit`. An exit asked for with
@@ -483,6 +487,9 @@ fn deliver_build_failure(
 /// so it counts as started.
 fn signal_ready(
     mut signalled: Local<bool>,
+    retry: Option<Res<RetryScreen>>,
+    refused: Option<Res<Refused>>,
+    mut commands: Commands,
     exits: MessageReader<AppExit>,
     reason: Option<Res<ExitReason>>,
     run: Option<Res<LauncherRun>>,
@@ -490,12 +497,18 @@ fn signal_ready(
     if *signalled || (!exits.is_empty() && reason.is_none()) {
         return;
     }
-    *signalled = true;
     let Some(run) = run else {
         return;
     };
-    if let Err(failure) = run.0.say_ready() {
-        error!("could not write the ready file: {failure}");
+    if retry.is_some() && refused.is_none() {
+        if run.0.say_screen().is_err() {
+            return;
+        }
+        commands.remove_resource::<RetryScreen>();
+    }
+    match run.0.say_ready() {
+        Ok(()) => *signalled = true,
+        Err(failure) => error!("could not write the ready file: {failure}"),
     }
 }
 
