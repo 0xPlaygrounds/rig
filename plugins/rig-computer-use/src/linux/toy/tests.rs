@@ -484,7 +484,7 @@ fn unplugged(desktop: &Desktop, note: &Program, rig: &Child) {
     // The desktop's own mouse and keyboard go with the other one.
     std::mem::swap(&mut *lock(input), &mut *lock(&other.desk().input));
     rig.after(|| drop(other), &["focused false", "never mind"]);
-    let hands = desktop.desk().host.hands(&rig.dir);
+    let hands = desktop.desk().host.hands(&rig.dir, 0);
     assert!(hands.is_ok(), "{:?}", hands.as_ref().err());
     let Ok(hands) = hands else {
         return;

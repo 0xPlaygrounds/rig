@@ -10,9 +10,11 @@ use std::time::{Duration, Instant};
 
 use crate::input::Input;
 use crate::person::Person;
-use crate::screen::{Screen, lock, shown_size};
+use crate::screen::{Picture, Screen, first, follow, lock, shown_size, text};
 use crate::system::{Host, OPENS_LATE, Windows};
 
+/// How often a picture of the person's screen is taken at most: it is large, and often moves somewhere.
+pub const FRAME: Duration = Duration::from_millis(80);
 /// How long a program it opens has to show a window.
 const LIMIT: Duration = Duration::from_secs(10);
 
@@ -23,6 +25,39 @@ pub struct Window {
     pub app: String,
     pub title: String,
     pub focused: bool,
+    /// The screens it is on, none if it is hidden.
+    pub on: Vec<u32>,
+}
+
+/// One of the screens of a computer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Monitor {
+    pub id: u32,
+    pub name: String,
+    /// The size of its picture for an agent.
+    pub size: [u32; 2],
+    /// Its place among the others, and how much it takes up there.
+    pub at: [i32; 2],
+    pub takes: [i32; 2],
+}
+
+impl Monitor {
+    /// Where it is, seen from `other`.
+    fn beside(&self, other: &Self) -> &'static str {
+        let way = |side: fn(&[i32; 2]) -> i32| {
+            let middle = |it: &Self| side(&it.at) * 2 + side(&it.takes);
+            let apart = (side(&self.takes) + side(&other.takes)).max(1);
+            (middle(self) - middle(other), apart)
+        };
+        let ((across, wide), (down, high)) = (way(|it| it[0]), way(|it| it[1]));
+        let sideways = i64::from(across.abs()) * i64::from(high);
+        match sideways > i64::from(down.abs()) * i64::from(wide) {
+            true if across < 0 => "to the left",
+            true => "to the right",
+            false if down < 0 => "above",
+            false => "below",
+        }
+    }
 }
 
 /// Where a desk is, and how a program starts there.
@@ -47,6 +82,8 @@ pub struct Desk {
     /// The mouse and the keyboard, plugged in as long as the desk is there.
     pub input: Mutex<Input>,
     windows: Mutex<Windows>,
+    /// The screen in use, where it can be another one: on the person's own computer.
+    monitor: Option<Mutex<Monitor>>,
     programs: AtomicU32,
 }
 
@@ -59,10 +96,12 @@ impl Desk {
         screen: Arc<Screen>,
         person: Option<Arc<Person>>,
     ) -> Result<Self, String> {
-        let size = shown_size(screen.picture()?.size);
+        let Picture { size, on, .. } = screen.picture()?;
+        let hands = host.hands(&dir, on)?;
         Ok(Self {
-            input: Mutex::new(Input::new(host.hands(&dir)?, size, person)),
+            input: Mutex::new(Input::new(hands, shown_size(size), person)),
             windows: Mutex::new(host.windows()?),
+            monitor: None,
             host,
             dir,
             screen,
@@ -72,6 +111,132 @@ impl Desk {
 
     pub fn windows(&self) -> Result<Vec<Window>, String> {
         lock(&self.windows).list()
+    }
+
+    /// Has it go over to another screen when need be, from the one with this number on.
+    pub fn moves(mut self, on: u32) -> Self {
+        let id = Monitor {
+            id: on,
+            ..Monitor::default()
+        };
+        self.monitor = Some(Mutex::new(id));
+        self
+    }
+
+    /// The screens, where there can be several, and which one is used.
+    pub fn monitors(&self) -> Result<(Vec<Monitor>, u32), String> {
+        let Some(monitor) = &self.monitor else {
+            return Ok((Vec::new(), 0));
+        };
+        let on = lock(monitor).id;
+        let all = lock(&self.windows).monitors()?;
+        // For when it is gone, or looks different.
+        if let Some(now) = all.iter().find(|it| it.id == on) {
+            lock(monitor).clone_from(now);
+        }
+        Ok((all, on))
+    }
+
+    /// Uses `monitor` from here on: its picture, and a mouse and keyboard that reach it. The mouse goes
+    /// there too, as the focus may follow it.
+    pub fn turn_to(&self, monitor: &Monitor) -> Result<(), String> {
+        let Some(used) = &self.monitor else {
+            return Ok(());
+        };
+        let mut input = lock(&self.input);
+        let mut eye = self.host.eye(&self.dir, monitor.id)?;
+        let (pixels, size) = first(&mut eye)?;
+        let hands = self.host.hands(&self.dir, monitor.id)?;
+        let middle = shown_size(size).map(|side| side / 2);
+        input.take_up(hands, shown_size(size));
+        self.screen.turn_to(monitor.id, pixels, size);
+        lock(used).clone_from(monitor);
+        let screen = Arc::downgrade(&self.screen);
+        thread::Builder::new()
+            .name("computer-screen".to_owned())
+            .spawn(move || follow(&screen, eye, FRAME, || {}))
+            .map_err(text)?;
+        input.acting(|input| input.move_to(middle))
+    }
+
+    /// Goes to a screen that is left if the one in use is gone, and says so.
+    pub fn stay(&self) -> Result<Option<String>, String> {
+        let (all, on) = self.monitors()?;
+        let Some(used) = &self.monitor else {
+            return Ok(None);
+        };
+        let there = all.iter().find(|it| it.id == on);
+        if there.is_some() && self.screen.picture().is_ok() {
+            return Ok(None);
+        }
+        let name = lock(used).name.clone();
+        let windows = self.windows()?;
+        let front = windows.iter().find(|window| window.focused);
+        let front = front.and_then(|window| all.iter().find(|it| window.on.contains(&it.id)));
+        let left = there.or(front).or(all.first());
+        let left = left.ok_or("the computer has no screen any more")?;
+        self.turn_to(left)?;
+        Ok(there
+            .is_none()
+            .then(|| format!("; {name} is gone, this is {}", left.name)))
+    }
+
+    /// Goes to the screen with the window in front, if it has come there since `before` was, or if what was
+    /// done goes to that window wherever it is, as keys do.
+    pub fn follow_front(&self, before: Option<u64>, goes_there: bool) -> Result<(), String> {
+        let (all, on) = self.monitors()?;
+        if all.len() < 2 {
+            return Ok(());
+        }
+        let front = || Ok::<_, String>(self.windows()?.into_iter().find(|window| window.focused));
+        let Some(window) = front()?.filter(|it| goes_there || Some(it.id) != before) else {
+            return Ok(());
+        };
+        if window.on.is_empty() || window.on.contains(&on) {
+            return Ok(());
+        }
+        if let Some(there) = all.iter().find(|it| window.on.contains(&it.id)) {
+            self.turn_to(there)?;
+            // The mouse may have come over another one.
+            thread::sleep(Duration::from_millis(50));
+            if front()?.is_none_or(|now| now.id != window.id) {
+                self.focus(window.id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What an answer says of the screens: of which one the picture is, and which others there are.
+    pub fn screens(&self) -> Result<(String, String), String> {
+        let (all, on) = self.monitors()?;
+        let here = all.iter().find(|it| it.id == on).filter(|_| all.len() > 1);
+        let Some(here) = here else {
+            return Ok(Default::default());
+        };
+        let others = all.iter().filter(|it| it.id != on).map(|it| {
+            let [width, height] = it.size;
+            format!("{} ({width}x{height}, {})", it.name, it.beside(here))
+        });
+        let others = others.collect::<Vec<_>>().join(" and ");
+        Ok((
+            format!(" of {}", here.name),
+            format!("; also there: {others}"),
+        ))
+    }
+
+    /// Where a window is, where that is not clear.
+    pub fn place(&self, window: &Window) -> Result<String, String> {
+        let (all, on) = self.monitors()?;
+        if all.len() < 2 {
+            return Ok(String::new());
+        }
+        let on = if window.on.contains(&on) {
+            Some(&on)
+        } else {
+            window.on.first()
+        };
+        let there = all.iter().find(|it| Some(&it.id) == on);
+        Ok(there.map_or(", hidden".to_owned(), |it| format!(" on {}", it.name)))
     }
 
     /// Brings a window to the front.

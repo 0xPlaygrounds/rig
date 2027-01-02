@@ -12,7 +12,8 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
 };
 
 use super::connect;
-use crate::desk::Window;
+use super::outputs::Outputs;
+use crate::desk::{Monitor, Window};
 use crate::screen::text;
 
 pub struct Windows {
@@ -22,7 +23,8 @@ pub struct Windows {
 }
 
 #[derive(Default)]
-struct Open {
+pub struct Open {
+    pub outputs: Outputs,
     windows: Vec<(ZwlrForeignToplevelHandleV1, Window)>,
     /// How many there ever were: a number is never used again.
     ever: u64,
@@ -32,12 +34,24 @@ impl Windows {
     pub fn connect(socket: Option<&Path>) -> Result<Self, String> {
         let (globals, queue) = connect::<Open>(socket)?;
         let handle = queue.handle();
+        // Before the windows, as each says which of them it is on.
+        let mut open = Open::default();
+        open.outputs.begin(&globals, &handle);
         let _: ZwlrForeignToplevelManagerV1 = globals.bind(&handle, 1..=3, ()).map_err(text)?;
         Ok(Self {
             seat: globals.bind(&handle, 1..=1, ()).map_err(text)?,
-            open: Open::default(),
+            open,
             queue,
         })
+    }
+
+    /// The screens there are now.
+    pub fn monitors(&mut self) -> Result<Vec<Monitor>, String> {
+        // A new one tells of itself only once it is asked.
+        for _ in 0..2 {
+            self.queue.roundtrip(&mut self.open).map_err(text)?;
+        }
+        Ok(self.open.outputs.list())
     }
 
     pub fn list(&mut self) -> Result<Vec<Window>, String> {
@@ -60,6 +74,15 @@ impl Windows {
     }
 }
 
+impl Open {
+    /// No window is on the screen `id` any more.
+    pub fn leaves(&mut self, id: u32) {
+        for (_, window) in &mut self.windows {
+            window.on.retain(|on| *on != id);
+        }
+    }
+}
+
 impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for Open {
     fn event(
         open: &mut Self,
@@ -76,6 +99,7 @@ impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for Open {
                 app: String::new(),
                 title: String::new(),
                 focused: false,
+                on: Vec::new(),
             };
             open.windows.push((toplevel, window));
         }
@@ -105,6 +129,14 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for Open {
             return;
         };
         match event {
+            Event::OutputEnter { output } => {
+                let on = open.outputs.id(&output);
+                window.on.extend(on.filter(|on| !window.on.contains(on)));
+            }
+            Event::OutputLeave { output } => {
+                let on = open.outputs.id(&output);
+                window.on.retain(|it| Some(*it) != on);
+            }
             Event::Title { title } => window.title = title,
             Event::AppId { app_id } => window.app = app_id,
             Event::State { state } => {
@@ -117,7 +149,5 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for Open {
         }
     }
 }
-
-ignore_registry!(Open);
 
 delegate_noop!(Open: ignore WlSeat);

@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use rig_harness_test_support::scratch_dir;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::super::agent::{Agent, run};
 use super::super::until;
@@ -44,7 +44,10 @@ impl Two {
         for (kind, (screen, _)) in [("red", LOW), ("green", HIGH)] {
             two.sway(&format!("focus output {screen}"));
             assert_eq!(open(&two.desktop, &two.pad(kind).argv()), Ok(None));
-            two.pad(kind).part("window");
+            let [width, height] = if kind == "red" { LOW.1 } else { [1920, 1080] };
+            until("the pad to fill its screen", || {
+                (two.size(kind)? == [width, height]).then_some(())
+            });
         }
         Some(two)
     }
@@ -71,6 +74,18 @@ impl Two {
 
     fn agent(&self) -> Agent {
         Agent::new(&self.desktop.desk().host)
+    }
+
+    /// How large a pad is, once it fills a screen.
+    fn size(&self, kind: &str) -> Option<[u32; 2]> {
+        let places = format!("{}.places", self.file(kind).display());
+        let places: Value = serde_json::from_str(&fs::read_to_string(places).ok()?).ok()?;
+        let size = places.get("window")?.as_array()?.iter().skip(2);
+        let size: Vec<_> = size
+            .filter_map(Value::as_u64)
+            .map(|side| side as u32)
+            .collect();
+        size.try_into().ok()
     }
 
     /// What a pad wrote down since it was last asked, once there are so many lines.
@@ -250,7 +265,7 @@ fn a_screen_can_go_and_come_and_turn() {
     // Turned, it is upright all the same, and a place is where it is seen.
     two.sway("output HEADLESS-2 transform 90");
     until("the pad to be tall", || {
-        let [.., width, height] = two.pad("green").part("window");
+        let [width, height] = two.size("green")?;
         (height > width).then_some(())
     });
     let stale = agent.does(json!({"action": "click", "at": [10, 10]}));
@@ -267,8 +282,7 @@ fn a_screen_can_go_and_come_and_turn() {
     // Another scale of the same screen.
     two.sway("output HEADLESS-2 transform normal scale 2");
     until("the pad to be small", || {
-        let [.., width, _] = two.pad("green").part("window");
-        (width == 960).then_some(())
+        (two.size("green")? == [960, 540]).then_some(())
     });
     says(&agent.done(json!({"action": "look"})), HIGH);
     agent.click([800, 450]);

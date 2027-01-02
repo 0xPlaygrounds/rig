@@ -1,12 +1,18 @@
 //! Seeing a screen, through wlr's screencopy.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::thread;
+use std::time::Duration;
 
 use wayland_client::protocol::{
-    wl_buffer::WlBuffer, wl_output::WlOutput, wl_shm, wl_shm::WlShm, wl_shm_pool::WlShmPool,
+    wl_buffer::WlBuffer,
+    wl_output::{Event as OutputEvent, Transform, WlOutput},
+    wl_shm,
+    wl_shm::WlShm,
+    wl_shm_pool::WlShmPool,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols_wlr::screencopy::v1::client::{
@@ -15,6 +21,7 @@ use wayland_protocols_wlr::screencopy::v1::client::{
 };
 
 use super::connect;
+use super::outputs::{hangs, lies, output};
 use crate::screen::text;
 
 /// The shape the compositor gives a picture in: format, width, height and bytes a row.
@@ -30,7 +37,12 @@ pub struct Eye {
     shm: WlShm,
     memory: File,
     buffer: Option<(WlBuffer, Layout)>,
+    /// How often in a row the compositor could not copy the screen.
+    failed: u32,
 }
+
+/// How many pictures in a row may fail.
+const PATIENT: u32 = 20;
 
 /// What the compositor said about the frame asked for.
 #[derive(Default)]
@@ -39,12 +51,15 @@ struct Seen {
     listed: bool,
     upside_down: bool,
     copied: Option<bool>,
+    /// How the screen hangs, and its own width and height.
+    hangs: Option<Transform>,
+    pixels: [u32; 2],
 }
 
 impl Eye {
-    /// Looks at the first screen there, keeping its memory in `dir`.
-    pub fn connect(socket: Option<&Path>, dir: &Path) -> Result<Self, String> {
-        let (globals, queue) = connect::<Seen>(socket)?;
+    /// Looks at the screen `on`, keeping its memory in `dir`.
+    pub fn connect(socket: Option<&Path>, dir: &Path, on: u32) -> Result<Self, String> {
+        let (globals, mut queue) = connect::<Seen>(socket)?;
         let handle = queue.handle();
         let path = dir.join("picture");
         let memory = File::options()
@@ -52,13 +67,19 @@ impl Eye {
             .write(true)
             .create_new(true)
             .open(&path);
+        // It stays as long as it is open, and another eye begins anew.
+        fs::remove_file(&path).ok();
+        let output = output(&globals, &handle, on)?;
+        let mut seen = Seen::default();
+        queue.roundtrip(&mut seen).map_err(text)?;
         Ok(Self {
             copier: globals.bind(&handle, 3..=3, ()).map_err(text)?,
-            output: globals.bind(&handle, 1..=1, ()).map_err(text)?,
+            output,
             shm: globals.bind(&handle, 1..=1, ()).map_err(text)?,
             memory: memory.map_err(text)?,
             buffer: None,
-            seen: Seen::default(),
+            failed: 0,
+            seen,
             queue,
         })
     }
@@ -67,10 +88,19 @@ impl Eye {
     pub fn next(&mut self) -> Result<Option<(Vec<u8>, [u32; 2])>, String> {
         use wl_shm::Format as F;
         let handle = self.queue.handle();
-        self.seen = Seen::default();
+        let Seen { hangs, pixels, .. } = self.seen;
+        self.seen = Seen {
+            hangs,
+            pixels,
+            ..Seen::default()
+        };
         let frame = self.copier.capture_output(1, &self.output, &handle, ());
-        while !self.seen.listed {
+        while !self.seen.listed && self.seen.copied.is_none() {
             self.queue.blocking_dispatch(&mut self.seen).map_err(text)?;
+        }
+        if self.seen.copied.is_some() {
+            frame.destroy();
+            return self.fails();
         }
         let Some(layout @ Layout(WEnum::Value(format), width, height, stride)) = self.seen.layout
         else {
@@ -107,8 +137,10 @@ impl Eye {
         }
         frame.destroy();
         if self.seen.copied != Some(true) {
-            return Err("the compositor could not copy the screen".to_owned());
+            self.buffer = None;
+            return self.fails();
         }
+        self.failed = 0;
         let mut pixels = vec![0; bytes as usize];
         self.memory.read_exact_at(&mut pixels, 0).map_err(text)?;
         // Graphics cards give red first.
@@ -124,7 +156,72 @@ impl Eye {
             let rows = pixels.chunks(stride as usize).rev();
             pixels = rows.flatten().copied().collect();
         }
-        Ok(Some((pixels, [width, height])))
+        let hangs = self.seen.hangs.unwrap_or(Transform::Normal);
+        // Some compositors turn it themselves.
+        let turned = lies(hangs) && self.seen.pixels == [height, width];
+        if hangs == Transform::Normal || turned {
+            return Ok(Some((pixels, [width, height])));
+        }
+        Ok(Some(upright(&pixels, [width, height], hangs)))
+    }
+
+    /// A screen that is being changed has no picture for a moment. One that is gone never again.
+    fn fails(&mut self) -> Result<Option<(Vec<u8>, [u32; 2])>, String> {
+        self.failed += 1;
+        if self.failed > PATIENT {
+            return Err("the compositor could not copy the screen".to_owned());
+        }
+        thread::sleep(Duration::from_millis(50));
+        Ok(None)
+    }
+}
+
+/// The picture of a screen of this `width` and height that hangs turned or mirrored, as who sits before
+/// it sees it.
+fn upright(pixels: &[u8], [width, height]: [u32; 2], hangs: Transform) -> (Vec<u8>, [u32; 2]) {
+    use Transform as T;
+    let pixels = pixels.as_chunks::<4>().0;
+    let size = if lies(hangs) {
+        [height, width]
+    } else {
+        [width, height]
+    };
+    let mut seen = Vec::with_capacity(pixels.len() * 4);
+    for y in 0..size[1] {
+        for x in 0..size[0] {
+            let mirrored = matches!(
+                hangs,
+                T::Flipped | T::Flipped90 | T::Flipped180 | T::Flipped270
+            );
+            let x = if mirrored { size[0] - 1 - x } else { x };
+            let [x, y] = match hangs {
+                T::_90 | T::Flipped90 => [width - 1 - y, x],
+                T::_180 | T::Flipped180 => [width - 1 - x, height - 1 - y],
+                T::_270 | T::Flipped270 => [y, height - 1 - x],
+                _ => [x, y],
+            };
+            let pixel = pixels.get((y * width + x) as usize);
+            seen.extend_from_slice(pixel.unwrap_or(&[0, 0, 0, 255]));
+        }
+    }
+    (seen, size)
+}
+
+impl Dispatch<WlOutput, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        _: &WlOutput,
+        event: OutputEvent,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let Some(hangs) = hangs(&event) {
+            seen.hangs = Some(hangs);
+        }
+        if let OutputEvent::Mode { width, height, .. } = event {
+            seen.pixels = [width, height].map(|side| side.max(0) as u32);
+        }
     }
 }
 
@@ -161,7 +258,6 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for Seen {
     }
 }
 
-delegate_noop!(Seen: ignore WlOutput);
 delegate_noop!(Seen: ignore WlShm);
 delegate_noop!(Seen: ignore WlShmPool);
 delegate_noop!(Seen: ignore WlBuffer);

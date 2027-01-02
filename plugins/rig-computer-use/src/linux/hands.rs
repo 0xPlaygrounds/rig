@@ -20,6 +20,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 };
 
 use super::connect;
+use super::outputs::output;
 use crate::input::{Button, Held, Stroke, pause, typed};
 use crate::screen::text;
 
@@ -53,11 +54,11 @@ pub struct Hands {
 impl Hands {
     /// Plugs them into the compositor at `socket`, or else the person's own. `keymap` is where to
     /// keep a file.
-    pub fn connect(socket: Option<&Path>, keymap: PathBuf) -> Result<Self, String> {
+    pub fn connect(socket: Option<&Path>, keymap: PathBuf, on: u32) -> Result<Self, String> {
         let (globals, queue) = connect::<Deaf>(socket)?;
         let handle = queue.handle();
         let seat: WlSeat = globals.bind(&handle, 1..=1, ()).map_err(text)?;
-        let output: WlOutput = globals.bind(&handle, 1..=1, ()).map_err(text)?;
+        let output = output(&globals, &handle, on)?;
         let mice: ZwlrVirtualPointerManagerV1 = globals.bind(&handle, 1..=2, ()).map_err(text)?;
         let keyboards: ZwpVirtualKeyboardManagerV1 =
             globals.bind(&handle, 1..=1, ()).map_err(text)?;

@@ -16,7 +16,7 @@ use serde::Deserialize;
 
 use crate::desk::{Desk, Place, open};
 use crate::input::{Button, chord};
-use crate::screen::{Shot, Wait, lock, png, rows, shown_size, within_picture};
+use crate::screen::{Picture, Shot, Wait, lock, png, rows, shown_size, within_picture};
 
 /// How many steps one call may have.
 const MOST_STEPS: usize = 10;
@@ -94,6 +94,8 @@ pub struct ActArgs {
     pub hold: Option<String>,
     /// For `focus`: a window's number.
     pub window: Option<u64>,
+    /// For `look`: another screen, by its name.
+    pub screen: Option<String>,
     /// For `look`: only this `[x, y, width, height]`, enlarged. Places stay those of the whole picture.
     pub region: Option<[u32; 4]>,
     /// For `steps`: 1 to 10 of them. They stop early if another window comes to the front.
@@ -178,6 +180,11 @@ impl Act {
     fn points(self) -> bool {
         matches!(self, Self::Click | Self::Move | Self::Drag | Self::Scroll)
     }
+
+    /// Whether it is for the window in front, wherever that is.
+    fn goes_to_front(self) -> bool {
+        matches!(self, Self::Focus | Self::Type | Self::Key)
+    }
 }
 
 fn needed<T>(value: Option<T>, name: &str) -> Result<T, String> {
@@ -206,14 +213,28 @@ pub fn answer(
 ) -> Result<ToolOutput, String> {
     let desk = place.desk();
     let program = args.argv.as_ref().filter(|argv| !argv.is_empty());
+    let mut note = desk.stay()?.unwrap_or_default();
     let mut since = desk.screen.picture()?.count;
-    let mut note = String::new();
+    let before = in_front(desk)?;
     match args.action {
         Act::Open => {
             if let Some(argv) = program
                 && let Some(said) = open(place, argv)?
             {
-                note = format!("; {said}");
+                note.push_str(&format!("; {said}"));
+            }
+        }
+        Act::Look => {
+            if let Some(name) = &args.screen {
+                let (all, on) = desk.monitors()?;
+                let names: Vec<_> = all.iter().map(|it| it.name.as_str()).collect();
+                let found = all.iter().find(|it| it.name.eq_ignore_ascii_case(name));
+                let found = found.ok_or_else(|| {
+                    format!("there is no screen `{name}`, only {}", names.join(" and "))
+                })?;
+                if found.id != on {
+                    desk.turn_to(found)?;
+                }
             }
         }
         Act::Steps => {
@@ -221,11 +242,16 @@ pub fn answer(
             if !(1..=MOST_STEPS).contains(&steps.len()) {
                 return Err(format!("`steps` takes 1 to {MOST_STEPS} of them"));
             }
-            (note, since) = follow(desk, steps, lock(seen).as_ref())?;
+            let (said, from) = follow(desk, steps, lock(seen).as_ref())?;
+            note.push_str(&said);
+            since = from;
         }
-        _ => perform(desk, &args.step())?,
+        _ => perform(desk, &args.step(), lock(seen).as_ref())?,
     }
     wait(args.wait_ms)?;
+    if args.action != Act::Look {
+        desk.follow_front(before, args.action.goes_to_front())?;
+    }
     // Only looked at, the screen need not change first.
     let looks = match args.action {
         Act::Look => true,
@@ -244,9 +270,9 @@ pub fn answer(
         Some(region) => {
             let picture = desk.screen.settled(since, done, wait)?;
             let (pixels, size, times) = picture.closer(region)?;
-            note = format!(
+            note.push_str(&format!(
                 "; only {region:?} of it, {times} times as large. Places stay those of the whole"
-            );
+            ));
             (png(&pixels, size)?, shown_size(picture.size))
         }
         None => {
@@ -262,15 +288,17 @@ pub fn answer(
         }
     };
     let tool = place.tool_name();
-    let mut said = format!("{tool}: {width}x{height}{by}{note}. Windows:");
+    let (here, others) = desk.screens()?;
+    let mut said = format!("{tool}: {width}x{height}{here}{by}{note}{others}. Windows:");
     let windows = desk.windows()?;
     if windows.is_empty() {
         said.push_str(" none");
     }
     for window in windows {
         let front = if window.focused { ", in front" } else { "" };
+        let place = desk.place(&window)?;
         said.push_str(&format!(
-            "\n#{} {} “{}”{front}",
+            "\n#{} {} “{}”{place}{front}",
             window.id, window.app, window.title
         ));
     }
@@ -306,24 +334,18 @@ fn within<T: PartialOrd + Display>(
 /// Does `steps` until one should not or cannot be done; what became of them, and the picture before
 /// the last. `seen` is what the agent chose them by.
 fn follow(desk: &Desk, steps: &[Step], seen: Option<&Seen>) -> Result<(String, u64), String> {
-    let in_front = || {
-        let windows = desk.windows()?;
-        Ok::<_, String>(
-            windows
-                .iter()
-                .find(|window| window.focused)
-                .map(|window| window.id),
-        )
-    };
-    let mut front = in_front()?;
+    let mut front = in_front(desk)?;
     let mut since = desk.screen.picture()?.count;
     for (done, step) in steps.iter().enumerate() {
         let stopped = |why: &str| Ok((format!("; stopped before step {}: {why}", done + 1), since));
-        if in_front()? != front {
+        if in_front(desk)? != front {
             return stopped("another window came to the front");
         }
         if let Some(area) = step.unchanged {
             let now = desk.screen.picture()?;
+            if let Err(why) = same_screen(seen, &now) {
+                return stopped(&why);
+            }
             let mouse = lock(&desk.input).at;
             let (now, size) = now.shown();
             let same = seen
@@ -335,7 +357,7 @@ fn follow(desk: &Desk, steps: &[Step], seen: Option<&Seen>) -> Result<(String, u
             }
         }
         let before = desk.screen.picture()?.count;
-        if let Err(why) = perform(desk, step).and_then(|()| wait(step.wait_ms)) {
+        if let Err(why) = perform(desk, step, seen).and_then(|()| wait(step.wait_ms)) {
             return stopped(&why);
         }
         since = before;
@@ -351,18 +373,44 @@ fn follow(desk: &Desk, steps: &[Step], seen: Option<&Seen>) -> Result<(String, u
             desk.screen.settled(since, done, step.wait())?;
         }
         if step.action == Act::Focus {
-            front = in_front()?;
+            front = in_front(desk)?;
+            desk.follow_front(None, true)?;
         }
     }
     Ok((format!("; did all {} steps", steps.len()), since))
 }
 
-/// Does one act on the open windows.
-fn perform(desk: &Desk, step: &Step) -> Result<(), String> {
-    let size = shown_size(desk.screen.picture()?.size);
+/// The window in front.
+fn in_front(desk: &Desk) -> Result<Option<u64>, String> {
+    let windows = desk.windows()?;
+    let front = windows.iter().find(|window| window.focused);
+    Ok(front.map(|window| window.id))
+}
+
+/// Whether places in what the agent saw last are places on what is there now.
+fn same_screen(seen: Option<&Seen>, now: &Picture) -> Result<(), String> {
+    let same = |seen: &Seen| seen.shot.on == now.on && seen.shot.size == shown_size(now.size);
+    if seen.is_none_or(same) {
+        return Ok(());
+    }
+    Err(
+        "places belong to the last picture, and the screen is another one now: `look` first"
+            .to_owned(),
+    )
+}
+
+/// Does one act on the open windows. `seen` is what the agent chose a place by.
+fn perform(desk: &Desk, step: &Step, seen: Option<&Seen>) -> Result<(), String> {
     let held = step.hold.as_deref().map(chord).transpose()?;
     let held = held.unwrap_or_default();
+    // Held for all of it: no other screen comes in between.
     let mut input = lock(&desk.input);
+    let now = desk.screen.picture()?;
+    let size = shown_size(now.size);
+    if step.action.points() {
+        same_screen(seen, &now)?;
+        input.size = size;
+    }
     match step.action {
         Act::Look => Ok(()),
         Act::Click => {

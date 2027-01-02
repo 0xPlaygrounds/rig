@@ -171,7 +171,7 @@ pub enum Button {
 pub struct Input {
     hands: Hands,
     /// The size of the picture that places are in.
-    size: [u32; 2],
+    pub size: [u32; 2],
     /// Whoever sits there, if this is their computer: input ends when they touch theirs.
     person: Option<Arc<Person>>,
     /// Where the mouse is.
@@ -193,6 +193,11 @@ impl Input {
             at: [0, 0],
             done: Instant::now(),
         }
+    }
+
+    /// Another mouse and keyboard, for a picture of `size`.
+    pub fn take_up(&mut self, hands: Hands, size: [u32; 2]) {
+        (self.hands, self.size) = (hands, size);
     }
 
     /// Does `work`, all of it input, and says whether the person let it.
