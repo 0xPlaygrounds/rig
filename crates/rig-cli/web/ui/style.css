@@ -200,6 +200,21 @@ pre, code, .tool { font-variant-ligatures: none; }
 .session-command input { min-width: 0; color: var(--warm); }
 .session-command .reply { grid-column: 1 / -1; white-space: pre-wrap; overflow-wrap: anywhere; }
 
+
+/* kin.js: the helpers of the agent in sight, above the names, and smaller than those. */
+#kin { flex: none; display: flex; flex-wrap: wrap; max-height: calc(2 * var(--row)); overflow-y: auto; padding-left: 2ch; background: var(--back); border-top: 1px solid var(--line); scrollbar-width: none; }
+#kin[hidden] { display: none; }
+#kin button { display: flex; align-items: center; gap: .6ch; height: var(--row); max-width: 30ch; padding: 0 1ch; color: var(--grey); font-size: .9em; }
+#kin .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#kin button:hover { color: var(--text); }
+#kin [aria-current=true] { background: var(--text); color: var(--back); }
+#kin [data-state=Waiting] .mark, #kin [data-state=Failed] .mark { color: var(--warm); font-weight: 700; }
+
+/* line.js: the files after @. */
+#files { max-height: calc(8 * var(--row)); }
+#files > div { padding: 0 1ch 0 3ch; line-height: var(--row); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--grey); cursor: pointer; }
+#files > [aria-selected=true] { background: var(--band); color: var(--text); }
+@media (any-pointer: coarse) { #files > div { line-height: calc(1.6 * var(--row)); } #kin button { height: calc(1.4 * var(--row)); } }
 /* Running work */
 .tool .progress, .tool .ended { color: var(--text); }
 .tool .printing { max-height: calc(6 * var(--row)); overflow: auto; white-space: pre-wrap; display: flex; flex-direction: column-reverse; }
@@ -249,3 +264,4 @@ pre, code, .tool { font-variant-ligatures: none; }
 .held-terminal.over { position: fixed; inset: 0 0 calc(3 * var(--row)); max-height: none; z-index: 2; display: flex; flex-direction: column; }
 .held-terminal .title { color: var(--warm); }
 .held-terminal .output { flex: 1; min-height: 0; white-space: pre; overflow: auto; }
+

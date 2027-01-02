@@ -52,6 +52,7 @@ impl Actions {
 }
 
 pub(super) fn install(app: &mut App) -> Actions {
+    line::install(app);
     questions::install(app);
     let (send, jobs) = mpsc::channel::<Job>();
     let jobs = Mutex::new(jobs);
@@ -153,6 +154,14 @@ fn execute(world: &mut World, entity: Entity, command: &SessionCommand) -> Reply
                 rows: *rows,
             },
         ),
+        SessionCommand::Tree => Reply::Command(json!({"ok":line::tree(world)})),
+        SessionCommand::Complete { text } => {
+            Reply::Command(json!({"ok":line::complete(world, entity, text)}))
+        }
+        SessionCommand::Writing => Reply::Command(json!({"ok":line::writing(world)})),
+        SessionCommand::Unsent { newest } => {
+            Reply::Command(json!({"ok":line::unsent(world, entity, *newest)}))
+        }
         SessionCommand::Work => Reply::Command(json!({"ok": super::work::read(world, entity)})),
         SessionCommand::Rename { name, session } => profile::rename(world, entity, name, *session),
         SessionCommand::Picker => pick::show(world, entity),
@@ -173,11 +182,6 @@ fn execute(world: &mut World, entity: Entity, command: &SessionCommand) -> Reply
             choices,
             text,
         } => questions::answer(world, entity, question, choices, text.as_deref()),
-        SessionCommand::Tree => Reply::Command(json!({"ok":line::tree(world)})),
-        SessionCommand::Complete { text } => {
-            Reply::Command(json!({"ok":line::complete(world, entity, text)}))
-        }
-        SessionCommand::Writing => Reply::Command(json!({"ok":line::writing(world)})),
         SessionCommand::Commands => {
             let mut commands: Vec<_> = world
                 .query::<(&Name, &SlashCommand)>()

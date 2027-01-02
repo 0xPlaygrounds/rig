@@ -393,7 +393,7 @@ const hear = {
   turn({ target: next }) { show(agents.find(({ target }) => target === next)) },
   /** The person wants to see the foxes. */
   foxes() { family.open(hers ?? INK) },
-  drafts({ drafts }) { box.drafts(drafts) },
+  drafts({ drafts, carets }) { box.drafts(drafts, carets) },
   chat(chat) {
     // Else it is of one that was in sight before.
     if (!box.isOf(chat.target)) return

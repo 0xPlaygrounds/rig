@@ -357,7 +357,14 @@ fn a_session_gets_one_question_at_a_time_and_rest_when_it_is_busy() {
 fn what_one_may_not_read_any_more_is_gone_and_ones_own_words_are_not() {
     let mut page = page();
     let (target, text) = (key(&target("a")), "half".to_owned());
-    page.act(Action::Draft { target, text }, String::new());
+    page.act(
+        Action::Draft {
+            target,
+            text,
+            at: None,
+        },
+        String::new(),
+    );
     show(&mut page, "b");
     page.round();
     answer(&mut page, snapshot(3, 0, &["secret"]));
@@ -544,7 +551,7 @@ fn what_is_told_of_rows_and_messages_names_the_agent() {
 /// What is in the boxes of a page that is new.
 fn drafts(page: &mut Page) -> Vec<String> {
     let all = page.all().into_iter().find_map(|tell| match tell {
-        Tell::Drafts { drafts } => Some(drafts),
+        Tell::Drafts { drafts, .. } => Some(drafts),
         _ => None,
     });
     all.unwrap_or_default().into_values().collect()
@@ -740,6 +747,7 @@ fn an_agent_is_in_sight_without_a_choice_and_stays_so() {
         Action::Draft {
             target: b.clone(),
             text,
+            at: None,
         },
         String::new(),
     );
@@ -794,6 +802,7 @@ fn a_machine_that_was_taken_out_gets_nothing_once_it_is_back() {
     let draft = Action::Draft {
         target: a.clone(),
         text: "half".to_owned(),
+        at: None,
     };
     assert!(page.act(draft, String::new()));
     page.companion(Some(target("a")));
@@ -885,7 +894,14 @@ fn a_refused_message_stays_and_holds_up_nobody() {
 fn a_message_leaves_a_draft_that_is_something_else() {
     let mut page = page();
     let (target, text) = (key(&target("a")), "for later".to_owned());
-    page.act(Action::Draft { target, text }, String::new());
+    page.act(
+        Action::Draft {
+            target,
+            text,
+            at: None,
+        },
+        String::new(),
+    );
     prompt(&mut page, "1", "now");
     assert_eq!(drafts(&mut page), ["for later"]);
     prompt(&mut page, "2", "for later");

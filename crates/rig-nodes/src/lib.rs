@@ -70,6 +70,20 @@ pub enum SessionCommand {
         cols: u16,
         rows: u16,
     },
+    /// Which agent each one belongs to, and which have work in the background.
+    Tree,
+    /// The files that `@` and what follows it can mean, at the end of `text`.
+    Complete {
+        text: String,
+    },
+    /// What the line to write in goes by: the person's own keys, and what they
+    /// wrote before in this project, the newest last.
+    Writing,
+    /// Gives back words of a person that no model got, and that none gets then: all that
+    /// wait for the agent or that a stopped turn left over, or the `newest` alone.
+    Unsent {
+        newest: bool,
+    },
     Run {
         line: String,
     },
@@ -102,15 +116,6 @@ pub enum SessionCommand {
         choices: Vec<String>,
         text: Option<String>,
     },
-    /// Which agent each one belongs to, and which have work in the background.
-    Tree,
-    /// The files that `@` and what follows it can mean, at the end of `text`.
-    Complete {
-        text: String,
-    },
-    /// What the line to write in goes by: the person's own keys, and what they
-    /// wrote before in this project, the newest last.
-    Writing,
 }
 
 impl SessionCommand {
@@ -122,11 +127,12 @@ impl SessionCommand {
             | Self::TerminalKey { .. }
             | Self::TerminalPaste { .. }
             | Self::TerminalSize { .. } => 32,
+            Self::Tree | Self::Complete { .. } | Self::Writing => 2,
+            Self::Unsent { .. } => 2048,
             Self::Work => 64,
             Self::Picker | Self::Choose { .. } | Self::Cancel { .. } => 4,
             Self::Question | Self::Answer { .. } => 8,
             Self::Rename { .. } | Self::ModelOptions | Self::Model { .. } => 16,
-            Self::Tree | Self::Complete { .. } | Self::Writing => 2,
         }
     }
 

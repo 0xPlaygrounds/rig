@@ -49,7 +49,7 @@ export const line = page => {
     // No name of a file is longer, and the whole of a long message is nobody's business here.
     const from = Math.max(0, before.length - 1000)
     let told
-    try { told = await ask({ op: 'complete', text: before.slice(from) }, target) } catch { told = { items: [] } }
+    try { told = await ask({ op: 'complete', text: before.slice(from) }, target) } catch (error) { console.warn(`no files: ${error?.text ?? error?.message ?? error} (${error?.why ?? ""})`); told = { items: [] } }
     if (mine !== asked || page.target !== target) return
     items = told.items ?? []
     start = from + (told.start ?? 0)
@@ -99,10 +99,30 @@ export const line = page => {
     Object.assign(walk, { at, shows: text })
     close()
   }
+  // --- words that no model got yet
+  const waits = () => page.rows.some(({ kind }) => kind === 'waiting')
+  /** Takes them back, before what is in the line. One of them if `newest`. */
+  async function takeBack(newest) {
+    const { target } = page
+    const { texts = [] } = await ask({ op: 'unsent', newest }, target).catch(() => ({}))
+    if (!texts.length) return
+    if (page.target !== target) return page.notice(`Not sent: ${texts.join(' / ')}`)
+    page.write([...texts, page.line.value].filter(text => text.trim()).join('\n\n'), 0, page.line.value.length)
+  }
   /** Whether the caret is in the first line of what is written, or for -1 in the last. */
   const edge = (box, by) => box.selectionStart === box.selectionEnd && !(by > 0 ? box.value.slice(0, box.selectionStart) : box.value.slice(box.selectionEnd)).includes('\n')
 
   let last = [null, null]
+  /** Tells where the caret is in each line that is not empty, when it moved without a key that writes. */
+  let caret = ''
+  function leave() {
+    const { line: box, target } = page
+    const now = box?.value ? `${target} ${box.selectionStart}` : ''
+    if (now && now !== caret) page.send({ t: 'draft', target, text: box.value, at: box.selectionStart })
+    caret = now
+  }
+  page.$('composer').addEventListener('focusout', leave)
+  page.$('composer').addEventListener('keyup', event => { if (/^(Arrow|Home|End)/.test(event.key)) leave() })
   const tops = () => page.agents.filter(({ number }) => number)
   const top = () => { let agent = page.agent; for (let i = 0; i < 9 && agent?.of; i++) agent = page.agents.find(({ target }) => target === agent.of) ?? { ...agent, of: null }; return agent }
   const beside = by => { const all = tops(); const at = all.findIndex(({ target }) => target === top()?.target); if (all.length) page.show(all[(at + by + all.length) % all.length]) }
@@ -119,6 +139,8 @@ export const line = page => {
   return {
     hear: { chat: learn },
     mark() {
+      // Where the caret is matters when the person comes back.
+      if (page.target !== last[0]) leave()
       if (page.target !== last[0]) { last = [page.target, last[0]]; close() }
       learn()
     },
@@ -136,6 +158,13 @@ export const line = page => {
         if (plain && (key === 'Enter' || key === 'Tab')) return done(() => take(items[chosen]))
         if (plain && key === 'Escape') return done(close)
       }
+      if (plain && key === 'Escape' && page.agent?.turn && waits()) {
+        const { target, agent: { turn } } = page
+        // The turn is stopped once they are back, or soon all the same. However late they come, they are not lost.
+        const soon = new Promise(resolve => setTimeout(resolve, 800))
+        return done(() => Promise.race([takeBack(false), soon]).finally(() => page.send({ t: 'stop', target, turn })))
+      }
+      if (way === 1 && box.value === '' && waits()) return done(() => takeBack(true))
       if (only === 'j') return done(() => page.write('\n'))
       // With something selected it copies, as anywhere in a browser.
       if (only === 'c' && box.value && box.selectionStart === box.selectionEnd && getSelection().isCollapsed) return done(() => page.write('', 0, box.value.length))

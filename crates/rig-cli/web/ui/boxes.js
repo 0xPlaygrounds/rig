@@ -4,14 +4,18 @@
 
 export function boxes(make, send) {
   const all = new Map()
-  let drafts = {}
+  let [drafts, carets] = [{}, {}]
   const its = {
     /** Who is in sight. */
     target: null,
-    drafts(told) { drafts = told },
+    drafts(told, at = {}) { [drafts, carets] = [told, at] },
     /** The box of `whose`. */
     of(whose) {
-      if (!all.has(whose)) all.set(whose, Object.assign(make(whose), { value: drafts[whose] ?? '' }))
+      if (!all.has(whose)) {
+        const box = Object.assign(make(whose), { value: drafts[whose] ?? '' })
+        box.setSelectionRange?.(carets[whose] ?? box.value.length, carets[whose] ?? box.value.length)
+        all.set(whose, box)
+      }
       return all.get(whose)
     },
     /** Whether `whose`, whom Rig tells of, is in sight. If nobody is, it is from now on. */
@@ -23,7 +27,7 @@ export function boxes(make, send) {
       send({ t: 'show', target: whose })
       return true
     },
-    typed(whose) { send({ t: 'draft', target: whose, text: its.of(whose).value }) },
+    typed(whose) { send({ t: 'draft', target: whose, text: its.of(whose).value, at: its.of(whose).selectionStart ?? null }) },
     /** Sends what is in the box, if anything is. */
     enter(whose, more) {
       const box = its.of(whose)

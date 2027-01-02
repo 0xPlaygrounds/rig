@@ -1,5 +1,6 @@
 """Window calls against a local owner and one reached through the paired link."""
 import json
+import os
 import subprocess as sp
 from lab import LAB, Machine, pair, wait
 from pathlib import Path
@@ -15,6 +16,7 @@ def window(machine, run, session, new):
         page = browser.new_page()
         page.goto(Path(a.ask({'open': 'current'})).as_uri(), wait_until='commit')
         frame = page.frame_locator('iframe.shown')
+        # An agent of the other machine that ended stays while it is in sight.
         tabs = frame.locator(f'#agents button[title^="{machine.name} /"]')
         expect(tabs).to_have_count(2, timeout=20000)
         tabs.filter(has_text='billing api').click()
@@ -184,6 +186,64 @@ def window(machine, run, session, new):
         print('PASS', machine.name, 'one notification for an unseen question and a completed turn, none when disabled', flush=True)
 
 
+
+def types(machine, run, session, agent):
+    """The line to write in, in the window itself: files, words that wait, and the caret."""
+    from playwright.sync_api import sync_playwright, expect
+    demo = machine.work/'demo'
+    with sync_playwright() as pw:
+        for browser in (pw.chromium.launch(args=['--no-sandbox']), pw.firefox.launch()):
+            (demo/'release').unlink(missing_ok=True)
+            (demo/'effects').unlink(missing_ok=True)
+            page = browser.new_page()
+            page.on('console', lambda told: print('page:', told.text[:300], flush=True))
+            page.goto(Path(a.ask({'open': 'current'})).as_uri(), wait_until='commit')
+            frame = page.frame_locator('iframe.shown')
+            # One of the other machine that ended can still be there, and has the same name.
+            tab = frame.locator(f'#agents button[title^="{machine.name} /"]').filter(has_text='billing api')
+            tab.click(timeout=20000)
+            line = frame.locator('#line textarea:visible')
+            files = frame.locator('#files > div')
+            line.press_sequentially('see @ink')
+            expect(files).to_have_text(['src/ink.rs'], timeout=10000)
+            page.keyboard.press('Enter')
+            expect(line).to_have_value('see @src/ink.rs ')
+            page.keyboard.press('Control+c')
+            expect(line).to_have_value('')
+            run('send', session, 'PleaseRun and wait', agent)
+            expect(tab).to_have_attribute('data-state', 'Working', timeout=15000)
+            waiting = frame.locator('.user .by', has_text='waiting')
+            for text in ('the first', 'the second'):
+                line.press_sequentially(text)
+                page.keyboard.press('Tab')
+                expect(line).to_have_value('')
+            expect(waiting).to_have_count(2, timeout=10000)
+            page.keyboard.press('ArrowUp')
+            expect(line).to_have_value('the second', timeout=5000)
+            expect(waiting).to_have_count(1, timeout=10000)
+            page.keyboard.press('Escape')
+            expect(line).to_have_value('the first\n\nthe second', timeout=5000)
+            expect(waiting).to_have_count(0, timeout=10000)
+            expect(tab).not_to_have_attribute('data-state', 'Working', timeout=15000)
+            # No model got them, nor does one with the next message.
+            expect(frame.locator('#log .user', has_text='the first')).to_have_count(0)
+            expect(frame.locator('#log .user', has_text='the second')).to_have_count(0)
+            page.keyboard.press('Control+c')
+            line.press_sequentially('a draft')
+            page.keyboard.press('ArrowLeft')
+            page.keyboard.press('ArrowLeft')
+            page.wait_for_timeout(1000)
+            page.reload(wait_until='commit')
+            expect(line).to_have_value('a draft', timeout=20000)
+            line.focus()
+            page.keyboard.type('X')
+            expect(line).to_have_value('a draXft')
+            page.keyboard.press('Control+c')
+            page.wait_for_timeout(700)
+            browser.close()
+    print('PASS', machine.name, 'files, words that wait, and the caret, in the window', flush=True)
+
+
 def scenario():
     sp.run(['cargo', 'build', '--locked', '-p', 'rig-workspaces', '--no-default-features', '--bin', 'rig-hold'], check=True)
     fixture = LAB/'questions'
@@ -213,7 +273,7 @@ rig-harness = {{ path = "{harness}" }}
     request = dict(node=peer, session='', agent='', op='Sessions')
     wait(lambda: a.ask({'call': request}) == {'Sessions': []})
     failed = []
-    for machine in (a, b):
+    for machine in ((b,) if "ONLY" in os.environ else (a, b)):
         (machine.work/'demo').mkdir()
         args = [] if machine is a else ['--node', 'bravo']
 
@@ -324,6 +384,8 @@ rig-harness = {{ path = "{harness}" }}
             assert len(run('list')[0]['agents']) == 2
             print('PASS', machine.name, 'named agent, own working directory', flush=True)
             window(machine, run, row['id'], new['agent'])
+            types(machine, run, row['id'], row['agents'][0]['agent'])
+            notifications(machine, run, row['id'], new['agent'])
         except (AssertionError, sp.CalledProcessError) as error:
             failed.append((machine.name, str(error)))
         finally:

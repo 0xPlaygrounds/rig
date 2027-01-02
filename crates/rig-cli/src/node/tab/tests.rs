@@ -311,9 +311,14 @@ fn the_tab_is_found_again_and_drafts_with_it() {
     {
         let mut inner = seat.tab.lock();
         let text = "half".to_owned();
-        inner
-            .page
-            .act(Action::Draft { target, text }, String::new());
+        inner.page.act(
+            Action::Draft {
+                target,
+                text,
+                at: None,
+            },
+            String::new(),
+        );
         assert!(inner.keep());
     }
     let runtime = seat.running.runtime.handle();
@@ -500,6 +505,7 @@ fn a_machine_that_was_never_paired_is_the_same_after_a_restart() {
     let draft = Action::Draft {
         target: target.clone(),
         text: "half a thought".to_owned(),
+        at: None,
     };
     seat.tab.lock().page.act(draft, String::new());
     seat.tab.keep();
@@ -675,7 +681,7 @@ fn what_cannot_be_read_holds_up_nothing_else() {
 /// What is in the boxes of a page that is new.
 fn drafts(inner: &mut Inner) -> Vec<String> {
     let all = inner.page.all().into_iter().find_map(|tell| match tell {
-        Tell::Drafts { drafts } => Some(drafts),
+        Tell::Drafts { drafts, .. } => Some(drafts),
         _ => None,
     });
     all.unwrap_or_default().into_values().collect()

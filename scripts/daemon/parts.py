@@ -10,13 +10,16 @@ globalThis.sent = []; globalThis.asked = []
 globalThis.rig = { send: message => sent.push(structuredClone(message)), listen: hear => { globalThis.hear = hear }, call: async (target, request) => {
   asked.push([target, request])
   if (request.op === 'writing') return { keys: { next: 'f7', sub_next: 'f8' }, before: target === 'a' ? ['oldest', 'older\\nof two lines'] : [] }
+  if (request.op === 'unsent' && globalThis.lag) await new Promise(resolve => setTimeout(resolve, lag))
+  if (request.op === 'unsent') return { texts: request.newest ? [globalThis.waiting?.pop()].filter(Boolean) : (globalThis.waiting ?? []).splice(0) }
   if (request.op === 'complete') {
     if (request.text.endsWith('@slow')) { globalThis.slow = (globalThis.slow ?? 0) + 1; if (slow < 3) return { items: [], more: true, start: request.text.length - 5 } }
     const all = [['src/', '@src/', true], ['src/ink.rs', '@src/ink.rs', false], ['two words.md', '@"two words.md"', false]]
     const word = /@"?([^@]*)$/.exec(request.text)[1]
     return { more: false, start: request.text.lastIndexOf('@'), items: all.filter(([path]) => path.includes(word === 'slow' ? '' : word)).map(([path, text, folder]) => ({ path, text, folder })) }
   }
-  return {}
+  // What other parts ask for is not looked at here.
+  return { commands: [], notices: [], work: [], question: null, sections: [] }
 } }
 '''
 bad = []
@@ -130,6 +133,43 @@ with sync_playwright() as play:
         page.keyboard.press('ArrowUp')
         check('Up does the same in an empty line', value() == 'oldest', value())
         page.keyboard.press('Control+c')
+        chat = lambda *rows: page.evaluate('message => hear([message])', {'t': 'chat', 'target': 'a', 'rows': [{'kind': kind, 'id': str(i), 'text': text} for i, (kind, text) in enumerate(rows)], 'first': 0, 'place': '', 'pending': []})
+        world(page, agent('a', 'main', 1, state='Working', turn='t1'), agent('b', 'second', 2))
+        page.evaluate("globalThis.waiting = ['first', 'second']")
+        chat(('user', 'go'), ('waiting', 'first'), ('waiting', 'second'))
+        page.keyboard.press('ArrowUp')
+        page.wait_for_function("() => document.querySelector('#line textarea:not([hidden])').value !== ''")
+        check('Up takes back the last one that waits', value() == 'second', value())
+        check('and stops nothing', page.evaluate("sent.every(it => it.t !== 'stop')"))
+        page.keyboard.press('Escape')
+        page.wait_for_function("() => sent.some(it => it.t === 'stop')")
+        check('Esc gives the others back, before what is there, and then stops that turn', value() == 'first\n\nsecond' and page.evaluate("sent.findLast(it => it.t === 'stop').turn") == 't1', value())
+        page.keyboard.press('Control+c'); page.evaluate("sent.length = 0; globalThis.waiting = ['late']; globalThis.lag = 1500")
+        chat(('user', 'go'), ('waiting', 'late'))
+        page.keyboard.press('Escape')
+        page.wait_for_function("() => sent.some(it => it.t === 'stop')", timeout=1300)
+        check('a slow session does not hold up the stop', value() == '', value())
+        page.wait_for_function("() => document.querySelector('#line textarea:not([hidden])').value !== ''")
+        check('and its words come back all the same', value() == 'late', value())
+        page.evaluate('globalThis.lag = 0')
+        chat(('user', 'go'))
+        page.keyboard.press('Control+c'); page.evaluate('sent.length = 0')
+        page.keyboard.press('Escape')
+        check('with nothing that waits Esc stops at once', page.evaluate("sent.some(it => it.t === 'stop')"))
+        world(page, agent('a', 'main', 1), agent('b', 'second', 2))
+        line.press_sequentially('a draft')
+        page.keyboard.press('ArrowLeft'); page.keyboard.press('ArrowLeft')
+        told = page.evaluate("sent.findLast(it => it.t === 'draft')")
+        check('Rig is told where the caret is', told['at'] == 5 and told['text'] == 'a draft', told)
+        page.keyboard.press('Control+c')
+        again = open_.new_page()
+        again.add_init_script(RIG)
+        again.goto(page.url)
+        again.wait_for_function('() => !!globalThis.hear')
+        again.evaluate('messages => hear(messages)', [{'t': 'world', 'nodes': [], 'agents': [agent('a', 'main', 1)], 'companion': None}, {'t': 'drafts', 'drafts': {'a': 'a draft'}, 'carets': {'a': 5}}, {'t': 'chat', 'target': 'a', 'rows': [], 'first': 0, 'place': '', 'pending': []}])
+        again.keyboard.type('X')
+        check('and a new page goes on there', again.locator('#line textarea:visible').input_value() == 'a draXft', again.locator('#line textarea:visible').input_value())
+        again.close()
         if out := os.environ.get('SHOTS'):
             line.press_sequentially('look at @')
             page.wait_for_selector('#files > div')

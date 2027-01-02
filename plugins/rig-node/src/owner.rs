@@ -2,6 +2,8 @@
 mod background;
 mod commands;
 mod line;
+#[cfg(test)]
+pub(crate) use line::unsent;
 mod settings;
 mod work;
 use super::*;
@@ -267,7 +269,7 @@ pub(super) fn install(app: &mut App) {
                 writeln!(
                     reader.get_mut(),
                     "{}",
-                    serde_json::json!({"owner":row,"about":true,"continues":true,"closes":true,"settings":true,"commands":1 | 2 | 4 | 8 | 16 | 32 | 64 | 128,"protocol":1})
+                    serde_json::json!({"owner":row,"about":true,"continues":true,"closes":true,"settings":true,"commands":1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 2048,"protocol":1})
                 )?;
                 loop {
                     let mut line = String::new();

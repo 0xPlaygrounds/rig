@@ -479,6 +479,47 @@ fn a_busy_agent_takes_a_message_into_its_turn_or_after_it() {
 }
 
 #[test]
+fn words_that_wait_can_be_taken_back_and_are_not_sent() {
+    let (mut running, model) = Running::of("hang");
+    running.take(submit("1", "go"));
+    running.until("running call", |rows| {
+        statuses(rows) == [CallStatus::Running]
+    });
+    for (id, text) in [("2", "one"), ("3", "two"), ("4", "three")] {
+        running.take(Op::Submit {
+            continues: None,
+            id: id.into(),
+            text: text.into(),
+            from: Origin::Person,
+            queue: true,
+        });
+    }
+    let agent = running.entity();
+    let mut back = |newest| {
+        let said = crate::owner::unsent(running.world(), agent, newest);
+        running.app.update();
+        said.get("texts").cloned().unwrap_or_default()
+    };
+    assert_eq!(back(true), serde_json::json!(["three"]));
+    assert_eq!(back(false), serde_json::json!(["one", "two"]));
+    assert_eq!(back(false), serde_json::json!([]));
+    running.runs.1.store(true, Ordering::SeqCst);
+    running.says("finished");
+    let told = told(&model);
+    assert!(
+        !["one", "two", "three"]
+            .iter()
+            .any(|text| told.contains(&format!("\"{text}\"")))
+    );
+    assert!(
+        !running
+            .rows()
+            .iter()
+            .any(|row| row.kind == RowKind::Waiting)
+    );
+}
+
+#[test]
 fn a_removed_machine_loses_what_it_has_waiting_and_no_more() {
     let (mut running, model) = Running::of("hang");
     running.take(submit("1", "go"));

@@ -1,6 +1,7 @@
 //! What a page needs for the line to write in and the row of names: which agents belong to which, the
 //! files that `@` can mean, the person's keys and what they wrote before.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use bevy_ecs::prelude::*;
 use rig_harness::prelude::*;
+use rig_harness::rig_ecs::inbox::Recalled;
 use rig_harness::rig_ecs::turn::BackgroundWork;
 use rig_harness::services::{ProjectRoot, WorkDir};
 use rig_harness::workspace::ProjectWorkspace;
@@ -150,6 +152,56 @@ pub(super) fn writing(world: &mut World) -> Value {
     }
     before.reverse();
     json!({ "keys": keys.unwrap_or_default(), "before": before })
+}
+
+/// What a turn that was stopped left over of the person's words, by agent.
+#[derive(Resource, Default)]
+struct Back(HashMap<Entity, Vec<String>>);
+
+/// The most that is kept of these for an agent nobody asks about.
+const LEFT: usize = 20;
+
+pub(super) fn install(app: &mut App) {
+    app.init_resource::<Back>().add_systems(
+        Last,
+        |mut recalled: MessageReader<Recalled>, mut back: ResMut<Back>| {
+            // A refused command is told to who gave it.
+            for Recalled { agent, text, .. } in recalled.read().filter(|it| it.why.is_none()) {
+                let left = back.0.entry(*agent).or_default();
+                left.push(text.clone());
+                let over = left.len().saturating_sub(LEFT);
+                left.drain(..over);
+            }
+        },
+    );
+}
+
+/// Gives back words that no model got, as [`SessionCommand::Unsent`] says.
+pub(crate) fn unsent(world: &mut World, agent: Entity, newest: bool) -> Value {
+    let back = world.get_resource_mut::<Back>();
+    let back = back.and_then(|mut back| back.0.remove(&agent));
+    let mut texts = back.unwrap_or_default();
+    let mut waiting = world.query_filtered::<
+        (Entity, &Incoming, &ForAgent, &Effect),
+        (Without<DeliveredIn>, Without<Outcome>, Without<Settled>),
+    >();
+    let waiting = waiting
+        .iter(world)
+        .filter(|(_, message, of, _)| of.0 == agent && message.author.kind == AuthorKind::User);
+    let mut waiting: Vec<_> = waiting
+        .map(|(entity, message, _, effect)| (effect.id(), entity, message.joined_text()))
+        .collect();
+    waiting.sort_by_key(|(id, ..)| *id);
+    if newest {
+        let others = waiting.len().saturating_sub(1);
+        waiting.drain(..others);
+    }
+    for (_, entity, text) in waiting {
+        // The copy that is kept for a restart goes with it.
+        world.despawn(entity);
+        texts.push(text.trim().to_owned());
+    }
+    json!({ "texts": texts })
 }
 
 #[cfg(test)]
