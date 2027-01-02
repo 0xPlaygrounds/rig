@@ -449,7 +449,7 @@ function recall(step, whose) {
 }
 function press(event, whose) {
   if (!event.isComposing && event.key === 'Escape') {
-    const close = $('composer').querySelector('.over')?.oncancel
+    const close = ($('confirmation').hidden ? null : $('confirmation').oncancel) ?? $('composer').querySelector('.over')?.oncancel
     if (close) { close(); return event.preventDefault() }
   }
   // A part may take a key of the line, such as one that moves in a list over it.

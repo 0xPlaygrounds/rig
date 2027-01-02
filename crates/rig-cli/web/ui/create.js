@@ -2,7 +2,7 @@
 import { form } from './list.js'
 
 export function create(page) {
-  let active, made
+  let active
   function open() {
     const target = page.target
     if (!target) return page.notice('Choose an agent first.')
@@ -25,8 +25,7 @@ export function create(page) {
         const reply = await page.call(target, { op: 'create_agent', name: name.value, folder: folder.value })
         if (active !== opened) return
         close()
-        made = { target, key: reply.made }
-        mark()
+        page.born(reply.made)
       } catch (why) {
         error.textContent = why.text
         submit.disabled = why.why === 'uncertain'
@@ -36,10 +35,6 @@ export function create(page) {
   }
   function mark() {
     if (active && active.target !== page.target) active.close()
-    if (made?.target !== page.target) made = null
-    if (!made) return
-    const agent = page.agents.find(agent => agent.target === made.key)
-    if (agent) { made = null; page.show(agent) }
   }
   const commands = [{ key: 't', name: 'new agent in this session', group: 'Sessions', does: open }]
   // An older session takes no name or folder. There the window's own command makes a plain one.

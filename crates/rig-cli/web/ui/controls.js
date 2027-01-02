@@ -8,7 +8,7 @@ export function controls(page, commands, hear, prefix) {
   const menu = $('commands'), list = $('list'), bar = $('confirmation')
   const current = () => page.agent?.group && page.agent
   const listed = () => page.agents.filter(agent => agent.number)
-  let before, acts = 0, made, ending, back
+  let before, acts = 0, made, ending, back, later
   function send(action) {
     if (action.t === 'show') before = page.target
     if (['show', 'prompt', 'draft'].includes(action.t)) acts++
@@ -20,15 +20,27 @@ export function controls(page, commands, hear, prefix) {
       textContent, onclick() { close(); run?.() },
     })))
     form(bar, null, null, close)
-    if (!buttons.length) setTimeout(() => { if (bar.textContent === text) bar.hidden = true }, 6000)
+    // Only a question is one that Esc answers. What is merely said goes by itself.
+    if (buttons.length) return
+    bar.oncancel = bar.onkeydown = null
+    setTimeout(() => { if (bar.textContent === text) bar.hidden = true }, 6000)
   }
+  const asks = () => !bar.hidden && !!bar.oncancel
   /** What comes by itself does not take away a question that waits for its answer. */
-  const tell = (text, ...buttons) => bar.hidden || !bar.querySelector('button') ? note(text, ...buttons) : page.notice(text)
+  const tell = (text, ...buttons) => asks() ? page.notice(text) : note(text, ...buttons)
   const ask = (action, fields, target = null) => page.call(target, { op: 'session', action, ...fields })
     .catch(error => error.why === 'uncertain' ? { unknown: true } : { failed: error.text })
 
-  // A new agent may arrive after its answer. Don't take someone away from a new draft.
+  // A new agent may arrive after its answer. Don't take someone away from a new draft, nor from
+  // a list or a form: what is open is for the agent in sight, and news waits until it is closed.
   function arrivals() {
+    clearTimeout(later)
+    if (!made && !ending) return
+    if (!menu.hidden || !launch.hidden || document.querySelector('.over, dialog[open]')) {
+      if (made) made.since = -1
+      later = setTimeout(arrivals, 300)
+      return
+    }
     if (ending && !page.agents.some(agent => agent.group === ending.group)) {
       const { name, since } = ending
       ending = null
@@ -39,7 +51,7 @@ export function controls(page, commands, hear, prefix) {
     if (!agent) return
     const { since } = made
     made = null
-    if (since === acts) show(agent)
+    if (since === acts && !asks()) show(agent)
     else tell(`${agent.name} is ready.`, ['Show it', () => show(agent)])
   }
   async function act(action, agent = current(), sure = false) {
@@ -53,17 +65,17 @@ export function controls(page, commands, hear, prefix) {
       const busy = work ? `, and ${work === 1 ? 'one still works' : `${work} still work`}` : ''
       note(`End the session ${name}? ${agents === 1 ? 'Its one agent' : `All ${agents} agents of it`} will stop${busy}. What was said stays saved.`, ['End the session', again], ['Keep it'])
     } else if (action === 'end') {
-      if (answer.failed) return note(`${name} was not ended. ${answer.failed}`)
-      note(answer.unknown ? `It is not known whether ${name} ends. If it does, it goes from the list.` : `${name} is ending.`)
+      if (answer.failed) return tell(`${name} was not ended. ${answer.failed}`)
+      tell(answer.unknown ? `It is not known whether ${name} ends. If it does, it goes from the list.` : `${name} is ending.`)
       ending = { group, name, since }
     } else if (action === 'close') {
-      if (answer.failed) return note(`${agent.name} was not closed. ${answer.failed}`, ['All right'])
+      if (answer.failed) return tell(`${agent.name} was not closed. ${answer.failed}`, ['All right'])
       if (!answer.unknown && page.target === target) {
         const all = listed(), at = all.findIndex(one => one.target === target)
         const near = [...all.slice(at + 1), ...all.slice(0, at).reverse()]
         show(near.find(one => one.group === group) ?? near[0])
       }
-      note(answer.unknown ? `It is not known whether ${agent.name} was closed. If it was, it goes from the list.` : `${agent.name} was closed. What was said stays saved.`)
+      tell(answer.unknown ? `It is not known whether ${agent.name} was closed. If it was, it goes from the list.` : `${agent.name} was closed. What was said stays saved.`)
     } else if (answer.busy) {
       note(`${agent.name} is still working. It goes on beside the new agent.`, ['Start a new agent', again], ['Leave it'])
     } else if (answer.made) made = { target: answer.made, since }
@@ -102,7 +114,7 @@ export function controls(page, commands, hear, prefix) {
     }
     button.disabled = false
     result.value = answer.failed ? `Not started. ${answer.failed}` : ''
-    if (answer.failed) return start()
+    if (answer.failed) return away() ? launch.hidden = false : start()
     folder.value = ''
     made = { target: answer.made, since }
     leave()
@@ -149,15 +161,19 @@ export function controls(page, commands, hear, prefix) {
     field = folder
     form(launch, folder, () => button.click(), leave)
   }
+  /** Whether the keys are with something else than the form, which may end while nobody looks at it. */
+  const away = () => !menu.hidden || document.activeElement !== document.body && !launch.contains(document.activeElement)
   function leave() {
+    const stays = away()
     launch.hidden = true
+    if (stays) return
     field = null
     page.line?.focus()
   }
   function shut() {
     const to = returnTo
     menu.hidden = true
-    field = launch.contains(to) ? to : null
+    field = !launch.hidden && launch.contains(to) ? to : null
     if (to?.getClientRects().length && to !== document.body && to !== $('menu')) to.focus()
     else page.line?.focus()
   }
@@ -232,5 +248,7 @@ export function controls(page, commands, hear, prefix) {
     event.stopImmediatePropagation()
   }, true)
   $('menu').onclick = () => open()
-  return { send, arrivals, menu: open, commands: all, end: () => command('E'), commandsChanged() { if (!menu.hidden) draw() } }
+  /** The agent that the person just made comes into sight once it is listed. */
+  const born = target => { made = { target, since: acts }; arrivals() }
+  return { send, arrivals, born, menu: open, commands: all, end: () => command('E'), commandsChanged() { if (!menu.hidden) draw() } }
 }
