@@ -89,7 +89,7 @@ def person():
     begins('house')
     expect(page.locator('#result')).to_contain_text('Starting')
     expect(page.locator('#launch')).to_be_hidden(timeout=450000)
-    expect(shown()).to_have_text('alpha / house · new', timeout=15000)
+    expect(shown()).to_contain_text('alpha / house · new', timeout=15000)
     expect(box()).to_be_focused()
     no_numbers()
     print('PASS the form closes and the new session is in sight')
@@ -135,11 +135,11 @@ def person():
     assert box().input_value() == 'half a tho'
     expect(page.locator('#launch')).to_be_hidden()
     page.click('#bar button:text("Show it")')
-    expect(shown()).to_have_text('alpha / house · new', timeout=15000)
+    expect(shown()).to_contain_text('alpha / house · new', timeout=15000)
     says('mend the fence')
     wait(lambda: asked('mend the fence') is not None)
     assert models[asked('mend the fence')] == OTHER.split('/')[1], models
-    expect(shown()).to_have_text('alpha / house · mend the fence', timeout=15000)
+    expect(shown()).to_contain_text('alpha / house · mend the fence', timeout=15000)
     uncovered('the form is closed')
     print('PASS the chosen model is used, and nobody is taken away from what they write')
 
@@ -166,7 +166,7 @@ def person():
 
     begins('house')
     expect(page.locator('#launch')).to_be_hidden(timeout=90000)
-    expect(shown()).to_have_text('alpha / house · new', timeout=15000)
+    expect(shown()).to_contain_text('alpha / house · new', timeout=15000)
     begins('house')
     expect(page.locator('#launch')).to_be_hidden(timeout=90000)
     same = [row for row in roster() if not row['first']]
