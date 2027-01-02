@@ -105,11 +105,9 @@ fn a_draft_that_was_thrown_away_is_the_newest_that_was_written() {
     // The terminal view has a history of its own, and its plugins.
     world.init_resource::<Messages<rig_tui::Sent>>();
     assert!(keep(&mut world, "for the view").is_ok());
-    let sent = world.resource_mut::<Messages<rig_tui::Sent>>().drain();
-    assert_eq!(
-        sent.map(|sent| sent.0).collect::<Vec<_>>(),
-        ["for the view"]
-    );
+    let mut sent = world.resource_mut::<Messages<rig_tui::Sent>>();
+    let sent: Vec<_> = sent.drain().map(|sent| sent.0).collect();
+    assert_eq!(sent, ["for the view"]);
     assert_eq!(writing(&mut world).get("before"), said.get("before"));
 }
 
