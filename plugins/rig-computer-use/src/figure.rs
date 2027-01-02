@@ -18,6 +18,9 @@ const AT: [i32; 2] = [13, 14];
 /// The row of her own canvas that is just below her feet, and the column of her middle.
 const FEET: i32 = 41;
 const MIDDLE: i32 = 26;
+/// How far her feet are below the middle of her window, in logical pixels.
+#[cfg(target_os = "linux")]
+pub const GROUND: f64 = ((AT[1] + FEET) * CELL as i32 - (STAGE[1] * CELL / 2) as i32) as f64;
 
 /// How often a picture comes while she moves, in seconds.
 const QUICK: f64 = 0.05;

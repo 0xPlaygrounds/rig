@@ -882,7 +882,8 @@ pub fn run(
         .disable::<WinitPlugin>()
         .disable::<PipelinedRenderingPlugin>();
     // All that she hears of wakes her.
-    app.insert_resource(LongestSleep(toy::REST));
+    app.insert_resource(LongestSleep(toy::REST))
+        .insert_resource(system::toy::KeptIn(home.node().join("fox-places")));
     app.add_plugins((
         plugins,
         TuiSurfacePlugin,

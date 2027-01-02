@@ -45,7 +45,7 @@ static BEFORE_LIBTEST: extern "C" fn() = {
         };
         let mut app = match &*kind.to_string_lossy() {
             "window" | "alone" | "fifo" => rig(),
-            kind => plain(matches!(kind, "terminal" | "ink")),
+            kind => plain(matches!(kind, "terminal" | "ink" | "ink-home")),
         };
         let mut last = log.try_clone().ok();
         app.add_plugins(Stand {
@@ -162,7 +162,10 @@ impl Plugin for Stand {
                 window.present_mode = PresentMode::Fifo;
             });
         }
-        if self.kind == "ink" {
+        if let Some(file) = std::env::var_os("RIG_TOY_PLACES") {
+            app.insert_resource(super::super::KeptIn(file.into()));
+        }
+        if self.kind.starts_with("ink") {
             crate::toy::body::add(app);
             super::super::add(app);
             app.insert_resource(LongestSleep(crate::toy::REST))
