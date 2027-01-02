@@ -456,7 +456,10 @@ function press(event, whose) {
   const plain = !event.isComposing && !event.ctrlKey && !event.altKey && !event.metaKey
   if (plain && event.key === 'Escape') { event.preventDefault(); if (runs !== null) rig.send({ t: 'stop', target, turn: runs }); return }
   // Until the list of commands has the keys, which takes a moment, what is typed is for it.
-  if (plain && event.timeStamp - asksMenu < 700 && event.key.length === 1) { event.preventDefault(); return rig.send({ t: 'menu', find: true, text: event.key }) }
+  if (plain && event.timeStamp - asksMenu < 700) {
+    if (event.key.length === 1) { event.preventDefault(); return rig.send({ t: 'menu', find: true, text: event.key }) }
+    if (['Enter', 'Escape', 'ArrowUp', 'ArrowDown'].includes(event.key)) { event.preventDefault(); return rig.send({ t: 'menu', find: true, key: event.key }) }
+  }
   if (plain && event.key === '/' && box.of(whose).value === '') { event.preventDefault(); asksMenu = event.timeStamp; return rig.send({ t: 'menu', find: true }) }
   const edge = { ArrowUp: 1, ArrowDown: -1 }[event.key]
   if (plain && edge && !event.shiftKey && recall(edge, whose)) return event.preventDefault()

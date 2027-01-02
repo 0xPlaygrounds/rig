@@ -178,7 +178,7 @@ function withHeld(messages) {
 function asked(action) {
   // It opens the commands, and does none of them.
   if (action.t === 'commands') return offers(action.list)
-  if (action.t === 'menu') { if (menu.hidden) commands(!!action.find); if (finds && action.text) { find.value += action.text; draw() } return }
+  if (action.t === 'menu') { if (menu.hidden) commands(!!action.find); if (finds && action.text) { find.value += action.text; draw() } if (finds && ['Enter', 'Escape', 'ArrowUp', 'ArrowDown'].includes(action.key)) pressed({ key: action.key }); return }
   if (action.t === 'dismiss' && stream.takesBack(action.id)) return tellPending()
   stream.did(action, Date.now())
   if (['show', 'prompt', 'draft'].includes(action.t)) acts++

@@ -144,6 +144,14 @@ def asks_the_node():
     expect(reply).to_contain_text('/model', timeout=15000)
     page.keyboard.press('Escape')
     expect(frame().locator('.session-command')).to_have_count(0)
+    # However fast somebody types: what comes before the list has the keys is for it too.
+    for _ in range(12):
+        page.wait_for_timeout(30)
+        page.keyboard.type('/help')
+        page.keyboard.press('Enter')
+        expect(reply).to_contain_text('/model', timeout=5000)
+        page.keyboard.press('Escape')
+        expect(frame().locator('.session-command')).to_have_count(0)
     command('r')
     page.keyboard.type('roofer')
     page.keyboard.press('Enter')
