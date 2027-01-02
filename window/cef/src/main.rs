@@ -219,6 +219,24 @@ fn blocked() -> bool {
         || on("user/max_user_namespaces").trim() == "0"
 }
 
+/// The name of the window, for the desktop. Of the strings in an answer this library passes on
+/// only those that are lent to it.
+fn lent() -> sys::_cef_string_utf16_t {
+    static NAME: [u16; 10] = {
+        let (text, mut name, mut at) = (b"rig-window", [0; 10], 0);
+        while at < name.len() {
+            name[at] = text[at] as u16;
+            at += 1;
+        }
+        name
+    };
+    sys::_cef_string_utf16_t {
+        str_: NAME.as_ptr().cast_mut().cast(),
+        length: NAME.len(),
+        dtor: None,
+    }
+}
+
 /// The home that the node belongs to.
 fn home() -> Result<PathBuf, String> {
     let set = std::env::var_os("RIG_HOME").map(PathBuf::from);
@@ -276,8 +294,6 @@ wrap_app! {
                 line.append_switch_with_value(Some(&name), Some(&value));
                 line.append_switch(Some(&CefString::from("enable-wayland-ime")));
             }
-            let [name, value] = ["class", "rig-window"].map(CefString::from);
-            line.append_switch_with_value(Some(&name), Some(&value));
             let [name, value] = ["password-store", "basic"].map(CefString::from);
             line.append_switch_with_value(Some(&name), Some(&value));
         }
@@ -377,7 +393,7 @@ wrap_window_delegate! {
         /// The name that the desktop knows it by, for its icon.
         fn linux_window_properties(&self, _window: Option<&mut Window>, properties: Option<&mut LinuxWindowProperties>) -> i32 {
             if let Some(properties) = properties {
-                let name = || CefString::from("rig-window");
+                let name = || CefString::from(lent());
                 properties.wayland_app_id = name();
                 properties.wm_class_class = name();
                 properties.wm_class_name = name();
