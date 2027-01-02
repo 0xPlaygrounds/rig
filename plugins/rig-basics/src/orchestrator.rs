@@ -271,6 +271,10 @@ pub fn call(world: &mut World, me: Entity, name: &str, arguments: &Value) -> Str
     let Some(asks) = rebuild.flatten() else {
         return tools::call(world, me, name, arguments);
     };
+    if asks {
+        // A seat alone does not create a restorable log for an unused sibling.
+        multiplexer::keep_unused(world);
+    }
     let requester = world.get::<AgentId>(me).filter(|_| asks).cloned();
     world.resource_mut::<Resuming>().0 = requester;
     // Its own whatever agent it names: who asked is told when it fails.
