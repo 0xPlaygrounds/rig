@@ -1,7 +1,6 @@
 //! Completion in the input.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,7 +21,8 @@ use rig_harness::watch::{FileChanges, FileWatch};
 use rig_harness::workspace::ProjectWorkspace;
 use rig_tools::attach::Reference;
 use rig_tools::blocking;
-use rig_tools::workspace::{Listing, Local, Workspace};
+use rig_tools::find::{self, match_at};
+use rig_tools::workspace::{Local, Workspace};
 
 /// Items a completion lists.
 const SHOWN: usize = 50;
@@ -373,7 +373,7 @@ impl FileIndex {
             return switched;
         }
         let walk = blocking(move || {
-            walk(&*workspace, &root)
+            find::paths(&*workspace, &root)
                 .map_err(|failure| rig_core::tool::ToolExecutionError::other(failure.to_string()))
         });
         let walk = async move {
@@ -393,53 +393,6 @@ impl FileIndex {
         state.fresh = true;
         switched
     }
-}
-
-/// The files under `root` in `workspace` and the directories that hold
-/// them, relative to it, directories ending in `/`, skipping what
-/// `.gitignore` and hidden names leave out. A root it could not look into
-/// fails.
-fn walk(workspace: &dyn Workspace, root: &Path) -> std::io::Result<Vec<String>> {
-    let listed = workspace.files(root, None, Listing::Visible)?;
-    let mut failed = listed.failed.into_iter();
-    if let Some((_, failure)) = failed.find(|(path, _)| root.starts_with(path)) {
-        return Err(failure);
-    }
-    let files = listed.files;
-    // `/` between directories; on Unix a `\` is part of a name. A first
-    // name `~` or one with a `:` goes after `./`, so it is not read as the
-    // home directory or as `HOST:PATH`.
-    let text = |path: &Path| {
-        let text = match cfg!(windows) {
-            true => path.to_string_lossy().replace('\\', "/"),
-            false => path.to_string_lossy().into_owned(),
-        };
-        let first = text.split('/').next().unwrap_or_default();
-        match first == "~" || first.contains(':') {
-            true => format!("./{text}"),
-            false => text,
-        }
-    };
-    let mut paths = Vec::new();
-    let mut directories = HashSet::new();
-    for file in &files {
-        let Ok(relative) = file.strip_prefix(root) else {
-            continue;
-        };
-        // A known directory already brought all its ancestors into the index.
-        let start = paths.len();
-        for directory in relative.ancestors().skip(1) {
-            if directory.as_os_str().is_empty() || !directories.insert(directory) {
-                break;
-            }
-            paths.push(format!("{}/", text(directory)));
-        }
-        if let Some(added) = paths.get_mut(start..) {
-            added.reverse();
-        }
-        paths.push(text(relative));
-    }
-    Ok(paths)
 }
 
 /// The `/command`, argument, `@path` or marked token that ends at the
@@ -605,7 +558,7 @@ pub(crate) fn update(
         let exact = kind == CompletionKind::Command && current.is_some_and(|c| c.is_exact());
         let lower = query.to_lowercase();
         let mut by_help = false;
-        let items = match kind {
+        let items: Vec<Candidate> = match kind {
             CompletionKind::Command => {
                 let lower = lower.as_str();
                 let matches = |help: bool| {
@@ -645,7 +598,13 @@ pub(crate) fn update(
                 ranked.sort_by_key(|(at, _)| *at);
                 ranked.into_iter().map(|(_, item)| item.clone()).collect()
             }
-            CompletionKind::Path => path_items(index.paths(), &lower),
+            CompletionKind::Path => find::best(index.paths(), &lower, SHOWN)
+                .into_iter()
+                .map(|path| Candidate {
+                    text: path.clone(),
+                    detail: String::new(),
+                })
+                .collect(),
         };
         // A list listed again keeps the item selected, where it still is.
         let selected = prev
@@ -684,37 +643,6 @@ pub(crate) fn update(
             CompletionState::Open(Arc::new(list))
         })
     })();
-}
-
-/// The best [`SHOWN`] paths for `query`: those whose file name matches
-/// before those where only a directory does, then by where it matches,
-/// shallower paths first.
-fn path_items(paths: &[String], query: &str) -> Vec<Candidate> {
-    let mut ranked: Vec<((bool, usize, usize), &String)> = paths
-        .iter()
-        .filter_map(|path| {
-            let trimmed = path.trim_end_matches('/');
-            let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
-            let (in_directory, at) = match match_at(query, name) {
-                Some(at) => (false, at),
-                None => (true, match_at(query, path)?),
-            };
-            Some(((in_directory, at, trimmed.matches('/').count()), path))
-        })
-        .collect();
-    // Equal keys include the entire path, so ties produce identical candidates.
-    if ranked.len() > SHOWN {
-        ranked.select_nth_unstable(SHOWN);
-        ranked.truncate(SHOWN);
-    }
-    ranked.sort_unstable();
-    ranked
-        .into_iter()
-        .map(|(_, path)| Candidate {
-            text: path.clone(),
-            detail: String::new(),
-        })
-        .collect()
 }
 
 /// Walks the project again once its watch saw a change while an `@` path
@@ -825,11 +753,6 @@ pub(crate) fn follow_input(
             &mut commands,
         );
     }
-}
-
-/// Where the lowercased query first appears in lowercased `text`.
-fn match_at(lower: &str, text: &str) -> Option<usize> {
-    text.to_lowercase().find(lower)
 }
 
 #[cfg(test)]
