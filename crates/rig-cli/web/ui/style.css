@@ -29,7 +29,7 @@ a:any-link { color: var(--text); text-decoration-color: var(--copper); text-unde
 #agents [aria-current=true] .name { font-weight: 700; }
 /* A mark and a word for what each does. A color is never all there is. */
 #agents button::before { content: "·"; position: absolute; left: 9px; top: 50%; transform: translateY(-50%); font-size: 15px; color: var(--grey); }
-#agents [data-state=Working]::before, #agents [data-state=Starting]::before { content: "▸"; color: var(--gold); }
+#agents [data-state=Working]::before, #agents [data-state=Starting]::before { content: "▶"; font-size: 12px; color: var(--gold); }
 #agents [data-state=Working] .status { color: var(--gold); }
 #agents [data-state=Done]::before { content: "✓"; color: var(--text); }
 #agents [data-state=Waiting] { border-style: double; border-width: 4px; padding: 0 6px 0 28px; border-color: var(--copper); }
@@ -82,7 +82,8 @@ pre { margin: 12px 0; padding: 10px 14px; background: var(--card); border-left: 
 .tool + .tool { margin-top: -6px; }
 .tool::before { content: "·"; float: left; margin-left: -24px; }
 .tool.running { color: var(--text); }
-.tool.running::before { content: "▸"; color: var(--gold); }
+.tool.running::before { content: "▶"; color: var(--gold); }
+.tool.running .output { color: var(--grey); }
 .tool.done::before { content: "✓"; color: var(--gold); }
 .tool.failed::before, .tool.refused::before { content: "✗"; color: var(--red); }
 .tool.uncertain::before, .tool.unclear::before { content: "?"; color: var(--red); font-weight: 700; }
