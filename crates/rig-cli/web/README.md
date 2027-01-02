@@ -143,10 +143,12 @@ A part is a function. It gets `page`, and gives what it hooks into, all of it op
 export const mine = page => ({
   /** By the name of a message of Rig or of the tab, after the page itself has heard it. */
   hear: { mine(message) {} },
-  /** In the list behind Ctrl+B and /, with a key of its own if that is free. */
+  /** In the list behind Ctrl+B and /, with a key of its own if that is free. With `args`, `does` gets the line. */
   commands: [{ key: 'g', name: 'say hello', group: 'Mine', does: () => page.write('hello') }],
   /** A key pressed in the line to write in, before the page looks at it. True if it was for this part. */
   key: (event, line) => false,
+  /** What is in the line is about to be sent. True if this part took it, and then it is not. */
+  takes: line => false,
   /** A row of a conversation that was just drawn: what Rig told, and its node to add to. */
   row(told, node) {},
   /** The agent in sight is another one, or something of it changed. */
@@ -166,10 +168,13 @@ only sent by what the person did. The names of Rig's own commands and keys stay 
 
 ## Session commands
 
-Press `/` to search the session's commands. Select one and, if it takes
-arguments, edit the line and press Enter. Escape closes its reply. Commands
-run as the person, on the selected agent's own machine. Sending an ordinary
-message beginning with `/` still sends literal text.
+What begins with `/` stays in the line, and a list over it shows the commands
+that match by name or help. Enter and Tab complete the marked name. Enter runs
+a command whose whole name is there, or one chosen with the arrows or a click.
+Escape closes the list and keeps the words. Without a match, as for
+`/home/me`, there is no list and Enter sends the words as written. Pasting opens
+no list. Escape closes a command's reply. Commands run as the person, on the
+selected agent's own machine.
 
 ```js
 const { commands } = await rig.call(target, { op: 'commands' })

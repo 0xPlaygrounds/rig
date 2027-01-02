@@ -14,8 +14,8 @@ def check(browser, owner, folder):
     frame.locator('#line textarea:visible').focus()
     key = page.keyboard.press
     key('/')
-    frame.locator('#find:visible').wait_for()
     page.keyboard.type('settings')
+    frame.locator('#paths > div').first.wait_for()
     key('Enter')
     form = frame.locator('.panel.settings')
     expect(form).to_be_visible()

@@ -1,5 +1,5 @@
-// The line to write in, with the keys of the terminal: files after @, what was written before in this
-// project, and the person's own keys from settings.toml. What the session knows of these is asked of it.
+// The line to write in, with the keys of the terminal: files after @, commands after /, what was written
+// before in this project, and the person's own keys from settings.toml. What the session knows of these is asked of it.
 
 /** What is before the caret, from the @ on, if a file is being named there. */
 export const names = text => /(?:^|\s)@(?:"[^"]*|[^\s"]*)$/.test(text)
@@ -21,25 +21,43 @@ const USUAL = { next: 'f7', prev: 'f6', sub_next: 'shift+f7', sub_prev: 'shift+f
 /** Goes through `all`, the newest last, from `at` steps back; 0 is what the person had written. */
 export const back = (all, at, by) => Math.max(0, Math.min(all.length, at + by))
 
-export const line = page => {
-  /** Right after the window opened Rig does not know its agents yet, and says of each that it is gone. */
-  async function ask(request, whose = page.target) {
-    for (let again = 10; ; again--) {
-      try { return await (page.call ?? rig.call)(whose, request) } catch (error) {
-        if (error?.why !== 'gone' || !again || page.target !== whose) throw error
-        await new Promise(resolve => setTimeout(resolve, 250))
-      }
+/** Right after the window opened Rig does not know its agents yet, and says of each that it is gone. */
+export async function patient(page, request, whose) {
+  for (let again = 10; ; again--) {
+    try { return await (page.call ?? rig.call)(whose, request) } catch (error) {
+      if (error?.why !== 'gone' || !again || page.target !== whose) throw error
+      await new Promise(resolve => setTimeout(resolve, 250))
     }
   }
+}
 
-  // --- files after @
+/** What is typed for a command, without a / before it. */
+const word = ({ name }) => name.replace(/^\//, '')
+/** The command whose whole name is in `text`, with nothing after it that it does not take. */
+export const called = (all, text) => /^\/[^\n]*$/.test(text)
+  ? all.find(one => text.trimEnd() === `/${word(one)}` || one.args && text.startsWith(`/${word(one)} `)) : undefined
+/** The commands that `text` may become: those that begin so, that have it in their name, and that are told of with it. */
+export function offered(all, text) {
+  if (!/^\/[^\n]*$/.test(text)) return []
+  const its = called(all, text)
+  if (its?.args && text.includes(' ')) return [its]
+  const sought = text.slice(1).toLowerCase()
+  const rank = one => one === its ? 0 : word(one).toLowerCase().startsWith(sought) ? 1 : word(one).toLowerCase().includes(sought) ? 2 : one.help?.toLowerCase().includes(sought) ? 3 : 4
+  return sought.includes('/') ? [] : all.filter(one => rank(one) < 4).sort((a, b) => rank(a) - rank(b))
+}
+
+export const line = page => {
+  const ask = (request, whose = page.target) => patient(page, request, whose)
+
+  // --- the list over the line: files after @, commands after /. It only looks at what is written.
   const list = Object.assign(document.createElement('div'), { id: 'paths' })
   list.setAttribute('role', 'listbox')
-  list.setAttribute('aria-label', 'Files')
   let [items, chosen, shut, asked, start] = [[], 0, null, 0, 0]
-  function close() { asked++; items = []; shut?.(); shut = null }
+  /** Whether the person went to the chosen one, and whether they sent the commands away. */
+  let [picked, hushed] = [false, false]
+  function close() { asked++; items = []; picked = false; shut?.(); shut = null }
   function choose(now) {
-    chosen = (now + items.length) % items.length
+    chosen = now
     for (const [i, node] of [...list.children].entries()) node.setAttribute('aria-selected', i === chosen)
     list.children[chosen]?.scrollIntoView({ block: 'nearest' })
   }
@@ -49,28 +67,64 @@ export const line = page => {
     close()
     page.write(text, at, page.line.selectionStart)
   }
-  async function look() {
+  function show(all, name, row, takes) {
+    items = all
+    picked = false
+    list.setAttribute('aria-label', name)
+    list.replaceChildren(...all.map(one => {
+      const node = row(one)
+      node.setAttribute('role', 'option')
+      // Before the line loses the keys.
+      node.onpointerdown = event => { event.preventDefault(); takes(one) }
+      return node
+    }))
+    if (!shut) { const over = page.over(list); shut = () => { const box = document.activeElement; over(); if (box !== document.body) box?.focus() } }
+  }
+  function run(one) {
+    const why = one.why?.()
+    if (why) return page.notice(why)
+    const text = page.line.value
+    page.write('', 0, text.length)
+    if (one.args) one.does(text.trim())
+    else one.does()
+  }
+  const complete = one => page.write(`/${word(one)}${one.args ? ' ' : ''}`, 0, page.line.value.length)
+  const pick = one => one.args && called([one], page.line.value) !== one ? complete(one) : run(one)
+  function slash(pasted) {
+    const text = page.line.value
+    if (!text.startsWith('/')) hushed = false
+    const all = hushed || pasted ? [] : offered(page.commands(), text)
+    if (!all.length) return close()
+    show(all, 'Commands that match', one => {
+      const node = page.row('', `/${word(one)}`)
+      const more = one.help ?? (one.key && `Ctrl+B ${one.key}`)
+      if (more) node.append(Object.assign(document.createElement('span'), { textContent: more.split('\n')[0] }))
+      return node
+    }, pick)
+    // Only what begins so is meant by Enter. The others have to be gone to.
+    choose(word(all[0]).toLowerCase().startsWith(text.slice(1).toLowerCase()) || called(all, text) ? 0 : -1)
+  }
+  async function look(event) {
     const { line: box, target } = page
     const mine = ++asked
     const before = box?.value.slice(0, box.selectionStart) ?? ''
-    if (!box || box.selectionStart !== box.selectionEnd || !names(before)) return close()
+    if (!box || box.selectionStart !== box.selectionEnd) return close()
+    if (!names(before)) {
+      slash(event?.inputType === 'insertFromPaste')
+      const text = box.value
+      if (text.startsWith('/')) page.commandsCome()?.then(() => { if (!picked && page.line === box && box.value === text) slash(event?.inputType === 'insertFromPaste') }, () => {})
+      return
+    }
     // No name of a file is longer, and the whole of a long message is nobody's business here.
     const from = Math.max(0, before.length - 1000)
     let told
     try { told = await ask({ op: 'complete', text: before.slice(from) }, target) } catch (error) { console.warn(`no files: ${error?.text ?? error?.message ?? error} (${error?.why ?? ""})`); told = { items: [] } }
     if (mine !== asked || page.target !== target) return
-    items = told.items ?? []
+    const found = told.items ?? []
     start = from + (told.start ?? 0)
     if (told.more) setTimeout(() => { if (mine === asked) look() }, 150)
-    if (!items.length) { if (!told.more) close(); return }
-    list.replaceChildren(...items.map(one => {
-      const node = page.row('', one.path)
-      node.setAttribute('role', 'option')
-      // Before the line loses the keys.
-      node.onpointerdown = event => { event.preventDefault(); take(one) }
-      return node
-    }))
-    if (!shut) { const over = page.over(list); shut = () => { const box = document.activeElement; over(); if (box !== document.body) box?.focus() } }
+    if (!found.length) { items = []; if (!told.more) close(); return }
+    show(found, 'Files', one => page.row('', one.path), take)
     choose(0)
   }
   page.$('composer').addEventListener('input', look)
@@ -166,6 +220,21 @@ export const line = page => {
       if (page.target !== last[0]) { last = [page.target, last[0]]; walk = null; close(); keys = known.get(page.target)?.keys ?? keys }
       learn()
     },
+    /** A command is run when its whole name is there. All else is said as it is written. */
+    takes(box) {
+      const text = box.value
+      const { target } = page
+      close()
+      hushed = false
+      if (!text.startsWith('/') || box.uploads?.length) return false
+      const one = called(page.commands(), text)
+      if (one) { run(one); return true }
+      const comes = /^\/[^\s/]+(?: [^\n]*)?$/.test(text) && page.commandsCome()
+      if (!comes) return false
+      // One who is quicker than the list of commands waits for it, as /quit is not for the model.
+      comes.then(() => { if (page.target === target && box.value === text) page.submit() }, error => page.notice(`Not sent, as the commands of this session are not known: ${error.text}`))
+      return true
+    },
     key(event, box) {
       if (event.isComposing) return false
       const { key, ctrlKey: ctrl, altKey: alt, metaKey: meta, shiftKey: shift } = event
@@ -176,9 +245,13 @@ export const line = page => {
       const only = ctrl && !alt && !meta && !shift ? key.toLowerCase() : ''
       const way = plain && key === 'ArrowUp' || only === 'p' ? 1 : plain && key === 'ArrowDown' || only === 'n' ? -1 : 0
       if (items.length) {
-        if (way) return done(() => choose(chosen - way))
-        if (plain && (key === 'Enter' || key === 'Tab')) return done(() => take(items[chosen]))
-        if (plain && key === 'Escape') return done(close)
+        const files = 'path' in items[0]
+        if (way) return done(() => { picked = true; choose(chosen < 0 && way > 0 ? items.length - 1 : (chosen - way + items.length) % items.length) })
+        if (plain && (key === 'Enter' || key === 'Tab') && files) return done(() => take(items[chosen]))
+        if (plain && key === 'Tab') return done(() => complete(items[Math.max(0, chosen)]))
+        if (plain && key === 'Enter' && picked) return done(() => pick(items[chosen]))
+        if (plain && key === 'Enter' && chosen === 0 && !called(items, box.value)) return done(() => complete(items[0]))
+        if (plain && key === 'Escape') return done(() => { hushed = !files; close() })
       }
       if (plain && key === 'Escape' && page.agent?.turn && waits()) {
         const { target, agent: { turn } } = page
