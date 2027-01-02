@@ -183,6 +183,10 @@ def touches(browser, url):
     page.wait_for_function('() => !!globalThis.hear')
     page.evaluate('messages => hear(messages)', ALONE)
     line, rows = page.locator('#line textarea:visible'), page.locator('#paths > div')
+    check('where there are fingers the line has no keys as the window opens', page.evaluate('document.activeElement.tagName') == 'BODY')
+    page.keyboard.type('hi')
+    check('and a keyboard writes there all the same', line.input_value() == 'hi', line.input_value())
+    line.fill('')
     for words, taken in (('see @many', 'see @many/3 '), ('/', None)):
         line.press_sequentially(words)
         page.wait_for_selector('#paths > div')
