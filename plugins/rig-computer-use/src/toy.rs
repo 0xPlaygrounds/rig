@@ -19,6 +19,11 @@ use crate::fox::{Look, SCALE, SIDE};
 /// either side of her, above and below. It never changes, so her surface is made once.
 pub const WINDOW: [f32; 2] = [1240.0, 696.0];
 
+/// How long an app that has nothing but her can sleep while she rests.
+#[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "for her own process and the tests")]
+pub const REST: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The square she is in, at the middle of her window.
 pub fn her() -> Rect {
     Rect::from_center_size(Vec2::from(WINDOW) / 2.0, Vec2::splat((SIDE / SCALE) as f32))

@@ -681,6 +681,42 @@ fn every_fox_shows_every_mood_on_a_desktop() {
     println!("{}", rig.log());
 }
 
+/// What she costs a minute awake and asleep, alone in an app. In CI she does not get to sleep.
+#[test]
+#[ignore = "takes seven minutes"]
+fn she_costs_next_to_nothing_asleep() {
+    let Some(desktop) = desktop() else {
+        return;
+    };
+    let rig = Child::start(&desktop, "ink");
+    rig.after(|| {}, &["ready"]);
+    let ask = || {
+        let came = rig.after(|| rig.order("cost"), &["cost", "\n"]);
+        let cost = came.split_once("cost ").map(|(_, cost)| cost.to_owned());
+        let cost = cost.unwrap_or_default();
+        let all = cost.split(' ').filter_map(|word| word.parse().ok());
+        <[u64; 3]>::try_from(all.take(3).collect::<Vec<_>>()).unwrap_or_default()
+    };
+    let minute = |what: &str| {
+        let [before, _, frames] = ask();
+        sleep(Duration::from_secs(60));
+        let [after, _, then] = ask();
+        let (ticks, frames) = (after - before, then - frames);
+        println!(
+            "{what}: {ticks} hundredths of a second of processor and {frames} frames a minute"
+        );
+        (ticks, frames)
+    };
+    sleep(Duration::from_secs(5));
+    minute("awake");
+    // Ink sleeps after some four and a half minutes in which nothing happened.
+    sleep(Duration::from_secs(230));
+    let (ticks, frames) = minute("asleep");
+    // Each time it is asked takes a few frames too.
+    assert!(ticks < 45 && frames < 25, "{ticks} {frames}");
+    keep("52-asleep.png", &rig.shot("HEADLESS-1"));
+}
+
 #[test]
 fn her_window_needs_no_winit() {
     let Some(desktop) = desktop() else {

@@ -497,6 +497,8 @@ pub fn run(home: &Home) -> Option<AppExit> {
     let plugins = rig_tui::window_plugins(None, renderer)
         .disable::<WinitPlugin>()
         .disable::<PipelinedRenderingPlugin>();
+    // All that she hears of wakes her.
+    app.insert_resource(LongestSleep(toy::REST));
     app.add_plugins((plugins, TuiSurfacePlugin, CompanionPlugin(home.clone())));
     Some(rig_harness::run(app))
 }

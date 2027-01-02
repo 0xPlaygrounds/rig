@@ -115,3 +115,61 @@ fn a_pipe_whose_reader_closed_is_unread() {
         assert!(super::reader_gone(writer.as_raw_fd()));
     }
 }
+
+/// Set on the copy of the test below that runs in a process of its own.
+const SLEEPER: &str = "RIG_TEST_SIGNALLED_SLEEPER";
+
+/// An app that may sleep for half a minute exits at once on a signal: the test runs again in a
+/// process of its own, which signals itself.
+#[cfg(unix)]
+#[test]
+fn a_signal_ends_a_long_sleep_at_once() {
+    use std::time::{Duration, Instant};
+
+    use bevy::time::TimePlugin;
+    use bevy_app::prelude::*;
+    use rig_ecs::AgentPlugin;
+
+    use crate::clock::LongestSleep;
+    use crate::host::exit::ExitPlugin;
+    use crate::host::runner::RunnerPlugin;
+
+    if std::env::var_os(SLEEPER).is_none() {
+        let name = "host::signals::tests::a_signal_ends_a_long_sleep_at_once";
+        let output = std::env::current_exe().and_then(|test| {
+            std::process::Command::new(test)
+                .args(["--exact", name, "--test-threads", "1"])
+                .env(SLEEPER, "1")
+                .output()
+        });
+        let passed = output.as_ref().is_ok_and(|output| {
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed")
+        });
+        assert!(passed, "{output:?}");
+        return;
+    }
+    let mut app = App::new();
+    app.add_plugins((
+        bevy_app::TaskPoolPlugin::default(),
+        TimePlugin,
+        AgentPlugin,
+        RunnerPlugin,
+        ExitPlugin,
+        super::ExitOnSignalPlugin,
+    ))
+    .insert_resource(LongestSleep(Duration::from_secs(30)));
+    let begun = Instant::now();
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(1));
+        // SAFETY: plain integers; the plugin handles SIGTERM.
+        unsafe {
+            libc::raise(signal_hook::consts::SIGTERM);
+        }
+    });
+    app.run();
+    let took = begun.elapsed();
+    assert!(
+        took >= Duration::from_secs(1) && took < Duration::from_secs(3),
+        "{took:?}"
+    );
+}
