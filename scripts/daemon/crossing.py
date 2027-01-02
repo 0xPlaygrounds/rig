@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess as sp
 import sys
 from playwright.sync_api import expect, sync_playwright
-from lab import Machine, pair, wait
+from lab import Machine, pair, running, wait
 from model import models, requests, serve
 from view import Terminal
 from stale import stale
@@ -313,8 +313,7 @@ def crossing():
 
 serve()
 a,b=Machine('alpha'),Machine('bravo')
-a.start(); b.start()
-try:
+with running(a, b):
     with sync_playwright() as pw:
         channel='chrome' if Path('/opt/google/chrome/chrome').exists() else None
         browser=pw.chromium.launch(channel=channel, headless=True)
@@ -322,7 +321,3 @@ try:
         page.on('pageerror',lambda why: print('browser error',why))
         crossing()
         browser.close()
-finally:
-    for m in (a,b):
-        m.proc.terminate()
-        m.proc.wait(5)

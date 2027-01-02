@@ -1,7 +1,7 @@
 """The status line of a running turn in an actual local and paired session."""
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
-from lab import Machine, pair, wait
+from lab import Machine, pair, running, wait
 import model
 
 
@@ -23,9 +23,7 @@ def check(browser, machine, name):
 
 model.serve()
 a, b = Machine('alpha'), Machine('bravo')
-a.start()
-b.start()
-try:
+with running(a, b):
     pair(a, b)
     peer = a.ask({'status': True})['peers'][0][0]
     failures = []
@@ -51,7 +49,3 @@ try:
                         failures.append((machine.name, engine.name, repr(error)))
         (folder/'release').touch()
     assert not failures, failures
-finally:
-    for machine in (a, b):
-        machine.proc.terminate()
-        machine.proc.wait(5)

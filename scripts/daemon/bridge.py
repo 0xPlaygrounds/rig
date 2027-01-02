@@ -3,7 +3,7 @@ from pathlib import Path
 import shutil
 import subprocess as sp
 from playwright.sync_api import expect, sync_playwright
-from lab import LAB, Machine, pair, wait
+from lab import LAB, Machine, pair, running, wait
 
 
 def scenario(browser):
@@ -49,13 +49,8 @@ for program in ('claude','codex'):
     destination.chmod(0o700)
 with (b.home/'settings.toml').open('a') as config:
     config.write(f'\n[bridge]\nclaude = "{LAB}/claude"\ncodex = "{LAB}/codex"\n')
-a.start(); b.start()
-try:
+with running(a, b):
     with sync_playwright() as playwright:
         browser=playwright.chromium.launch(headless=True)
         scenario(browser)
         browser.close()
-finally:
-    for m in (a,b):
-        m.proc.terminate()
-        m.proc.wait(5)

@@ -8,7 +8,7 @@ import signal
 import subprocess as sp
 import time
 from playwright.sync_api import expect, sync_playwright
-from lab import Machine, wait
+from lab import Machine, running, wait
 from model import COMMAND, models, requests, serve
 from view import Terminal
 
@@ -710,8 +710,7 @@ old = a.home/'sessions/1700000000-1'
 (old/'files').mkdir(parents=True)
 (old/'saved').touch()
 (old/'files/meta.json').write_text(json.dumps({'title': 'old', 'model': OTHER, 'updated': 1}))
-a.start()
-try:
+with running(a):
     with sync_playwright() as pw:
         browser = getattr(pw, os.environ.get('BROWSER', 'firefox')).launch()
         page = browser.new_page(viewport={'width': 1280, 'height': 800})
@@ -726,8 +725,5 @@ try:
             print('agents:', tabs().all_inner_texts(), roster())
             raise
         browser.close()
-finally:
-    a.proc.terminate()
-    a.proc.wait(5)
 print('ALL THROUGH', f'but {len(MISSED)} small: {MISSED}' if MISSED else 'and nothing missed')
 raise SystemExit(2 if MISSED else 0)

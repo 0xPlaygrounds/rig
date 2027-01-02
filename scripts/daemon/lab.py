@@ -1,4 +1,5 @@
 """Two isolated node homes, with a private copy of the generated project each."""
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -60,6 +61,21 @@ class Machine:
                 return False
         wait(alive, 10)
         return self.proc
+
+
+@contextmanager
+def running(*machines):
+    """Stop even a partially started pair, including any replacement daemon."""
+    def stop(machine):
+        if getattr(machine, 'proc', None) is not None:
+            machine.proc.terminate()
+            machine.proc.wait(5)
+
+    with ExitStack() as stack:
+        for machine in machines:
+            stack.callback(stop, machine)
+            machine.start()
+        yield
 
 
 def pair(a,b):
