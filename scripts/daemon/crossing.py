@@ -188,6 +188,7 @@ def crossing():
     print('PASS paired terminal sent by name, detached during shell, returned after restart and UDP change')
     initial=a.ask({'pick':True})
     assert initial['revision']==1 and initial['target']['node']=='local'
+    assert initial['automatic']
     remote=next(target for _,target,*_ in owners if target[0]==peer)
     chosen=dict(zip(('node','session','agent'),remote))
     change={'set_pick':dict(revision=initial['revision'],target=chosen)}

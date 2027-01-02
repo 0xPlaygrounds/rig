@@ -223,8 +223,44 @@ def person():
     settings.write_text(before)
     print('PASS a start that fails says why:', why, page.locator('#result').inner_text())
 
+    picks(first)
+
+
+def pick():
+    return a.ask({'pick': True})
+
+
+def ends(left):
     page.click('#end')
-    wait(lambda: roster() == [])
+    wait(lambda: len(roster()) == left)
+
+
+def picks(first):
+    """The first agent is picked by itself, and only such a pick goes on once its session has ended."""
+    gone = 'cannot be reached now'
+    assert pick()['target']['session'] == first['id'] and pick()['revision'] == 1, pick()
+    ends(0)
+    begins('house')
+    expect(page.locator('#launch')).to_be_hidden(timeout=90000)
+    second, = roster()
+    wait(lambda: pick()['target']['session'] == second['id'], 10)
+    expect(tabs().first).to_contain_text('(fox)', timeout=15000)
+    expect(frame().locator('#nodes')).not_to_contain_text(gone)
+    print('PASS a pick that nobody made goes on to the next agent')
+    begins('house')
+    expect(page.locator('#launch')).to_be_hidden(timeout=90000)
+    expect(tabs()).to_have_count(2, timeout=15000)
+    third = next(row for row in roster() if row['id'] != second['id'])
+    expect(page.locator('#here')).to_contain_text(third['id'], timeout=15000)
+    frame().locator('#talk').click()
+    wait(lambda: pick()['target']['session'] == third['id'], 10)
+    ends(1)
+    expect(frame().locator('#nodes')).to_contain_text(gone, timeout=15000)
+    page.wait_for_timeout(5000)
+    assert pick()['target']['session'] == third['id'], pick()
+    print('PASS a pick that the person made stays')
+    frame().locator('#agents button[data-state=Idle]').click()
+    ends(0)
 
 
 serve()

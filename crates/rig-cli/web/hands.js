@@ -7,7 +7,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { createServer } from 'node:http'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { firefox } from './drivers/firefox.js'
 import { sleep } from './seam/play.js'
 import { broken, good } from './traces/edits.js'
@@ -536,6 +536,38 @@ await check('an older tab that was away does not take the place of the newer one
   await sleep(5000)
   is('the newer one', await newer.bar(), '')
   is('the older one says so', (await older.bar()).includes('newer tab'), true)
+})
+
+/** What the policy of the page in use blocked of the extension, by the files that Firefox names. */
+const blocked = tab => until('the extension is blocked', () => tab.inner(() => { const files = JSON.parse(document.documentElement.dataset.blocked ?? '[]'); return files.length > 1 && files }))
+await check('a page that an agent made stays though an extension puts scripts into it', async () => {
+  const newest = await browser.open(pathToFileURL(await rig('more')).href)
+  await until('it has the agent', () => newest.inner(() => document.querySelectorAll('#agents button').length > 0))
+  Object.assign(tab, newest)
+  await tried(color('rgb(0, 70, 90)')(shipped))
+  await offered()
+  await change('rgb(0, 70, 90)')
+  await browser.install(fileURLToPath(new URL('drivers/extension', import.meta.url)))
+  await press('F5')
+  await sleep(500)
+  await until('a page is there', () => tab.inner(() => document.querySelectorAll('#agents button').length > 0))
+  console.log(`      blocked: ${await blocked(tab)}`)
+  await sleep(2000)
+  is('the page', await shown(), 'rgb(0, 70, 90)')
+  is('the bar', await tab.bar(), '')
+})
+await check('a page that breaks its policy itself is still refused beside that extension', async () => {
+  const own = {
+    'a script by its text': "document.body.append(Object.assign(document.createElement('script'), { textContent: '1' }))",
+    'a picture from elsewhere': "document.body.append(Object.assign(new Image(), { src: 'http://127.0.0.1:1/a.png' }))",
+  }
+  for (const [what, text] of Object.entries(own)) {
+    const why = await tried(more(text)(shipped))
+    if (!why.includes('does not allow')) throw new Error(`${what}: ${why}`)
+  }
+  const files = { ...shipped, 'index.html': shipped['index.html'].replace('</body>', '<script>1</script></body>') }
+  const why = await tried(files)
+  if (!why.includes('does not allow inline')) throw new Error(`in the HTML: ${why}`)
 })
 
 await browser.close()

@@ -1,0 +1,9 @@
+{
+  "manifest_version": 2,
+  "name": "Puts scripts into pages",
+  "version": "1",
+  "browser_specific_settings": { "gecko": { "id": "scripts@rig.test" } },
+  "permissions": ["<all_urls>"],
+  "background": { "scripts": ["background.js"] },
+  "content_scripts": [{ "matches": ["<all_urls>"], "all_frames": true, "run_at": "document_start", "js": ["content.js"] }]
+}
