@@ -99,6 +99,7 @@ impl Outputs {
             };
             Monitor {
                 size: shown_size(upright),
+                turned: it.hangs.into(),
                 ..it.monitor.clone()
             }
         });

@@ -39,6 +39,8 @@ pub struct Monitor {
     /// Its place among the others, and how much it takes up there.
     pub at: [i32; 2],
     pub takes: [i32; 2],
+    /// Whether it hangs upright, which is 0, or how it is turned.
+    pub turned: u32,
 }
 
 impl Monitor {
@@ -135,6 +137,26 @@ impl Desk {
             lock(monitor).clone_from(now);
         }
         Ok((all, on))
+    }
+
+    /// The screen in use, as it is now. None where there is only ever one.
+    pub fn monitor(&self) -> Result<Option<Monitor>, String> {
+        let (all, on) = self.monitors()?;
+        Ok(all.into_iter().find(|it| it.id == on))
+    }
+
+    /// Waits until the picture is that of the screen as it is now, which another scale or a turn take a
+    /// moment for.
+    pub fn catch_up(&self) -> Result<(), String> {
+        let begun = Instant::now();
+        while let Some(monitor) = self.monitor()? {
+            let size = self.screen.picture()?.size;
+            if shown_size(size) == monitor.size || begun.elapsed() > Duration::from_secs(1) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
     }
 
     /// Uses `monitor` from here on: its picture, and a mouse and keyboard that reach it. The mouse goes

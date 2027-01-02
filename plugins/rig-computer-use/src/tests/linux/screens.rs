@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use rig_harness_test_support::scratch_dir;
 use serde_json::{Value, json};
 
-use super::super::agent::{Agent, run};
+use super::super::agent::{Agent, run, sees_as_in};
 use super::super::until;
 use super::{Program, installed};
 use crate::desk::{Place, open};
@@ -118,11 +118,11 @@ fn shown(agent: &Agent) -> Picture {
     seen.unwrap_or_default()
 }
 
-/// The colour in the middle of what the agent sees.
+/// The colour of what the agent sees, away from the middle, where the mouse can be.
 fn colour(agent: &Agent) -> [u8; 4] {
     let (pixels, [width, height]) = shown(agent).shown();
-    let middle = (height / 2 * width + width / 2) as usize;
-    let pixel = pixels.as_chunks::<4>().0.get(middle);
+    let place = (height / 4 * width + width / 4) as usize;
+    let pixel = pixels.as_chunks::<4>().0.get(place);
     pixel.copied().unwrap_or_default()
 }
 
@@ -273,6 +273,10 @@ fn a_screen_can_go_and_come_and_turn() {
     assert!(stale.contains("look"), "{stale}");
     let turned = (HIGH.0, [900, 1600]);
     says(&agent.done(json!({"action": "look"})), turned);
+    let theirs = two.scratch.join("theirs.png");
+    let file = theirs.to_string_lossy();
+    run(&two.desktop.desk().host, "grim", &["-o", HIGH.0, &file]);
+    sees_as_in(&agent, &theirs);
     agent.click([90, 1500]);
     assert_eq!(
         two.notes("green", 2).first().map(String::as_str),

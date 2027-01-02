@@ -14,7 +14,7 @@ use rig_harness::rig_core::tool::ToolOutput;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::desk::{Desk, Place, open};
+use crate::desk::{Desk, Monitor, Place, open};
 use crate::input::{Button, chord};
 use crate::screen::{Picture, Shot, Wait, lock, png, rows, shown_size, within_picture};
 
@@ -25,6 +25,8 @@ const MOST_STEPS: usize = 10;
 pub struct Seen {
     shot: Arc<Shot>,
     mouse: [u32; 2],
+    /// The screen it was of.
+    monitor: Option<Monitor>,
 }
 
 /// What a desktop's tool does.
@@ -252,6 +254,7 @@ pub fn answer(
     if args.action != Act::Look {
         desk.follow_front(before, args.action.goes_to_front())?;
     }
+    desk.catch_up()?;
     // Only looked at, the screen need not change first.
     let looks = match args.action {
         Act::Look => true,
@@ -283,7 +286,12 @@ pub fn answer(
             let answer = (shot.file.clone(), shot.size);
             // What a step may ask to be unchanged is what the agent saw whole.
             let mouse = lock(&desk.input).at;
-            *lock(seen) = Some(Seen { shot, mouse });
+            let monitor = desk.monitor()?;
+            *lock(seen) = Some(Seen {
+                shot,
+                mouse,
+                monitor,
+            });
             answer
         }
     };
@@ -343,7 +351,7 @@ fn follow(desk: &Desk, steps: &[Step], seen: Option<&Seen>) -> Result<(String, u
         }
         if let Some(area) = step.unchanged {
             let now = desk.screen.picture()?;
-            if let Err(why) = same_screen(seen, &now) {
+            if let Err(why) = same_screen(desk, seen, &now) {
                 return stopped(&why);
             }
             let mouse = lock(&desk.input).at;
@@ -388,8 +396,11 @@ fn in_front(desk: &Desk) -> Result<Option<u64>, String> {
 }
 
 /// Whether places in what the agent saw last are places on what is there now.
-fn same_screen(seen: Option<&Seen>, now: &Picture) -> Result<(), String> {
-    let same = |seen: &Seen| seen.shot.on == now.on && seen.shot.size == shown_size(now.size);
+fn same_screen(desk: &Desk, seen: Option<&Seen>, now: &Picture) -> Result<(), String> {
+    let monitor = desk.monitor()?;
+    let same = |seen: &Seen| {
+        seen.shot.on == now.on && seen.shot.size == shown_size(now.size) && seen.monitor == monitor
+    };
     if seen.is_none_or(same) {
         return Ok(());
     }
@@ -408,7 +419,7 @@ fn perform(desk: &Desk, step: &Step, seen: Option<&Seen>) -> Result<(), String> 
     let now = desk.screen.picture()?;
     let size = shown_size(now.size);
     if step.action.points() {
-        same_screen(seen, &now)?;
+        same_screen(desk, seen, &now)?;
         input.size = size;
     }
     match step.action {
