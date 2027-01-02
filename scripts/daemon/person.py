@@ -135,7 +135,7 @@ def on_touch(browser):
         its.goto(Path(a.ask({'open': 'current'})).as_uri(), wait_until='commit')
         inner = its.frame_locator('iframe.shown')
         inner.locator('#agents button').first.wait_for()
-        inner.locator('#agents button[data-state=Idle]').first.tap()
+        inner.locator('#agents button:not([data-state=Unknown])').first.tap()
         its.wait_for_timeout(300)
         for where in (its.locator('html'), inner.locator('html')):
             moved = where.evaluate('it => { const view = it.ownerDocument.defaultView; view.scrollTo(0, 99); it.scrollTop = 99; it.ownerDocument.body.scrollTop = 99; return [view.scrollY, it.scrollTop, it.ownerDocument.body.scrollTop, view.innerWidth - it.clientWidth] }')
