@@ -189,3 +189,36 @@ fn cached_rows_match_full_rendering() {
         }
     }
 }
+
+/// The finished text stays allocated while a model streams. A fresh projection
+/// allocates its strings before it drops the previous ones, so cannot reuse them.
+#[test]
+fn a_streamed_piece_keeps_the_existing_history() {
+    let mut world = World::new();
+    let conversation = Conversation(Saved::from_messages([Message::user("first")]));
+    let agent = spawn_root(
+        &mut world,
+        (Activity::default(), conversation, View::default()),
+    )
+    .id();
+    let turn = world.spawn(TurnOf(agent)).id();
+    let call = world.spawn((TurnCall, CallOf(turn))).id();
+    let mut state = SystemState::<Agents>::new(&mut world);
+    let mut last = 0;
+    let mut piece = |text: &str| {
+        need(world.get_mut::<Partial>(call), "no call")
+            .text
+            .push_str(text);
+        let mut agents = need(state.get_mut(&mut world).ok(), "agents");
+        need(
+            agents.view(agent, &mut last, |view| {
+                let first = need(view.rows.first(), "no history");
+                let reply = need(view.rows.last(), "no answer");
+                (first.text.as_ptr(), reply.text.clone())
+            }),
+            "no view",
+        )
+    };
+    let (first, _) = piece("one");
+    assert_eq!(piece(" two"), (first, "one two".to_owned()));
+}
