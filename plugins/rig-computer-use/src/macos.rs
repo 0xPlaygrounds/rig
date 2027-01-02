@@ -14,11 +14,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use objc2_application_services::AXIsProcessTrusted;
-use objc2_core_foundation::CGRect;
+use objc2_core_foundation::{CFRetained, CGRect};
 use objc2_core_graphics::{
-    CGDisplayBounds, CGMainDisplayID, CGPreflightListenEventAccess, CGPreflightPostEventAccess,
-    CGPreflightScreenCaptureAccess, CGRequestListenEventAccess, CGRequestPostEventAccess,
-    CGRequestScreenCaptureAccess,
+    CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGDisplayRotation,
+    CGError, CGGetActiveDisplayList, CGMainDisplayID, CGPreflightListenEventAccess,
+    CGPreflightPostEventAccess, CGPreflightScreenCaptureAccess, CGRequestListenEventAccess,
+    CGRequestPostEventAccess, CGRequestScreenCaptureAccess,
 };
 
 pub use ear::Ear;
@@ -33,7 +34,9 @@ use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
 };
 
+use crate::desk::Monitor;
 use crate::person::Person;
+use crate::screen::shown_size;
 
 /// Whether the ear never hears an agent's own input: each event of it carries [`MARK`].
 pub const TOLD_APART: bool = true;
@@ -87,8 +90,9 @@ impl Host {
         dir.parent().unwrap_or(dir).to_owned()
     }
 
-    pub fn eye(&self, _: &Path) -> Result<Eye, String> {
-        Eye::open()
+    /// Of the screen with the number `on`, as of all below, or of the main one for 0.
+    pub fn eye(&self, _: &Path, on: u32) -> Result<Eye, String> {
+        Eye::open(display(on))
     }
 
     pub fn hands(&self, _: &Path) -> Result<Hands, String> {
@@ -103,8 +107,8 @@ impl Host {
         Ear::listen(person)
     }
 
-    pub fn sign(&self, dir: &Path) -> Result<Sign, String> {
-        Sign::appear(dir)
+    pub fn sign(&self, dir: &Path, on: u32) -> Result<Sign, String> {
+        Sign::appear(dir, display(on))
     }
 
     /// Has `command` show its windows there, as all do.
@@ -131,7 +135,45 @@ impl HasDisplayHandle for Canvas {
     }
 }
 
-/// The main screen's place and size, in points.
-fn bounds() -> CGRect {
-    CGDisplayBounds(CGMainDisplayID())
+/// The screen `on`, or the main one for 0.
+fn display(on: u32) -> CGDirectDisplayID {
+    if on == 0 { CGMainDisplayID() } else { on }
+}
+
+/// How many pixels a picture of this screen has: of its own, of which a point may be several.
+fn pixels(display: CGDirectDisplayID) -> [usize; 2] {
+    let mode: Option<CFRetained<CGDisplayMode>> = CGDisplayCopyDisplayMode(display);
+    let each = CGDisplayMode::pixel_width(mode.as_deref()) as f64
+        / CGDisplayMode::width(mode.as_deref()).max(1) as f64;
+    // By its place, which is as it hangs, and not by the mode, which is not.
+    let size = CGDisplayBounds(display).size;
+    [size.width, size.height].map(|side| (side * each).round() as usize)
+}
+
+/// The screens there are now.
+fn monitors() -> Result<Vec<Monitor>, String> {
+    let (mut ids, mut count) = ([0; 16], 0);
+    // SAFETY: there is room for as many as it is told.
+    let told = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    if told != CGError::Success {
+        return Err(format!("macOS does not tell its screens: {told:?}"));
+    }
+    let main = CGMainDisplayID();
+    let ids = ids.into_iter().take(count as usize);
+    let monitors = ids.enumerate().map(|(place, id)| {
+        let CGRect { origin, size } = CGDisplayBounds(id);
+        Monitor {
+            id,
+            name: if id == main {
+                "main".to_owned()
+            } else {
+                format!("screen-{}", place + 1)
+            },
+            size: shown_size(pixels(id).map(|side| side as u32)),
+            at: [origin.x as i32, origin.y as i32],
+            takes: [size.width as i32, size.height as i32],
+            turned: CGDisplayRotation(id) as u32,
+        }
+    });
+    Ok(monitors.collect())
 }

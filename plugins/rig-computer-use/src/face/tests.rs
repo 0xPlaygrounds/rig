@@ -8,6 +8,7 @@ fn window(title: &str) -> Window {
         app: "browser".to_owned(),
         title: title.to_owned(),
         focused: true,
+        on: Vec::new(),
     }
 }
 

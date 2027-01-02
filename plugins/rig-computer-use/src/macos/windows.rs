@@ -10,7 +10,8 @@ use objc2_core_foundation::{
 use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
 
 use super::element::Element;
-use crate::desk::Window;
+use super::monitors;
+use crate::desk::{Monitor, Window};
 
 pub struct Windows;
 
@@ -89,13 +90,30 @@ pub fn in_front() -> Option<u64> {
 }
 
 impl Windows {
+    /// The screens there are now.
+    pub fn monitors(&mut self) -> Result<Vec<Monitor>, String> {
+        monitors()
+    }
+
     pub fn list(&mut self) -> Result<Vec<Window>, String> {
+        let monitors = monitors()?;
+        let on = |CGRect { origin, size }: CGRect| {
+            let middle = [origin.x + size.width / 2.0, origin.y + size.height / 2.0];
+            let has = |it: &&Monitor| {
+                let mut sides = middle.iter().zip(it.at.iter().zip(it.takes));
+                sides.all(|(middle, (at, takes))| {
+                    (f64::from(*at)..f64::from(*at + takes)).contains(middle)
+                })
+            };
+            monitors.iter().find(has).map(|it| it.id)
+        };
         let mut windows = all();
         let front = in_front();
         // In an order that stays, as their numbers do.
         windows.sort_by_key(|window| window.id);
         let windows = windows.into_iter().map(|window| Window {
             focused: front == Some(window.id),
+            on: on(window.frame).into_iter().collect(),
             id: window.id,
             app: window.app,
             title: window.title,

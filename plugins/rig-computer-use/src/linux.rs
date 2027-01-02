@@ -26,6 +26,7 @@ mod ear;
 mod eye;
 mod hands;
 mod keys;
+mod outputs;
 mod shortcuts;
 mod sign;
 pub mod toy;
@@ -89,8 +90,9 @@ impl Host {
         beside.parent().unwrap_or(dir).to_owned()
     }
 
-    pub fn eye(&self, dir: &Path) -> Result<Eye, String> {
-        Eye::connect(self.0.as_deref(), dir)
+    /// Of the screen with the number `on`, as of all below, or of the first for 0.
+    pub fn eye(&self, dir: &Path, on: u32) -> Result<Eye, String> {
+        Eye::connect(self.0.as_deref(), dir, on)
     }
 
     pub fn hands(&self, dir: &Path) -> Result<Hands, String> {
@@ -105,8 +107,8 @@ impl Host {
         Ear::listen(self.0.as_deref(), person)
     }
 
-    pub fn sign(&self, dir: &Path) -> Result<Sign, String> {
-        Sign::appear(self.0.as_deref(), dir)
+    pub fn sign(&self, dir: &Path, on: u32) -> Result<Sign, String> {
+        Sign::appear(self.0.as_deref(), dir, on)
     }
 
     /// Has `command` show its windows there.

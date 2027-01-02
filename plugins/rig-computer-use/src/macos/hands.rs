@@ -1,13 +1,14 @@
 //! A mouse and a keyboard: events posted as if they came from the hardware, each marked as an
 //! agent's.
 
-use objc2_core_foundation::{CFRetained, CGPoint};
+use objc2_core_foundation::{CFRetained, CGPoint, CGRect};
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton,
-    CGScrollEventUnit,
+    CGDisplayBounds, CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventType,
+    CGMouseButton, CGScrollEventUnit,
 };
 
-use super::{MARK, bounds};
+use super::{MARK, display};
+use crate::desk::Area;
 use crate::input::{Button, Held, Stroke, typed};
 
 /// The Mac's code for each key of a US keyboard, by Linux's.
@@ -149,15 +150,23 @@ impl Hands {
         Ok(())
     }
 
-    /// To a place in a picture of `size`.
-    pub fn move_to(&mut self, at: [u32; 2], size: [u32; 2]) -> Result<(), String> {
-        let screen = bounds();
+    /// To a place in a picture of `size`, which is of the main screen or else of an `area`.
+    pub fn move_to(
+        &mut self,
+        at: [u32; 2],
+        size: [u32; 2],
+        area: Option<Area>,
+    ) -> Result<(), String> {
+        let [left, top, wide, high] = match area {
+            Some(Area { screen }) => screen.map(f64::from),
+            None => {
+                let CGRect { origin, size } = CGDisplayBounds(display(0));
+                [origin.x, origin.y, size.width, size.height]
+            }
+        };
         let [x, y] = at.map(f64::from);
         let [width, height] = size.map(|side| f64::from(side.max(1)));
-        let to = CGPoint::new(
-            screen.origin.x + x * screen.size.width / width,
-            screen.origin.y + y * screen.size.height / height,
-        );
+        let to = CGPoint::new(left + x * wide / width, top + y * high / height);
         let (kind, button) = match self.pressed {
             None => (CGEventType::MouseMoved, CGMouseButton::Left),
             Some(Button::Left) => (CGEventType::LeftMouseDragged, CGMouseButton::Left),

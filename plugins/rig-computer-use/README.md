@@ -33,12 +33,13 @@ posts, deletes, buys, merges or signs in either.
 - **One agent has it at a time,** until its turn ends. Others are told who, those in another Rig too.
 - Whatever is on your screen goes to the model. Close what it should not see.
 
-It uses the first monitor, and works on:
+With several monitors it sees one at a time, at full detail: the one with the window in front, or another that it
+asks for. A place is always one on the monitor it saw last. It works on:
 
 - **Linux,** with a compositor that has wlr's virtual pointer, screencopy, foreign toplevel and layer shell
   protocols and `ext-idle-notify`, such as Hyprland or sway. It needs no permission. A compositor does not say
   whose input it was, so it goes by when it came.
-- **macOS** 14 and later. In System Settings > Privacy & Security, turn on **Screen & System Audio Recording**,
+- **macOS** 14 and later, where several monitors are untested. In System Settings > Privacy & Security, turn on **Screen & System Audio Recording**,
   **Accessibility** and **Input Monitoring** for the program Rig runs in, such as your terminal, and start it
   again; the tool says which are missing. Each event of the agent's is marked, so any other is yours. While you or
   it type into a password field, macOS hides keys from every other program, so touch the mouse to stop it there.

@@ -1,13 +1,13 @@
 //! Putting the fox on the screen, through wlr's layer shell.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use wayland_client::protocol::{
-    wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_region::WlRegion, wl_shm::Format,
-    wl_shm::WlShm, wl_shm_pool::WlShmPool, wl_surface::WlSurface,
+    wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_output::WlOutput, wl_region::WlRegion,
+    wl_shm::Format, wl_shm::WlShm, wl_shm_pool::WlShmPool, wl_surface::WlSurface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
 use wayland_protocols_wlr::layer_shell::v1::client::{
@@ -16,6 +16,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 };
 
 use super::connect;
+use super::outputs::output;
 use crate::fox::{MARGIN, Mood, SCALE, SIDE, picture};
 use crate::screen::text;
 
@@ -36,13 +37,16 @@ struct Shape {
 impl Sign {
     /// Puts it on the screen of the compositor at `socket`, or else the person's own, keeping its
     /// memory in `dir`.
-    pub fn appear(socket: Option<&Path>, dir: &Path) -> Result<Self, String> {
+    pub fn appear(socket: Option<&Path>, dir: &Path, on: u32) -> Result<Self, String> {
         let (globals, mut queue) = connect::<Shape>(socket)?;
         let handle = queue.handle();
         let compositor: WlCompositor = globals.bind(&handle, 3..=4, ()).map_err(text)?;
         let shell: ZwlrLayerShellV1 = globals.bind(&handle, 1..=4, ()).map_err(text)?;
         let shm: WlShm = globals.bind(&handle, 1..=1, ()).map_err(text)?;
+        let output = output(&globals, &handle, on)?;
         let path = dir.join("fox");
+        // Of one that was on another screen.
+        fs::remove_file(&path).ok();
         let memory = File::options()
             .read(true)
             .write(true)
@@ -58,7 +62,8 @@ impl Sign {
 
         let surface = compositor.create_surface(&handle, ());
         let name = "rig-computer".to_owned();
-        let layer = shell.get_layer_surface(&surface, None, Layer::Overlay, name, &handle, ());
+        let layer =
+            shell.get_layer_surface(&surface, Some(&output), Layer::Overlay, name, &handle, ());
         let logical = SIDE as u32 / SCALE as u32;
         layer.set_size(logical, logical);
         layer.set_anchor(Anchor::Bottom | Anchor::Right);
@@ -114,6 +119,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for Shape {
 ignore_registry!(Shape);
 
 delegate_noop!(Shape: ignore WlCompositor);
+delegate_noop!(Shape: ignore WlOutput);
 delegate_noop!(Shape: ignore WlRegion);
 delegate_noop!(Shape: ignore WlShm);
 delegate_noop!(Shape: ignore WlShmPool);

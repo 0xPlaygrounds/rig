@@ -269,7 +269,7 @@ fn begin(dir: &Path, drawn: Drawn) -> Result<(Process, Host, Eye, Vec<u8>), Stri
     };
     let socket = dir.join(display);
     let host = Host::at(&socket);
-    let mut eye = host.eye(dir).map_err(failed)?;
+    let mut eye = host.eye(dir, 0).map_err(failed)?;
     let (first, size) = first(&mut eye).map_err(failed)?;
     if size != SIZE {
         return Err(failed(format!("its picture is {size:?}")));
