@@ -1,11 +1,11 @@
 @font-face { font-family: "JetBrains Mono"; src: url(JetBrainsMono-Regular.woff2); font-weight: 400; }
 @font-face { font-family: "JetBrains Mono"; src: url(JetBrainsMono-Bold.woff2); font-weight: 700; }
-html, body { height: 100%; margin: 0; overflow: hidden; background: #050404; color: #e8e2d2; font: 14px/1.5 "JetBrains Mono", "DejaVu Sans Mono", monospace; color-scheme: dark; }
+html, body { height: 100%; margin: 0; overflow: hidden; background: #000000; color: #ffffff; font: 14px/1.5 "JetBrains Mono", "DejaVu Sans Mono", monospace; color-scheme: dark; }
 /* What is the tab's own has a place of its own, and grows at the cost of the page's. So nothing covers the page. */
 body { display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); }
 [hidden] { display: none !important; }
-#top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 12px; background: #0e0d0c; border-bottom: 2px solid #816044; font-size: 13px; }
-#top button, #top input, #top select, #bar button { font: inherit; color: inherit; background: #050404; border: 2px solid #816044; border-radius: 0; padding: 2px 10px; min-height: 32px; }
+#top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 12px; background: #000000; border-bottom: 1px solid #2c2e35; font-size: 13px; }
+#top button, #top input, #top select, #bar button { font: inherit; color: inherit; background: #000000; border: 1px solid #7d818c; border-radius: 0; padding: 2px 10px; min-height: 32px; }
 #here { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #launch { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 4px 0; }
 #folder { width: 22em; }
@@ -14,17 +14,11 @@ body { display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); }
 /* One on trial lies under the one in use: out of sight, and drawn. */
 iframe { grid-area: 2 / 1; width: 100%; height: 100%; border: 0; z-index: 0; pointer-events: none; }
 iframe.shown { z-index: 1; pointer-events: auto; }
-#bar { position: absolute; z-index: 2; right: 12px; bottom: 150px; max-width: calc(100% - 24px); padding: 10px 14px; background: #0e0d0c; border: 2px solid #dcba67; box-shadow: 0 0 0 6px #050404; }
+#bar { position: absolute; z-index: 2; right: 12px; bottom: 150px; max-width: calc(100% - 24px); padding: 10px 14px; background: #000000; border: 1px solid #f08a4b; box-shadow: 0 0 0 6px #000000; }
 #bar button { margin-left: 10px; }
-#top button:hover, #bar button:hover, #top [aria-expanded=true], #top :focus-visible, #bar :focus-visible { border-color: #dcba67; color: #dcba67; outline: 0; }
-#launch button { color: #dcba67; font-weight: 700; }
+#top button:hover, #bar button:hover, #top [aria-expanded=true], #top :focus-visible, #bar :focus-visible { border-color: #f08a4b; color: #f08a4b; outline: 0; }
+#launch button { color: #f08a4b; font-weight: 700; }
 #left { grid-area: 2 / 1; z-index: 1; overflow: auto; padding: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 #left:empty { display: none; }
 /* A finger needs more room than a mouse. */
 @media (any-pointer: coarse), (max-width: 1100px) { #top button, #top input, #top select, #bar button { min-height: 40px; } }
-/* Ink's own look. */
-[data-look=ink], [data-look=ink] body { background: #000000; color: #ffffff; }
-[data-look=ink] #top { background: #000000; border-bottom: 1px solid #2c2e35; }
-[data-look=ink] :is(#top button, #top input, #top select, #bar button) { background: #000000; border: 1px solid #7d818c; }
-[data-look=ink] :is(#top button:hover, #bar button:hover, #top [aria-expanded=true], #top :focus-visible, #bar :focus-visible), [data-look=ink] #launch button { border-color: #f08a4b; color: #f08a4b; }
-[data-look=ink] #bar { background: #000000; border: 1px solid #f08a4b; box-shadow: 0 0 0 6px #000000; }

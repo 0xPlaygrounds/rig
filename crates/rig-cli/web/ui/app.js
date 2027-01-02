@@ -3,7 +3,7 @@
 // that the person did is told to Rig at once, and a replacement is told everything
 // again. ../README.md lists the messages.
 import { boxes } from './boxes.js'
-import { LOOK, cutName, embroider, seedOf, stream } from './cloth.js'
+import { cutName, embroider, seedOf, stream } from './cloth.js'
 import { foxes } from './foxes.js'
 import { INK, fox as foxOn, kitOf } from './ink.js'
 import { called, lined, render } from './markdown.js'
@@ -252,7 +252,7 @@ function dress() {
   $('composer').hidden = target === null
 }
 /** The colors of a fox: of her line, and of the rest. Which pair it is her genes say. */
-const TONES = LOOK === 'ink' ? [['#ffffff', '#7d818c'], ['#ffffff', '#e8793a'], ['#c9ccd4', '#7d818c']] : [['#e8e2d2', '#b8b0a0'], ['#e8e2d2', '#c5824f'], ['#dcba67', '#b8b0a0']]
+const TONES = [['#ffffff', '#7d818c'], ['#ffffff', '#f08a4b'], ['#c9ccd4', '#7d818c']]
 /** The fox of each session, by its group: bred from its id, or given to it. */
 const given = new Map()
 const bred = new Map()

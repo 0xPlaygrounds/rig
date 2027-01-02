@@ -243,7 +243,7 @@ await check('the corner leads back from a page that breaks each message to Rig',
 await check('the command leads back to the page that is built in', async () => {
   const before = await shown()
   const next = await browser.open(pathToFileURL(await rig('built-in')).href)
-  await until('the page that is built in is there', async () => await next.inner(() => getComputedStyle(document.body).backgroundColor) === 'rgb(5, 4, 4)')
+  await until('the page that is built in is there', async () => await next.inner(() => getComputedStyle(document.body).backgroundColor) === 'rgb(0, 0, 0)')
   // And the one before is still there to go back to.
   await next.click('#back', next.outer)
   await until('it asks which', async () => (await next.bar()).includes('the one before'))

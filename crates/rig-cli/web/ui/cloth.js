@@ -15,14 +15,8 @@ function stream(seed) {
 
 // --- borders. Each pattern works one straight edge; v counts inwards from the selvedge.
 
-/** The threads: the cloth's own, or those of Ink, who is a white line on black. */
-const THREADS = {
-  cloth: ['#e8e2d2', '#dcba67', '#c5824f', '#69503a', '#050404'],
-  ink: ['#ffffff', '#c9ccd4', '#7d818c', '#3a3d45', '#000000'],
-}
-const LOOK = document.documentElement.dataset.look === 'ink' ? 'ink' : 'cloth'
-const [BONE, GOLD, COPPER, SHADE, BLACK] = THREADS[LOOK];
-const [DIM, MID] = LOOK === 'ink' ? ['#2c2e35', '#6a6e79'] : ['#443627', '#79684e'];
+/** The threads, from the lightest: the border is hers too, and has no color. */
+const [BONE, GOLD, COPPER, SHADE, MID, DIM, BLACK] = ['#ffffff', '#c9ccd4', '#7d818c', '#3a3d45', '#6a6e79', '#2c2e35', '#000000'];
 const SIGNS = [-1, 1];
 
 // Work a symmetric motif from one quadrant. Return no ink to expose the ground.
@@ -301,9 +295,7 @@ const patterns = [
 /** Draws the trim (1 to 10) at the size that the canvas has on the page. */
 function border(canvas, seed, family) {
   const [work, depth, device, pitches] = patterns[family - 1] ?? patterns[0];
-  // Use a finer border on phones so the outer stitches don't crowd the controls.
-  const compact = LOOK === 'ink' || Math.min(canvas.clientWidth, canvas.clientHeight) < 600;
-  const scale = (depth === 7 ? 2 : 1) * (compact ? 1 : 2);
+  const scale = depth === 7 ? 2 : 1;
   // In pixels of the screen, so that it need not be stretched, which would lose stitches.
   const stitch = Math.max(1, Math.round(scale * devicePixelRatio));
   canvas.width = Math.round(canvas.clientWidth * devicePixelRatio);
@@ -346,7 +338,7 @@ function border(canvas, seed, family) {
 export function cutName(canvas) {
   [canvas.width, canvas.height] = [40, 19]
   const pen = canvas.getContext('2d')
-  let ink = GOLD
+  const ink = BONE
   const box = (x, y, w, h) => { pen.fillStyle = ink; pen.fillRect(x, y, w, h) }
   const stroke = (x, y, X, Y, w = 2, h = 2) => {
     const length = Math.max(Math.abs(X - x), Math.abs(Y - y), 1)
@@ -362,13 +354,11 @@ export function cutName(canvas) {
     box(x, 5, 3, 10); stroke(x, 5, x + 6, 1); stroke(x + 6, 1, x + 10, 4); box(x + 9, 4, 3, 2)
     stroke(x, 13, x + 5, 17); stroke(x + 5, 17, x + 10, 14); stem(x + 9, 11, 14); box(x + 4, 6, 1, 8)
   }
-  r(1); ink = BONE; i(19); g(26)
-  if (LOOK !== 'ink') return
-  // Hers is an outline too.
+  r(1); i(19); g(26)
+  // An outline, as she is.
   const { data } = pen.getImageData(0, 0, 40, 19)
   const is = (x, y) => x >= 0 && y >= 0 && x < 40 && y < 19 && data[(y * 40 + x) * 4 + 3] > 0
   for (let y = 0; y < 19; y++) for (let x = 0; x < 40; x++) if (is(x, y) && is(x - 1, y) && is(x + 1, y) && is(x, y - 1) && is(x, y + 1)) pen.clearRect(x, y, 1, 1)
-  pen.globalCompositeOperation = 'source-in'; pen.fillStyle = BONE; pen.fillRect(0, 0, 40, 19)
 }
 
 // --- the border of a session
@@ -390,4 +380,4 @@ export function embroider(canvas) {
   return next => { id = next; sew() }
 }
 
-export { LOOK, stream }
+export { stream }
