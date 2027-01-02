@@ -909,6 +909,12 @@ fn the_list_says_what_each_agent_does() {
     };
     let idle = Some((AgentState::Idle, None));
     assert_eq!(states(&mut running), [idle.clone(), idle.clone()]);
+    // More than a build from before knows goes only to who asks for it.
+    assert!(list(&mut running).values().all(|row| row.about.is_none()));
+    let Reply::Agents { agents, .. } = running.ask(Op::ListAbout) else {
+        return;
+    };
+    assert!(agents.len() == 2 && agents.iter().all(|row| row.about.is_some()));
     let titles: Vec<_> = list(&mut running)
         .into_values()
         .map(|row| row.title)
@@ -1323,6 +1329,7 @@ fn an_open_turn_without_live_work_has_an_unknown_outcome() {
         (None, None),
         &Activity::default(),
         (&conversation, false),
+        None,
         None,
     );
     assert_eq!(row.state, AgentState::Uncertain);

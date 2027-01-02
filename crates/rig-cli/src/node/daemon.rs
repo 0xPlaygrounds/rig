@@ -36,6 +36,7 @@ type Work = (String, Request, oneshot::Sender<Reply>);
 struct Owner {
     row: SessionRow,
     continues: bool,
+    about: bool,
     queue: mpsc::Sender<Work>,
 }
 /// Whom the companion of this desktop is for. Written by this process alone.
@@ -62,6 +63,8 @@ pub(super) struct Desk {
     pub(super) foxes: Foxes,
     /// For how many rounds the session of an automatic pick seemed to have ended.
     gone: AtomicU8,
+    /// The machines whose build does not know [`Op::ListAbout`], and when that showed.
+    plain: Mutex<BTreeMap<String, std::time::Instant>>,
     show: Mutex<Show>,
     news: tokio::sync::watch::Sender<u64>,
     node: PairedNode,
@@ -117,6 +120,7 @@ impl Desk {
             pick: std::sync::Mutex::new(pick),
             foxes: Foxes::open(dir.join("foxes")),
             gone: AtomicU8::new(0),
+            plain: Mutex::default(),
             show: Mutex::default(),
             news: tokio::sync::watch::channel(0).0,
             node,
@@ -295,40 +299,53 @@ impl Desk {
     }
     /// Refresh live agent lists concurrently. A stalled session must not hide
     /// the others or make the page throw away its drafts.
-    async fn sessions(&self, peer: &str) -> Vec<SessionRow> {
+    async fn sessions(&self, peer: &str, about: bool) -> Vec<SessionRow> {
         let owners: Vec<_> = self
             .owners
             .lock()
             .await
             .values()
-            .map(|owner| (owner.row.clone(), owner.queue.clone()))
+            .map(|owner| (owner.row.clone(), owner.about, owner.queue.clone()))
             .collect();
-        futures::future::join_all(owners.into_iter().map(|(mut row, queue)| async move {
-            let target = Target {
-                node: self.node.id(),
-                session: row.id.clone(),
-                agent: String::new(),
-            };
-            let (tx, rx) = oneshot::channel();
-            if queue.capacity() > 1
-                && queue
-                    .try_send((
-                        peer.to_owned(),
-                        Request {
-                            target,
-                            op: Op::List,
-                        },
-                        tx,
-                    ))
-                    .is_ok()
-                && let Ok(Ok(Reply::Agents { session, agents })) =
-                    timeout(Duration::from_millis(500), rx).await
-                && row.id == session
-            {
-                row.agents = agents;
-            }
-            self.known(row)
-        }))
+        futures::future::join_all(
+            owners
+                .into_iter()
+                .map(|(mut row, knows, queue)| async move {
+                    let target = Target {
+                        node: self.node.id(),
+                        session: row.id.clone(),
+                        agent: String::new(),
+                    };
+                    let (tx, rx) = oneshot::channel();
+                    if queue.capacity() > 1
+                        && queue
+                            .try_send((
+                                peer.to_owned(),
+                                Request {
+                                    target,
+                                    op: if about && knows {
+                                        Op::ListAbout
+                                    } else {
+                                        Op::List
+                                    },
+                                },
+                                tx,
+                            ))
+                            .is_ok()
+                        && let Ok(Ok(Reply::Agents { session, agents })) =
+                            timeout(Duration::from_millis(500), rx).await
+                        && row.id == session
+                    {
+                        row.agents = agents;
+                    }
+                    if !about {
+                        for agent in &mut row.agents {
+                            agent.about = None;
+                        }
+                    }
+                    self.known(row)
+                }),
+        )
         .await
     }
 
@@ -336,7 +353,12 @@ impl Desk {
         ensure!(req.target.node == self.node.id(), "wrong node");
         if matches!(
             req.op,
-            Op::Start { .. } | Op::Started { .. } | Op::Choices | Op::Sessions | Op::Version
+            Op::Start { .. }
+                | Op::Started { .. }
+                | Op::Choices
+                | Op::Sessions
+                | Op::ListAbout
+                | Op::Version
         ) && (!req.target.session.is_empty() || !req.target.agent.is_empty())
             || matches!(req.op, Op::Stop { .. }) && !req.target.agent.is_empty()
         {
@@ -347,7 +369,8 @@ impl Desk {
                 return Ok(self.picture(&req.target, incarnation, *after).await);
             }
             Op::Version => return Ok(Reply::Version(crate::LONG_VERSION.into())),
-            Op::Sessions => return Ok(Reply::Sessions(self.sessions(&peer).await)),
+            Op::Sessions => return Ok(Reply::Sessions(self.sessions(&peer, false).await)),
+            Op::ListAbout => return Ok(Reply::Sessions(self.sessions(&peer, true).await)),
             Op::Start { .. } => return self.launch(&peer, &req.op).await,
             Op::Started { id } => return self.started(&peer, id).await,
             Op::Choices => return self.choices(),
@@ -457,6 +480,26 @@ impl Desk {
                 .link_to(&request.target.node)
                 .ok_or(Lost::Unsent)?;
             request.target.node = link.peer();
+            if request.op == Op::ListAbout {
+                let peer = request.target.node.clone();
+                let plain = {
+                    let mut plain = self.plain.lock().await;
+                    // It may have been updated since.
+                    plain.retain(|_, since| since.elapsed() < Duration::from_secs(300));
+                    plain.contains_key(&peer)
+                };
+                if !plain && let Ok(reply) = link.request(request.clone()).await {
+                    return Ok(reply);
+                }
+                request.op = Op::Sessions;
+                let reply = link.request(request).await.map_err(|_| Lost::Unknown)?;
+                // The link is there, so it was the question that it did not know.
+                if !plain {
+                    let now = std::time::Instant::now();
+                    self.plain.lock().await.insert(peer, now);
+                }
+                return Ok(reply);
+            }
             link.request(request).await.map_err(|_| Lost::Unknown)
         }
     }
@@ -652,7 +695,13 @@ impl Desk {
         self.news.send_modify(|at| *at += 1);
         result
     }
-    pub(super) async fn owner(&self, w: &mut Wire, row: SessionRow, continues: bool) -> Result<()> {
+    pub(super) async fn owner(
+        &self,
+        w: &mut Wire,
+        row: SessionRow,
+        about: bool,
+        continues: bool,
+    ) -> Result<()> {
         let id = row.id.clone();
         if let Some(first) = row.agents.first() {
             let target = Target {
@@ -673,6 +722,7 @@ impl Desk {
             Owner {
                 row,
                 queue,
+                about,
                 continues,
             },
         );
@@ -759,9 +809,10 @@ impl Desk {
         let v = read(w).await?;
         let response = if let Some(row) = v.get("owner") {
             ensure!(super::compatible(&v), "incompatible owner protocol");
+            let about = v.get("about") == Some(&Value::Bool(true));
             let continues = v.get("continues") == Some(&Value::Bool(true));
             return self
-                .owner(w, serde_json::from_value(row.clone())?, continues)
+                .owner(w, serde_json::from_value(row.clone())?, about, continues)
                 .await;
         } else if v.get("companion").is_some() {
             return self.companion(w).await;

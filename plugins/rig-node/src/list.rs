@@ -1,9 +1,13 @@
 //! The agents of a session as a list, from what Rig itself keeps of them.
 
+use std::collections::HashMap;
+
+use bevy_ecs::system::SystemParam;
 use rig_harness::prelude::*;
+use rig_harness::rig_core::completion::Reasoning;
 use rig_harness::rig_core::conversation::{Conversation, TurnEnd};
 use rig_harness::rig_core::message::{Message, UserContent};
-use rig_nodes::{AgentRow, AgentState};
+use rig_nodes::{About, AgentRow, AgentState};
 
 use crate::rows::{is_said, kept, loses_a_call};
 
@@ -32,6 +36,58 @@ fn asked(conversation: &Conversation) -> String {
 fn short(text: &str) -> String {
     let (text, _) = text.split_at(text.floor_char_boundary(LONGEST));
     text.to_owned()
+}
+
+/// What the status line of an agent says.
+#[derive(SystemParam)]
+pub(crate) struct Lines<'w, 's> {
+    agents: Query<
+        'w,
+        's,
+        (
+            Option<&'static ModelChoice>,
+            Option<&'static ReasoningSetting>,
+            Option<&'static LastUsage>,
+            Has<ContextStale>,
+            Option<&'static Connection>,
+        ),
+    >,
+    /// What each did when last asked, and since when.
+    clock: Local<'s, HashMap<Entity, (String, u64)>>,
+}
+
+impl Lines<'_, '_> {
+    pub(crate) fn of(&mut self, agent: Entity, activity: &Activity) -> Option<About> {
+        let (model, effort, usage, stale, connection) = self.agents.get(agent).ok()?;
+        let doing = activity.status.to_string();
+        let now = now_ms();
+        let begun = self
+            .clock
+            .entry(agent)
+            .or_insert_with(|| (String::new(), now));
+        if begun.0 != doing {
+            *begun = (doing.clone(), now);
+        }
+        let effort = effort.and_then(|it| match it.0? {
+            Reasoning::Off => Some("no reasoning".to_owned()),
+            Reasoning::Effort(effort) => Some(effort.as_str().to_owned()),
+            Reasoning::Budget { tokens } => Some(format!("{tokens} tokens")),
+            _ => None,
+        });
+        let used = usage.filter(|_| !stale).and_then(LastUsage::context);
+        let limit = connection
+            .and_then(|it| it.spec.input_limit())
+            .filter(|limit| *limit > 0);
+        let context = (used.zip(limit))
+            .and_then(|(used, limit)| u8::try_from(used * 100 / u64::from(limit)).ok());
+        Some(About {
+            model: model.map(|it| it.0.clone()),
+            effort,
+            doing,
+            since: begun.1,
+            context,
+        })
+    }
 }
 
 /// How the last turn of `conversation` ended.
@@ -69,6 +125,7 @@ pub(crate) fn listed(
     activity: &Activity,
     (conversation, waits): (&Conversation, bool),
     coming: Option<&str>,
+    about: Option<About>,
 ) -> AgentRow {
     let title = title
         .map(|title| title.0.trim())
@@ -92,5 +149,6 @@ pub(crate) fn listed(
         kept: state != AgentState::Working && (waits || keeps(conversation)),
         state,
         tool: coming.or(tool.map(|tool| tool.name.as_str())).map(short),
+        about,
     }
 }

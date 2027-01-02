@@ -22,8 +22,8 @@ use desk::{End, Out};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AgentRow, AgentState, Change, Cursor, MAX_REQUEST, Op, Origin, Reader, Reject, Reply, Request,
-    Row, SessionRow, Target,
+    About, AgentRow, AgentState, Change, Cursor, MAX_REQUEST, Op, Origin, Reader, Reject, Reply,
+    Request, Row, SessionRow, Target,
 };
 
 mod desk;
@@ -174,6 +174,12 @@ pub struct Agent {
     pub turn: Option<String>,
     /// Whether this may have changed since.
     pub old: bool,
+    /// What the person calls it by: the next one after the highest there is, and its own
+    /// until it ends. 0 of one that is in no list.
+    pub number: usize,
+    /// Whether it ended a turn that the person has not looked at.
+    pub unseen: bool,
+    pub about: Option<About>,
 }
 
 /// A message that is not among the rows yet.
@@ -241,7 +247,7 @@ fn list(node: &str) -> Request {
         session: String::new(),
         agent: String::new(),
     };
-    let op = Op::List;
+    let op = Op::ListAbout;
     Request { target, op }
 }
 
@@ -299,6 +305,8 @@ struct View {
     /// What the person calls its session, and which run of it that is.
     session: String,
     incarnation: String,
+    number: usize,
+    unseen: bool,
     /// A message did not get through, so none is tried before the next round.
     rests: bool,
     reader: Reader,
@@ -318,6 +326,8 @@ impl View {
             row,
             session: String::new(),
             incarnation: String::new(),
+            number: 0,
+            unseen: false,
             rests: false,
             read: false,
             older: false,
@@ -375,6 +385,9 @@ impl View {
             busy: self.reader.turn().is_some() || state == "Working",
             turn: self.turn(),
             old,
+            number: self.number,
+            unseen: self.unseen,
+            about: self.row.about.clone(),
         }
     }
 }
@@ -538,7 +551,7 @@ impl Page {
 
     fn show(&mut self, key: String) {
         for view in self.views.iter_mut().filter(|view| view.key == key) {
-            view.read = true;
+            (view.read, view.unseen) = (true, false);
         }
         self.desk.shown = Some(key);
         let chat = self.chat();
@@ -783,6 +796,9 @@ impl Page {
                 busy: false,
                 turn: None,
                 old: false,
+                number: 0,
+                unseen: false,
+                about: None,
                 target: key,
             })
         });
@@ -996,7 +1012,7 @@ impl Page {
         if reply.is_err() {
             session.why = Some("not reachable, reconnecting".to_owned());
         }
-        if asked.op == Op::List {
+        if asked.op == Op::ListAbout {
             session.list = false;
             let node = session.node.clone();
             return self.listed(&node, reply);
@@ -1090,13 +1106,20 @@ impl Page {
                     letters.name.clone_from(&row.title);
                 }
                 let (name, incarnation) = (name.clone(), incarnation.clone());
+                let next = self.views.iter().map(|view| view.number).max().unwrap_or(0) + 1;
+                let shown = self.desk.shown.as_ref() == Some(&key);
                 match self.views.iter_mut().find(|view| view.key == key) {
                     Some(view) => {
+                        let works = |row: &AgentRow| {
+                            matches!(row.state, AgentState::Working | AgentState::Asking)
+                        };
+                        view.unseen |= works(&view.row) && !works(&row) && !shown;
                         (view.row, view.session, view.incarnation) = (row, name, incarnation);
                     }
                     None => self.views.push(View {
                         // One in sight is read at once.
-                        read: self.desk.shown.as_ref() == Some(&key),
+                        read: shown,
+                        number: next,
                         session: name,
                         incarnation,
                         ..View::new(key, target, row)

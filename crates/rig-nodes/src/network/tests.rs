@@ -564,6 +564,7 @@ async fn a_list_has_only_the_agents_that_may_be_read() -> Result<()> {
             state: AgentState::Idle,
             kept: false,
             tool: None,
+            about: None,
         });
         Reply::Agents {
             session: "s".into(),

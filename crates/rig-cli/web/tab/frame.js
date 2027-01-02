@@ -17,6 +17,25 @@
     if (port) port.postMessage(message); else early.push(message)
   }
 
+  /** When the commands were asked for. Until they have the keys, which takes a moment, what is pressed is for them too. */
+  let handing = -1e9
+  addEventListener('blur', () => { handing = -1e9 })
+  addEventListener('keydown', event => {
+    if (!event.isTrusted || event.timeStamp - handing > 700 || ['Control', 'Shift', 'Alt', 'Meta'].includes(event.key)) return
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    post({ then: event.key })
+  }, true)
+  // These keys are Rig's, and no page gets them. One that a script made up is none.
+  addEventListener('keydown', event => {
+    const key = event.key === '=' ? '+' : event.key
+    if (!event.isTrusted || event.isComposing || !event.ctrlKey || event.altKey || event.metaKey || !/^[b0-9+-]$/.test(key)) return
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    if (key === 'b') handing = event.timeStamp
+    post({ command: key })
+  }, true)
+
   /** Where `word` is laid out, and where it can be read now. */
   function count(word) {
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
@@ -110,7 +129,7 @@
   const typed = () => [...document.querySelectorAll('textarea, input:not([type]), input[type=text]')].find(node => node.getClientRects().length)
   const cursor = () => { const at = typed(); return at && { from: at.selectionStart, to: at.selectionEnd, has: document.activeElement === at } }
   const point = ({ from, to, has }) => { const at = typed(); if (has) at?.focus(); at?.setSelectionRange(from, to) }
-  const asks = { count, control, textBox, drawn, cursor, point, alive: () => true, ...trial ? act : {} }
+  const asks = { count, control, textBox, drawn, cursor, point, alive: () => true, size: now => { document.documentElement.style.fontSize = `${now}px` }, ...trial ? act : {} }
 
   const take = {
     tell({ messages }) { if (typeof hear !== 'function') throw new Error('The page did not call rig.listen'); hear(messages) },

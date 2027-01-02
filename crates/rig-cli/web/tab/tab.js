@@ -119,7 +119,7 @@ const hear = {
   offer(version) { offered = version.src; trying = trying.then(() => tries(version)) },
   moved() {
     moved = true
-    top.hidden = true
+    shut()
     // It sends nothing any more.
     live?.close()
     live = null
@@ -171,16 +171,17 @@ function withHeld(messages) {
     if (message.t === 'chat') target ??= message.target
     if ((message.t === 'chat' || message.t === 'pending') && message.target === target) { ({ pending } = message); message.pending = waiting() }
   }
-  strip()
   return [...messages, ...arrivals()]
 }
 
 /** What a page asks for. */
 function asked(action) {
+  // It opens the commands, and does none of them.
+  if (action.t === 'menu') { if (menu.hidden) commands(!!action.find); if (finds && action.text) { find.value += action.text; draw() } return }
   if (action.t === 'dismiss' && stream.takesBack(action.id)) return tellPending()
   stream.did(action, Date.now())
   if (['show', 'prompt', 'draft'].includes(action.t)) acts++
-  if (action.t === 'show') { [target, pending] = [action.target, []]; strip() }
+  if (action.t === 'show') { if (target !== action.target) before = target; [target, pending] = [action.target, []] }
   if (action.t === 'show' || action.t === 'prompt') tellPending()
   if (!token) away()
   deliver(action.t === 'draft' || action.t === 'place' ? 250 : 0)
@@ -216,7 +217,10 @@ let live = null
 let pages = []
 let trying = Promise.resolve()
 /** What the page in use can do here. One that is not yet, or no more, can do nothing. */
-const inUse = { asked: (action, page) => { if (page === live) asked(action) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
+const inUse = { asked: (action, page) => { if (page === live) asked(action) }, command: (key, page) => { if (page === live) command(key) }, then: (key, page) => { if (page === live && !menu.hidden) pressed({ key }) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
+
+/** Gives the page the keys, unless the person is in the list of commands or the form. */
+function toPage() { if (menu.hidden && launch.hidden) live?.frame.focus() }
 
 /** Opens what was in use last, or the next one that works. */
 async function first(messages) {
@@ -225,6 +229,7 @@ async function first(messages) {
     let opened
     try {
       opened = await open(page.src, inUse)
+      await opened.ask('size', size)
       await opened.tell(messages)
       await opened.ask('alive')
       opened.fault()
@@ -237,8 +242,8 @@ async function first(messages) {
     live = opened
     live.digest = page.digest
     live.frame.className = 'shown'
-    live.frame.focus()
-    back.hidden = !another()
+    live.frame.inert = !menu.hidden
+    toPage()
     if (page !== pages[0]) { say({ use: page.digest }); note(`The last page failed: ${problem.message}`) }
     const cursor = sessionStorage.getItem('cursor')
     sessionStorage.removeItem('cursor')
@@ -290,11 +295,11 @@ async function tries({ src, digest }) {
 const failed = (digest, why) => say({ tried: { digest, why } })
 const another = () => pages.find(({ digest }) => digest !== live?.digest)
 /** The way back from a page that works and is no good. It is here and asks nothing of that page. */
-const back = document.getElementById('back')
-back.onclick = () => {
-  const [before, builtIn] = [another(), pages.at(-1)]
+function goBack() {
+  const [one, builtIn] = [another(), pages.at(-1)]
+  if (!one) return brief('There is no other version of the page.')
   const use = page => () => { failed(live.digest, 'The person went back from it.'); change(page) }
-  note('Use another page:', ['the one before', use(before)], ...[before.digest, live.digest].includes(builtIn.digest) ? [] : [['the one that is built in', use(builtIn)]], ['keep this one', () => note('')])
+  note('Use another page:', ['the one before', use(one)], ...[one.digest, live.digest].includes(builtIn.digest) ? [] : [['the one that is built in', use(builtIn)]], ['keep this one', () => note('')])
 }
 /** Takes a page out that says so much that nothing else gets through. */
 function floods() {
@@ -313,18 +318,13 @@ function fails(error) {
 
 // --- sessions. Only the person begins and ends them, so no version of the page can ask for it.
 
-const [top, here, fresh, end, opens, launch, machine, folder, model, result] = ['top', 'here', 'fresh', 'end', 'new', 'launch', 'machine', 'folder', 'model', 'result'].map(id => document.getElementById(id))
+const [launch, machine, folder, model, result, menu, find, list, whyNot] = ['launch', 'machine', 'folder', 'model', 'result', 'commands', 'find', 'list', 'why'].map(id => document.getElementById(id))
 /** Asks Rig for something of a session. It says what it `made`, why it `failed`, or that it is `unknown`. */
 async function wants(what) {
   if (!token) return { failed: 'Rig is away. Try again once it is back.' }
   return await post('session', what, { 'x-rig-token': token }).catch(() => null) ?? { unknown: true }
 }
 const inSight = () => agents.find(agent => agent.target === target && agent.group)
-function strip() {
-  const agent = inSight()
-  here.textContent = here.title = agent ? `${nodes.length > 1 ? `${agent.node} / ` : ''}${agent.session}` : ''
-  fresh.hidden = end.hidden = !agent
-}
 
 /** An agent that was made, to be shown once it is in the list, and a session that is to end. Each with what the person had done until then. */
 let [made, ending] = [null, null]
@@ -347,16 +347,13 @@ function arrivals() {
 }
 function turnTo(target) { live?.frame.focus(); return [{ t: 'turn', target }] }
 
-function show(shown) {
-  launch.hidden = !shown
-  opens.setAttribute('aria-expanded', shown)
-}
-opens.onclick = () => {
-  show(launch.hidden)
-  if (launch.hidden) return
+function show(shown) { launch.hidden = !shown; if (!shown) live?.frame.focus() }
+function opens() {
+  show(true)
   choices()
   folder.focus()
 }
+launch.onkeydown = event => { if (event.key === 'Escape') show(false) }
 /** Fills in the models of the machine, the usual one first and chosen. */
 async function choices() {
   const node = machine.value
@@ -390,7 +387,6 @@ launch.onsubmit = async event => {
 
 /** Says something that needs no answer, for a while. */
 function brief(text) { note(text); setTimeout(() => { if (bar.textContent === text) note('') }, 6000) }
-end.onclick = () => ends(inSight(), false)
 /** Unless the person is `sure`, Rig does nothing while something works, and says so. */
 async function ends(agent, sure) {
   if (!agent) return
@@ -403,7 +399,6 @@ async function ends(agent, sure) {
   ending = { group, name, since }
   tell(arrivals())
 }
-fresh.onclick = () => begins(inSight(), false)
 async function begins(agent, sure) {
   if (!agent) return
   const since = acts
@@ -413,6 +408,123 @@ async function begins(agent, sure) {
   made = { target: answer.made, since }
   tell(arrivals())
 }
+
+// --- the commands, with the keys of the terminal. They are here, and not in the page, as some of them begin and end things, and as a page that is no good must not be able to hide them.
+
+/** Who was in sight before. */
+let before = null
+const listed = () => agents.filter(({ number }) => number)
+const go = agent => { if (agent) tell(turnTo(agent.target)) }
+function step(by) { const all = listed(); go(all[(all.findIndex(agent => agent.target === target) + by + all.length) % all.length]) }
+const needs = () => { const others = listed().filter(agent => agent.target !== target); return others.find(({ state }) => state === 'Waiting') ?? others.find(({ unseen }) => unseen) }
+/** The size of the letters, in pixels. 14.67 are the 11 points of a terminal. */
+let size = Number(localStorage.getItem('size')) || 14.67
+function sized(now) {
+  size = Math.min(40, Math.max(8, now))
+  try { localStorage.setItem('size', size) } catch (error) { console.error(error) }
+  document.documentElement.style.fontSize = `${size}px`
+  live?.ask('size', size).catch(() => {})
+}
+document.documentElement.style.fontSize = `${size}px`
+const NOT_YET = 'Not in the window yet. The terminal can: rig node attach.'
+/** By group: the key, what it does, how, and why it cannot be done now. */
+const COMMANDS = [
+  ['Sessions', [
+    ['[', 'previous', () => step(-1), () => listed().length < 2 && 'There is only one.'],
+    [']', 'next', () => step(1), () => listed().length < 2 && 'There is only one.'],
+    ['1-9', 'by its number', () => {}, () => 'Press the number itself. Ctrl and the number does it at once.'],
+    ['a', 'next that needs you', () => go(needs()), () => !needs() && 'Nobody needs you now.'],
+    ['Backspace', 'last shown', () => go(agents.find(agent => agent.target === before)), () => !agents.some(agent => agent.target === before) && 'There was none before.'],
+    ['n', 'new session', opens],
+    ['t', 'new agent in this session', () => begins(inSight(), false), () => !inSight() && 'No session is in sight.'],
+    ['x', 'end this session', () => ends(inSight(), false), () => !inSight() && 'No session is in sight.'],
+    ['r', 'rename', () => {}, () => NOT_YET],
+    ['s', 'send to another agent', () => {}, () => NOT_YET],
+  ]],
+  ['Foxes', [
+    ['f', 'foxes', () => tell([{ t: 'foxes' }]), () => !live && 'No page is in use.'],
+    ['v', 'talk to this one', () => asked({ t: 'companion', target }), () => !inSight() && 'No session is in sight.'],
+  ]],
+  ['This window', [
+    ['+', 'larger letters', () => sized(size * 1.1)],
+    ['-', 'smaller letters', () => sized(size / 1.1)],
+    ['0', 'letters as in the terminal', () => sized(14.67)],
+    ['b', 'back to another page', goBack, () => !another() && 'No agent has changed the page.'],
+    ['m', 'choose the model', () => {}, () => NOT_YET],
+  ]],
+]
+const all = COMMANDS.flatMap(([, them]) => them)
+let chosen = 0
+let finds = false
+const found = () => all.filter(([key, name]) => !finds || find.value.trim().toLowerCase().split(/\s+/).every(word => name.includes(word) || key.toLowerCase() === word))
+function draw() {
+  const these = found()
+  chosen = Math.min(Math.max(chosen, 0), these.length - 1)
+  list.replaceChildren(...COMMANDS.flatMap(([group, them]) => {
+    const here = them.filter(one => these.includes(one))
+    return here.length ? [Object.assign(document.createElement('b'), { textContent: group }), ...here.map(one => {
+      const [key, name, , why] = one
+      const row = document.createElement('div')
+      row.append(Object.assign(document.createElement('kbd'), { textContent: key }), name)
+      for (const [attribute, value] of Object.entries({ role: 'option', 'aria-selected': these[chosen] === one, 'aria-disabled': !!why?.() })) row.setAttribute(attribute, value)
+      row.onclick = () => run(one)
+      return row
+    })] : []
+  }))
+  list.querySelector('[aria-selected=true]')?.scrollIntoView({ block: 'nearest' })
+  whyNot.textContent = these.length ? these[chosen][3]?.() || '' : 'No command has these words.'
+}
+/** Opens the list. With `named` one finds a command by its words, else by its key. */
+function commands(named) {
+  if (moved) return
+  ;[finds, chosen, find.value, find.hidden] = [named, 0, '', !named]
+  menu.hidden = false
+  menu.tabIndex = -1
+  // No page can take the keys from the list, and a click beside it closes it.
+  if (live) live.frame.inert = true
+  draw()
+  ;(named ? find : menu).focus()
+}
+function shut() {
+  if (menu.hidden) return
+  menu.hidden = true
+  if (live) live.frame.inert = false
+  toPage()
+}
+function run(one) {
+  const why = one[3]?.()
+  if (why) { chosen = found().indexOf(one); draw(); return }
+  shut()
+  one[2]()
+}
+find.oninput = () => { chosen = 0; draw() }
+menu.onkeydown = event => { if (!event.isComposing && pressed(event)) event.preventDefault() }
+/** Does what `key` means while the list is open. Whether it means anything. */
+function pressed({ key, ctrlKey = false, altKey = false, metaKey = false }) {
+  const moves = { ArrowUp: -1, ArrowDown: 1, PageUp: -8, PageDown: 8 }[key]
+  if (key === 'Escape') shut()
+  else if (key === 'Enter') { const one = found()[chosen]; if (one) run(one) }
+  else if (moves) { chosen += moves; draw() }
+  else if (ctrlKey && key === 'b') shut()
+  else if (finds || ctrlKey || altKey || metaKey) return false
+  else if (/^[1-9]$/.test(key)) { shut(); go(listed().find(({ number }) => number === Number(key))) }
+  else { const one = all.find(one => one[0] === (key === '=' ? '+' : key)); if (one) run(one); else return false }
+  return true
+}
+addEventListener('pointerdown', event => { if (!menu.hidden && !menu.contains(event.target)) shut() })
+/** A key that the window keeps for Rig, pressed in the page or here. */
+function command(key) {
+  if (key === 'b') return menu.hidden ? commands(false) : shut()
+  if (/^[1-9]$/.test(key)) return go(listed().find(({ number }) => number === Number(key)))
+  if (key === '0') return sized(14.67)
+  sized(key === '-' ? size / 1.1 : size * 1.1)
+}
+addEventListener('keydown', event => {
+  const key = event.key === '=' ? '+' : event.key
+  if (!event.isTrusted || !menu.hidden || !event.ctrlKey || event.altKey || event.metaKey || !/^[b0-9+-]$/.test(key)) return
+  event.preventDefault()
+  command(key)
+}, true)
 
 // --- from the start to the end of the tab
 

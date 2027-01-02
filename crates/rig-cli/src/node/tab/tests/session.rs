@@ -88,6 +88,11 @@ impl Running {
         self.app.world().resource::<rig_node::Node>().client()
     }
     pub(super) fn route(&self, node: &PairedNode, home: &Path) -> Arc<Router> {
+        self.route_as(node, home, true)
+    }
+    /// `knows` is whether the session is of a build that knows [`Op::ListAbout`]. One
+    /// that does not hangs up when it is asked.
+    pub(super) fn route_as(&self, node: &PairedNode, home: &Path, knows: bool) -> Arc<Router> {
         let root = rig_harness_protocol::Home::at(need(home.parent(), "no parent"));
         let launch = need(
             crate::test_launch(&root, &home.join("rig")).ok(),
@@ -128,7 +133,7 @@ impl Running {
                 start: "first".into(),
             };
             let mut wire = BufReader::new(a);
-            let service = owner.owner(&mut wire, row, false);
+            let service = owner.owner(&mut wire, row, knows, false);
             let serve = async {
                 let mut wire = BufReader::new(b);
                 loop {
@@ -140,6 +145,9 @@ impl Running {
                     else {
                         break;
                     };
+                    if !knows && request.op == Op::ListAbout {
+                        break;
+                    }
                     let reply = client.request(peer, request).await;
                     let Ok(reply) = serde_json::to_string(&reply) else {
                         break;
@@ -157,6 +165,29 @@ impl Running {
             tokio::select! {_ = service=>{},() = serve=>{}}
         });
         desk
+    }
+    /// The agents of this machine as `op` lists them, by whether their status line is told.
+    pub(super) fn listed(&mut self, desk: &Arc<Router>, op: Op) -> Vec<bool> {
+        let target = Target {
+            node: "local".into(),
+            session: String::new(),
+            agent: String::new(),
+        };
+        let desk = desk.clone();
+        let asked = self
+            .runtime
+            .spawn(async move { desk.ask(Request { target, op }).await });
+        let began = std::time::Instant::now();
+        while !asked.is_finished() {
+            self.app.update();
+            assert!(began.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let Ok(Ok(Reply::Sessions(rows))) = self.runtime.block_on(asked) else {
+            return Vec::new();
+        };
+        let agents = rows.into_iter().flat_map(|row| row.agents);
+        agents.map(|agent| agent.about.is_some()).collect()
     }
     pub(super) fn speak(&mut self) {
         let target = Target {

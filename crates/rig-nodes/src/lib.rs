@@ -100,6 +100,10 @@ pub enum Op {
     /// The session of the node that can be reached, and its agents. Of the
     /// target only the node matters.
     List,
+    /// As [`Op::List`], with what the status line of each agent says. A build
+    /// that does not know this refuses it, and refuses an [`AgentRow`] with
+    /// more than it knows, so only who asks for it gets it.
+    ListAbout,
     /// The rows above the row `before`, for a reader that stands at `at`.
     Older {
         at: Cursor,
@@ -250,6 +254,28 @@ pub struct AgentRow {
     /// A tool that it runs now, or what it waits for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    /// What its status line says besides, for [`Op::ListAbout`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<About>,
+}
+
+/// What the status line of an agent says.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct About {
+    /// `vendor/model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// How much it reasons, when that was set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// What it does now, such as `writing`.
+    pub doing: String,
+    /// When it began to, in milliseconds since 1970.
+    pub since: u64,
+    /// How much of the model's context is used, in parts of a hundred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u8>,
 }
 
 /// What an agent does, or how its last turn ended.
