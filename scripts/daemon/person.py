@@ -240,6 +240,9 @@ def picks(first):
     """The first agent is picked by itself, and only such a pick goes on once its session has ended."""
     gone = 'cannot be reached now'
     assert pick()['target']['session'] == first['id'] and pick()['revision'] == 1, pick()
+    # It is open still, with what it knew while the settings were broken.
+    page.click('#new')
+    expect(page.locator('#launch')).to_be_hidden()
     ends(0)
     begins('house')
     expect(page.locator('#launch')).to_be_hidden(timeout=90000)
