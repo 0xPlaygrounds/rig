@@ -377,6 +377,7 @@ fn see(
         }
     }
     for did in did.read() {
+        crate::linux::toy::trace(&format!("{did:?}"));
         if let Some(log) = &mut mind.log {
             let at = std::time::UNIX_EPOCH
                 .elapsed()

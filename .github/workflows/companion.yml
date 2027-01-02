@@ -8,6 +8,7 @@ permissions:
 jobs:
   line:
     name: The line, without its repair and with it
+    if: ${{ !contains(github.event.head_commit.message, '[line]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
@@ -30,8 +31,26 @@ jobs:
           cargo fmt --check -p rig-computer-use
           cargo clippy --locked --no-deps --all-targets -p rig-computer-use -- -D warnings
           cargo clippy --locked --no-deps --all-targets -p rig-computer-use --features companion-trial -- -D warnings
+  second:
+    name: A line at once after another, on a desktop
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          alsa: "true"
+      - run: |
+          sudo apt-get install -y --no-install-recommends sway foot mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
+          export LAB=$(mktemp -d /tmp/c.XXXXXXXX) RUSTFLAGS='-Copt-level=1 -Cdebuginfo=0'
+          cargo build --locked -p rig-computer-use --features companion-trial --bin rig-companion
+          cp target/debug/rig-companion "$LAB/"
+          DRIVER=line bash scripts/daemon/companion.sh
   companion:
     name: The companion and two nodes
+    if: ${{ !contains(github.event.head_commit.message, '[line]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:

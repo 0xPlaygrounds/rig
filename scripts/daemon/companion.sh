@@ -13,4 +13,4 @@ until compgen -G "$XDG_RUNTIME_DIR/sway-ipc.*.sock" >/dev/null && compgen -G "$X
 done
 export SWAYSOCK=$(echo "$XDG_RUNTIME_DIR"/sway-ipc.*.sock)
 export WAYLAND_DISPLAY=$(basename "$(find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' -print -quit)")
-timeout 1500 python3 -u scripts/daemon/companion.py
+timeout 1500 python3 -u "scripts/daemon/${DRIVER:-companion}.py"
