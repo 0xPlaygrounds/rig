@@ -2,8 +2,14 @@
 
 use std::path::Path;
 
-use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noop};
+use wayland_client::globals::GlobalListContents;
+use wayland_client::protocol::{wl_output::WlOutput, wl_registry::WlRegistry, wl_seat::WlSeat};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, QueueHandle, delegate_dispatch, delegate_noop,
+};
+use wayland_protocols::xdg::xdg_output::zv1::client::{
+    zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1::ZxdgOutputV1,
+};
 use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     zwlr_foreign_toplevel_handle_v1::{Event, State, ZwlrForeignToplevelHandleV1},
     zwlr_foreign_toplevel_manager_v1::{
@@ -12,7 +18,7 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
 };
 
 use super::connect;
-use super::outputs::Outputs;
+use super::outputs::{Follows, Outputs};
 use crate::desk::{Monitor, Window};
 use crate::screen::text;
 
@@ -36,7 +42,7 @@ impl Windows {
         let handle = queue.handle();
         // Before the windows, as each says which of them it is on.
         let mut open = Open::default();
-        open.outputs.begin(&globals, &handle);
+        open.outputs.begin(&globals, &handle).ok();
         let _: ZwlrForeignToplevelManagerV1 = globals.bind(&handle, 1..=3, ()).map_err(text)?;
         Ok(Self {
             seat: globals.bind(&handle, 1..=1, ()).map_err(text)?,
@@ -76,12 +82,29 @@ impl Windows {
 
 impl Open {
     /// No window is on the screen `id` any more.
-    pub fn leaves(&mut self, id: u32) {
+    fn leaves(&mut self, id: u32) {
         for (_, window) in &mut self.windows {
             window.on.retain(|on| *on != id);
         }
     }
 }
+
+impl Follows for Open {
+    fn outputs(&mut self) -> &mut Outputs {
+        &mut self.outputs
+    }
+
+    fn changed(&mut self, gone: Option<u32>) {
+        if let Some(id) = gone {
+            self.leaves(id);
+        }
+    }
+}
+
+delegate_dispatch!(Open: [WlRegistry: GlobalListContents] => Outputs);
+delegate_dispatch!(Open: [WlOutput: ()] => Outputs);
+delegate_dispatch!(Open: [ZxdgOutputV1: u32] => Outputs);
+delegate_noop!(Open: ignore ZxdgOutputManagerV1);
 
 impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for Open {
     fn event(
