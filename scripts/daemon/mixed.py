@@ -46,14 +46,19 @@ with sync_playwright() as pw:
         for notice in said():
             wrong.append(f'by itself: {notice}')
     print('NOTE by itself:', wrong or 'nothing', flush=True)
-    page.keyboard.press('Control+b')
+    def opens():
+        frame.locator('textarea:visible').click()
+        page.keyboard.press('Control+b')
+        expect(page.locator('#commands')).to_be_visible()
+    opens()
     offered = page.locator('#list [role=option]').evaluate_all("all => all.map(it => [it.innerText.replace(/\\s+/g, ' '), it.getAttribute('aria-disabled') === 'true'])")
     page.keyboard.press('Escape')
+    assert len(offered) > 15, offered
     for at, (name, off) in enumerate(offered):
         if off or name.startswith(('1-9', '[', ']')):
             print('OFF ', name, flush=True)
             continue
-        page.keyboard.press('Control+b')
+        opens()
         page.locator('#list [role=option]').nth(at).click()
         page.wait_for_timeout(1500)
         bar = page.locator('#bar').inner_text() if page.locator('#bar').is_visible() else ''
