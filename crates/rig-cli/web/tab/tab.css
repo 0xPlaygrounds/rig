@@ -29,6 +29,7 @@ iframe.shown { z-index: 1; pointer-events: auto; }
 #commands { outline: 0; display: flex; flex-direction: column; width: 42ch; max-height: 100vh; box-sizing: border-box; }
 #list { overflow-y: auto; }
 #find { font: inherit; color: inherit; background: #1b1c21; border: 0; outline: 0; padding: 0 1ch; }
+#corner #find:focus-visible { color: #ffffff; }
 #list b { display: block; padding: 0 1ch; color: #7d818c; font-weight: 400; }
 #list div { display: flex; gap: 1ch; padding: 0 1ch; cursor: pointer; }
 #list kbd { flex: none; width: 11ch; font: inherit; font-weight: 700; }

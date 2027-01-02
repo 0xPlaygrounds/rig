@@ -11,7 +11,7 @@ export function foxes(root, tones, choose, shows) {
   /** What was before each step: { kin, kept }. */
   let line = []
   const now = () => line.at(-1)
-  const begin = g => { const first = { g, name: g === INK ? 'Ink' : 'This one', from: [] }; return { kin: [first, ...breed([first], 8, .75, random)], kept: new Set() } }
+  const begin = g => { const first = { g, name: g === INK ? 'Ink' : 'this one', from: [] }; return { kin: [first, ...breed([first], 8, .75, random)], kept: new Set() } }
   const title = element('h2')
   const arena = element('div', { className: 'arena' })
   const note = element('small', { role: 'status' })
