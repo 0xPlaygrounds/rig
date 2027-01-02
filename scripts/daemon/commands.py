@@ -15,7 +15,7 @@ def notifications(machine, run, session, new):
         page = browser.new_page()
         page.goto(Path(a.ask({'open': 'current'})).as_uri(), wait_until='commit')
         frame = page.frame_locator('iframe.shown')
-        tabs = frame.locator('#agents button')
+        tabs = frame.locator(f'#agents button[title^="{machine.name} /"]')
         expect(tabs).to_have_count(2, timeout=20000)
         tabs.filter(has_text='billing api').click()
         background = tabs.filter(has_text='Flour Mill')
@@ -46,6 +46,24 @@ def notifications(machine, run, session, new):
         ask()
         assert log.read_text().count('asks') == 1, log.read_text()
         answer()
+        for index in range(18):
+            result = run('call', session, body=dict(op='create_agent', name=f'Bakery helper {index}', folder=''))
+            assert result.get('ok'), result
+        expect(tabs).to_have_count(20, timeout=15000)
+        def choose(key, name):
+            frame.locator('#line textarea:visible').press('Control+b')
+            expect(page.locator('#commands')).to_be_visible()
+            page.keyboard.press(key)
+            panel = frame.locator('.agent-switch')
+            expect(panel).to_be_visible()
+            panel.locator('input').fill(name)
+            panel.locator('input').press('Enter')
+            shown = frame.locator('#agents [aria-current=true]')
+            expect(shown).to_contain_text(name)
+            expect(shown).to_be_in_viewport(ratio=0.95)
+        choose('A', 'Bakery helper 17')
+        choose('T', 'billing api')
+        print('PASS', machine.name, 'Ctrl+B A and T select visible agents among twenty', flush=True)
         browser.close()
         print('PASS', machine.name, 'one notification for an unseen question and a completed turn, none when disabled', flush=True)
 
