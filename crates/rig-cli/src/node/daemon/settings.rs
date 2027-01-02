@@ -6,6 +6,7 @@ use rig_nodes::Lost;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Call {
     Settings { revision: Option<String> },
+    CreateAgent { name: String, folder: String },
 }
 
 impl Desk {
@@ -68,6 +69,45 @@ impl Desk {
             }
         };
         let op = match call {
+            Call::CreateAgent { name, folder } => {
+                if target.agent.is_empty() {
+                    return refused("gone", "Choose an agent to copy.");
+                }
+                let birth = rig_nodes::Birth {
+                    incarnation,
+                    name,
+                    folder,
+                };
+                let op = Op::NewAgent {
+                    id,
+                    birth: Some(birth),
+                };
+                return match self
+                    .ask(Request {
+                        target: target.clone(),
+                        op,
+                    })
+                    .await
+                {
+                    Ok(Reply::Agent(row)) => {
+                        let made = Target {
+                            agent: row.agent,
+                            ..target
+                        };
+                        Ok(json!({"ok":{"made":rig_nodes::Page::key_of(&made)}}))
+                    }
+                    Ok(Reply::Rejected(Reject::Missing | Reject::Stale)) => {
+                        refused("gone", "Pick an agent again.")
+                    }
+                    Ok(Reply::Rejected(Reject::Invalid)) => {
+                        refused("invalid", "Check the name and directory on that machine.")
+                    }
+                    Err(Lost::Unknown) => {
+                        refused("uncertain", "Check the list before making another agent.")
+                    }
+                    _ => refused("refused", "This session cannot make that agent."),
+                };
+            }
             Call::Settings { revision } => Op::Settings {
                 incarnation,
                 revision,

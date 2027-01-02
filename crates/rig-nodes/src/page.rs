@@ -374,7 +374,7 @@ impl View {
             }
             (AgentState::Working, Some(tool)) => ("Working", format!("runs {tool}")),
             (AgentState::Working, None) => ("Working", "working".to_owned()),
-            (AgentState::Asking, _) => ("Waiting", "asks you, at the machine".to_owned()),
+            (AgentState::Asking, _) => ("Waiting", "asks you".to_owned()),
             (AgentState::Done, _) => ("Done", "done".to_owned()),
             (AgentState::Stopped, _) => ("Stopped", "stopped".to_owned()),
             (AgentState::Failed, _) => ("Failed", "failed".to_owned()),
@@ -632,6 +632,14 @@ impl Page {
     pub fn listing(&self, key: &str) -> Option<(Target, String)> {
         let view = self.views.iter().find(|view| view.key == key)?;
         Some((view.target.clone(), view.incarnation.clone()))
+    }
+
+    /// Whether something was typed for the agent with this key and not sent.
+    pub fn has_draft(&self, key: &str) -> bool {
+        self.desk
+            .all
+            .get(key)
+            .is_some_and(|its| !its.draft.trim().is_empty())
     }
 
     /// Asks everything anew, as about once a second.

@@ -23,6 +23,11 @@ pub fn first_ordinary(world: &mut World) -> Option<Entity> {
         .map(|(_, entity)| entity)
 }
 
+/// Closes an idle agent with its sub-agents, or says why it may not be closed. The plugin
+/// that addresses the agents sets it, so that each view and each machine has one rule.
+#[derive(Resource, Clone, Copy)]
+pub struct Closes(pub fn(&mut World, Entity) -> Result<(), String>);
+
 /// Install before creating roots to preserve arrival order. At [`PostStartup`],
 /// live roots keep their saved numbers. Unnumbered roots present at installation
 /// get numbers in query order, then observed arrivals in arrival order.

@@ -1,9 +1,11 @@
 //! One outgoing connection from the session. Losing it never ends the app.
+mod background;
 mod commands;
 mod line;
 #[cfg(test)]
 pub(crate) use line::unsent;
 mod settings;
+mod work;
 use super::*;
 use rig_nodes::{PairedNode, SessionRow};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -16,7 +18,39 @@ struct Wish {
     peer: String,
     id: String,
     like: String,
+    birth: Option<rig_nodes::Birth>,
     tell: std::sync::mpsc::Sender<Option<String>>,
+}
+
+/// An agent to close, and who waits for what became of it.
+struct Close {
+    peer: String,
+    agent: String,
+    tell: std::sync::mpsc::Sender<Reply>,
+}
+
+/// Closes the agents that were asked for, by the rule of the plugin that addresses them.
+fn close(world: &mut World, asked: &std::sync::mpsc::Receiver<Close>) {
+    while let Ok(Close {
+        peer,
+        agent: id,
+        tell,
+    }) = asked.try_recv()
+    {
+        let dir = RigHome::of(world).node();
+        let known = PairedNode::known(&dir).ok().flatten();
+        let rule = world.get_resource::<rig_harness::roster::Closes>().copied();
+        let reply = match (agent(world, &id), rule) {
+            _ if !known.is_some_and(|ids| ids.contains(&peer)) => Reply::Rejected(Reject::Denied),
+            (None, _) => Reply::Rejected(Reject::Missing),
+            (_, None) => Reply::Failed("The plugin Agent bar is off in this session.".to_owned()),
+            (Some(agent), Some(rule)) => match rule.0(world, agent) {
+                Ok(()) => Reply::Closed,
+                Err(why) => Reply::Failed(why),
+            },
+        };
+        let _ = tell.send(reply);
+    }
 }
 
 /// The agents that were made and are not known to be saved.
@@ -35,6 +69,7 @@ fn make(world: &mut World, wishes: &std::sync::mpsc::Receiver<Wish>) {
         peer,
         id,
         like,
+        birth,
         tell,
     }) = wishes.try_recv()
     {
@@ -51,12 +86,41 @@ fn make(world: &mut World, wishes: &std::sync::mpsc::Receiver<Wish>) {
         let fresh = format!("{}{id}", list::FRESH);
         if agent(world, &fresh).is_none() {
             let made = agent(world, &like).and_then(|like| {
+                let mut name = String::new();
+                let mut work = world.get::<WorkDir>(like).cloned();
+                if let Some(options) = birth {
+                    if !options.name.trim().is_empty() {
+                        name = rig_harness::agent_title::checked(&options.name).ok()?;
+                    }
+                    if !options.folder.is_empty() {
+                        let path = std::path::Path::new(&options.folder);
+                        let root = world.get_resource::<ProjectRoot>()?;
+                        let folder = match path.strip_prefix("~") {
+                            Ok(rest) => std::env::home_dir()?.join(rest),
+                            Err(_) => root.0.join(path),
+                        }
+                        .canonicalize()
+                        .ok()?;
+                        if !folder.is_dir() {
+                            return None;
+                        }
+                        work = Some(WorkDir(folder));
+                    }
+                }
                 let spec = AgentSpec {
+                    name: name.clone(),
                     id: Some(AgentId(fresh.clone())),
                     ..Default::default()
                 };
                 let like = rig_harness::prelude::Origin::Like(like);
-                rig_harness::rig_ecs::spawn::spawn(world, like, spec).ok()
+                let agent = rig_harness::rig_ecs::spawn::spawn(world, like, spec).ok()?;
+                if !name.is_empty() {
+                    world.entity_mut(agent).insert(AgentTitle(name));
+                }
+                if let Some(work) = work {
+                    world.entity_mut(agent).insert(work);
+                }
+                Some(agent)
             });
             let log = made.and_then(|agent| world.get_mut::<Conversation>(agent));
             let Some(mut log) = log else {
@@ -136,13 +200,19 @@ pub(super) fn install(app: &mut App) {
             commands.trigger(Exit(ExitReason::Quit));
         }
     });
+    background::install(app);
     let actions = commands::install(app);
     let (wish, wishes) = std::sync::mpsc::channel::<Wish>();
     let wishes = Mutex::new(wishes);
+    let (closing, closes) = std::sync::mpsc::channel::<Close>();
+    let closes = Mutex::new(closes);
     app.init_resource::<Made>()
         .add_systems(First, move |world: &mut World| {
             if let Ok(wishes) = wishes.lock() {
                 make(world, &wishes);
+            }
+            if let Ok(closes) = closes.lock() {
+                close(world, &closes);
             }
         })
         .add_systems(
@@ -197,7 +267,7 @@ pub(super) fn install(app: &mut App) {
                 writeln!(
                     reader.get_mut(),
                     "{}",
-                    serde_json::json!({"owner":row,"about":true,"continues":true,"settings":true,"commands":1|2|2048,"protocol":1})
+                    serde_json::json!({"owner":row,"about":true,"continues":true,"closes":true,"settings":true,"commands":1 | 2 | 8 | 16 | 64 | 128 | 2048,"protocol":1})
                 )?;
                 loop {
                     let mut line = String::new();
@@ -257,16 +327,32 @@ pub(super) fn install(app: &mut App) {
                         } else {
                             Reply::Rejected(Reject::Denied)
                         }
-                    } else if let Op::NewAgent { id } = &request.op {
+                    } else if let Op::CloseAgent { .. } = &request.op {
+                        let (tell, closed) = std::sync::mpsc::channel();
+                        let agent = request.target.agent.clone();
+                        if !valid() || closing.send(Close { peer, agent, tell }).is_err() {
+                            Reply::Rejected(Reject::Denied)
+                        } else {
+                            wake.wake();
+                            let closed = closed.recv_timeout(Duration::from_secs(6));
+                            closed.unwrap_or(Reply::Rejected(Reject::Uncertain))
+                        }
+                    } else if let Op::NewAgent { id, birth } = &request.op {
                         let (tell, made) = std::sync::mpsc::channel();
                         let like = request.target.agent.clone();
-                        if !(1..=64).contains(&id.len())
+                        if birth
+                            .as_ref()
+                            .is_some_and(|it| it.incarnation != incarnation)
+                        {
+                            Reply::Rejected(Reject::Stale)
+                        } else if !(1..=128).contains(&id.len())
                             || !valid()
                             || wish
                                 .send(Wish {
                                     peer,
                                     id: id.clone(),
                                     like,
+                                    birth: birth.clone(),
                                     tell,
                                 })
                                 .is_err()

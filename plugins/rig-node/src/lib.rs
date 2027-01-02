@@ -437,10 +437,20 @@ impl Agents<'_, '_> {
         let calls = active.and_then(|(_, calls)| calls);
         let partials = calls.into_iter().flat_map(Calls::iter);
         let partials = partials.filter_map(|call| self.partials.get(call).ok());
-        let mut live = Live {
-            partial: partials.map(|partial| partial.text.as_str()).collect(),
-            ..Live::default()
-        };
+        let mut live = Live::default();
+        for partial in partials {
+            live.partial.push_str(&partial.text);
+            live.reasoning.push_str(&partial.reasoning);
+            for pending in &partial.calls {
+                let function = &pending.call.function;
+                let arguments = pending
+                    .streaming
+                    .as_ref()
+                    .map_or_else(|| function.raw_arguments(), |(_, json)| json.clone());
+                live.opening
+                    .push((function.name.as_str().to_owned(), arguments));
+            }
+        }
         for (_, at, started, outcome, published) in
             self.tools.iter().filter(|(of, ..)| of.0 == agent)
         {

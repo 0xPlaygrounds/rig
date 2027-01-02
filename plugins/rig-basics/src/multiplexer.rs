@@ -34,6 +34,7 @@ impl Plugin for MultiplexerPlugin {
 /// What follows the selection, for any front.
 pub(crate) fn install(app: &mut App) {
     app.init_resource::<Visited>()
+        .insert_resource(rig_harness::roster::Closes(close_agent))
         .add_observer(mark_unseen)
         .add_systems(PostUpdate, track_selection);
 }
@@ -125,36 +126,6 @@ pub fn keep_unused(world: &mut World) {
             ));
         }
     }
-}
-
-/// The longest name an agent can be given.
-const NAME_MAX: usize = 40;
-
-/// Rename a live agent, top-level or a sub-agent, and return the new
-/// name. Its number and id stay, so nothing addressed to it moves. The
-/// saved title is the name's one owner; `Name` follows it here too, for an
-/// app without the subagents plugin.
-pub fn rename(world: &mut World, agent: Entity, name: &str) -> Result<String, String> {
-    let name: String = name.chars().filter(|c| !c.is_control()).collect();
-    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-    if name.is_empty() {
-        return Err("Give the new name.".into());
-    }
-    if name.chars().all(|c| c.is_ascii_digit()) {
-        return Err(format!(
-            "`{name}` would read as an agent number. Use a name with a letter in it."
-        ));
-    }
-    if name.chars().count() > NAME_MAX {
-        return Err(format!("A name is at most {NAME_MAX} characters."));
-    }
-    if world.get::<Agent>(agent).is_none() {
-        return Err("That agent is gone.".into());
-    }
-    world
-        .entity_mut(agent)
-        .insert((AgentTitle(name.clone()), Name::new(name.clone())));
-    Ok(name)
 }
 
 /// Change the terminal selection. The harness alone has no ShowAgent observer.
@@ -374,6 +345,17 @@ pub fn close(world: &mut World, number: usize) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// [`close`] by the agent itself. A sub-agent is closed with the one that it works for.
+fn close_agent(world: &mut World, agent: Entity) -> Result<(), String> {
+    let number = world
+        .get::<AgentId>(agent)
+        .and_then(|id| world.resource::<Seats>().number(id));
+    let number = number
+        .filter(|_| root(world, agent) == Some(agent))
+        .ok_or("A sub-agent is closed with the agent that it works for.")?;
+    close(world, number)
 }
 
 /// Send the person's literal work without changing the view or interpreting

@@ -39,6 +39,8 @@ struct Owner {
     continues: bool,
     about: bool,
     commands: u64,
+    /// Whether it knows [`Op::CloseAgent`].
+    closes: bool,
     queue: mpsc::Sender<Work>,
 }
 /// Whom the companion of this desktop is for. Written by this process alone.
@@ -440,13 +442,11 @@ impl Desk {
             Op::Choices => return self.choices(),
             _ => {}
         }
-        let queue = self
-            .owners
-            .lock()
-            .await
-            .get(&req.target.session)
-            .map(|o| (o.row.incarnation.clone(), o.queue.clone(), o.continues));
-        let Some((current, queue, continues)) = queue else {
+        let queue = self.owners.lock().await.get(&req.target.session).map(|o| {
+            let knows = (o.continues, o.closes);
+            (o.row.incarnation.clone(), o.queue.clone(), knows)
+        });
+        let Some((current, queue, (continues, closes))) = queue else {
             return Ok(Reply::Rejected(Reject::Missing));
         };
         if let Op::Attached { incarnation, op } = req.op {
@@ -467,6 +467,10 @@ impl Desk {
         }
         // An old session cannot parse the extra field. Never turn a continuation
         // silently into an ordinary send, which would also change its receipt.
+        if !closes && matches!(req.op, Op::CloseAgent { .. }) {
+            let why = "This session runs an older Rig, which cannot close one from here. Its terminal can.";
+            return Ok(Reply::Failed(why.to_owned()));
+        }
         if !continues
             && matches!(
                 &req.op,
@@ -765,6 +769,7 @@ impl Desk {
         row: SessionRow,
         about: bool,
         continues: bool,
+        closes: bool,
         settings: bool,
         commands: u64,
     ) -> Result<()> {
@@ -791,6 +796,7 @@ impl Desk {
                 about,
                 commands,
                 continues,
+                closes,
             },
         );
         let result = async {
@@ -802,6 +808,7 @@ impl Desk {
                         if answer.is_closed() { continue; }
                         // Older owners hang up on an operation they cannot decode.
                         if !settings && matches!(req.op, Op::Settings { .. })
+                            || commands & 128 == 0 && matches!(&req.op, Op::NewAgent { birth: Some(_), .. })
                             || matches!(&req.op, Op::Command {command,..} if command.capability() & commands == 0) {
                             let _ = answer.send(Reply::Rejected(Reject::Denied));
                             continue;
@@ -888,6 +895,7 @@ impl Desk {
             ensure!(super::compatible(&v), "incompatible owner protocol");
             let about = v.get("about") == Some(&Value::Bool(true));
             let continues = v.get("continues") == Some(&Value::Bool(true));
+            let closes = v.get("closes") == Some(&Value::Bool(true));
             let settings = v.get("settings") == Some(&Value::Bool(true));
             return self
                 .owner(
@@ -895,6 +903,7 @@ impl Desk {
                     serde_json::from_value(row.clone())?,
                     about,
                     continues,
+                    closes,
                     settings,
                     v.get("commands")
                         .and_then(Value::as_u64)

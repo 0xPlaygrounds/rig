@@ -55,9 +55,6 @@ pub struct Cursor {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionCommand {
     Commands,
-    Run {
-        line: String,
-    },
     /// Which agent each one belongs to, and which have work in the background.
     Tree,
     /// The files that `@` and what follows it can mean, at the end of `text`.
@@ -72,6 +69,27 @@ pub enum SessionCommand {
     Unsent {
         newest: bool,
     },
+    Work,
+    Run {
+        line: String,
+    },
+    Rename {
+        name: String,
+        #[serde(default)]
+        session: bool,
+    },
+    ModelOptions,
+    Model {
+        model: Option<String>,
+        effort: Option<String>,
+    },
+    Question,
+    Answer {
+        question: String,
+        #[serde(default)]
+        choices: Vec<String>,
+        text: Option<String>,
+    },
 }
 
 impl SessionCommand {
@@ -81,15 +99,33 @@ impl SessionCommand {
             Self::Commands | Self::Run { .. } => 1,
             Self::Tree | Self::Complete { .. } | Self::Writing => 2,
             Self::Unsent { .. } => 2048,
+            Self::Work => 64,
+            Self::Question | Self::Answer { .. } => 8,
+            Self::Rename { .. } | Self::ModelOptions | Self::Model { .. } => 16,
         }
     }
 
     pub fn reads(&self) -> bool {
         matches!(
             self,
-            Self::Commands | Self::Tree | Self::Complete { .. } | Self::Writing
+            Self::Commands
+                | Self::Tree
+                | Self::Complete { .. }
+                | Self::Writing
+                | Self::Work
+                | Self::Question
+                | Self::ModelOptions
         )
     }
+}
+
+/// A new agent's optional name and directory on the owner's machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Birth {
+    pub incarnation: String,
+    pub name: String,
+    pub folder: String,
 }
 
 /// Retry a command with the same ID and identical arguments. It is done once
@@ -144,6 +180,14 @@ pub enum Op {
     /// Another agent beside the target, with its model and tools and nothing of
     /// its conversation. The same id makes it once.
     NewAgent {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        birth: Option<Birth>,
+    },
+    /// Closes the target with its sub-agents and keeps what they said, as `/agent close`
+    /// does: not while it works, asks or is the last. The answer is [`Reply::Closed`] or
+    /// [`Reply::Failed`] with the reason.
+    CloseAgent {
         id: String,
     },
     /// What changed since the `through` of an earlier reply, or the newest of
@@ -209,6 +253,7 @@ impl Op {
                 | Self::Start { .. }
                 | Self::Stop { .. }
                 | Self::NewAgent { .. }
+                | Self::CloseAgent { .. }
         )
     }
 }
@@ -427,6 +472,8 @@ impl SessionRow {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Reply {
+    /// The agent was closed.
+    Closed,
     Version(String),
     /// A complete base64 PNG, or empty when the frame hasn't changed.
     Picture {

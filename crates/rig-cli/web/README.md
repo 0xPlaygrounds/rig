@@ -105,7 +105,8 @@ export const mine = page => ({
 
 `page` has `target` (the key of the agent in sight), `agent`, `agents`, `rows`, `line` (the
 box to write in), `write(text, from, to)`, `send(message)`, `show(agent)`, `notice(text)`,
-`row(className, text)`, `$` (an element by its id) and `over(node)`, which puts something
+`row(className, text)`, `call(target, request)` (asks the node, and is a Promise that fails with
+`{ text, why }`), `commandsChanged()` after a part has other commands, `$` (an element by its id) and `over(node)`, which puts something
 over the line, such as a list to choose from, and gives the function that takes it away.
 Ask it each time, as all of it changes. Its looks go into `style.css` under a name of its own.
 
@@ -132,3 +133,62 @@ printf '%s\n' '{"op":"run","line":"/help"}' | rig node json --node "$machine" ca
 Each command has `name` (including the slash), `help`, and `args` (whether
 it accepts text). `notices` contains immediate replies, not the eventual
 result of background work. A lost reply may leave the result uncertain.
+
+## Questions
+
+`await rig.call(target, {op:'question'})` returns `question`, null or the oldest
+open question, with `id`, `title`, `text`, `choices` (id and label), `free`,
+`multiple`, `inline`, `multiline`, `initial` and `allowed`. Send the question ID
+and the chosen IDs, not their labels. An expired question is never answered.
+
+```js
+await rig.call(target, {op:'answer', question:id, choices:['yes'], text:'Once'})
+```
+
+```sh
+printf '%s\n' '{"op":"question"}' | rig node json call "$session" "$agent"
+```
+
+A question holding a call can only be answered at the terminal unless you
+write `tool_approvals = true` under `[page]` by hand in the session machine's
+`settings.toml`. This lets every installed page and paired script answer it.
+
+## Names, models and reasoning
+
+Ctrl+B r renames the current agent, with a separate button for the session.
+Ctrl+B m changes the agent's model. Look for “reasoning effort” to change
+its effort. Read the choices again after changing the model.
+
+```js
+await rig.call(target, {op:'rename', name:'billing api'})
+await rig.call(target, {op:'rename', session:true, name:'accounts'})
+const { model, models, effort, efforts } = await rig.call(target, {op:'model_options'})
+await rig.call(target, {op:'model', model:'ollama/qwen3'})
+```
+
+```sh
+printf '%s\n' '{"op":"model","effort":"default"}' | rig node json call "$session" "$agent"
+```
+
+## New agent
+
+Ctrl+B t asks for a name and a working directory. Both can be empty. A
+relative path starts at the project on the session machine. An empty path
+keeps the copied agent's working directory. The new agent starts without
+the conversation. `made` is its key in the next list of agents.
+
+```js
+const { made } = await rig.call(target, {op:'create_agent', name:'review', folder:'tests'})
+```
+
+```sh
+printf '%s\n' '{"op":"create_agent","name":"review","folder":"tests"}' | rig node json call "$session" "$agent"
+```
+
+## Desktop notifications
+
+While the window is connected, its node asks the desktop to notify you
+when a background agent asks a question or finishes work. The message
+names the agent, not the content of the question. Set `notify = false`
+under `[multiplexer]` on the session machine to disable this. Linux needs
+`notify-send` and a notification service in the window node's environment.
