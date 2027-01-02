@@ -83,14 +83,14 @@ impl Person {
         self.changed.notify_all();
     }
 
-    /// Whether the system was only too busy to say what was due, and says it once it answers.
-    fn is_due(&self, due: impl Fn(&Heard) -> bool) -> bool {
+    /// Waits for the system to say all that it had to until now; whether it did.
+    fn hears_all(&self) -> bool {
         let Some(asks) = self.asks.get() else {
             return false;
         };
         let before = lock(&self.heard).answers;
         asks();
-        self.until(BUSY, |heard| heard.over || heard.answers != before) && self.until(DUE, due)
+        self.until(BUSY, |heard| heard.answers != before)
     }
 
     /// The person has their computer back, if it was not over yet; whether it was not.
@@ -192,14 +192,15 @@ impl Person {
         if self.told_apart {
             return self.check();
         }
+        // What it says from here on is of the agent's input, and not late news from before.
+        let sure = self.hears_all();
         let last = Instant::now();
         let quiet = |heard: &Heard| {
-            heard.over
-                || heard
-                    .quiet
-                    .is_some_and(|at| at + LATE > last + QUIET + LATE / 2)
+            let since = |at: Instant| sure || at + LATE > last + QUIET + LATE / 2;
+            heard.over || heard.quiet.is_some_and(since)
         };
-        if !self.until(QUIET + LATE, quiet) && !self.is_due(quiet) {
+        // A system that is busy says it late, but not after it answered.
+        if !self.until(QUIET + LATE, quiet) && !(self.hears_all() && self.until(DUE, quiet)) {
             self.take_back();
         }
         self.check()
