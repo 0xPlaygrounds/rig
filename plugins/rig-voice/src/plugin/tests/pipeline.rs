@@ -1,5 +1,8 @@
 //! Talking to 33 with no live model: a scripted HTTP client stands for both
 //! services and queues of samples for the devices.
+use std::time::Instant;
+
+use crate::plugin::Talk as How;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -143,7 +146,7 @@ fn talk(name: &str, heard: &'static str, stt: Value, tts: Value) -> Talk {
 
 impl Talk {
     fn press(&mut self) {
-        self.app.world_mut().resource_mut::<Pipeline>().press();
+        self.app.world_mut().resource_mut::<Pipeline>().press(false);
     }
 
     fn until(&mut self, done: impl Fn(&World) -> bool) {
@@ -590,12 +593,39 @@ fn unusable_settings_are_refused_by_name() {
 }
 
 #[test]
-fn a_held_key_sends_when_it_is_up_and_a_tap_records_until_the_next() {
+fn a_held_key_listens_while_it_is_down_and_a_short_press_opens_nothing() {
+    let now = Instant::now();
+    let later = |ms| now + Duration::from_millis(ms);
+    let mut pipeline = Pipeline::default();
+    let mut after = |key| (pipeline.follow(key, How::Hold), pipeline.records_now());
+    assert_eq!(after(TalkKey::Down(now)), (false, true), "at once");
+    assert_eq!(after(TalkKey::Up(later(1_500))), (false, false), "held");
+    assert_eq!(after(TalkKey::Down(later(2_000))), (false, true));
+    assert_eq!(
+        after(TalkKey::Up(later(2_100))),
+        (true, false),
+        "and it is said to hold it"
+    );
+    assert_eq!(
+        after(TalkKey::Up(later(2_200))),
+        (false, false),
+        "one too many"
+    );
+
+    // What was opened on purpose stays open until a press, which needs no hint.
+    pipeline.press(false);
+    let mut after = |key| (pipeline.follow(key, How::Hold), pipeline.records_now());
+    assert_eq!(after(TalkKey::Down(later(3_000))), (false, true));
+    assert_eq!(after(TalkKey::Up(later(3_100))), (false, false));
+}
+
+#[test]
+fn a_key_that_toggles_records_until_the_next_press() {
     let now = Instant::now();
     let later = |ms| now + Duration::from_millis(ms);
     let mut pipeline = Pipeline::default();
     let mut after = |key| {
-        pipeline.follow(key);
+        assert!(!pipeline.follow(key, How::Toggle));
         pipeline.records_now()
     };
     assert!(after(TalkKey::Down(now)));
