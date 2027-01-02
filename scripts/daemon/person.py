@@ -71,9 +71,8 @@ def begins(folder, model=None):
 
 def looks():
     """Of a session that works and is in sight, while the tab asks something."""
-    edges = frame().locator('#agents button[aria-current=true]').evaluate(
-        'it => [getComputedStyle(it).borderLeftColor, getComputedStyle(it).borderTopColor]')
-    assert edges[0] == 'rgb(122, 162, 255)' and edges[1] != edges[0], edges
+    mark = frame().locator('#agents button[aria-current=true]').evaluate('it => getComputedStyle(it, "::before").content')
+    assert '▸' in mark, mark
     colors = [page.locator(it).first.evaluate('it => getComputedStyle(it).backgroundColor') for it in ('#bar button', '#new')]
     assert colors[0] == colors[1], colors
     expect(frame().locator('.tool .head').first).to_have_text(f'running: {COMMAND}')
