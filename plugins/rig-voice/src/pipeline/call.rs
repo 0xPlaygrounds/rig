@@ -43,6 +43,22 @@ pub enum Event {
     Problem(String),
 }
 
+/// A live model thinks for itself, so here only the pipeline hears and speaks. Without it
+/// nothing is sent to anybody, whatever keys there are.
+fn usable(settings: &VoiceSettings) -> Result<(), String> {
+    const SET: &str = "set provider = \"pipeline\" in [voice], and name what hears in [voice.stt] \
+                       and what speaks in [voice.tts]";
+    let tables = settings.stt.base_url.is_some() || settings.tts.base_url.is_some();
+    match settings.provider.as_deref() {
+        Some(name) if named(name).is_some() => Ok(()),
+        None if tables => Ok(()),
+        Some(name) => Err(format!(
+            "voice.provider is `{name}`, which she does not use: {SET}"
+        )),
+        None => Err(format!("none is set up: {SET}")),
+    }
+}
+
 enum Down {
     Open(u64),
     Close,
@@ -74,6 +90,7 @@ impl Calls {
         tell: impl Fn(Event) + Send + 'static,
     ) -> Result<Self, String> {
         let (stt, tts) = (&settings.stt, &settings.tts);
+        usable(settings)?;
         let hears = Service::new("voice.stt", &stt.base_url, &stt.key_env, home, http)?;
         let speaks = Service::new("voice.tts", &tts.base_url, &tts.key_env, home, http)?;
         let wanted = Arc::new(Mutex::new(None));
@@ -570,3 +587,6 @@ fn ends_early(ear: &mut Ear, ahead: &mut Ahead, ended: &mut FuturesOrdered<Later
         ear.sentences.sent();
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -119,7 +119,7 @@ pub use input::{
 };
 pub use keys::{
     AppKeyBindingsExt, EditorKeys, InputAction, KeyBinding, KeyFocus, KeyPress, KeyPressed,
-    KeyScope, Keys, run_command,
+    KeyScope, Keys, bind_input_keys, run_command,
 };
 pub use pane::{MainPane, PaneKeys, TranscriptPane, TranscriptSource};
 pub use panel::{

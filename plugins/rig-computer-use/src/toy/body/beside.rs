@@ -146,6 +146,9 @@ pub fn write(
         text.ended = false;
         window.into_inner().ime_enabled = open;
     }
+    if open && !life.listens {
+        return;
+    }
     let (room, mut rows) = (columns(life.room), life.rows);
     if open {
         rows = rows.saturating_sub(1);

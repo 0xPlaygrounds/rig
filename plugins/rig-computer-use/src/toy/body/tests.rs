@@ -503,6 +503,38 @@ fn nobody_calls_her_while_an_agent_works_or_beside_her() {
     );
 }
 
+/// What is typed until then goes to the window before, and nobody should think it comes here.
+#[test]
+fn a_line_is_seen_once_the_keys_are_hers() {
+    let mut fox = Fox::new(1.0);
+    let seen = |fox: &mut Fox| {
+        let display = fox.body(|world, body| world.get::<Node>(body.board).map(|it| it.display));
+        display.flatten() == Some(Display::Flex)
+    };
+    fox.show(line());
+    fox.frames(5);
+    assert!(!seen(&mut fox), "not before she has them");
+    fox.focus(true);
+    assert!(seen(&mut fox));
+    // It stays although they are taken for a moment.
+    fox.focus(false);
+    assert!(seen(&mut fox));
+    fox.show(look(Mood::Resting));
+    assert!(!seen(&mut fox));
+
+    // An answer stays until the line takes its place, and a desktop that says nothing gets one too.
+    fox.show(said("An answer."));
+    assert!(seen(&mut fox));
+    fox.show(line());
+    assert!(seen(&mut fox));
+    fox.show(look(Mood::Resting));
+    fox.show(line());
+    fox.frames(20);
+    assert!(!seen(&mut fox) && fox.awake());
+    fox.frames(25);
+    assert!(seen(&mut fox));
+}
+
 #[test]
 fn a_line_is_written_when_the_key_that_ends_it_is_up() {
     let mut fox = Fox::new(1.0);
@@ -689,7 +721,7 @@ fn the_line_is_where_there_is_room() {
         if let Some(mut window) = fox.app.world_mut().get_mut::<Window>(window) {
             window.position = WindowPosition::At(IVec2::new(x, 0));
         }
-        fox.show(line());
+        fox.open();
         let of_line = fox.body(|world, body| {
             let node = world.get::<ComputedNode>(body.board)?;
             let at = world.get::<UiGlobalTransform>(body.board)?.translation;
@@ -744,6 +776,7 @@ fn an_answer_is_drawn_whole_as_far_as_there_is_room() {
         line: true,
         ..said("Done.")
     });
+    fox.focus(true);
     assert_eq!(size(&mut fox), Some((columns(WIDEST), 2)));
 }
 

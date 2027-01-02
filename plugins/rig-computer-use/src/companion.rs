@@ -26,8 +26,7 @@ use rig_harness::harness_protocol::Home;
 use rig_harness::prelude::*;
 use rig_ink::Genome;
 use rig_nodes::{Op, Origin, Reader, Reject, Reply, Request, Row, RowKind, SessionRow, Target};
-use rig_tui::crossterm::event::KeyCode;
-use rig_tui::{InputAction, KeyBinding, KeyPress, KeyScope, TuiSurfacePlugin};
+use rig_tui::TuiSurfacePlugin;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -320,10 +319,12 @@ fn say(node: &Node, words: &Words, tell: &impl Fn(News)) {
         from: Origin::Person,
         queue: false,
     };
+    crate::linux::toy::trace("say: sent");
     let sent = node.call(&Request {
         target: target.clone(),
         op,
     });
+    crate::linux::toy::trace("say: has its receipt");
     let known = match sent {
         Ok(Reply::Accepted { .. }) => true,
         Ok(Reply::Rejected(Reject::Uncertain)) | Err(Lost::Unknown) => false,
@@ -340,7 +341,12 @@ fn say(node: &Node, words: &Words, tell: &impl Fn(News)) {
             return;
         }
         let asked = reader.next();
-        if let Ok(reply) = node.call(&asked) {
+        let asks = Instant::now();
+        let reply = node.call(&asked);
+        if asks.elapsed() > Duration::from_millis(100) {
+            crate::linux::toy::trace(&format!("say: a read took {:?}", asks.elapsed()));
+        }
+        if let Ok(reply) = reply {
             let read = !matches!(reply, Reply::Rejected(_));
             if reader.take(&asked, reply).is_none() {
                 reader = Reader::new(target.clone());
@@ -350,6 +356,7 @@ fn say(node: &Node, words: &Words, tell: &impl Fn(News)) {
                 if let Some(number) = spoken
                     && (done || said != so_far)
                 {
+                    crate::linux::toy::trace("say: reads something new");
                     tell(News::Saying(*number, said.clone(), done));
                     so_far.clone_from(&said);
                 }
@@ -367,7 +374,11 @@ fn say(node: &Node, words: &Words, tell: &impl Fn(News)) {
             }
         }
         // Somebody waits for the first word.
-        let pause = if spoken.is_some() { 80 } else { 250 };
+        let pause = match spoken {
+            Some(_) if so_far.is_empty() && begun.elapsed() < Duration::from_secs(5) => 20,
+            Some(_) => 80,
+            None => 250,
+        };
         sleep(Duration::from_millis(pause));
     }
     told(match found {
@@ -848,13 +859,7 @@ impl Plugin for CompanionPlugin {
                 wake.wake();
             });
         });
-        for (key, action) in [
-            (KeyCode::Enter, InputAction::Send),
-            (KeyCode::Backspace, InputAction::Backspace),
-        ] {
-            let key = KeyBinding::new(KeyPress::key(key), "").in_scope(KeyScope::Input);
-            app.world_mut().spawn((key, action));
-        }
+        rig_tui::bind_input_keys(app);
     }
 }
 
@@ -882,6 +887,9 @@ pub fn run(
     let plugins = rig_tui::window_plugins(None, renderer)
         .disable::<WinitPlugin>()
         .disable::<PipelinedRenderingPlugin>();
+    // All that she hears of wakes her.
+    app.insert_resource(LongestSleep(toy::REST))
+        .insert_resource(system::toy::KeptIn(home.node().join("fox-places")));
     app.add_plugins((
         plugins,
         TuiSurfacePlugin,

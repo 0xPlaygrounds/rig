@@ -6,10 +6,11 @@
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rig_harness::prelude::*;
 use rig_harness::rig_core::tool::ToolOutput;
@@ -38,6 +39,11 @@ const ABOUT: &str = "The user's own computer: their screen, mouse, keyboard, win
     runs up to ten acts whose places you can already tell. When they touch the mouse or keyboard your turn ends. You \
     have it until your turn ends. `close` only releases control. It never shuts down a virtual desktop. \
     One agent has it at a time. The small fox in the corner is yours, not something on their screen.";
+
+/// How long she shows that the person has their computer back.
+const STAYS: Duration = Duration::from_secs(3);
+/// How often an agent took the computer in this process.
+static TAKEN: AtomicU64 = AtomicU64::new(0);
 
 /// The fox that shows an agent has the computer.
 enum Shows {
@@ -191,6 +197,7 @@ impl Computer {
         let person = Arc::new(Person::new(TOLD_APART, taken));
         let ear = host.ear(person.clone())?;
         person.greet(Duration::from_secs(5))?;
+        TAKEN.fetch_add(1, Ordering::Relaxed);
         // It begins where the person is: at the window in front.
         let (mut windows, mut on) = (host.windows()?, 0);
         if windows.monitors()?.len() > 1 {
@@ -337,10 +344,14 @@ fn give_up(computer: Option<Arc<Computer>>) {
     if computer.person.has_taken() {
         // The person may write to the fox at once, or another agent have it.
         lock(&computer.only).take();
-        // Long enough to see that it stopped.
+        // Long enough to see that it stopped, unless the next agent's fox comes.
+        let now = TAKEN.load(Ordering::Relaxed);
         thread::spawn(move || {
             computer.show(Mood::Stopped);
-            thread::sleep(Duration::from_millis(1_200));
+            let begun = Instant::now();
+            while begun.elapsed() < STAYS && TAKEN.load(Ordering::Relaxed) == now {
+                thread::sleep(FRAME);
+            }
         });
     }
 }

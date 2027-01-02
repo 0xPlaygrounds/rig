@@ -27,14 +27,15 @@ use bevy::text::Justify;
 use bevy::time::{Real, Time};
 use bevy::ui::UiSystems;
 use bevy::window::{
-    CursorIcon, Monitor, OnMonitor, SystemCursorIcon, Window, WindowPosition, WindowRef,
+    CursorIcon, Monitor, OnMonitor, RawHandleWrapper, SystemCursorIcon, Window, WindowPosition,
+    WindowRef,
 };
 use bevy_ecs::prelude::*;
 use rig_basics::orchestrator::TalkKey;
 use rig_harness::prelude::*;
 
 use super::{FoxWindow, Hers, Mouse, Mused, Shown, Solid, ToySystems, WINDOW, her};
-use crate::figure::{Around, CELL as OWN, Figure, Hand, Picture, STAGE};
+use crate::figure::{Around, CELL as OWN, Figure, Hand, Picture, STAGE, Talk};
 use crate::sense::Feeler;
 use frame::Seen;
 use hands::{HOLD, Held};
@@ -58,6 +59,11 @@ const EDGE: Color = Color::srgb_u8(125, 129, 140);
 const WARM: Color = Color::srgb_u8(240, 138, 75);
 const LIGHT: Color = Color::srgb_u8(214, 217, 224);
 
+/// How long the line waits to be shown for the keys to be hers, where nobody says that they are.
+const KEYS: Duration = Duration::from_millis(400);
+
+/// How long it takes at most until she looks around while something is open.
+const SOON: Duration = Duration::from_secs(1);
 /// Whether a window's place is among all screens, as the mouse's is, or on its own.
 const AMONG_ALL: bool = cfg!(target_os = "macos");
 
@@ -88,6 +94,9 @@ struct Life {
     mark: Option<Rect>,
     /// Where her middle is on her screen, and how large that is, in logical pixels.
     screen: Option<(Vec2, Vec2)>,
+    /// Since when the line is open, and whether it is shown: once what is typed comes to it.
+    opened: Option<Duration>,
+    listens: bool,
     /// How wide what is beside her can be, in logical pixels, how many rows it has at most, and
     /// whether it grows up from her.
     room: f32,
@@ -244,6 +253,8 @@ fn appear(
         petted: 0.0,
         mark: None,
         screen: None,
+        opened: None,
+        listens: false,
         room: WIDEST,
         rows: 1,
         up: true,
@@ -367,6 +378,7 @@ fn rows(middle: f32, high: f32) -> (bool, u16) {
 /// mouse.
 fn show(
     shown: Res<Shown>,
+    time: Res<Time<Real>>,
     window: Single<(Entity, &Window, Option<&OnMonitor>, Option<&Solid>), With<FoxWindow>>,
     screens: Query<&Monitor>,
     body: Single<(&Body, &mut Life)>,
@@ -377,6 +389,10 @@ fn show(
     let (hers, window, on, solid) = *window;
     let (body, mut life) = body.into_inner();
     let look = &shown.0;
+    life.opened = look.line.then(|| life.opened.unwrap_or(time.elapsed()));
+    life.listens = life
+        .opened
+        .is_some_and(|opened| life.listens || window.focused || time.elapsed() >= opened + KEYS);
     let screen = self::screen(window, on, &screens);
     let on_screen = screen.and_then(|screen| {
         let [here, _] = middle(window, screen)?;
@@ -391,6 +407,8 @@ fn show(
     if let Ok(mut node) = nodes.get_mut(body.board) {
         let mut new = node.clone();
         new.display = match look.line || look.said.is_some() {
+            // Until the line is shown there is what was there.
+            true if look.line && !life.listens => new.display,
             true => Display::Flex,
             false => Display::None,
         };
@@ -458,7 +476,7 @@ fn move_about(
     mouse: Res<Mouse>,
     hers: Res<Hers>,
     feels: Res<Feels>,
-    window: Single<(&Window, Option<&OnMonitor>), With<FoxWindow>>,
+    window: Single<(&Window, Option<&OnMonitor>, Has<RawHandleWrapper>), With<FoxWindow>>,
     screens: Query<&Monitor>,
     body: Single<(Entity, &Body, &mut Life, Has<KeepAwake>)>,
     mut nodes: Query<&mut Node>,
@@ -467,7 +485,7 @@ fn move_about(
     mut mused: ResMut<Mused>,
     mut commands: Commands,
 ) {
-    let (window, on) = *window;
+    let (window, on, there) = *window;
     let (id, body, mut life, awake) = body.into_inner();
     let life = &mut *life;
     let (now, look, scale) = (time.elapsed_secs_f64(), &shown.0, window.scale_factor());
@@ -491,6 +509,10 @@ fn move_about(
     };
     life.figure.become_fox(&hers.0, now);
     let mut next = life.figure.lives(now, &around).map(Duration::from_secs_f64);
+    // What is open or on its way may wait for a time without a wake.
+    if !there || look.line || look.talk != Talk::None || life.held.is_some() {
+        next = Some(next.unwrap_or(SOON).min(SOON));
+    }
     // The frame in which a press has become a long one.
     if let Some(held) = life
         .held
@@ -499,6 +521,11 @@ fn move_about(
         && let Some(left) = HOLD.checked_sub(held.since.elapsed())
     {
         let left = left + Duration::from_millis(1);
+        next = Some(next.map_or(left, |next| next.min(left)));
+    }
+    // And the one in which a line is shown without them.
+    if let Some(opened) = life.opened.filter(|_| !life.listens) {
+        let left = (opened + KEYS).saturating_sub(time.elapsed());
         next = Some(next.map_or(left, |next| next.min(left)));
     }
     if life.figure.is_new(&mut life.drawn) {
