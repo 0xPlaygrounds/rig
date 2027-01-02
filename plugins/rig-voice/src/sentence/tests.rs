@@ -14,7 +14,12 @@ fn sound(ears: &mut Sentences, ms: u32, loud: i16) -> Vec<(u32, Cut)> {
 }
 
 fn ears() -> Sentences {
-    let mut ears = Sentences::new(Pauses::default(), None);
+    let pauses = Pauses {
+        look: 480,
+        end: 880,
+        most: 1_400,
+    };
+    let mut ears = Sentences::new(pauses, None);
     assert_eq!(sound(&mut ears, 2_000, 20), []);
     ears
 }
@@ -126,5 +131,133 @@ fn a_sentence_is_whole_by_its_end() {
         "I want to.",
     ] {
         assert!(!is_whole(open), "{open}");
+    }
+}
+
+/// What `model` of the server `SPEECH_URL` hears in `samples` at 16 kHz.
+fn transcript(samples: &[i16], file: &std::path::Path) -> String {
+    assert!(std::fs::write(file, crate::audio::wav(samples, 16_000)).is_ok());
+    let url = std::env::var("SPEECH_URL").unwrap_or_default() + "/audio/transcriptions";
+    let form = format!("file=@{}", file.display());
+    let mut curl = std::process::Command::new("curl");
+    curl.args(["-sSf", &url, "-F", &form, "-F", "response_format=text"]);
+    curl.args(["-F", "model=Systran/faster-distil-whisper-small.en"]);
+    let out = curl.output().expect("curl");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Recordings of people who read, in the folder `SPEECH_CLIPS`: how soon a sentence is sent
+/// after its last sound and how often it is cut in the middle, for some pauses, where the
+/// service takes `SPEECH_MS` for each and does one after the other.
+#[test]
+#[ignore = "it needs a speech server and recordings"]
+fn measure_the_pauses() {
+    use std::collections::HashMap;
+    let dir = std::path::PathBuf::from(std::env::var_os("SPEECH_CLIPS").expect("clips"));
+    let takes: u32 = std::env::var("SPEECH_MS").map_or(950, |it| it.parse().expect("ms"));
+    let mut clips: Vec<_> = std::fs::read_dir(&dir).expect("clips").flatten().collect();
+    clips.sort_by_key(|it| it.file_name());
+    let clips: Vec<_> = (clips.iter().map(|it| it.path()))
+        .filter(|it| it.extension().is_some_and(|it| it == "wav"))
+        .map(|it| crate::audio::read_wav(&it).expect("a clip"))
+        .collect();
+    let scratch = std::env::temp_dir().join("measure.wav");
+    let count = (16 * FRAME_MS) as usize;
+    let mut known = HashMap::<(usize, usize, usize), String>::new();
+    // What is heard of all of it says where its sentences end.
+    let wholes: Vec<_> = clips
+        .iter()
+        .map(|(it, _)| transcript(it, &scratch))
+        .collect();
+    for (look, end) in [
+        (480, 880),
+        (320, 880),
+        (240, 880),
+        (160, 880),
+        (120, 880),
+        (240, 720),
+        (240, 600),
+    ] {
+        let pauses = Pauses {
+            look,
+            end,
+            most: 1_400,
+        };
+        let (mut delays, mut wrong, mut pieces, mut asked) = (Vec::new(), 0, 0, 0);
+        for (clip, ((samples, rate), whole)) in clips.iter().zip(&wholes).enumerate() {
+            assert_eq!(*rate, 16_000);
+            let sound = [&vec![3; 16_000], samples.as_slice(), &vec![3; 48_000]].concat();
+            let mut ears = Sentences::new(pauses, None);
+            let (mut free, mut may, mut from, mut words) = (0, false, 0, 0);
+            let mut ahead = None::<(u32, u32, String)>;
+            let mut ends = Vec::new();
+            for (at, frame) in sound.chunks_exact(count).enumerate() {
+                let now = (at as u32 + 1) * FRAME_MS;
+                let mut over = None;
+                match ears.hear(frame) {
+                    Some(Cut::Look(heard)) => {
+                        let quiet = (look / FRAME_MS) as usize;
+                        let last = at - quiet;
+                        let key = (clip, from, last);
+                        let text = known
+                            .entry(key)
+                            .or_insert_with(|| transcript(&heard, &scratch));
+                        free = free.max(now) + takes;
+                        asked += 1;
+                        ahead = Some((now - look, free, text.clone()));
+                        may = false;
+                    }
+                    Some(Cut::GoesOn) => (ahead, may) = (None, false),
+                    Some(Cut::MayEnd) => may = true,
+                    Some(Cut::Ends(_)) => over = ahead.take(),
+                    _ => {}
+                }
+                let early = |(_, there, text): &mut (u32, u32, String)| {
+                    may && *there <= now && is_whole(text)
+                };
+                if let Some(early) = ahead.take_if(early) {
+                    ears.sent();
+                    over = Some(early);
+                }
+                if let Some((last, there, text)) = over {
+                    may = false;
+                    from = at;
+                    words += text.split_whitespace().count();
+                    ends.push((there.max(now) - last, words, text));
+                }
+            }
+            let all: Vec<_> = whole.split_whitespace().collect();
+            pieces += ends.len();
+            for (_, words, text) in ends.iter().take(ends.len().saturating_sub(1)) {
+                let right = all
+                    .get(words - 1)
+                    .is_some_and(|word| word.ends_with(['.', '!', '?']));
+                if !right {
+                    wrong += 1;
+                    if look == 240 && end == 880 {
+                        println!("CUT {text:?} of {whole:?}");
+                    }
+                }
+            }
+            delays.extend(ends.last().map(|(delay, ..)| *delay));
+        }
+        delays.sort_unstable();
+        let at = |part: usize| {
+            delays
+                .get(delays.len() * part / 10)
+                .copied()
+                .unwrap_or_default()
+        };
+        println!(
+            "PAUSES look {look} end {end}: {} recordings, {pieces} pieces, {wrong} cut in a sentence, sent after {} ms (median), {} (9 of 10), asked {asked} times",
+            clips.len(),
+            at(5),
+            at(9)
+        );
     }
 }

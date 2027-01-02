@@ -10,6 +10,8 @@ pub(crate) const FRAME_MS: u32 = 40;
 const BEFORE: usize = 300 / FRAME_MS as usize;
 /// Less loud sound than this is a door or a key, and no sentence.
 const SHORTEST: u32 = 240;
+/// How long it is quiet after such noise until it is forgotten.
+const FORGETS: u32 = 480;
 /// How much louder than the room a voice is, and at least how loud.
 const ABOVE: u32 = 3;
 const LEAST: u32 = 200;
@@ -30,7 +32,7 @@ pub(crate) struct Pauses {
 impl Default for Pauses {
     fn default() -> Self {
         Self {
-            look: 480,
+            look: 240,
             end: 880,
             most: 1_400,
         }
@@ -127,7 +129,7 @@ impl Sentences {
         now.quiet += FRAME_MS;
         let passes = |mark: u32| was < mark && now.quiet >= mark;
         if now.loud < SHORTEST {
-            let over = passes(look);
+            let over = passes(FORGETS);
             if over {
                 self.now = None;
             }

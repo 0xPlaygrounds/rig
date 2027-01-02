@@ -1,13 +1,49 @@
 """A call with the companion: recordings in the microphone's place, a real speech server on this
 runner, and no key at the end of a sentence."""
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json, os, re, statistics, subprocess as sp, threading, time, urllib.request, uuid, wave
 from lab import LAB, Machine, wait
 import model as scripted
 
 SPEECH = 'http://127.0.0.1:18080/v1'
+NEAR = 'http://127.0.0.1:18081/v1'
 STT, TTS = 'Systran/faster-distil-whisper-small.en', 'speaches-ai/Kokoro-82M-v1.0-ONNX'
-ANSWER = 'The build is done. All tests passed on the server.'
+ANSWER = 'The build on the server is done, and all of its tests passed this time. Shall I publish it?'
+
+
+class Near(BaseHTTPRequestHandler):
+    """Before the speech server. With `paced` it answers as soon as the one on the user's laptop
+    does, as 33 timed it, one thing after the other, with what the real one had said."""
+    protocol_version = 'HTTP/1.1'
+    paced, hears, made, one = False, '', {}, threading.Lock()
+
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers['Content-Length']))
+        speaks = self.path.endswith('/speech')
+        text = json.loads(body)['input'] if speaks else ''
+        if Near.paced:
+            with Near.one:
+                time.sleep(.40 + .007 * len(text) if speaks else .95)
+            made = Near.made[text] if speaks else json.dumps({'text': Near.hears}).encode()
+        else:
+            ask = urllib.request.Request(SPEECH + self.path.removeprefix('/v1'), body,
+                                         {'Content-Type': self.headers['Content-Type']})
+            made = urllib.request.urlopen(ask, timeout=120).read()
+            if speaks:
+                Near.made[text] = made
+        try:
+            self.send_response(200)
+            self.send_header('Content-Type', 'audio/pcm' if speaks else 'application/json')
+            self.send_header('Content-Length', str(len(made)))
+            self.end_headers()
+            self.wfile.write(made)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
 voice = LAB / 'voice'
 voice.mkdir()
 failed = []
@@ -119,6 +155,37 @@ def sentence(path):
                 all=sounds['at'] - last, stt_alone=there - look)
 
 
+def parts(name, times):
+    for part in ('end', 'stt', 'agent', 'sound', 'all', 'stt_alone'):
+        all_of = sorted(t[part] for t in times)
+        if all_of:
+            print(f'PART {name} {part}: median {statistics.median(all_of):.0f} ms, 9 of 10 within '
+                  f'{all_of[len(all_of) * 9 // 10 - 1]}, from {all_of[0]} to {all_of[-1]}, n {len(all_of)}')
+
+
+def paced(look):
+    """The same sentences where the services take as long as on the user's laptop."""
+    global fox
+    fox.terminate(); fox.wait()
+    time.sleep(1)
+    Near.paced, since = True, len(log())
+    fox = companion(VOICE_LOOK=str(look))
+    wait(lambda: seen()[-1]['pick'] and seen()[-1]['mood'] == 'Resting' and seen()[-1]['name'])
+    time.sleep(2)
+    does('key f9')
+    until('warm', since)
+    times = []
+    for n, (who, text) in enumerate(SENTENCES):
+        Near.hears = text
+        got = sentence(clips[n])
+        if got:
+            check(f'paced {look}, as one: {text}', got['said'] == 1, got)
+            times.append(got)
+    parts(f'PACED look {look}', times)
+    does('key f9')
+    time.sleep(1)
+
+
 def scenario():
     for name in ('one', 'two'):
         op = {'Start': dict(id=name, folder=name, resume=None)}
@@ -157,10 +224,8 @@ def scenario():
         out.setparams((1, 2, 48000, 0, 'NONE', '')); out.writeframes(pcm[:48000 * 2 * 20])
     spoken = transcribe(voice / 'spoken.wav')
     print('what came from the speaker:', spoken)
-    check('the answer was spoken', 'build is done' in spoken.lower() and 'tests passed' in spoken.lower(), spoken)
-    for part in ('end', 'stt', 'agent', 'sound', 'all', 'stt_alone'):
-        all_of = sorted(t[part] for t in times)
-        print(f'PART {part}: median {statistics.median(all_of):.0f} ms, from {all_of[0]} to {all_of[-1]}, n {len(all_of)}')
+    check('the answer was spoken', all(w in spoken.lower() for w in ('server is done', 'tests passed', 'publish')), spoken)
+    parts('THIS RUNNER', times)
 
     # A person who pauses in the middle.
     before = len(persons(mine))
@@ -189,6 +254,9 @@ def scenario():
     does('key f9')
     check('the key closes it', bool(until('microphone', at - 1, lambda e: e['more'] == 'closed')))
     wait(lambda: seen()[-1]['mood'] != 'Listening')
+    Near.made['Yes.'] = bytes(4800)
+    for look in (480, 240, 160):
+        paced(look)
 
 
 SENTENCES = [('am_michael', 'Is the build on the server done?'),
@@ -203,6 +271,8 @@ SENTENCES = [('am_michael', 'Is the build on the server done?'),
              ('af_bella', 'Thank you, that is enough for today.')]
 clips = [speak(text, who, voice / f'clip{n}.wav') for n, (who, text) in enumerate(SENTENCES)]
 print('warm:', transcribe(clips[0]))
+near = ThreadingHTTPServer(('127.0.0.1', 18081), Near)
+threading.Thread(target=near.serve_forever, daemon=True).start()
 server = ThreadingHTTPServer(('127.0.0.1', 11434), Model)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 a = Machine('alpha')
@@ -210,10 +280,10 @@ with open(a.home / 'settings.toml', 'a') as out:
     out.write(f'''[voice]
 provider = "pipeline"
 [voice.stt]
-base_url = "{SPEECH}"
+base_url = "{NEAR}"
 model = "{STT}"
 [voice.tts]
-base_url = "{SPEECH}"
+base_url = "{NEAR}"
 model = "{TTS}"
 voice = "af_heart"
 ''')
@@ -221,7 +291,13 @@ a.start()
 env = {**a.env, 'COMPANION_LOG': str(LAB / 'seen'), 'VOICE_TRIAL': str(voice), 'RUST_BACKTRACE': '1',
        'SWAYSOCK': os.environ['SWAYSOCK']}
 out = open(LAB / 'companion.log', 'w')
-fox = sp.Popen([LAB / 'rig-companion'], env=env, stdin=sp.DEVNULL, stdout=out, stderr=out)
+
+
+def companion(**more):
+    return sp.Popen([LAB / 'rig-companion'], env={**env, **more}, stdin=sp.DEVNULL, stdout=out, stderr=out)
+
+
+fox = companion()
 hand = sp.Popen([LAB / 'rig-companion', 'hand'], env=env, text=True, stdin=sp.PIPE, stdout=sp.PIPE)
 sp.run(['swaymsg', 'bindsym', 'F9', 'exec', f'env RIG_HOME={a.home} {LAB}/rig-companion talk'], check=True)
 try:

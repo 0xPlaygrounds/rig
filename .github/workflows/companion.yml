@@ -137,3 +137,34 @@ jobs:
           path: |
             /tmp/c.*/voice
             /tmp/c.*/*.png
+  pauses:
+    name: Pauses in recordings of people who read
+    if: ${{ github.ref == 'refs/heads/nodes/hands-free' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          alsa: "true"
+      - run: |
+          docker run -d --name speech -p 127.0.0.1:18080:8000 ghcr.io/speaches-ai/speaches:latest-cpu
+          export SPEECH_CLIPS=$(mktemp -d /tmp/clips.XXXX) SPEECH_URL=http://127.0.0.1:18080/v1 RUSTFLAGS='-Copt-level=1 -Cdebuginfo=0'
+          python3 -m venv /tmp/py && /tmp/py/bin/pip install -q pandas pyarrow soundfile
+          curl -sSfL -o /tmp/read.parquet "https://huggingface.co/api/datasets/hf-internal-testing/librispeech_asr_dummy/parquet/clean/validation/0.parquet"
+          /tmp/py/bin/python - <<'PY'
+          import io, os, pandas, soundfile
+          # LibriSpeech, people reading books, CC BY 4.0. The first 30 of 3 to 15 seconds.
+          kept = 0
+          for row in pandas.read_parquet('/tmp/read.parquet').itertuples():
+              sound, rate = soundfile.read(io.BytesIO(row.audio['bytes']), dtype='int16')
+              if 3 <= len(sound) / rate <= 15 and kept < 30:
+                  soundfile.write(f"{os.environ['SPEECH_CLIPS']}/{kept:02}.wav", sound, rate, subtype='PCM_16')
+                  kept += 1
+          print('recordings', kept)
+          PY
+          curl -sS --retry 20 --retry-all-errors --retry-delay 3 -X POST "$SPEECH_URL/models/Systran/faster-distil-whisper-small.en"; echo
+          cp Cargo.lock plugins/rig-voice/Cargo.lock
+          cargo test --manifest-path plugins/rig-voice/Cargo.toml --target-dir target/voice --lib -- --ignored --nocapture measure_the_pauses

@@ -13,8 +13,13 @@ pub(crate) fn devices() -> Devices {
     Devices::default()
 }
 
+#[cfg(not(feature = "companion-trial"))]
+pub(crate) fn pauses() -> crate::sentence::Pauses {
+    crate::sentence::Pauses::default()
+}
+
 #[cfg(feature = "companion-trial")]
-pub(crate) use pretended::{devices, note};
+pub(crate) use pretended::{devices, note, pauses};
 
 #[cfg(feature = "companion-trial")]
 mod pretended {
@@ -28,6 +33,7 @@ mod pretended {
 
     use super::Devices;
     use crate::audio::{Device, Shared, read_wav, resample};
+    use crate::sentence::Pauses;
 
     const RATE: u32 = 48_000;
     /// How much is heard and played at a time.
@@ -38,6 +44,17 @@ mod pretended {
 
     fn dir() -> PathBuf {
         PathBuf::from(std::env::var_os("VOICE_TRIAL").unwrap_or_default())
+    }
+
+    /// Those of `VOICE_LOOK`, in milliseconds, to compare.
+    pub(crate) fn pauses() -> Pauses {
+        let look = std::env::var("VOICE_LOOK").ok();
+        let look = look.and_then(|look| look.parse().ok());
+        let usual = Pauses::default();
+        Pauses {
+            look: look.unwrap_or(usual.look),
+            ..usual
+        }
     }
 
     /// Writes down `what` happened, and when.

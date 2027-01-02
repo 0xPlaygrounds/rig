@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use super::*;
 use crate::audio::Sounds;
-use crate::sentence::{Cut, FRAME_MS, Pauses, Sentences, is_whole};
+use crate::sentence::{Cut, FRAME_MS, Sentences, is_whole};
+use crate::sentences::opening;
 use crate::trial::note;
 
 /// How often the microphone is emptied.
@@ -18,6 +19,9 @@ const TICK: Duration = Duration::from_millis(20);
 /// How long the room rings, and the device plays its own buffer, once the speaker has
 /// nothing more.
 const RINGS: Duration = Duration::from_millis(700);
+/// A server of one's own puts a model away that is not used for some minutes, and then
+/// takes its time for the first sentence.
+const COLD: Duration = Duration::from_secs(240);
 
 /// What a call tells.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +83,7 @@ impl Calls {
             voice: speaks.or("voice", &tts.voice, Provider::OpenAi.default_voice())?,
             hears: hears.named("speech to text"),
             speaks: speaks.named("text to speech"),
+            warms: (!hears.openai, !speaks.openai),
             devices: crate::trial::devices(),
             gate: settings.gate,
             barge_in: settings.barge_in,
@@ -144,6 +149,8 @@ struct Worker {
     voice: String,
     hears: String,
     speaks: String,
+    /// Whether each of the two is somebody's own, and costs nothing.
+    warms: (bool, bool),
     devices: Devices,
     gate: Option<u32>,
     barge_in: bool,
@@ -210,7 +217,7 @@ impl Worker {
             low_pass: LowPass::new(microphone.rate, RATE),
             microphone,
             rest: Vec::new(),
-            sentences: Sentences::new(Pauses::default(), self.gate),
+            sentences: Sentences::new(crate::trial::pauses(), self.gate),
         }))
     }
 
@@ -222,8 +229,12 @@ impl Worker {
         let mut speech = None::<(UnboundedSender<String>, Later<Result<(), String>>)>;
         // Which answer is spoken, and how many of its sentences were.
         let (mut answer, mut said) = (0, 0);
+        // What of its first sentence was spoken before that was whole.
+        let mut began = None::<String>;
         let sounds = Arc::new(Mutex::new(None::<Sounds>));
         let mut sounded = None::<Instant>;
+        let mut used = None::<Instant>;
+        let mut warm = None::<Later<()>>;
         loop {
             // A sentence that somebody began comes before the next answer.
             let begun = ear.as_ref().is_some_and(|ear| ear.sentences.has_begun());
@@ -239,6 +250,12 @@ impl Worker {
                     None => pending().await,
                 }
             };
+            let warming = async {
+                match &mut warm {
+                    Some(warm) => warm.await,
+                    None => pending().await,
+                }
+            };
             tokio::select! {
                 down = downs.next() => match down {
                     None => return,
@@ -247,6 +264,9 @@ impl Worker {
                         match self.start(call) {
                             Ok(Some(open)) => {
                                 ear = Some(open);
+                                if used.is_none_or(|used| used.elapsed() > COLD) {
+                                    warm = Some(self.warm());
+                                }
                                 (self.tell)(Event::Listens(true));
                             }
                             Ok(None) => (self.tell)(Event::Over(call)),
@@ -272,13 +292,28 @@ impl Worker {
                     },
                     Some(Down::Say { answer: of, text, done }) => {
                         if answer != of {
-                            (answer, said) = (of, 0);
+                            (answer, said, began) = (of, 0, None);
                         }
                         let whole = sentences(&text, done);
-                        for sentence in whole.iter().skip(said).filter(|_| !self.mute) {
-                            note("sentence", sentence);
+                        let mut next = Vec::new();
+                        if said == 0 && began.is_none() {
+                            began = opening(&text);
+                            next.extend(began.clone());
+                        }
+                        for (at, sentence) in whole.iter().enumerate().skip(said) {
+                            let before = began.as_deref().filter(|_| at == 0);
+                            let rest = match before {
+                                Some(before) => sentence.strip_prefix(before).unwrap_or_default(),
+                                None => sentence,
+                            };
+                            if rest.contains(char::is_alphanumeric) {
+                                next.push(rest.trim().to_owned());
+                            }
+                        }
+                        for part in next.into_iter().filter(|_| !self.mute) {
+                            note("sentence", &part);
                             let (say, _) = speech.get_or_insert_with(|| self.mouth(&sounds));
-                            let _ = say.unbounded_send(sentence.clone());
+                            let _ = say.unbounded_send(part);
                         }
                         said = said.max(whole.len());
                     }
@@ -286,6 +321,7 @@ impl Worker {
                 },
                 Some(event) = ended.next(), if !ended.is_empty() => if let Some(event) = event {
                     note("told", &format!("{event:?}"));
+                    used = Some(Instant::now());
                     (self.tell)(event);
                 },
                 heard = coming => {
@@ -296,6 +332,7 @@ impl Worker {
                         ends_early(ear, &mut ahead, &mut ended);
                     }
                 }
+                () = warming => warm = None,
                 spoken = speaking, if !begun => {
                     speech = None;
                     if let Err(why) = spoken {
@@ -326,6 +363,36 @@ impl Worker {
                 }
             }
         }
+    }
+
+    /// Has both services load their models while the person begins to speak. What goes
+    /// wrong is told once it matters.
+    fn warm(&self) -> Later<()> {
+        let hears = self.warms.0.then(|| {
+            let silence = vec![0; RATE as usize / 2];
+            transcribe(&self.stt, &self.hears, &silence, RATE)
+        });
+        let request = AudioGenerationRequest::new("Yes.", &self.voice).format(AudioEncoding::Pcm);
+        let speaks = self
+            .warms
+            .1
+            .then(|| self.tts.stream(request).ok())
+            .flatten();
+        let hears = async move {
+            if let Some(hears) = hears {
+                let _ = hears.await;
+            }
+        };
+        let speaks = async move {
+            if let Some(mut speaks) = speaks {
+                while speaks.next().await.is_some() {}
+            }
+        };
+        async move {
+            futures::join!(hears, speaks);
+            note("warm", "");
+        }
+        .boxed_local()
     }
 
     /// Something to speak with, whose level is then in `sounds`.
