@@ -821,7 +821,10 @@ const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// [`DESCRIBE_TIMEOUT`].
 pub fn described(launch: &Launch, binary: &Path) -> Result<AgentDescription, Box<dyn Error>> {
     let home = &launch.home();
-    if let Some(report) = good_report(home, binary)? {
+    // A packaged binary's commands and secrets depend on the current selection.
+    if !cfg!(feature = "prebuilt-agent")
+        && let Some(report) = good_report(home, binary)?
+    {
         return Ok(report);
     }
     let kept = home.described(&stamp(binary)?);
@@ -849,6 +852,18 @@ pub fn good_report(home: &Home, binary: &Path) -> std::io::Result<Option<AgentDe
     Ok(text.map(|text| AgentDescription::parse(&text)))
 }
 
+/// Use the same built-ins for the scratch description and the actual run.
+pub(super) fn select_plugins(launch: &Launch, command: &mut Command) -> Result<(), Box<dyn Error>> {
+    if cfg!(feature = "prebuilt-agent") {
+        let chosen = config::chosen(&launch.home())?;
+        let names = project::built(&chosen)
+            .map(|it| it.plugin)
+            .collect::<Vec<_>>();
+        command.env(rig_harness_protocol::env::BUILT_INS, names.join(" "));
+    }
+    Ok(())
+}
+
 /// Runs `binary` with [`env::DESCRIBE`] and returns what it wrote, empty
 /// when it wrote nothing. It runs with stdin closed, in a scratch
 /// `RIG_HOME` of its own that is its working directory, without the
@@ -867,7 +882,10 @@ fn describe(
     let scratch_home = scratch.join("home");
     fs::create_dir_all(&scratch_home)?;
     let report = scratch.join("report");
-    let command = launch.describing(binary, &scratch_home, &report, settings);
+    let mut command = launch.describing(binary, &scratch_home, &report, settings);
+    // A safe build is static and must describe itself even with invalid settings.
+    // Normal prebuilt starts validate the selection before staging.
+    select_plugins(launch, &mut command).ok();
     let result = wait_described(command, &report, DESCRIBE_TIMEOUT);
     fs::remove_dir_all(&scratch).ok();
     // A launcher with no run of its own, `rig build`, leaves none.

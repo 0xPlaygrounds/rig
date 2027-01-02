@@ -103,6 +103,10 @@ pub const BEVY_VERSION: &str = "0.20.1";
 
 /// The environment variables of the protocol.
 pub mod env {
+    /// Built-ins selected for a prebuilt agent, separated by spaces.
+    pub const BUILT_INS: &str = "RIG_BUILT_INS";
+    /// Missing build prerequisite on this launcher: source or cargo.
+    pub const BUILD_BLOCKED: &str = "RIG_BUILD_BLOCKED";
     /// The root of every rig directory, `~/.rig` when unset. The launcher
     /// passes it on made absolute; see [`Home::from_env`](super::Home::from_env).
     pub const HOME: &str = "RIG_HOME";
@@ -156,6 +160,8 @@ pub mod env {
         NOTICE,
         WARNING,
         BUILD_FAILURE,
+        BUILT_INS,
+        BUILD_BLOCKED,
         RUN,
         START,
         LAUNCHER_STAMP,

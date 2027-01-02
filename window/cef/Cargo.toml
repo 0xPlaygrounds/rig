@@ -13,6 +13,7 @@ inspect = []
 
 [dependencies]
 cef = { version = "=158.1.1", default-features = false, features = ["build-util"] }
+libc = "0.2"
 url = "2"
 
 [profile.release]

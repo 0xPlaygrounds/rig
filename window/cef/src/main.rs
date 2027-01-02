@@ -4,6 +4,9 @@
 //!
 //! Chromium starts this program again for each of its processes.
 
+mod lock;
+mod signals;
+
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -57,6 +60,7 @@ fn run() -> Result<ExitCode, String> {
         });
     }
     let home = home()?.join("window");
+    lock::free(&home).map_err(|why| format!("the window before left its mark: {why}"))?;
     let settings = Settings {
         // Without it the program has to be owned by root, or the kernel has to allow namespaces.
         no_sandbox: std::env::var_os("RIG_WINDOW_NO_SANDBOX").is_some().into(),
@@ -82,8 +86,13 @@ fn run() -> Result<ExitCode, String> {
             false => Err("Chromium did not start".to_owned()),
         };
     }
+    signals::on_end(home.clone(), || {
+        post_task(ThreadId::UI, Some(&mut Close::new()));
+    })
+    .map_err(|why| why.to_string())?;
     run_message_loop();
     shutdown();
+    lock::leave(&home);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -338,6 +347,24 @@ wrap_browser_process_handler! {
             let view = browser_view_create(Some(&mut client), Some(&url), Some(&settings), None, None, Some(&mut views));
             let mut window = RigWindow::new(RefCell::new(view));
             window_create_top_level(Some(&mut window));
+        }
+    }
+}
+
+wrap_task! {
+    struct Close;
+
+    impl Task {
+        /// Ends the window there is, whatever its page says to that, or the start of one.
+        fn execute(&self) {
+            let host = WINDOW.with_borrow(|window| {
+                let view = window.as_ref()?.child_view_at(0)?.as_browser_view()?;
+                view.browser()?.host()
+            });
+            match host {
+                Some(host) => host.close_browser(1),
+                None => quit_message_loop(),
+            }
         }
     }
 }

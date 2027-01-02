@@ -25,7 +25,7 @@ def settings(page):
         form.revision+='x'
         return structuredClone(form)
       }
-      const plugin = panels({target:'paired',agent:{node:'bravo'},call})
+      const plugin = panels({tooOld:()=>false,target:'paired',agent:{node:'bravo'},call})
       plugin.commands.find(it=>it.name==='settings').does()
     }''')
     panel = page.locator('.panel.settings')
@@ -83,14 +83,16 @@ def plugins(page):
         } else if (request.op === 'build') owner.build={now:'Compiling',failed:false}
         return structuredClone(owner)
       }
-      window.host = {target:'paired',agent:{node:'bravo'},call}
+      window.host = {tooOld:()=>false,target:'paired',agent:{node:'bravo'},call}
       window.part = panels(host)
       part.commands.find(it=>it.name==='plugins').does()
     }''')
     panel = page.locator('.panel.plugins')
     expect(panel).to_be_visible()
     key = page.keyboard.press
+    expect(panel.locator('.apply.pending')).to_have_count(0)
     key('Space')
+    expect(panel.locator('.apply.pending')).to_have_count(1)
     key('ArrowDown')
     key('Space')
     expect(panel.locator('.apply')).to_contain_text('2 changes')

@@ -595,6 +595,23 @@ fn run_agent(
             version: LONG_VERSION,
             launcher: Some(installed),
         });
+        if !running.current.is_safe() {
+            build::select_plugins(&launch, &mut command)?;
+        }
+        let source = super::project::RigSource::detect(launch.source.as_deref());
+        if source
+            .and_then(|source| source.check(super::COMMIT))
+            .is_err()
+        {
+            command.env(rig_harness_protocol::env::BUILD_BLOCKED, "source");
+        } else if !std::env::var_os("PATH").is_some_and(|path| {
+            std::env::split_paths(&path).any(|dir| {
+                dir.join(format!("cargo{}", std::env::consts::EXE_SUFFIX))
+                    .is_file()
+            })
+        }) {
+            command.env(rig_harness_protocol::env::BUILD_BLOCKED, "cargo");
+        }
         #[cfg(unix)]
         if unattended && invocation.has_flag(WINDOW_FLAG) {
             let channel = std::os::fd::OwnedFd::from(crate::node::channel(&launch)?);
@@ -1512,6 +1529,7 @@ fn rebuild(
         .as_deref()
         .map_or(Staging::Never, |path| startup_staging(path, first_run));
     if cfg!(feature = "prebuilt-agent") {
+        rig_harness_protocol::config::chosen(home)?;
         build::stage(launch, staging)?;
         return Ok(None);
     }
