@@ -27,7 +27,7 @@ struct Two {
 
 impl Two {
     fn start(name: &str) -> Option<Self> {
-        Self::laid_out(name, "splith")
+        Self::laid_out(name, "default")
     }
 
     /// With sway's layout of this name for what is opened beside each.
@@ -42,6 +42,15 @@ impl Two {
             desktop: started.ok()?,
             scratch: scratch_dir(name),
         };
+        // It takes another layout only from what it reads.
+        let config = two.desktop.desk().dir.join("sway.cfg");
+        let read = fs::read_to_string(&config).unwrap_or_default();
+        let read = read.replace(
+            "workspace_layout tabbed",
+            &format!("workspace_layout {layout}"),
+        );
+        assert!(fs::write(&config, read).is_ok());
+        two.sway("reload");
         two.sway("create_output");
         two.sway("output HEADLESS-1 mode --custom 3024x1964 scale 2 position 0 0");
         two.sway("output HEADLESS-2 mode --custom 1920x1080 scale 1 position -96 -1080");
@@ -50,7 +59,6 @@ impl Two {
             two.sway(&format!("focus output {screen}"));
             assert_eq!(open(&two.desktop, &two.pad(kind).argv()), Ok(None));
             let [width, height] = if kind == "red" { LOW.1 } else { [1920, 1080] };
-            two.sway(&format!("[title={kind}] layout {layout}"));
             until("the pad to fill its screen", || {
                 (two.size(kind)? == [width, height]).then_some(())
             });
