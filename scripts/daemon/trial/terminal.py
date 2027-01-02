@@ -30,10 +30,17 @@ class Terminal:
         if not measure:
             return
         self.frame = time.monotonic()-started
-        os.write(self.fd,b'Z')
-        self.until(b'Z')
+        # The model label can precede the launcher's input-ready mark.
+        # Probe at the same cadence in both arms. Never submit the letters.
+        for probes in range(1,251):
+            os.write(self.fd,b'Z')
+            if select.select([self.fd],[],[],.020)[0] and b'Z' in os.read(self.fd,65536):
+                break
+            time.sleep(max(0,started+self.frame+probes*.020-time.monotonic()))
+        else:
+            raise RuntimeError('no key painted in five seconds')
         self.ready = time.monotonic()-started
-        print('PTY first key ms', round(self.ready*1000), self.pid, flush=True)
+        print('PTY first key ms', round(self.ready*1000), 'frame ms', round(self.frame*1000), 'probes', probes, self.pid, flush=True)
 
     def until(self, marker):
         data=b''

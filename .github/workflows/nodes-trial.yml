@@ -11,6 +11,7 @@ env:
   NODE_SHA: d948c41a8d72d8ea1db8b96fed304304a8c72d88
 jobs:
   package:
+    if: ${{ !contains(github.event.head_commit.message, '[cost-only]') }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     steps:
@@ -49,6 +50,7 @@ jobs:
           }
   compare:
     needs: package
+    if: ${{ !cancelled() && (needs.package.result == 'success' || needs.package.result == 'skipped') }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
@@ -63,6 +65,8 @@ jobs:
       - uses: actions/download-artifact@v7
         with:
           name: nodes-aarch64
+          run-id: ${{ needs.package.result == 'skipped' && '53233576619' || github.run_id }}
+          github-token: ${{ github.token }}
       - run: sha256sum -c SHA256SUMS
       - uses: ./.github/actions/rust-setup
       - name: Measure first key and idle resource use on one runner
