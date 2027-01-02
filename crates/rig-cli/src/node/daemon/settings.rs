@@ -17,6 +17,10 @@ enum Call {
     Edit(rig_nodes::SettingsEdit),
 }
 
+/// Why a session does not answer what this build knows.
+const OLDER: &str =
+    "This session runs an older Rig, which cannot do that here. One that you start now can.";
+
 impl Desk {
     pub(crate) async fn invoke(
         &self,
@@ -69,7 +73,7 @@ impl Desk {
                     refused("uncertain", "This command may have run.")
                 }
                 Ok(Reply::Rejected(Reject::Busy)) | Err(Lost::Unsent) => Err(Lost::Unsent),
-                _ => refused("refused", "This session cannot take that command."),
+                _ => refused("refused", OLDER),
             };
         }
         let edit = serde_json::from_value(request.clone()).map(Call::Edit);
@@ -158,7 +162,7 @@ impl Desk {
                 "Rig could not read settings.toml. Check the file on that machine.",
             ),
             Reply::Rejected(Reject::Busy) => Err(Lost::Unsent),
-            _ => refused("refused", "This session could not provide its settings."),
+            _ => refused("refused", OLDER),
         }
     }
 }

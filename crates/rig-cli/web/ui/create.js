@@ -4,6 +4,7 @@ export function create(page) {
   function open() {
     const target = page.target
     if (!target) return page.notice('Choose an agent first.')
+    if (page.tooOld()) return
     active?.close()
     const panel = page.row('new-agent', '')
     const remove = page.over(panel)

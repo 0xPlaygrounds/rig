@@ -30,6 +30,7 @@ export function panels(page) {
   let active
   function open() {
     active?.close()
+    if (page.tooOld()) return
     const target = page.target
     const machine = page.agent?.node ?? 'this machine'
     const root = element('dialog', { textContent: 'Reading settings…' })
@@ -73,7 +74,12 @@ export function panels(page) {
         if (!current() || saving || revision !== before || root.querySelector('.field:focus-within,.field button:not([hidden])')) return
         if (result.sections) show(result)
       } catch (error) {
-        if (current()) { if (!form) root.replaceChildren(); problem(error.text) }
+        if (current() && form) problem(error.text)
+        else if (current()) {
+          // There is nothing to see, so what is there is the way out. It is not asked again.
+          clearInterval(timer)
+          root.replaceChildren(element('p', { textContent: error.text }), element('button', { type: 'button', textContent: 'Close', onclick: close }))
+        }
       } finally { reading = false }
     }
     async function act(op, item, value) {

@@ -4,6 +4,7 @@ export function profile(page) {
   async function open(kind) {
     const target = page.target
     if (!target) return page.notice('Choose an agent first.')
+    if (page.tooOld()) return
     active?.close()
     const panel = page.row('agent-profile', '')
     const remove = page.over(panel)

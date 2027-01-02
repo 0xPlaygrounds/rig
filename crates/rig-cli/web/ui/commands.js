@@ -23,8 +23,9 @@ export function sessionCommands(page) {
         commands.push({ group: 'Session', name: entry.name, does: () => open(target, entry) })
       }
       page.commandsChanged()
-      // Nobody asked for the list but the page itself, and an older session has none.
-    }, () => {})
+      page.older.delete(target)
+      // Nobody asked for the list but the page itself. An older session has none.
+    }, error => { if (error.why === 'refused') page.older.add(target) })
   }
 
   function open(target, { name, args, help }) {

@@ -82,6 +82,7 @@ export function terminal(page) {
   async function run(action) {
     const target = page.target
     if (!target) return page.notice('Choose an agent first.')
+    if (page.tooOld()) return
     try {
       const { notices } = await page.call(target, { op: 'run', line: `/workspace ${action}` })
       if (target !== page.target) return

@@ -67,6 +67,9 @@ def step(what, does, seconds=25):
         signal.alarm(0)
 
 
+NEWER = ('r ', 'm ', 'reasoning effort', 't ', 'R ', 'settings', 'w ', 'W ', '{ ', '} ')
+
+
 def by_itself():
     for at in (0, 1, 0):
         frame.locator('#agents button').nth(at).click()
@@ -87,11 +90,11 @@ def closes():
     for button in page.locator('#bar button').all()[-1:]:
         button.click()
     for _ in range(5):
-        if not (page.locator('#commands').is_visible() or page.locator('#launch').is_visible() or frame.locator('.over, .panel, #foxes:not([hidden])').count()):
+        if not (page.locator('#commands').is_visible() or page.locator('#launch').is_visible() or frame.locator('.over, dialog[open], .panel, #foxes:not([hidden])').count()):
             return
         page.keyboard.press('Escape')
         page.wait_for_timeout(150)
-    raise AssertionError(f"still open: {frame.locator('.over, .panel').all_inner_texts()}")
+    raise AssertionError(f"still open: {frame.locator('.over, dialog[open], .panel').all_inner_texts()}")
 
 
 def offers():
@@ -107,15 +110,15 @@ def does(at, name):
     page.locator('#list [role=option]').nth(at).click()
     page.wait_for_timeout(1500)
     bar = page.locator('#bar').inner_text() if page.locator('#bar').is_visible() else ''
-    over = ' / '.join(' '.join(it.split())[:160] for it in frame.locator('.over, .panel').all_inner_texts())
-    print('DOES', name, '| notices', said(), '| bar', ' '.join(bar.split())[:200], '| over', over[:300], '| form', page.locator('#launch').is_visible(), flush=True)
+    over = ' / '.join(' '.join(it.split())[:160] for it in frame.locator('.over, dialog[open], .panel').all_inner_texts())
+    notices = said()
+    print('DOES', name, '| notices', notices, '| bar', ' '.join(bar.split())[:200], '| over', over[:300], '| form', page.locator('#launch').is_visible(), flush=True)
     if name.startswith('x '):
         assert 'older Rig' in bar, f'x says {bar!r}'
-    if name.startswith('settings'):
-        view = frame.locator('.panel.settings')
-        expect(view).to_contain_text('needs a newer session', timeout=8000)
-        fields = view.locator('.rows :is(input, select, .switch), .rows small button').count()
-        assert fields == 0, f'the settings offer {fields} fields'
+    # What an older session cannot do says so at once, and opens nothing.
+    if name.startswith(NEWER):
+        assert any('older Rig' in notice for notice in notices), f'it says {notices}'
+        assert len(notices) == 1 and not over, f'it says {notices} and opens {over!r}'
 
 
 def turn():
