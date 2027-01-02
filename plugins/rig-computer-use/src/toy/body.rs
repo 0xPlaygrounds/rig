@@ -2,19 +2,18 @@
 //!
 //! She is Bevy UI under a camera of her own, whose target is her window. `frame` has that camera draw
 //! only when there is something new. What moves her asks for the next frame it needs, and at rest she
-//! asks for none. `beside` is what is written beside her.
+//! asks for none. `beside` is what is written beside her, and `hands` what is done to her.
 
 mod beside;
 mod frame;
+mod hands;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bevy::asset::{Assets, RenderAssetUsages};
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ClearColorConfig, RenderTarget};
 use bevy::image::{Image, ImageSampler};
-use bevy::input::ButtonState;
-use bevy::input::mouse::{MouseButton, MouseButtonInput};
 use bevy::math::{IVec2, Rect, Vec2};
 use bevy::prelude::{
     AlignItems, BackgroundColor, BorderColor, BorderRadius, Camera, Camera2d, Color, Display,
@@ -29,12 +28,13 @@ use bevy::window::{
     CursorIcon, Monitor, OnMonitor, SystemCursorIcon, Window, WindowPosition, WindowRef,
 };
 use bevy_ecs::prelude::*;
-use rig_basics::orchestrator::{CanTalk, TalkKey};
+use rig_basics::orchestrator::TalkKey;
 use rig_harness::prelude::*;
 
-use super::{Did, FoxWindow, Mouse, Shown, Solid, ToySystems, WINDOW, her};
+use super::{FoxWindow, Mouse, Shown, Solid, ToySystems, WINDOW, her};
 use crate::fox::{DOTS, HEAD_AT, Mood, Part, SIDE, glows, parts};
 use frame::Seen;
+use hands::{HOLD, Held};
 
 /// How high the box beside her is with one row, level with her, and what each more adds.
 const BOX: f32 = 32.0;
@@ -53,10 +53,6 @@ const DARK: Color = Color::srgb_u8(30, 22, 19);
 const EDGE: Color = Color::srgb_u8(226, 112, 58);
 const LIGHT: Color = Color::srgb_u8(255, 241, 220);
 
-/// How far the mouse goes, in logical pixels, before a press is a drag. A finger is never quite still.
-const DRAG: f32 = 8.0;
-/// How long she is held still before that is the talk key. Voice takes a shorter one for a tap.
-const HOLD: Duration = Duration::from_millis(400);
 /// A step of her wobble once she is dropped, and where each has her.
 const SHAKE: Duration = Duration::from_millis(70);
 const SHAKES: [i32; 5] = [1, -1, 1, -1, 0];
@@ -96,18 +92,6 @@ struct Life {
     up: bool,
 }
 
-/// A press on her, in logical pixels, which stay the same on a screen of another scale.
-struct Held {
-    /// Where her window was.
-    from: Vec2,
-    /// From there to the mouse, if that is known.
-    grab: Option<Vec2>,
-    dragged: bool,
-    since: Instant,
-    /// The talk key is down until she is let go of.
-    talks: bool,
-}
-
 /// Draws her in the entity with [`FoxWindow`] while there is one.
 pub fn add(app: &mut App) {
     frame::add(app);
@@ -118,7 +102,7 @@ pub fn add(app: &mut App) {
         .add_systems(
             Update,
             (
-                (be_touched, beside::be_typed)
+                (hands::be_touched, beside::be_typed)
                     .chain()
                     .before(ToySystems::Face),
                 (show, beside::write).chain().after(ToySystems::Face),
@@ -333,79 +317,6 @@ fn middle(window: &Window, screen: &Monitor) -> Option<[Vec2; 2]> {
     } else {
         [at, at + corner]
     })
-}
-
-/// Takes what the mouse does to her: a drag carries her, a press without one calls her, and a long one
-/// is the talk key where there is voice.
-fn be_touched(
-    mut buttons: MessageReader<MouseButtonInput>,
-    mouse: Res<Mouse>,
-    shown: Res<Shown>,
-    time: Res<Time<Real>>,
-    window: Single<(Entity, &mut Window), With<FoxWindow>>,
-    life: Single<&mut Life>,
-    mut did: MessageWriter<Did>,
-    can_talk: Option<Res<CanTalk>>,
-    mut keys: MessageWriter<TalkKey>,
-) {
-    let (hers, mut window) = window.into_inner();
-    let mut life = life.into_inner();
-    if !shown.0.hears && life.held.take().is_some_and(|held| held.talks) {
-        keys.write(TalkKey::Up(Instant::now()));
-    }
-    let left =
-        |input: &&MouseButtonInput| input.window == hers && input.button == MouseButton::Left;
-    for input in buttons.read().filter(left) {
-        if input.state == ButtonState::Pressed {
-            let on_her = window
-                .cursor_position()
-                .is_some_and(|at| head().contains(at));
-            let from = place(&window).unwrap_or_default();
-            let grab = mouse.0.map(|mouse| mouse / window.scale_factor() - from);
-            life.held = (on_her && shown.0.hears).then_some(Held {
-                from,
-                grab,
-                dragged: false,
-                since: Instant::now(),
-                talks: false,
-            });
-            continue;
-        }
-        carry(&mut life, &mut window, &mouse);
-        match life.held.take() {
-            Some(held) if held.talks => _ = keys.write(TalkKey::Up(Instant::now())),
-            Some(held) if held.dragged => life.dropped = Some(time.elapsed()),
-            Some(_) => _ = did.write(Did::Called),
-            None => {}
-        }
-    }
-    carry(&mut life, &mut window, &mouse);
-    if let Some(held) = &mut life.held
-        && can_talk.is_some()
-        && !held.talks
-        && !held.dragged
-        && held.since.elapsed() >= HOLD
-    {
-        held.talks = true;
-        keys.write(TalkKey::Down(held.since));
-    }
-}
-
-/// Keeps what is held of her under the mouse.
-fn carry(life: &mut Life, window: &mut Mut<Window>, mouse: &Mouse) {
-    let Some(held) = life.held.as_mut().filter(|held| !held.talks) else {
-        return;
-    };
-    let (Some(grab), Some(mouse)) = (held.grab, mouse.0) else {
-        return;
-    };
-    let scale = window.scale_factor();
-    let to = mouse / scale - grab;
-    held.dragged |= to.distance(held.from) >= DRAG;
-    let to = WindowPosition::At((to * scale).round().as_ivec2());
-    if held.dragged && window.position != to {
-        window.position = to;
-    }
 }
 
 /// How many cells of text the box has at most in this much room.

@@ -4,8 +4,9 @@ use bevy::asset::{AssetApp, AssetPlugin};
 use bevy::camera::visibility::VisibilityPlugin;
 use bevy::camera::{CameraUpdateSystems, RenderTargetInfo};
 use bevy::image::TextureAtlasLayout;
-use bevy::input::InputPlugin;
 use bevy::input::keyboard::{Key, KeyCode, KeyboardInput};
+use bevy::input::mouse::{MouseButton, MouseButtonInput};
+use bevy::input::{ButtonState, InputPlugin};
 use bevy::math::UVec2;
 use bevy::mesh::MeshPlugin;
 use bevy::prelude::{ComputedNode, MinimalPlugins, UiGlobalTransform};
@@ -14,11 +15,13 @@ use bevy::time::TimeUpdateStrategy;
 use bevy::ui::UiPlugin;
 use bevy::window::{Ime, PrimaryWindow, WindowEvent, WindowResolution};
 
+use rig_basics::orchestrator::CanTalk;
 use rig_tui::crossterm::event::KeyCode as code;
 use rig_tui::{InputAction, KeyBinding, KeyPress, KeyScope, RatatuiTerminal, TuiSurfacePlugin};
 
 use super::*;
 use crate::fox::{Look, picture};
+use crate::toy::Did;
 
 mod drawn;
 
