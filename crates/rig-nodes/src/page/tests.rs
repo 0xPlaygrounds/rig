@@ -54,17 +54,20 @@ fn delta(through: u64, at: usize, texts: &[&str]) -> Reply {
     }
 }
 
-fn listed(agents: &[&str]) -> Reply {
-    let rows = agents.iter().map(|agent| AgentRow {
-        agent: (*agent).to_owned(),
+fn agent_row(agent: &str) -> AgentRow {
+    AgentRow {
+        agent: agent.to_owned(),
         title: format!("title {agent}"),
         state: AgentState::Idle,
         kept: false,
         tool: None,
-    });
+    }
+}
+
+fn listed(agents: &[&str]) -> Reply {
     Reply::Agents {
         session: "s".into(),
-        agents: rows.collect(),
+        agents: agents.iter().map(|agent| agent_row(agent)).collect(),
     }
 }
 
@@ -945,17 +948,12 @@ fn nothing_later_rules_out_that_the_first_try_arrived() {
 fn a_second_session_with_the_same_agent_id_does_not_replace_the_first() {
     let mut page = Page::default();
     page.machines(machine("n"));
-    let session = |name: &str| {
-        let Reply::Agents { agents, .. } = listed(&["same"]) else {
-            unreachable!()
-        };
-        crate::SessionRow {
-            id: name.into(),
-            start: name.into(),
-            incarnation: name.into(),
-            pid: 1,
-            agents,
-        }
+    let session = |name: &str| crate::SessionRow {
+        id: name.into(),
+        start: name.into(),
+        incarnation: name.into(),
+        pid: 1,
+        agents: vec![agent_row("same")],
     };
     let first = target("same");
     let second = Target {

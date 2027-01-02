@@ -462,7 +462,7 @@ impl Desk {
     async fn client(&self, w: &mut Wire, tab: &Tab) -> Result<()> {
         let v = read(w).await?;
         let response = if let Some(row) = v.get("owner") {
-            ensure!(v["protocol"] == 1, "incompatible owner protocol");
+            ensure!(super::compatible(&v), "incompatible owner protocol");
             return self.owner(w, serde_json::from_value(row.clone())?).await;
         } else if v.get("companion").is_some() {
             return self.companion(w).await;

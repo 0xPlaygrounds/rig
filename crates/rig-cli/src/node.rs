@@ -85,13 +85,17 @@ fn absent(e: &io::Error) -> bool {
     )
 }
 
+fn compatible(message: &Value) -> bool {
+    message.get("protocol").and_then(Value::as_u64) == Some(1)
+}
+
 pub(super) fn ensure(launch: &Launch) -> io::Result<()> {
     let home = &launch.home();
     let mut child = None;
     let began = Instant::now();
     loop {
         match request(home, json!({"status":true})) {
-            Ok((_, v)) if v["protocol"] == 1 => return Ok(()),
+            Ok((_, v)) if compatible(&v) => return Ok(()),
             Ok(_) => return Err(io::Error::other("incompatible node protocol")),
             Err(e) if absent(&e) && began.elapsed() < Duration::from_secs(10) => {}
             Err(e) => return Err(e),
@@ -120,8 +124,12 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
             Ok((_, v)) => {
                 println!(
                     "Node {}: {}",
-                    v["pid"],
-                    v["status"].as_str().unwrap_or_default()
+                    v.get("pid")
+                        .and_then(Value::as_u64)
+                        .ok_or("missing daemon PID")?,
+                    v.get("status")
+                        .and_then(Value::as_str)
+                        .ok_or("missing node status")?
                 );
                 for row in sessions(&home)? {
                     println!("{}: {} agents", row.id, row.agents.len());
