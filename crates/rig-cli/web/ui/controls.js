@@ -26,6 +26,8 @@ export function controls(page, commands, hear, prefix) {
     setTimeout(() => { if (bar.textContent === text) bar.hidden = true }, 6000)
   }
   const asks = () => !bar.hidden && !!bar.oncancel
+  /** Whether it is about the agent in sight, and no mere offer. */
+  const chooses = () => asks() && bar.querySelectorAll('button').length > 1
   /** What comes by itself does not take away a question that waits for its answer. */
   const tell = (text, ...buttons) => asks() ? page.notice(text) : note(text, ...buttons)
   const ask = (action, fields, target = null) => page.call(target, { op: 'session', action, ...fields })
@@ -45,13 +47,14 @@ export function controls(page, commands, hear, prefix) {
       const { name, since } = ending
       ending = null
       tell(`${name} has ended.`)
-      if (since === acts && !current()) show(page.agents.find(agent => agent.group))
+      // The one that the person just made is about to come into sight.
+      if (!made && since === acts && !current()) show(page.agents.find(agent => agent.group))
     }
     const agent = made && page.agents.find(agent => agent.group && agent.target === made.target)
     if (!agent) return
     const { since } = made
     made = null
-    if (since === acts && !asks()) show(agent)
+    if (since === acts && !chooses()) show(agent)
     else tell(`${agent.name} is ready.`, ['Show it', () => show(agent)])
   }
   async function act(action, agent = current(), sure = false) {

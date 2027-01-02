@@ -616,10 +616,20 @@ def picks(first):
     # It is open still, with what it knew while the settings were broken.
     control('Folder').press('Escape')
     expect(control('New session')).to_be_hidden()
+    # The form of the next one hears last that it is there, so that the end of this one is told with it.
+    def late(route):
+        answer = route.fetch()
+        if '"made"' in answer.text():
+            time.sleep(3)
+        route.fulfill(response=answer)
     ends(0)
+    page.route('**/call', late)
     begins('house')
     expect(control('New session')).to_be_hidden(timeout=90000)
+    page.unroute('**/call')
     second, = roster()
+    expect(frame().locator('#agents button').filter(has_text='house · new')).to_have_attribute('aria-current', 'true', timeout=15000)
+    expect(control('Confirmation')).not_to_contain_text('Show it')
     wait(lambda: pick()['target']['session'] == second['id'], 10)
     expect(frame().locator('#agents button').first).to_have_attribute('title', re.compile(r'\(fox\)'), timeout=15000)
     expect(frame().locator('#nodes')).not_to_contain_text(gone)
