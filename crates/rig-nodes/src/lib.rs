@@ -12,7 +12,7 @@ mod network;
 mod page;
 mod reader;
 #[cfg(all(unix, feature = "pairing"))]
-pub use network::pairing::{PAIRING_DEFAULT, PairCheck, PairedNode};
+pub use network::pairing::{PairCheck, PairedNode};
 #[cfg(feature = "network")]
 pub use network::{Grant, Grants, Link, Node, Pending};
 
@@ -53,6 +53,8 @@ pub struct Cursor {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Op {
+    /// The running node's build, independent of the builds of its sessions.
+    Version,
     Sessions,
     /// Route a conversation operation only to this live session incarnation.
     Attached {
@@ -319,6 +321,7 @@ impl SessionRow {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Reply {
+    Version(String),
     Sessions(Vec<SessionRow>),
     Starting,
     /// The session that was started is there.

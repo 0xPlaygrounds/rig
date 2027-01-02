@@ -79,3 +79,13 @@ fn attaching_does_not_turn_writes_into_reads() {
         .reads()
     );
 }
+
+#[test]
+fn both_sides_explain_a_difference_without_guessing_which_build_is_older() {
+    assert!(version_notice("b", "1", Some("1")).is_none());
+    for (peer, here, there) in [("alpha", "2", "1"), ("bravo", "1", "2")] {
+        let text = version_notice(peer, here, Some(there)).unwrap_or_default();
+        assert!(text.contains(&format!("{peer} runs Rig {there}, this node runs {here}")));
+    }
+    assert!(version_notice("a", "1", None).is_some_and(|s| s.contains("unreachable")));
+}

@@ -28,7 +28,6 @@ pub(super) const PAIRED: &[u8] = b"rig/nodes/paired/1";
 const LIFETIME: Duration = Duration::from_secs(600);
 const MAX_HELLO: usize = 256;
 
-pub const PAIRING_DEFAULT: &str = "The other machine will be able to run any command as you: its agents, including ones started later, can read and change your files and use your logins without asking.";
 const STOP: &str = "Storage update uncertain. All links stopped. Restart and inspect rig-node status before continuing.";
 const USED: &str = "WARNING: invitation already used";
 pub(super) const CONFIRM_LIMIT: Duration = Duration::from_secs(180);
@@ -347,6 +346,20 @@ impl PairedNode {
         let peers = book.store.peers.iter().filter(|(_, pin)| pin.complete);
         peers
             .map(|(name, pin)| (pin.pairing.clone(), name.clone()))
+            .collect()
+    }
+
+    /// Outgoing links shown as connected in [`Self::status`], with the paired names.
+    pub fn connected(&self) -> Vec<(String, Link)> {
+        let book = self.pairing.lock();
+        book.store
+            .peers
+            .iter()
+            .filter_map(|(name, pin)| {
+                let link = book.outgoing.get(&pin.id)?;
+                (pin.complete && link.close_reason().is_none())
+                    .then(|| (name.clone(), Link(link.clone())))
+            })
             .collect()
     }
 
