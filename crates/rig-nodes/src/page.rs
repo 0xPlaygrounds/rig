@@ -112,6 +112,10 @@ pub enum Tell {
         /// Whom the person talks to.
         companion: Option<String>,
     },
+    /// The page is to show this agent, as the one it shows is gone.
+    Turn {
+        target: String,
+    },
     /// All that was typed and not sent, by agent, for a page that is new.
     Drafts {
         drafts: BTreeMap<String, String>,
@@ -437,6 +441,8 @@ pub struct Page {
     world: Option<Tell>,
     companion: Option<Target>,
     picked: Option<(Target, String)>,
+    /// The agent to go to instead of one that is gone since before this run. Once.
+    turn: Option<Option<String>>,
 }
 
 impl Page {
@@ -551,6 +557,12 @@ impl Page {
     }
 
     /// Ends the wait of what is for agents that are not there, and has one in sight.
+    /// Whether the agent `key` is gone, and nothing of the person waits there.
+    fn is_over(&self, key: &str) -> bool {
+        let words = self.desk.all.get(key).is_some_and(|it| it.has_words());
+        self.is_lost(key) && !words
+    }
+
     fn tidy(&mut self) {
         let keys = self.desk.all.keys();
         let lost: Vec<_> = keys.filter(|key| self.is_lost(key)).cloned().collect();
@@ -561,6 +573,18 @@ impl Page {
                     self.desk.all.remove(&key);
                 }
             }
+        }
+        // The list came after the page: one that no list of this run had is from before.
+        let before = self
+            .desk
+            .shown
+            .as_ref()
+            .filter(|key| !self.names.contains_key(*key));
+        if self.turn.is_none()
+            && before.is_some_and(|key| self.is_over(key))
+            && let Some(next) = self.views.first()
+        {
+            self.turn = Some(Some(next.key.clone()));
         }
         if self.desk.shown.is_none() {
             let is_companion = |view: &&View| self.companion.as_ref() == Some(&view.target);
@@ -746,6 +770,10 @@ impl Page {
             self.tells.push(world.clone());
             self.world = Some(world);
         }
+        // After the list, as the page finds the agent there.
+        if let Some(target) = self.turn.as_mut().and_then(Option::take) {
+            self.tells.push(Tell::Turn { target });
+        }
         let told = self.tells.iter().rev().find_map(|tell| match tell {
             Tell::Chat { pending, .. } => Some(pending),
             _ => None,
@@ -764,6 +792,14 @@ impl Page {
 
     /// Everything, for a page that is new.
     pub fn all(&mut self) -> Vec<Tell> {
+        // One that is gone is not what somebody opens a window for.
+        if let Some(key) = self.desk.shown.clone()
+            && self.is_over(&key)
+            && !self.views.is_empty()
+        {
+            self.desk.shown = None;
+            self.tidy();
+        }
         self.tells.clear();
         let world = self.world();
         self.world = Some(world.clone());
@@ -1163,7 +1199,15 @@ impl Page {
                 if says && of.is_none() {
                     row.title = match single {
                         true => name.clone(),
-                        false => format!("{name} / {}", row.title),
+                        // Without a name or a word of its own, the session's tell most.
+                        false if matches!(row.title.as_str(), "agent" | "new agent") => {
+                            format!("{name} / {}", row.title)
+                        }
+                        // Else the folder is enough, as the row has room for some words.
+                        false => {
+                            let folder = name.split(" · ").next().unwrap_or(&name);
+                            format!("{folder} / {}", row.title)
+                        }
                     };
                 }
                 let target = Target {

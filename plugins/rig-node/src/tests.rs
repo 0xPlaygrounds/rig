@@ -489,6 +489,7 @@ fn words_that_wait_can_be_taken_back_and_are_not_sent() {
     });
     for (id, text) in [("2", "one"), ("3", "two"), ("4", "three")] {
         running.take(Op::Submit {
+            attached: Vec::new(),
             continues: None,
             id: id.into(),
             text: text.into(),

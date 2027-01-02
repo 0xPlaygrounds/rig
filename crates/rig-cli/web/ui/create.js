@@ -36,8 +36,7 @@ export function create(page) {
       if (event.key === 'Escape') close()
       if (event.key !== 'Enter' || ![name, folder].includes(event.target)) return
       event.preventDefault()
-      if (event.target === name) folder.focus()
-      else submit.click()
+      submit.click()
     }
   }
   function mark() {

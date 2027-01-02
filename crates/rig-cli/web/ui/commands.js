@@ -23,7 +23,8 @@ export function sessionCommands(page) {
         commands.push({ group: 'Session', name: entry.name, does: () => open(target, entry) })
       }
       page.commandsChanged()
-    }, error => { if (request === loading && target === page.target) page.notice(error.text) })
+      // Nobody asked for the list but the page itself, and an older session has none.
+    }, () => {})
   }
 
   function open(target, { name, args, help }) {

@@ -1141,6 +1141,80 @@ fn a_session_goes_by_its_name_or_its_folder_and_first_words() {
     };
     let shown: Vec<_> = agents.iter().map(|it| it.name.as_str()).collect();
     assert_eq!(shown, ["roof / main", "roof / title b"]);
+
+    // What each is called or works on comes before what the session began with, as a row has
+    // room for few words. One that has neither is told by the session.
+    let begins = Some("Hello from the packed window");
+    let mut two = row("1", None, Some("/work/beta"), begins);
+    two.agents = vec![agent_row("a"), agent_row("b")];
+    if let Some(first) = two.agents.first_mut() {
+        first.title = "agent".to_owned();
+    }
+    let mut page = Page::default();
+    page.machines(machine("n"));
+    answer(&mut page, Reply::Sessions(vec![two]));
+    let Tell::World { agents, .. } = page.world() else {
+        return;
+    };
+    let shown: Vec<_> = agents.iter().map(|it| it.name.as_str()).collect();
+    assert_eq!(
+        shown,
+        [
+            "beta · Hello from the packed window / agent",
+            "beta / title b"
+        ]
+    );
+}
+
+/// A window opens on an agent that is there, unless words wait at the one that is gone.
+#[test]
+fn a_window_does_not_open_on_an_agent_that_is_gone() {
+    let shown = |tells: &[Tell]| {
+        tells.iter().rev().find_map(|tell| match tell {
+            Tell::Chat { target, .. } => target.clone(),
+            _ => None,
+        })
+    };
+    let mut page = Page::default();
+    page.machines(machine("n"));
+    answer(&mut page, listed(&["a", "b"]));
+    let [a, b] = ["a", "b"].map(|it| key(&target(it)));
+    assert!(page.act(Action::Show { target: a.clone() }, "1".into()));
+    page.listed("n", Ok(listed(&["b"])));
+    // Who watches as it ends still sees what it said.
+    assert_eq!(page.desk.shown.as_ref(), Some(&a));
+    let mut words = Page::with(page.desk().clone());
+    assert_eq!(shown(&page.all()).as_ref(), Some(&b));
+
+    // The list can also come after the window, as when the machine has just begun.
+    words.machines(machine("n"));
+    words.all();
+    words.listed("n", Ok(listed(&["b"])));
+    let turns = |page: &mut Page| {
+        let tells = page.tells().into_iter();
+        tells
+            .filter_map(|tell| match tell {
+                Tell::Turn { target } => Some(target),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(turns(&mut words), [b.clone()]);
+    words.listed("n", Ok(listed(&["b"])));
+    assert!(turns(&mut words).is_empty());
+
+    let mut page = Page::default();
+    page.machines(machine("n"));
+    answer(&mut page, listed(&["a", "b"]));
+    assert!(page.act(Action::Show { target: a.clone() }, "1".into()));
+    let draft = Action::Draft {
+        target: a.clone(),
+        text: "not sent".into(),
+        at: None,
+    };
+    assert!(page.act(draft, "2".into()));
+    page.listed("n", Ok(listed(&["b"])));
+    assert_eq!(shown(&page.all()).as_ref(), Some(&a));
 }
 
 /// As the marks of the terminal: a number for good, and a sign for what ended unseen.
