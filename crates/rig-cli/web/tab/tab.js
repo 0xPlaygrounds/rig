@@ -39,6 +39,8 @@ let line = null
 const stream = new Stream(hex(crypto.getRandomValues(new Uint8Array(16))))
 let under = false
 let soon = null
+/** How long what is typed waits for more, in ms. A crash of the window takes that much of it, and each time the whole draft is written to the disk. */
+const TYPING = 100
 /** Tells Rig what the person did, at once or together with what comes in the next moment. */
 function deliver(wait = 0) { if (!wait) flush(); else soon ??= setTimeout(flush, wait) }
 async function flush() {
@@ -62,7 +64,7 @@ async function flush() {
   under = false
   // Without the key to speak there is no use in listening. What may still come is that another tab is in use.
   if (!token) setTimeout(line => line?.abort(), 500, line)
-  else if (stream.held.length) deliver(250)
+  else if (stream.held.length) deliver(TYPING)
 }
 /** Resolves to whether Rig has all that was done until now. */
 async function delivered() {
@@ -180,7 +182,7 @@ function asked(action) {
   if (action.t === 'show') { [target, pending] = [action.target, []]; desktop.watch(target, token) }
   if (action.t === 'show' || action.t === 'prompt') tellPending()
   if (!token) away()
-  deliver(action.t === 'draft' || action.t === 'place' ? 250 : 0)
+  deliver(action.t === 'draft' || action.t === 'place' ? TYPING : 0)
 }
 
 /** What the page asks the node for, also while it is opened, and its answer. One that is lost on the way is asked again under the same id, so that nothing is done twice. */
