@@ -524,7 +524,14 @@ const page = {
   write(text, from = this.line.selectionStart, to = this.line.selectionEnd) { const { line } = this; line.focus(); line.setRangeText(text, from, to, 'end'); line.dispatchEvent(new InputEvent('input', { bubbles: true })) },
   notice: text => hear.notice({ text }),
   /** Puts `node` over the line to write in, until the function that it gives is called. */
-  over(node) { node.classList.add('over'); $('composer').prepend(node); return () => { node.remove(); page.line?.focus() } },
+  over(node) {
+    node.classList.add('over')
+    $('composer').prepend(node)
+    // The key that opened it is still on its way, and must not press what has the keys now.
+    const from = performance.now()
+    node.addEventListener('click', event => { if (event.detail === 0 && event.isTrusted && performance.now() - from < 250) { event.preventDefault(); event.stopImmediatePropagation() } }, true)
+    return () => { node.remove(); page.line?.focus() }
+  },
 }
 hooks.push(...parts.map(part => part(page) ?? {}))
 const commands = () => hooks.flatMap(part => part.commands ?? [])
