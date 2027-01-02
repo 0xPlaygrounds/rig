@@ -65,13 +65,14 @@ macro_rules! web {
 }
 
 /// What only the tab itself gets. No agent edits it.
-const OURS: [(&str, &str, &str); 7] = [
+const OURS: [(&str, &str, &str); 8] = [
     ("/", "text/html", web!("tab/index.html")),
     ("/tab.js", "text/javascript", web!("tab/tab.js")),
     ("/stream.js", "text/javascript", web!("tab/stream.js")),
     ("/tab.css", "text/css", web!("tab/tab.css")),
     ("/play.js", "text/javascript", web!("seam/play.js")),
     ("/page.js", "text/javascript", web!("tab/page.js")),
+    ("/title.js", "text/javascript", web!("tab/title.js")),
     ("/trial.js", "text/javascript", web!("traces/trial.js")),
 ];
 /// The letters of the tab and of every version of the page.

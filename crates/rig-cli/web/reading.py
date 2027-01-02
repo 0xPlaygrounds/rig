@@ -113,6 +113,28 @@ def sticky(page):
     pin.wait_for(state='hidden')
 
 
+def title(frame):
+    tab = frame.page
+    tab.route('**/tab/play.js', lambda route: route.fulfill(path=WEB / 'seam/play.js', headers={'Access-Control-Allow-Origin': '*'}))
+    tab.route('**/reader*', lambda route: route.fulfill(content_type='text/html', body='''
+        <script src="/tab/frame.js"></script><script>rig.listen(() => {})</script>
+    '''))
+    tab.evaluate("""async () => {
+        const { open } = await import('http://rig.test/tab/page.js')
+        window.live = await open('http://rig.test/reader', {})
+        window.trial = await open('http://rig.test/reader')
+    }""")
+    for states, wanted in [(['Idle'], 'idle'), (['Working'], 'working'),
+                           (['Working', 'Waiting'], 'needs you'), (['Failed'], 'error'),
+                           (['Stopped'], 'idle'), (['Unknown'], 'unknown')]:
+        tab.evaluate("""async states => {
+            const world = states => [{t: 'world', agents: states.map(state => ({state, number: 1}))}]
+            await live.tell(world(states))
+            await trial.tell(world(['Working']))
+        }""", states)
+        assert tab.title() == 'Rig · ' + wanted, (states, tab.title())
+
+
 with sync_playwright() as pw:
     failures = []
     for engine in [pw.firefox, pw.chromium]:
@@ -126,7 +148,7 @@ with sync_playwright() as pw:
         page.set_content('<iframe sandbox="allow-scripts" style="position:fixed;inset:0;border:0;width:100%;height:100%" src="http://rig.test/ui/index.html"></iframe>')
         frame = page.frames[1]
         frame.wait_for_function('typeof tell === "function"')
-        for check in [changes, markdown, selection, sticky]:
+        for check in [changes, markdown, selection, sticky, title]:
             try:
                 check(frame)
                 print(engine.name, check.__name__, 'ok')
