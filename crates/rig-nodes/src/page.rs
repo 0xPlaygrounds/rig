@@ -22,8 +22,8 @@ use desk::{End, Out};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    About, AgentRow, AgentState, Change, Cursor, MAX_REQUEST, Op, Origin, Reader, Reject, Reply,
-    Request, Row, SessionRow, Target,
+    About, AgentRow, AgentState, Change, Cursor, FoxRow, MAX_REQUEST, Op, Origin, Reader, Reject,
+    Reply, Request, Row, SessionRow, Target,
 };
 
 mod desk;
@@ -165,6 +165,8 @@ pub struct Agent {
     /// Its session: a name for the program, and what the person calls it. Empty of an
     /// agent that is in no list.
     pub group: String,
+    /// The same fox as on the desktop, when the session reports one.
+    pub fox: Option<FoxRow>,
     pub session: String,
     pub name: String,
     pub status: String,
@@ -302,6 +304,7 @@ struct View {
     key: String,
     target: Target,
     row: AgentRow,
+    fox: Option<FoxRow>,
     /// What the person calls its session, and which run of it that is.
     session: String,
     incarnation: String,
@@ -324,6 +327,7 @@ impl View {
             reader: Reader::new(target.clone()),
             target,
             row,
+            fox: None,
             session: String::new(),
             incarnation: String::new(),
             number: 0,
@@ -371,6 +375,7 @@ impl View {
             node: session.map_or_else(|| "not there".to_owned(), |it| it.name.clone()),
             group: format!("{:016x}", hash(&[&self.target.node, &self.target.session])),
             session: self.session.clone(),
+            fox: self.fox.clone(),
             name: self.row.title.clone(),
             status: [
                 status.as_str(),
@@ -789,6 +794,7 @@ impl Page {
             Some(Agent {
                 node: session.map_or("not there", |it| &it.name).to_owned(),
                 group: String::new(),
+                fox: None,
                 session: String::new(),
                 name: name.to_owned(),
                 status: status.to_owned(),
@@ -1054,7 +1060,7 @@ impl Page {
                 let named = named.map(|(row, name)| {
                     // The id of the only one tells nobody anything.
                     let says = !alone || name != row.id;
-                    let called = (name, row.incarnation, says);
+                    let called = (name, row.incarnation, says, row.fox);
                     (row.id, row.agents, Some(called))
                 });
                 named.collect()
@@ -1087,7 +1093,7 @@ impl Page {
         });
         for (session, rows, called) in groups {
             let single = rows.len() == 1;
-            let (name, incarnation, says) = called.unwrap_or_default();
+            let (name, incarnation, says, fox) = called.unwrap_or_default();
             for mut row in rows {
                 if says {
                     row.title = match single {
@@ -1114,12 +1120,14 @@ impl Page {
                             matches!(row.state, AgentState::Working | AgentState::Asking)
                         };
                         view.unseen |= works(&view.row) && !works(&row) && !shown;
+                        view.fox.clone_from(&fox);
                         (view.row, view.session, view.incarnation) = (row, name, incarnation);
                     }
                     None => self.views.push(View {
                         // One in sight is read at once.
                         read: shown,
                         number: next,
+                        fox: fox.clone(),
                         session: name,
                         incarnation,
                         ..View::new(key, target, row)

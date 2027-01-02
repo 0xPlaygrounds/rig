@@ -3,9 +3,9 @@
 // that the person did is told to Rig at once, and a replacement is told everything
 // again. ../README.md lists the messages.
 import { boxes } from './boxes.js'
-import { cutName, embroider, seedOf, stream } from './cloth.js'
+import { cutName, embroider } from './cloth.js'
 import { foxes } from './foxes.js'
-import { INK, fox as foxOn, head, kitOf } from './ink.js'
+import { INK, fox as foxOn, head, genesOf } from './ink.js'
 import { called, changes, lined, render } from './markdown.js'
 
 const $ = id => document.getElementById(id)
@@ -257,15 +257,24 @@ function dress() {
 }
 /** The colors of a fox: of her line, and of the rest. Which pair it is her genes say. */
 const TONES = [['#ffffff', '#7d818c'], ['#ffffff', '#f08a4b'], ['#c9ccd4', '#7d818c']]
-/** The fox of each session, by its group: bred from its id, or given to it. */
-const given = new Map()
-const bred = new Map()
-const genesFor = group => { if (given.has(group)) return given.get(group); if (!bred.has(group)) bred.set(group, kitOf(INK, stream(seedOf(group) ^ 0x1f0c))); return bred.get(group) }
+/** Keep the same animation across lists until the session changes its fox. */
+const coats = new Map()
+const genesFor = group => coats.get(group)?.genes ?? INK
+function dressFoxes() {
+  const seen = new Set()
+  for (const { group, fox } of agents) {
+    if (!group || seen.has(group)) continue
+    seen.add(group)
+    const code = fox?.genes
+    if (coats.get(group)?.code !== code) coats.set(group, { code, genes: code ? genesOf(code) : INK })
+  }
+  for (const group of coats.keys()) if (!seen.has(group)) coats.delete(group)
+}
 /** The one of the session in sight, large where nothing was said yet. */
 let [her, hers] = [null, null]
 function largeOne(group) {
   const g = group ? genesFor(group) : INK
-  if (g !== hers) { hers = g; her = foxOn($('fox'), g, TONES) }
+  if (g !== hers) { her?.stop(); hers = g; her = foxOn($('fox'), g, TONES) }
 }
 $('fox').onpointerdown = () => her?.love()
 /** Her head in the row: awake while her agent works or asks, and in the colors of its place. */
@@ -283,7 +292,7 @@ addEventListener('keydown', event => { if (document.body.classList.contains('hom
 const family = foxes($('foxes'), TONES, chosen => {
   const { group } = agents.find(agent => agent.target === target) ?? {}
   if (!group) return
-  given.set(group, chosen)
+  coats.set(group, { code: coats.get(group)?.code, genes: chosen })
   for (const agent of agents) if (agent.group === group) kit(buttons.get(agent.target), agent)
   largeOne(group)
   her.love()
@@ -328,6 +337,7 @@ const buttons = new Map()
 const hear = {
   world({ nodes, agents: now, companion }) {
     agents = now
+    dressFoxes()
     told = true
     fox = companion
     // Nothing that was read of an agent that is gone stays.
