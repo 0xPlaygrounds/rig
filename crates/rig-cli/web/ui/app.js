@@ -243,10 +243,10 @@ let sewn = null
 function dress() {
   const { group } = agents.find(agent => agent.target === target) ?? {}
   if (group && group !== sewn || sewn === null) sew(sewn = group || 'rig')
-  const empty = agents.length ? target !== null && !opening && !view.first && !view.seen.length && !$('pending').firstChild : told
+  const empty = agents.length || target !== null ? target !== null && !opening && !view.first && !view.seen.length && !$('pending').firstChild : told
   document.body.classList.toggle('home', empty)
-  $('none').hidden = agents.length > 0
-  $('composer').hidden = !agents.length
+  $('none').hidden = agents.length > 0 || target !== null
+  $('composer').hidden = target === null
 }
 /** Whether Rig said which agents there are. */
 let told = false
