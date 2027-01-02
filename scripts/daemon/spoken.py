@@ -150,8 +150,11 @@ def sentence(path):
     sounds = told and until('speaker', at, lambda e: e['more'] == 'sounds')
     if not sounds:
         return None
-    assert until('speaker', at, lambda e: e['more'] == 'silent', 40)
-    time.sleep(1.2)
+    # On a busy machine she can pause between two pieces, which is not the end of her answer.
+    def over():
+        last = [e for e in log()[at:] if e['what'] in ('speaker', 'sentence')][-1]
+        return last['more'] == 'silent' and time.time() * 1000 - last['at'] > 1200 + 2000 * (not Near.paced)
+    wait(over, 60)
     now = log()[at:]
     last = next(e['at'] for e in now if e['what'] == 'last sound')
     end = [e['at'] for e in now if e['what'] == 'cut' and e['more'].startswith('Ends')][-1]

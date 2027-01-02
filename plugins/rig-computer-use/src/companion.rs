@@ -374,7 +374,11 @@ fn say(node: &Node, words: &Words, tell: &impl Fn(News)) {
             }
         }
         // Somebody waits for the first word.
-        let pause = if spoken.is_some() { 80 } else { 250 };
+        let pause = match spoken {
+            Some(_) if so_far.is_empty() && begun.elapsed() < Duration::from_secs(5) => 20,
+            Some(_) => 80,
+            None => 250,
+        };
         sleep(Duration::from_millis(pause));
     }
     told(match found {
