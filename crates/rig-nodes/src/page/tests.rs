@@ -97,6 +97,7 @@ fn prompt(page: &mut Page, id: &str, text: &str) {
     let (target, text) = (key(&target("a")), text.to_owned());
     assert!(page.act(
         Action::Prompt {
+            attached: Vec::new(),
             target,
             text,
             queue: false,
@@ -708,6 +709,7 @@ fn what_was_done_is_done_once_also_after_a_restart() {
     let mut page = page();
     let a = key(&target("a"));
     let prompt = |text: &str| Action::Prompt {
+        attached: Vec::new(),
         target: a.clone(),
         text: text.to_owned(),
         queue: false,

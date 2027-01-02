@@ -741,6 +741,7 @@ fn a_continuation_is_refused_before_it_can_disconnect_an_older_owner() {
     let router = seat.tab.lock().choice.clone();
     let op = Op::Submit {
         id: "b".into(),
+        attached: Vec::new(),
         continues: Some("a".into()),
         text: "rest".into(),
         from: rig_nodes::Origin::Person,

@@ -11,6 +11,7 @@
 
 #![cfg(unix)]
 
+mod files;
 mod host;
 mod list;
 mod notices;
@@ -216,6 +217,8 @@ fn systems(app: &mut App) {
         .add_observer(mark_started)
         .add_observer(fork_replaced)
         .init_resource::<Waiting>()
+        .init_resource::<files::Files>()
+        .add_systems(First, files::Files::expire)
         .add_systems(PostStartup, (reopen_replaced, come_back))
         .add_systems(
             PreUpdate,
@@ -379,6 +382,7 @@ fn interrupt(
 
 #[derive(SystemParam)]
 struct Agents<'w, 's> {
+    files: ResMut<'w, files::Files>,
     agents: Query<
         'w,
         's,
@@ -471,7 +475,15 @@ impl Agents<'_, '_> {
             (self.messages.iter()).filter(|(_, _, of, ..)| of.0 == agent)
         {
             if !decision.is_decided() {
-                let text = message.joined_text();
+                let mut text = message.joined_text();
+                for part in &message.parts {
+                    if let MessagePart::Attachment(file) = part {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(&format!("[{}]", file.label));
+                    }
+                }
                 let (id, author) = (effect.id().as_u64(), message.author.clone());
                 let kind = match active.is_none() && goes_along(message) {
                     true => RowKind::Kept,
@@ -876,13 +888,16 @@ impl Agents<'_, '_> {
         };
         match op {
             Op::Submit {
+                attached,
                 continues,
                 id,
                 mut text,
                 from,
                 queue,
             } => {
-                if text.trim().is_empty() {
+                if text.trim().is_empty() && attached.is_empty()
+                    || !attached.is_empty() && continues.is_some()
+                {
                     return Err(Reject::Invalid);
                 }
                 if let Some(earlier) = continues {
@@ -901,6 +916,7 @@ impl Agents<'_, '_> {
                         text = format!("[This continues my earlier message.]\n{text}");
                     }
                 }
+                let parts = self.files.take(&peer, agent, &attached)?;
                 keep(&mut conversation);
                 let author = Author {
                     request: Some(name(&peer, &id)),
@@ -914,7 +930,8 @@ impl Agents<'_, '_> {
                     false => DeliveryMode::Steer,
                 };
                 // Literal, so that a `/` at its start runs nothing.
-                let message = Incoming::new(text, mode).with_author(author).literal();
+                let mut message = Incoming::new(text, mode).with_author(author).literal();
+                message.parts.extend(parts);
                 self.commands
                     .spawn((message, ForAgent(agent), TypedElsewhere, Promised));
             }

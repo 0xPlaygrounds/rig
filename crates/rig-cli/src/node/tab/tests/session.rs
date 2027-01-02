@@ -203,6 +203,7 @@ impl Running {
         let request = Request {
             target,
             op: Op::Submit {
+                attached: Vec::new(),
                 continues: None,
                 id: "one".into(),
                 text: "go".into(),

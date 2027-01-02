@@ -160,6 +160,7 @@ fn a_removal_drops_what_waits_while_the_conversation_is_compacted() {
     });
     for (peer, text) in [("laptop", LAPTOP), ("tablet", TABLET)] {
         let waits = Op::Submit {
+            attached: Vec::new(),
             continues: None,
             id: "2".into(),
             text: text.into(),
@@ -434,6 +435,7 @@ fn a_removal_is_in_time_until_a_turn_goes_on_with_the_message() {
     });
     for (peer, text) in [("laptop", LAPTOP), ("tablet", TABLET)] {
         let waits = Op::Submit {
+            attached: Vec::new(),
             continues: None,
             id: "2".into(),
             text: text.into(),

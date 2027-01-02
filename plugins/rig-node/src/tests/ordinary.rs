@@ -62,6 +62,7 @@ fn ends(app: (App, Wakes<()>)) {
     });
     for peer in known {
         let waits = Op::Submit {
+            attached: Vec::new(),
             continues: None,
             id: "2".into(),
             text: format!("from the {peer}"),

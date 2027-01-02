@@ -98,6 +98,7 @@ pub(super) fn run(launch: &Launch, args: &[&str]) -> Result<Value, Box<dyn Error
     match args {
         ["send", _, text, ..] => {
             let op = Op::Submit {
+                attached: Vec::new(),
                 continues: None,
                 id: id.clone(),
                 text: (*text).into(),

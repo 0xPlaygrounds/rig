@@ -120,7 +120,7 @@ pub(crate) fn is_said(message: &Message, author: Option<&Author>) -> bool {
     let Message::User { content } = message else {
         return false;
     };
-    let text = |part: &UserContent| matches!(part, UserContent::Text(_));
+    let text = |part: &UserContent| matches!(part, UserContent::Text(_) | UserContent::Image(_));
     content.iter().any(text) && author.is_none_or(|author| author.kind != AuthorKind::Rig)
 }
 
@@ -366,6 +366,9 @@ impl Rows<'_> {
                         let lines = body.lines().count();
                         let text = format!("[{label}, {lines} lines]");
                         self.push(id, RowKind::Notice, &text, None);
+                        if at == 0 {
+                            self.sent(author);
+                        }
                     } else if summary {
                         self.push(id, kind, summary_body(text), None);
                     } else {
@@ -374,7 +377,12 @@ impl Rows<'_> {
                         self.sent(author);
                     }
                 }
-                UserContent::Image(_) => self.push(id, RowKind::Notice, "[image]", None),
+                UserContent::Image(_) => {
+                    self.push(id, RowKind::Notice, "[image]", None);
+                    if at == 0 {
+                        self.sent(author);
+                    }
+                }
                 _ => {}
             }
         }

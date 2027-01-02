@@ -271,3 +271,11 @@ pre, code, .tool { font-variant-ligatures: none; }
 #status .meter:empty { display: none; }
 #status [data-part=question] { color: var(--warm); font-weight: 700; }
 #measures { max-width: min(80ch, 90vw); max-height: 70vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--back); color: var(--text); border: 1px solid var(--rim); padding: 1ch 2ch; }
+
+/* Files for the current message */
+#attached { display: flex; flex-wrap: wrap; gap: 1ch; padding: 0 1ch; max-height: 20vh; overflow-y: auto; }
+#attached button { overflow-wrap: anywhere; color: var(--grey); }
+#attached button.ready { color: var(--text); }
+#attached button.failed { color: var(--red); }
+#attached button:hover { text-decoration: underline; }
+.thought img { display: block; max-width: 100%; max-height: 60vh; }

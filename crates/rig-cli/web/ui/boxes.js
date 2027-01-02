@@ -32,8 +32,13 @@ export function boxes(make, send) {
     enter(whose, more) {
       const box = its.of(whose)
       const text = box.value
-      if (!text.trim()) return false
+      const attached = box.uploads?.map(file => file.id)
+      if (attached?.length) {
+        if (attached.some(id => !id)) return false
+        more = { ...more, attached }
+      } else if (!text.trim()) return false
       send({ t: 'prompt', target: whose, text, ...more })
+      box.sentFiles?.()
       box.value = ''
       return true
     },

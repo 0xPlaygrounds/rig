@@ -3,6 +3,7 @@ use super::*;
 fn more(first: &str, id: &str, text: &str) -> Op {
     Op::Submit {
         id: id.into(),
+        attached: Vec::new(),
         continues: Some(first.into()),
         text: text.into(),
         from: Origin::Person,
