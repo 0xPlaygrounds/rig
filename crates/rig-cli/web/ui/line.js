@@ -16,7 +16,7 @@ export function isKey(event, name) {
 }
 
 /** The keys of the terminal, where settings.toml has no others. Ctrl+B is the window's own. */
-const USUAL = { next: 'f7', prev: 'f6', sub_next: 'shift+f7', sub_prev: 'shift+f6', attention: 'f8', last: 'shift+f8' }
+const USUAL = { next: 'f7', prev: 'f6', sub_next: 'shift+f7', sub_prev: 'shift+f6', attention: 'f8', last: 'shift+f8', close: 'f9' }
 
 /** Goes through `all`, the newest last, from `at` steps back; 0 is what the person had written. */
 export const back = (all, at, by) => Math.max(0, Math.min(all.length, at + by))
@@ -226,7 +226,7 @@ export const line = page => {
   /** Whether the caret is in the first line of what is written, or for -1 in the last. */
   const edge = (box, by) => box.selectionStart === box.selectionEnd && !(by > 0 ? box.value.slice(0, box.selectionStart) : box.value.slice(box.selectionEnd)).includes('\n')
 
-  let last = [null, null]
+  let last = null
   /** Tells where the caret is in each line that is not empty, when it moved without a key that writes. */
   let caret = ''
   function leave() {
@@ -237,25 +237,15 @@ export const line = page => {
   }
   page.$('composer').addEventListener('focusout', leave)
   page.$('composer').addEventListener('keyup', event => { if (/^(Arrow|Home|End)/.test(event.key)) leave() })
-  const tops = () => page.agents.filter(({ number }) => number)
-  const top = () => { let agent = page.agent; for (let i = 0; i < 9 && agent?.of; i++) agent = page.agents.find(({ target }) => target === agent.of) ?? { ...agent, of: null }; return agent }
-  const beside = by => { const all = tops(); const at = all.findIndex(({ target }) => target === top()?.target); if (all.length) page.show(all[(at + by + all.length) % all.length]) }
-  const own = {
-    next: () => beside(1),
-    prev: () => beside(-1),
-    attention: () => page.show(page.agents.find(agent => agent.target !== page.target && (agent.state === 'Waiting' || agent.unseen))),
-    last: () => page.show(page.agents.find(({ target }) => target === last[1])),
-    sub_next: () => page.kin?.(1),
-    sub_prev: () => page.kin?.(-1),
-    prefix: () => page.menu(),
-  }
+  const bound = (event, name) => (keys[name] ?? USUAL[name]) && isKey(event, keys[name] ?? USUAL[name])
+  const moves = { next: ']', prev: '[', attention: 'a', last: 'Backspace' }
+  page.closes = event => bound(event, 'close')
 
   return {
     hear: { chat: learn },
     mark() {
       // Where the caret is matters when the person comes back.
-      if (page.target !== last[0]) leave()
-      if (page.target !== last[0]) { leaves(); last = [page.target, last[0]]; refused = null; close(); keys = known.get(page.target)?.keys ?? keys }
+      if (page.target !== last) { leave(); leaves(); last = page.target; refused = null; close(); keys = known.get(page.target)?.keys ?? keys }
       learn()
     },
     /** A command is run when its whole name is there. What only looks like one is said by a second Enter, and all else as it is written. */
@@ -284,8 +274,11 @@ export const line = page => {
       const { key, ctrlKey: ctrl, altKey: alt, metaKey: meta, shiftKey: shift } = event
       const plain = !ctrl && !alt && !meta && !shift
       const done = does => { event.preventDefault(); does(); return true }
-      const named = Object.keys(own).find(name => (keys[name] ?? USUAL[name]) && isKey(event, keys[name] ?? USUAL[name]))
-      if (named) return done(own[named])
+      if (bound(event, 'sub_next')) return done(() => page.kin?.(1))
+      if (bound(event, 'sub_prev')) return done(() => page.kin?.(-1))
+      if (bound(event, 'prefix')) return done(page.menu)
+      const named = Object.keys(moves).find(name => bound(event, name))
+      if (named) return done(() => page.command(moves[named]))
       const only = ctrl && !alt && !meta && !shift ? key.toLowerCase() : ''
       const way = plain && key === 'ArrowUp' || only === 'p' ? 1 : plain && key === 'ArrowDown' || only === 'n' ? -1 : 0
       if (items.length) {
