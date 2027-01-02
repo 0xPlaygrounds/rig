@@ -47,8 +47,6 @@ fn not_answering() -> String {
     )
 }
 
-type Wire = BufReader<UnixStream>;
-type Work = (String, Request, oneshot::Sender<Reply>);
 struct Owner {
     row: SessionRow,
     tree_known: bool,
@@ -58,7 +56,7 @@ struct Owner {
     closes: bool,
     /// The bits of the [`rig_nodes::SessionCommand`]s that it knows.
     commands: u64,
-    queue: mpsc::Sender<Work>,
+    queue: mpsc::Sender<(String, Request, oneshot::Sender<Reply>)>,
 }
 /// Whom the companion of this desktop is for. Written by this process alone.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -94,13 +92,13 @@ pub(super) struct Desk {
     start: Mutex<()>,
     shutdown: tokio::sync::Notify,
 }
-async fn read(w: &mut Wire) -> Result<Value> {
+async fn read(w: &mut BufReader<UnixStream>) -> Result<Value> {
     let mut s = String::new();
     w.take(544 * 1024).read_line(&mut s).await?;
     ensure!(s.ends_with('\n'), "short frame");
     Ok(serde_json::from_str(&s)?)
 }
-async fn write(w: &mut Wire, v: Value) -> Result<()> {
+async fn write(w: &mut BufReader<UnixStream>, v: Value) -> Result<()> {
     w.get_mut().write_all(format!("{v}\n").as_bytes()).await?;
     Ok(())
 }
@@ -465,7 +463,7 @@ impl Desk {
         peer: &str,
         row: &SessionRow,
         agents: &[rig_nodes::AgentRow],
-        queue: &mpsc::Sender<Work>,
+        queue: &mpsc::Sender<(String, Request, oneshot::Sender<Reply>)>,
     ) -> Option<BTreeMap<String, String>> {
         let command = rig_nodes::SessionCommand::Tree;
         let target = Target {
@@ -750,7 +748,7 @@ impl Desk {
         Ok(json!({"revision":pick.revision}))
     }
     /// The companion, for as long as it is connected: each line is all it has to know.
-    async fn companion(&self, w: &mut Wire) -> Result<()> {
+    async fn companion(&self, w: &mut BufReader<UnixStream>) -> Result<()> {
         let me = Uuid::new_v4();
         let mut news = self.news.subscribe();
         self.show.lock().await.companion = Some(me);
@@ -804,7 +802,7 @@ impl Desk {
     }
     /// A session that has the computer, until it hangs up. It is told whether the
     /// companion shows that, and says its mood, and once its own fox is gone.
-    async fn computer(&self, w: &mut Wire) -> Result<()> {
+    async fn computer(&self, w: &mut BufReader<UnixStream>) -> Result<()> {
         let me = Uuid::new_v4();
         let mut news = self.news.subscribe();
         {
@@ -851,7 +849,7 @@ impl Desk {
     }
     pub(super) async fn owner(
         &self,
-        w: &mut Wire,
+        w: &mut BufReader<UnixStream>,
         row: SessionRow,
         about: bool,
         continues: bool,
@@ -974,7 +972,7 @@ impl Desk {
             .join("\n")
     }
 
-    async fn client(&self, w: &mut Wire, tab: &Tab) -> Result<()> {
+    async fn client(&self, w: &mut BufReader<UnixStream>, tab: &Tab) -> Result<()> {
         let v = read(w).await?;
         let response = if let Some(row) = v.get("owner") {
             ensure!(super::compatible(&v), "incompatible owner protocol");

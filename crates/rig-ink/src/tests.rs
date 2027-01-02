@@ -46,7 +46,7 @@ fn poses() -> [Pose; 8] {
 
 /// Of what each pixel is, as in `ink-cases.js`.
 fn hash(picture: &Canvas) -> String {
-    let kind = |pixel: &Option<Colour>| {
+    let kind = |pixel: &Option<[u8; 3]>| {
         let kinds = [None, Some(BLACK), Some(LINE), Some(REST)];
         kinds.iter().position(|kind| kind == pixel).unwrap_or(4) as u32
     };

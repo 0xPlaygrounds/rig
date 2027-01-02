@@ -4,7 +4,7 @@
 //! She says after each picture when the next one is due, and at rest that is never: asleep she is one
 //! still picture, and awake she blinks now and then.
 
-use rig_ink::{BLACK, Build, Canvas, Colour, Eyes, Genome, LINE, Pose, REST, draw};
+use rig_ink::{BLACK, Build, Canvas, Eyes, Genome, LINE, Pose, REST, draw};
 
 use crate::fox::Mood;
 use crate::sense::Senses;
@@ -37,7 +37,7 @@ const QUIET: f64 = 600.0;
 /// How much stroking it takes until she likes it, in her own pixels.
 const STROKES: f64 = 22.0;
 /// The one warm colour there is.
-const WARM: Colour = [240, 138, 75];
+const WARM: [u8; 3] = [240, 138, 75];
 
 /// Whether the microphone is open to whoever she is for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -661,7 +661,7 @@ fn beside(stage: &mut Canvas, build: &Build, fox: &Canvas, scene: &Scene, mood: 
     let row_of = |y: i32| (0..wide).filter(move |x| fox.get(*x, y).is_some());
     let top = (0..FEET).find(|y| row_of(*y).next().is_some()).unwrap_or(0);
     let (top, middle) = (top + AT[1] - scene.lift, AT[0] + MIDDLE);
-    let mut block = |x: i32, y: i32, [wide, high]: [i32; 2], colour: Colour| {
+    let mut block = |x: i32, y: i32, [wide, high]: [i32; 2], colour: [u8; 3]| {
         for (i, j) in (0..wide).flat_map(|i| (0..high).map(move |j| (i, j))) {
             stage.set(x + i, y + j, colour);
         }

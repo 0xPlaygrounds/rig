@@ -42,15 +42,13 @@ pub(super) fn tree(world: &mut World) -> Value {
     json!({ "agents": agents.collect::<Vec<_>>() })
 }
 
-type Found = Arc<Vec<String>>;
-
 /// The files of the folder that was looked through last.
 #[derive(Resource, Default)]
 struct Files {
     root: PathBuf,
-    found: Found,
+    found: Arc<Vec<String>>,
     at: Option<Instant>,
-    looks: Option<Mutex<Receiver<Option<Found>>>>,
+    looks: Option<Mutex<Receiver<Option<Arc<Vec<String>>>>>>,
 }
 
 /// The files that the reference at the end of `text` can mean. `more` says that the folder is still

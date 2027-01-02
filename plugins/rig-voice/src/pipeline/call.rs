@@ -185,9 +185,6 @@ impl Drop for Calls {
     }
 }
 
-type Transcript = Result<String, String>;
-pub(super) type Later<T> = LocalBoxFuture<'static, T>;
-
 struct Worker {
     wanted: Arc<Mutex<Option<u64>>>,
     stt: Model<Transcriptions>,
@@ -246,15 +243,15 @@ impl Drop for Lent {
 /// What is known of the sentence that is said now, from a pause in it on.
 #[derive(Default)]
 struct Ahead {
-    coming: Option<Asked<Transcript>>,
-    there: Option<Transcript>,
+    coming: Option<Asked<Result<String, String>>>,
+    there: Option<Result<String, String>>,
     /// It was quiet for long enough, if that is a sentence.
     may_end: bool,
 }
 
 impl Ahead {
     /// The transcript, or what becomes it.
-    fn take(&mut self) -> Option<Later<Transcript>> {
+    fn take(&mut self) -> Option<LocalBoxFuture<'static, Result<String, String>>> {
         let Self { coming, there, .. } = std::mem::take(self);
         let there = there.map(|there| std::future::ready(there).boxed_local());
         there.or(coming.map(|coming| coming.answer))
@@ -268,7 +265,7 @@ impl Ahead {
     }
 }
 
-fn told(call: u64, heard: Transcript) -> Option<Event> {
+fn told(call: u64, heard: Result<String, String>) -> Option<Event> {
     match heard {
         Ok(text) if text.trim().is_empty() => None,
         Ok(text) => Some(Event::Said {
@@ -332,8 +329,11 @@ impl Worker {
         let mut ear = None::<Ear>;
         let (mut ahead, mut lane) = (Ahead::default(), Lane::new(self.warms.0));
         // In the order in which they were said.
-        let mut ended = FuturesOrdered::<Later<Option<Event>>>::new();
-        let mut speech = None::<(UnboundedSender<String>, Later<Result<(), String>>)>;
+        let mut ended = FuturesOrdered::<LocalBoxFuture<'static, Option<Event>>>::new();
+        let mut speech = None::<(
+            UnboundedSender<String>,
+            LocalBoxFuture<'static, Result<(), String>>,
+        )>;
         // Which answer is spoken, and how many of its sentences were.
         let (mut answer, mut said) = (0, 0);
         // The last one that is not to be spoken any more.
@@ -346,7 +346,7 @@ impl Worker {
         // Whether it was told that the microphone that is open listens.
         let mut shows = false;
         let mut used = None::<Instant>;
-        let mut warm = None::<Later<()>>;
+        let mut warm = None::<LocalBoxFuture<'static, ()>>;
         loop {
             // A sentence that somebody began comes before the next answer.
             let begun = ear.as_ref().is_some_and(|ear| ear.sentences.has_begun());
@@ -515,7 +515,7 @@ impl Worker {
 
     /// Has both services load their models while the person begins to speak. What goes
     /// wrong is told once it matters.
-    fn warm(&self) -> Later<()> {
+    fn warm(&self) -> LocalBoxFuture<'static, ()> {
         let hears = self.warms.0.then(|| {
             let silence = vec![0; RATE as usize / 2];
             transcribe(&self.stt, &self.hears, &silence, RATE)
@@ -548,7 +548,10 @@ impl Worker {
         &self,
         ear: Option<&Ear>,
         sounds: &Arc<Mutex<Option<Sounds>>>,
-    ) -> (UnboundedSender<String>, Later<Result<(), String>>) {
+    ) -> (
+        UnboundedSender<String>,
+        LocalBoxFuture<'static, Result<(), String>>,
+    ) {
         let (say, texts) = unbounded();
         let (tts, voice, speaks) = (self.tts.clone(), self.voice.clone(), self.speaks.clone());
         let (speaker, sounds) = (self.devices.speaker.clone(), sounds.clone());
@@ -566,7 +569,7 @@ impl Worker {
         (say, speak(tts, voice, speaks, open, texts).boxed_local())
     }
 
-    fn ask(&self, lane: &Lane, samples: &[i16], rate: u32) -> Asked<Transcript> {
+    fn ask(&self, lane: &Lane, samples: &[i16], rate: u32) -> Asked<Result<String, String>> {
         lane.ask(transcribe(&self.stt, &self.hears, samples, rate))
     }
 
@@ -576,7 +579,7 @@ impl Worker {
         ear: &mut Ear,
         ahead: &mut Ahead,
         lane: &Lane,
-        ended: &mut FuturesOrdered<Later<Option<Event>>>,
+        ended: &mut FuturesOrdered<LocalBoxFuture<'static, Option<Event>>>,
     ) -> Result<(), String> {
         let (rate, call) = (ear.microphone.rate, ear.call);
         let taken = ear.microphone.take(usize::MAX)?;
@@ -628,7 +631,11 @@ impl Worker {
 
 /// Ends the sentence before the longest pause, if it was quiet for long enough and its
 /// transcript is there and ends as a sentence does.
-fn ends_early(ear: &mut Ear, ahead: &mut Ahead, ended: &mut FuturesOrdered<Later<Option<Event>>>) {
+fn ends_early(
+    ear: &mut Ear,
+    ahead: &mut Ahead,
+    ended: &mut FuturesOrdered<LocalBoxFuture<'static, Option<Event>>>,
+) {
     let whole = matches!(&ahead.there, Some(Ok(text)) if is_whole(text));
     if !ahead.may_end || !whole {
         return;

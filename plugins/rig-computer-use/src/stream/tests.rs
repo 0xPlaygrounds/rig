@@ -47,7 +47,7 @@ fn the_socket_only_shows_the_named_agent_of_this_run_and_skips_intermediate_fram
         "runtime",
     );
     runtime.block_on(async {
-        let screens = Screens::default();
+        let screens = Arc::new(Mutex::new(HashMap::new()));
         let screen = Arc::new(Screen::default());
         lock(&screens).insert("chosen".into(), Arc::downgrade(&screen));
         let request = |body: &'static [u8]| {

@@ -9,6 +9,7 @@ use rig_harness::prelude::*;
 use rig_harness::rig_ecs::session_log::SessionLog;
 use rig_harness::rig_ecs::spawn::spawn;
 use rig_harness::rig_ecs::turn::BackgroundWork;
+use rig_harness::roster::CloseError;
 use rig_tui::{AgentPositions, Editor, MainEditor, ShowAgent};
 use roster::Seats;
 
@@ -348,17 +349,17 @@ pub fn close(world: &mut World, number: usize) -> Result<(), String> {
 }
 
 /// [`close`] by the agent itself. A sub-agent is closed with the one that it works for.
-fn close_agent(world: &mut World, agent: Entity) -> Result<(), String> {
+fn close_agent(world: &mut World, agent: Entity) -> Result<(), CloseError> {
     let number = world
         .get::<AgentId>(agent)
         .and_then(|id| world.resource::<Seats>().number(id));
     let number = number
         .filter(|_| root(world, agent) == Some(agent))
-        .ok_or("A sub-agent is closed with the agent that it works for.")?;
+        .ok_or(CloseError::SubAgent)?;
     if roots(world).len() < 2 {
-        return Err("It is the last agent of its session. Ctrl+B E ends the session.".to_owned());
+        return Err(CloseError::LastAgent);
     }
-    close(world, number)
+    close(world, number).map_err(CloseError::Refused)
 }
 
 /// Send the person's literal work without changing the view or interpreting

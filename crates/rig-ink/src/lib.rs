@@ -16,7 +16,7 @@ mod draw;
 mod line;
 mod stroke;
 
-pub use draw::{BLACK, Canvas, Colour, Eyes, LINE, Pose, REST, draw};
+pub use draw::{BLACK, Canvas, Eyes, LINE, Pose, REST, draw};
 pub use line::{Fox, Line};
 pub use stroke::Stroke;
 

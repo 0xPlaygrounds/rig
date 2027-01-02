@@ -6,15 +6,14 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use futures::future::LocalBoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use tokio::sync::Mutex;
 
-use super::call::Later;
-
 /// Something asked for, and whether it was sent.
 pub(super) struct Asked<T> {
-    pub answer: Later<T>,
+    pub answer: LocalBoxFuture<'static, T>,
     sent: Rc<Cell<bool>>,
 }
 
@@ -22,7 +21,7 @@ pub(super) struct Lane {
     turn: Arc<Mutex<()>>,
     /// Whether the server takes one at a time.
     single: bool,
-    given_up: FuturesUnordered<Later<()>>,
+    given_up: FuturesUnordered<LocalBoxFuture<'static, ()>>,
 }
 
 impl Lane {
@@ -35,7 +34,7 @@ impl Lane {
     }
 
     /// Does `work` once it is its turn.
-    pub fn ask<T: 'static>(&self, work: Later<T>) -> Asked<T> {
+    pub fn ask<T: 'static>(&self, work: LocalBoxFuture<'static, T>) -> Asked<T> {
         let sent = Rc::new(Cell::new(false));
         let (turn, goes) = (self.single.then(|| self.turn.clone()), sent.clone());
         let answer = async move {

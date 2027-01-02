@@ -2,17 +2,17 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use futures::channel::oneshot::{Sender, channel};
+use futures::future::LocalBoxFuture;
 use futures::{FutureExt, executor::block_on};
 
 use super::Lane;
-use crate::pipeline::call::Later;
 
 /// Requests that are answered by hand, and which of them were sent.
 #[derive(Default, Clone)]
 struct Server(Rc<RefCell<Vec<u32>>>);
 
 impl Server {
-    fn work(&self, number: u32) -> (Sender<()>, Later<u32>) {
+    fn work(&self, number: u32) -> (Sender<()>, LocalBoxFuture<'static, u32>) {
         let (done, answered) = channel();
         let sent = self.0.clone();
         let work = async move {

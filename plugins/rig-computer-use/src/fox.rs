@@ -1,7 +1,7 @@
 //! The fox in the corner: what there is to see of her. While an agent has the person's computer, her
 //! light says what it does, and so does what `figure` has her do.
 
-use rig_ink::{Colour, Genome};
+use rig_ink::Genome;
 
 use crate::figure::{self, Talk};
 
@@ -59,7 +59,7 @@ impl Mood {
     ];
 
     /// The colour of its light. None at rest.
-    pub fn light(self) -> Option<Colour> {
+    pub fn light(self) -> Option<[u8; 3]> {
         Some(match self {
             Self::Resting => return None,
             Self::Looking => [120, 200, 255],

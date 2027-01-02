@@ -12,14 +12,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::timeout;
 
-type Screens = Arc<Mutex<HashMap<String, Weak<Screen>>>>;
-
 pub fn add(app: &mut App) {
     let Ok(run) = std::env::var("RIG_NODE_RUN") else {
         return;
     };
     let path = RigHome::of(app.world()).desktop_socket(std::process::id());
-    let screens = Screens::default();
+    let screens = Arc::new(Mutex::new(HashMap::new()));
     let shared = screens.clone();
     app.add_systems(
         PostUpdate,
@@ -63,7 +61,11 @@ pub fn add(app: &mut App) {
     });
 }
 
-async fn answer(mut wire: UnixStream, screens: &Screens, run: &str) -> Option<()> {
+async fn answer(
+    mut wire: UnixStream,
+    screens: &Mutex<HashMap<String, Weak<Screen>>>,
+    run: &str,
+) -> Option<()> {
     let mut bytes = Vec::new();
     (&mut wire).take(4097).read_to_end(&mut bytes).await.ok()?;
     let (asked, agent, after): (String, String, u64) = serde_json::from_slice(&bytes).ok()?;

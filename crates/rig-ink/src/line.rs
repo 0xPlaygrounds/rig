@@ -199,7 +199,7 @@ impl Line {
 
 /// Which pixels are lit in a picture of her.
 fn lit(picture: &Canvas) -> Vec<bool> {
-    let lit = |pixel: &Option<crate::Colour>| pixel.is_some_and(|colour| colour != crate::BLACK);
+    let lit = |pixel: &Option<[u8; 3]>| pixel.is_some_and(|colour| colour != crate::BLACK);
     picture.pixels.iter().map(lit).collect()
 }
 

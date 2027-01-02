@@ -4,18 +4,17 @@ use std::f64::consts::PI;
 
 use super::{Build, Eye, Mark, Mouth, Sits, Tip, round};
 
-pub type Colour = [u8; 3];
 /// What is inside her lines.
-pub const BLACK: Colour = [0; 3];
+pub const BLACK: [u8; 3] = [0; 3];
 /// Her lines, and what sets off from them: her tail, and what she wears.
-pub const LINE: Colour = [255; 3];
-pub const REST: Colour = [125, 129, 140];
+pub const LINE: [u8; 3] = [255; 3];
+pub const REST: [u8; 3] = [125, 129, 140];
 
 /// Her own pixels, each with a colour or none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Canvas {
     pub size: [usize; 2],
-    pub pixels: Vec<Option<Colour>>,
+    pub pixels: Vec<Option<[u8; 3]>>,
 }
 
 impl Canvas {
@@ -34,22 +33,22 @@ impl Canvas {
         (x < self.size[0] && y < self.size[1]).then_some(y * self.size[0] + x)
     }
 
-    pub fn get(&self, x: i32, y: i32) -> Option<Colour> {
+    pub fn get(&self, x: i32, y: i32) -> Option<[u8; 3]> {
         self.at(x, y)
             .and_then(|at| self.pixels.get(at).copied().flatten())
     }
 
-    pub fn set(&mut self, x: i32, y: i32, colour: Colour) {
+    pub fn set(&mut self, x: i32, y: i32, colour: [u8; 3]) {
         if let Some(pixel) = self.at(x, y).and_then(|at| self.pixels.get_mut(at)) {
             *pixel = Some(colour);
         }
     }
 
-    fn put(&mut self, x: f64, y: f64, colour: Colour) {
+    fn put(&mut self, x: f64, y: f64, colour: [u8; 3]) {
         self.set(round(x), round(y), colour);
     }
 
-    fn row(&mut self, x: f64, y: f64, count: i32, colour: Colour) {
+    fn row(&mut self, x: f64, y: f64, count: i32, colour: [u8; 3]) {
         (0..count).for_each(|i| self.put(x + f64::from(i), y, colour));
     }
 }
@@ -139,7 +138,7 @@ fn whole(from: f64, to: f64) -> std::ops::RangeInclusive<i32> {
 }
 
 /// Fills a shape with black, and draws the line around it in `colour`, but not from the row `open` on.
-fn stroke(out: &mut Canvas, colour: Colour, open: f64, paint: impl FnOnce(&mut Shape)) {
+fn stroke(out: &mut Canvas, colour: [u8; 3], open: f64, paint: impl FnOnce(&mut Shape)) {
     let mut shape = Shape(vec![None; (Shape::WIDE * Shape::HIGH) as usize]);
     paint(&mut shape);
     for j in 0..Shape::HIGH {
@@ -266,12 +265,12 @@ impl Build {
         });
     }
 
-    fn eyes(&self, out: &mut Canvas, x: f64, y: f64, colour: Colour, pose: &Pose) {
+    fn eyes(&self, out: &mut Canvas, x: f64, y: f64, colour: [u8; 3], pose: &Pose) {
         let right = pose.look[0];
         let wide = i32::from(pose.eyes == Eyes::Wide);
         for side in [-1.0, 1.0] {
             let ex = f64::from(round(x + side * self.head[0] * self.eye_gap - 0.5));
-            let mut line = |right: i32, down: i32, count: i32, colour: Colour| {
+            let mut line = |right: i32, down: i32, count: i32, colour: [u8; 3]| {
                 out.row(ex + f64::from(right), y + f64::from(down), count, colour);
             };
             match (pose.eyes, self.eye) {
@@ -321,7 +320,7 @@ impl Build {
         }
     }
 
-    fn face(&self, out: &mut Canvas, [x, y]: [f64; 2], colour: Colour, pose: &Pose) {
+    fn face(&self, out: &mut Canvas, [x, y]: [f64; 2], colour: [u8; 3], pose: &Pose) {
         let sub = REST;
         let x = x + pose.look[0] * 1.6;
         let eyes = f64::from(round(y + pose.look[1] * 0.9 + self.eye_height));
@@ -367,7 +366,7 @@ impl Build {
         }
     }
 
-    fn asleep(&self, out: &mut Canvas, middle: f64, colour: Colour, breath: f64, pose: &Pose) {
+    fn asleep(&self, out: &mut Canvas, middle: f64, colour: [u8; 3], breath: f64, pose: &Pose) {
         let wide = self.body[0] + 5.0;
         let high = (self.body[1] * 0.9).min(6.6) + breath * 0.5;
         for i in 0..self.tails {

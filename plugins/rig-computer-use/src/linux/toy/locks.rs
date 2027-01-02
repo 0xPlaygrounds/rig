@@ -8,10 +8,9 @@ use zbus::blocking::{Connection, Proxy};
 /// Calls `gone` each time. Where nobody says so, it is never called.
 pub fn follow(gone: impl Fn() + Send + Sync + 'static) {
     let gone = Arc::new(gone);
-    type Connects = fn() -> zbus::Result<Connection>;
-    let tells: [(Connects, [&str; 4]); 2] = [
+    let tells = [
         (
-            Connection::system,
+            Connection::system as fn() -> zbus::Result<Connection>,
             [
                 "org.freedesktop.login1",
                 "/org/freedesktop/login1",

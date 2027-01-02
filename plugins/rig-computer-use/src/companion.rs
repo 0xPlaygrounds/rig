@@ -846,13 +846,13 @@ fn open_door(home: &Home, pressed: impl Fn(&str) + Send + 'static) {
     });
 }
 
-/// Gives what hears and speaks, which tells by what it is given.
-type Opens = Box<dyn FnOnce(Box<dyn Fn(Heard) + Send>) -> Result<Box<dyn Voice>, String> + Send>;
+/// Supplies the voice service and whether a short press toggles the microphone.
+struct CompanionPlugin<F>(Home, Mutex<Option<F>>, bool);
 
-/// And whether a short press of the talk key opens the microphone until the next one.
-struct CompanionPlugin(Home, Mutex<Option<Opens>>, bool);
-
-impl Plugin for CompanionPlugin {
+impl<F> Plugin for CompanionPlugin<F>
+where
+    F: FnOnce(Box<dyn Fn(Heard) + Send>) -> Result<Box<dyn Voice>, String> + Send + 'static,
+{
     fn build(&self, _: &mut App) {}
 
     /// Once Bevy's renderer is there.
@@ -976,7 +976,7 @@ pub fn run(
     app.add_plugins((
         plugins,
         TuiSurfacePlugin,
-        CompanionPlugin(home.clone(), Mutex::new(Some(Box::new(opens))), toggles),
+        CompanionPlugin(home.clone(), Mutex::new(Some(opens)), toggles),
     ));
     // A signal. There is no session here whose calls would have to end first.
     app.add_observer(|_: On<Exit>, mut exits: MessageWriter<AppExit>| {

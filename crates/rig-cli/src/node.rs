@@ -156,11 +156,10 @@ fn detach(cmd: &mut Command) {
     }
 }
 
-type Wire = BufReader<UnixStream>;
-fn send(w: &mut Wire, value: Value) -> io::Result<()> {
+fn send(w: &mut BufReader<UnixStream>, value: Value) -> io::Result<()> {
     writeln!(w.get_mut(), "{value}")
 }
-fn read(w: &mut Wire) -> io::Result<Value> {
+fn read(w: &mut BufReader<UnixStream>) -> io::Result<Value> {
     let mut line = String::new();
     w.take(544 * 1024).read_line(&mut line)?;
     if !line.ends_with('\n') {
@@ -172,7 +171,7 @@ fn read(w: &mut Wire) -> io::Result<Value> {
     }
     Ok(v)
 }
-fn request(home: &Home, v: Value) -> io::Result<(Wire, Value)> {
+fn request(home: &Home, v: Value) -> io::Result<(BufReader<UnixStream>, Value)> {
     let mut w = BufReader::new(UnixStream::connect(home.node_socket())?);
     w.get_ref()
         .set_read_timeout(Some(Duration::from_secs(15)))?;

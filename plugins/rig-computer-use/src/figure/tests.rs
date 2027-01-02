@@ -34,7 +34,7 @@ fn lives(figure: &mut Figure, around: &Around, seconds: f64) -> usize {
 }
 
 fn grey(canvas: &Canvas) -> Vec<bool> {
-    let lit = |pixel: &Option<Colour>| pixel.is_some_and(|colour| colour != BLACK);
+    let lit = |pixel: &Option<[u8; 3]>| pixel.is_some_and(|colour| colour != BLACK);
     canvas.pixels.iter().map(lit).collect()
 }
 

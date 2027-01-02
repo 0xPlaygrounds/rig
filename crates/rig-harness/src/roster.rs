@@ -23,10 +23,24 @@ pub fn first_ordinary(world: &mut World) -> Option<Entity> {
         .map(|(_, entity)| entity)
 }
 
+/// Why the session kept an agent open.
+#[derive(Debug, thiserror::Error)]
+pub enum CloseError {
+    /// Only a top-level agent can be closed directly.
+    #[error("A sub-agent is closed with the agent that it works for.")]
+    SubAgent,
+    /// Every live session needs a top-level agent.
+    #[error("It is the last agent of its session. Ctrl+B E ends the session.")]
+    LastAgent,
+    /// The plugin refused to close this agent, with a reason for the user.
+    #[error("{0}")]
+    Refused(String),
+}
+
 /// Closes an idle agent with its sub-agents, or says why it may not be closed. The plugin
 /// that addresses the agents sets it, so that each view and each machine has one rule.
 #[derive(Resource, Clone, Copy)]
-pub struct Closes(pub fn(&mut World, Entity) -> Result<(), String>);
+pub struct Closes(pub fn(&mut World, Entity) -> Result<(), CloseError>);
 
 /// Install before creating roots to preserve arrival order. At [`PostStartup`],
 /// live roots keep their saved numbers. Unnumbered roots present at installation

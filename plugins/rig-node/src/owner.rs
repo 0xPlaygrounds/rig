@@ -48,7 +48,7 @@ fn close(world: &mut World, asked: &std::sync::mpsc::Receiver<Close>) {
             (_, None) => Reply::Failed("The plugin Agent bar is off in this session.".to_owned()),
             (Some(agent), Some(rule)) => match rule.0(world, agent) {
                 Ok(()) => Reply::Closed,
-                Err(why) => Reply::Failed(why),
+                Err(why) => Reply::Failed(why.to_string()),
             },
         };
         let _ = tell.send(reply);
