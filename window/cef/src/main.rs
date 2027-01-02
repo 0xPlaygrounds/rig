@@ -303,8 +303,14 @@ wrap_app! {
                 line.append_switch_with_value(Some(&name), Some(&value));
                 line.append_switch(Some(&CefString::from("enable-wayland-ime")));
             }
-            let [name, value] = ["password-store", "basic"].map(CefString::from);
-            line.append_switch_with_value(Some(&name), Some(&value));
+            // The tab uses 127.0.0.1 and each page has its own name under .localhost.
+            for (name, value) in [
+                ("password-store", "basic"),
+                ("host-resolver-rules", "MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE *.localhost"),
+                ("webrtc-ip-handling-policy", "disable_non_proxied_udp"),
+            ] {
+                line.append_switch_with_value(Some(&CefString::from(name)), Some(&CefString::from(value)));
+            }
         }
 
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
