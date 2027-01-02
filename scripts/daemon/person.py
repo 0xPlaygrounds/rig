@@ -366,6 +366,7 @@ try:
         page.on('pageerror', lambda why: print('browser error', why))
         try:
             person()
+            on_touch(browser)
         except BaseException:
             page.screenshot(path='page.png')
             print('commands:', page.locator('#commands').is_visible(), '| bar:', page.locator('#bar').inner_text())
