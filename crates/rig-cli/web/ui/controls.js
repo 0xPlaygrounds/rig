@@ -22,6 +22,8 @@ export function controls(page, commands, hear, prefix) {
     form(bar, null, null, close)
     if (!buttons.length) setTimeout(() => { if (bar.textContent === text) bar.hidden = true }, 6000)
   }
+  /** What comes by itself does not take away a question that waits for its answer. */
+  const tell = (text, ...buttons) => bar.hidden || !bar.querySelector('button') ? note(text, ...buttons) : page.notice(text)
   const ask = (action, fields, target = null) => page.call(target, { op: 'session', action, ...fields })
     .catch(error => error.why === 'uncertain' ? { unknown: true } : { failed: error.text })
 
@@ -30,7 +32,7 @@ export function controls(page, commands, hear, prefix) {
     if (ending && !page.agents.some(agent => agent.group === ending.group)) {
       const { name, since } = ending
       ending = null
-      note(`${name} has ended.`)
+      tell(`${name} has ended.`)
       if (since === acts && !current()) show(page.agents.find(agent => agent.group))
     }
     const agent = made && page.agents.find(agent => agent.group && agent.target === made.target)
@@ -38,7 +40,7 @@ export function controls(page, commands, hear, prefix) {
     const { since } = made
     made = null
     if (since === acts) show(agent)
-    else note(`${agent.name} is ready.`, ['Show it', () => show(agent)])
+    else tell(`${agent.name} is ready.`, ['Show it', () => show(agent)])
   }
   async function act(action, agent = current(), sure = false) {
     if (!agent) return
