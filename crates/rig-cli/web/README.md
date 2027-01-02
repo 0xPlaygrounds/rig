@@ -134,6 +134,22 @@ Each command has `name` (including the slash), `help`, and `args` (whether
 it accepts text). `notices` contains immediate replies, not the eventual
 result of background work. A lost reply may leave the result uncertain.
 
+When a command opens a picker, type to filter it, press Enter to choose,
+or Escape to cancel. In a part, call `page.checkPicker(target)` after a
+command to show its choices. For a page of your own, read `picker` (null
+when closed) and send the returned item IDs with the same revision:
+
+```js
+const { picker } = await rig.call(target, { op: 'picker' })
+if (picker) {
+  const { id, revision } = picker
+  await rig.call(target, { op: 'cancel', id, revision })
+}
+```
+
+For `choose`, include `items` (an array of IDs) and, if the picker accepts
+free text, optional `text`. A changed list refuses an older selection.
+
 ## Questions
 
 `await rig.call(target, {op:'question'})` returns `question`, null or the oldest
