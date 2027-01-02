@@ -31,6 +31,67 @@ fn a_home_without_plugins_runs_the_built_in_defaults() {
 }
 
 #[test]
+fn built_ins_keep_their_defaults_and_can_be_switched() {
+    let path = "/home/.rig/settings.toml";
+    let defaults = plugins(&file(path, "")).map(|p| p.on).unwrap_or_default();
+    for (name, enabled) in [
+        ("rig_basics::BasicCommandsPlugin", true),
+        ("rig_basics::activity::ActivityPlugin", true),
+        (
+            "rig_basics::activity::animation::WorkingAnimationPlugin",
+            true,
+        ),
+        ("rig_basics::agent_picker::AgentPickerPlugin", false),
+        ("rig_basics::agents_md::AgentsMdPlugin", true),
+        ("rig_basics::coding_tools::AttachPlugin", true),
+        ("rig_basics::coding_tools::EditTool", true),
+        ("rig_basics::coding_tools::ReadTool", true),
+        ("rig_basics::coding_tools::ShellTool", true),
+        ("rig_basics::coding_tools::WriteTool", true),
+        ("rig_basics::coding_tools::remote::RemoteHostsPlugin", false),
+        ("rig_basics::compaction::CompactionPlugin", true),
+        ("rig_basics::fast::FastPlugin", false),
+        ("rig_basics::login::LoginPlugin", true),
+        ("rig_basics::models::ModelsPlugin", true),
+        ("rig_basics::models::defaults::DefaultsPlugin", true),
+        ("rig_basics::multiplexer::MultiplexerPlugin", true),
+        ("rig_basics::orchestrator::OrchestratorPlugin", false),
+        ("rig_basics::preview::PreviewPlugin", false),
+        ("rig_basics::print::PrintPlugin", true),
+        ("rig_basics::redact::RedactPlugin", false),
+        ("rig_basics::reload::ReloadPlugin", true),
+        ("rig_basics::reload::update::UpdatePlugin", true),
+        (
+            "rig_basics::telemetry::diagnostics::DiagnosticsPlugin",
+            false,
+        ),
+        ("rig_basics::telemetry::effect_log::EffectLogPlugin", false),
+        ("rig_bridge::BridgePlugin", false),
+        ("rig_computer_use::ComputerPlugin", false),
+        ("rig_computer_use::FoxPlugin", false),
+        ("rig_computer_use::VirtualDesktopPlugin", false),
+        ("rig_tui::WindowPlugin", false),
+        ("rig_tui::hints::KeyHintsPlugin", true),
+        ("rig_tui::status::StatusLinePlugin", true),
+        ("rig_tui::sticky::StickyPromptPlugin", true),
+        ("rig_tui::title::TerminalTitlePlugin", true),
+    ] {
+        assert_eq!(defaults.iter().any(|p| p == name), enabled, "{name}");
+        let key = if enabled { "disable" } else { "enable" };
+        let home = file(path, &format!("[plugins]\n{key} = [\"{name}\"]"));
+        let chosen = plugins(&home);
+        if BUILT_IN.iter().any(|p| p.plugin == name && !p.available()) {
+            assert!(matches!(chosen, Err(Error::Unavailable { .. })), "{name}");
+        } else {
+            assert!(
+                chosen.is_ok_and(|p| p.on.iter().any(|n| n == name) != enabled),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
 fn enable_and_disable_change_the_defaults_in_their_order() {
     let home = file(
         "/home/.rig/settings.toml",
