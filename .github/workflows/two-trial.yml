@@ -1,0 +1,62 @@
+name: Paired Linux trial
+on:
+  push:
+    branches: [nodes/two-trial]
+permissions:
+  contents: read
+env:
+  RUSTFLAGS: -Copt-level=0 -Cdebuginfo=0
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  NODE_SHA: 44d39eca20f9442b98cf67ffb3c63059ffef369e
+jobs:
+  paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            role: laptop
+          - runner: ubuntu-24.04
+            arch: x86_64
+            role: host
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.NODE_SHA }}
+          path: product
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - name: Freeze both roles from the pinned product
+        run: |
+          test "$(uname -m)" = '${{ matrix.arch }}'
+          export LAB=$(mktemp -d /tmp/p.XXXXXXXX)
+          echo "LAB=$LAB" >> "$GITHUB_ENV"
+          mkdir "$LAB/lookup"
+          for role in laptop host; do
+            bash scripts/daemon/trial/build.sh "$PWD/product" "$RUNNER_TEMP/$role" "$role"
+            test "$(cat "$RUNNER_TEMP/$role/commit")" = "$NODE_SHA"
+            mkdir -m700 "$LAB/$role"
+            tar czf "$role.tar.gz" -C "$RUNNER_TEMP/$role" .
+            tar xzf "$role.tar.gz" -C "$LAB/$role"
+          done
+          mv '${{ matrix.role }}.tar.gz' 'rig-pair-${{ matrix.arch }}.tar.gz'
+          sha256sum rig-pair-*.tar.gz | tee SHA256SUMS
+      - name: Pair two extracted homes and exercise local and remote work
+        run: |
+          python3 -m venv "$LAB/py"
+          "$LAB/py/bin/pip" install -q playwright pyte==0.8.2 pexpect
+          "$LAB/py/bin/playwright" install --with-deps chromium --only-shell
+          PYTHONPATH="$PWD/product/scripts/daemon" timeout 320 "$LAB/py/bin/python" -u scripts/daemon/trial/pair.py
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rig-pair-${{ matrix.arch }}
+          path: |
+            rig-pair-*.tar.gz
+            SHA256SUMS

@@ -9,12 +9,23 @@ chmod 700 "$trial" "$trial"/{home,work,runtime}
 cd "$source_dir"
 export RIG_SOURCE=$PWD RIG_HOME="$RUNNER_TEMP/build-$3"
 mkdir -p "$RIG_HOME"
-cargo build --locked -p rig --no-default-features --features cli --bin rig
+features=cli
+if [[ $3 == laptop || $3 == host ]]; then
+    features=cli,rig-cli/isolated-node
+    echo "$3" >"$trial/role"
+fi
+cargo build --locked -p rig --no-default-features --features "$features" --bin rig
 cp target/debug/rig "$trial/"
 printf '[model]\ndefault = "ollama/qwen3"\n' >"$RIG_HOME/settings.toml"
-if test "$3" = nodes; then
+if test "$3" != plain; then
     mkdir -m 700 "$trial/work/third"
     printf '[plugins]\nenable = ["rig_node::RigNodePlugin"]\n' >>"$RIG_HOME/settings.toml"
+fi
+if test -f "$trial/role"; then
+    mkdir -m 700 "$trial/work/$3" "$trial/work/fresh"
+    if test "$3" = laptop; then
+        printf 'disable = ["rig_basics::coding_tools::ShellTool"]\n' >>"$RIG_HOME/settings.toml"
+    fi
 fi
 "$trial/rig" build
 cp "$RIG_HOME/settings.toml" "$trial/home/"
@@ -33,7 +44,11 @@ EOF
 git rev-parse HEAD >"$trial/commit"
 git archive --prefix=source/ HEAD | tar -x -C "$trial"
 cp "$tools/run" "$trial/"
-cp "$tools/model.py" "$trial/"
+if test -f "$trial/role"; then
+    cp "$tools/paired.py" "$trial/model.py"
+else
+    cp "$tools/model.py" "$trial/"
+fi
 cat >"$trial/prebuilt/xdg-open" <<'EOF'
 #!/bin/sh
 printf 'file://%s\n' "$1"

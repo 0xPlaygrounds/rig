@@ -24,6 +24,12 @@ env.update(TRIAL_DISPLAY_RUNTIME=os.environ.get('XDG_RUNTIME_DIR',''), HOME=str(
            no_proxy='127.0.0.1,localhost', XDG_RUNTIME_DIR=str(root / 'runtime'))
 
 
+paired = (root/'role').is_file()
+if paired and os.environ.get('GITHUB_ACTIONS') == 'true' and 'CROSS_LOOKUP' in os.environ:
+    for key in ('GITHUB_ACTIONS','CROSS_LOOKUP','CROSS_PORT','CROSS_NAME'):
+        env[key] = os.environ[key]
+
+
 def model():
     handler = runpy.run_path(str(root / 'model.py'))['Trial']
     with http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
@@ -79,7 +85,11 @@ if __name__ == '__main__':
     if args == ['stop-all']:
         stop_all()
         sys.exit()
-    if not (not args or (args[:2] == ['node','attach'] and len(args) <= 3) or args in (['node','status'], ['node','open'])):
+    if paired:
+        verbs = {'invite','pair','status','unpair','shutdown','open','attach','json','stop'}
+        if args and (len(args) < 2 or args[0] != 'node' or args[1] not in verbs):
+            raise SystemExit('Use: run | run node <command> | run stop-all')
+    elif not (not args or (args[:2] == ['node','attach'] and len(args) <= 3) or args in (['node','status'], ['node','open'])):
         raise SystemExit('Use: run | run node attach [ID or name] | run node status | run node open | run stop-all')
     if args != ['node','status']:
         with (home / 'start.lock').open('a') as lock:
