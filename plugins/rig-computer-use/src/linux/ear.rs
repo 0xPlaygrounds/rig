@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use wayland_client::protocol::wl_seat::WlSeat;
+use wayland_client::protocol::{wl_callback::WlCallback, wl_seat::WlSeat};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols::ext::idle_notify::v1::client::{
     ext_idle_notification_v1::{Event, ExtIdleNotificationV1},
@@ -49,6 +49,12 @@ impl Ear {
                 .upgrade()
                 .ok_or("the compositor went away")?,
         );
+        // By the queue that its news comes in, so that the answer is never read before those.
+        let (line, asks) = (connection.clone(), handle.clone());
+        person.ask_by(move || {
+            line.display().sync(&asks, ());
+            let _ = line.flush();
+        });
         let over = Arc::new(AtomicBool::new(false));
         let ended = over.clone();
         let mut listener = Listener(person);
@@ -113,6 +119,19 @@ impl Dispatch<ExtIdleNotificationV1, ()> for Listener {
             _ => return,
         };
         listener.0.hear(quiet);
+    }
+}
+
+impl Dispatch<WlCallback, ()> for Listener {
+    fn event(
+        listener: &mut Self,
+        _: &WlCallback,
+        _: <WlCallback as Proxy>::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        listener.0.answer();
     }
 }
 

@@ -3,6 +3,7 @@
 //! each step on what stands in for the person's computer.
 
 mod screens;
+mod touch;
 
 use std::fs;
 use std::path::{Path, PathBuf};
