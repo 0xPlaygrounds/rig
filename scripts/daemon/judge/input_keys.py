@@ -200,7 +200,7 @@ def destinations(page):
     choose(page, 'helper before')
     assert page.evaluate("sent.at(-1).target") == 'main'
     shown = ['child','main']
-    for key, target in [('Alt+ArrowDown', 'second'), ('Alt+ArrowUp', 'main'),
+    for key, target in [('Alt+PageDown', 'second'), ('Alt+PageUp', 'main'),
                         ('Shift+F7', 'child'), ('Shift+F6', 'main'), ('F8', 'asks')]:
         page.keyboard.press(key)
         shown.append(target)

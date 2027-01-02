@@ -49,6 +49,61 @@ fn on(store: &MemoryStore, model: &Model<MockScript, MockRuntime>) -> (App, Rece
     (app, wakes)
 }
 
+fn selected(app: &mut App) -> Option<TranscriptItem> {
+    let world = app.world_mut();
+    world
+        .query_filtered::<&TranscriptView, With<MainPane>>()
+        .single(world)
+        .ok()?
+        .selected
+        .clone()
+}
+
+#[test]
+fn without_forks_alt_up_selects_and_enter_still_sends_the_draft() {
+    let model = Model::from_stream_turns([reply("One."), reply("Two."), reply("Three.")]);
+    let (mut app, wakes) = on(&MemoryStore::default(), &model);
+    app.insert_resource(TuiTestScreen::new(100, 30));
+    tui_view(&mut app);
+    let agent = spawn_root(
+        app.world_mut(),
+        (AgentId("main".into()), ModelChoice("test/model".into())),
+    )
+    .id();
+    app.finish();
+    app.cleanup();
+    app.update();
+    app.world_mut().trigger(ShowAgent { entity: agent });
+    ask(&mut app, &wakes, (agent, "first question"), 1);
+    ask(&mut app, &wakes, (agent, "second question"), 2);
+    app.update();
+    let message = |app: &App, at| {
+        app.world()
+            .get::<Conversation>(agent)
+            .and_then(|c| c.id(at))
+            .map(TranscriptItem::Message)
+    };
+    press(&mut app, "alt+up");
+    assert_eq!(selected(&mut app), message(&app, 3));
+    press(&mut app, "alt+up");
+    assert_eq!(selected(&mut app), message(&app, 2));
+    press(&mut app, "alt+down");
+    assert_eq!(selected(&mut app), message(&app, 3));
+    press(&mut app, "esc");
+    assert_eq!(selected(&mut app), None);
+    press(&mut app, "x alt+up alt+up enter");
+    run_until(&mut app, &wakes, |world| {
+        world.resource::<Ended>().0.len() >= 3
+    });
+    assert_eq!(shown(&app), Some(agent));
+    assert_eq!(
+        app.world()
+            .get::<Conversation>(agent)
+            .map(|c| c.messages().len()),
+        Some(6)
+    );
+}
+
 /// Enter on an earlier message of the user's forks the shown agent just
 /// before it, shows the fork with the message back in the input, and a
 /// resumed session shows the fork again and sends to it, though the
@@ -73,12 +128,10 @@ fn rewind_forks_before_a_message_shows_the_fork_and_a_resume_continues_it() {
     app.world_mut().trigger(ShowAgent { entity: agent });
     ask(&mut app, &wakes, (agent, "first question"), 1);
     ask(&mut app, &wakes, (agent, "second question"), 2);
-    let second: Option<MessageId> = app.world().get::<Conversation>(agent).and_then(|c| c.id(2));
-    let world = app.world_mut();
-    let mut main = world.query_filtered::<&mut TranscriptView, With<MainPane>>();
-    if let Ok(mut view) = main.single_mut(world) {
-        view.selected = second.map(TranscriptItem::Message);
-    }
+    app.update();
+    press(&mut app, "alt+up alt+up");
+    let second = app.world().get::<Conversation>(agent).and_then(|c| c.id(2));
+    assert_eq!(selected(&mut app), second.map(TranscriptItem::Message));
     press(&mut app, "enter");
     app.update();
 
@@ -496,7 +549,7 @@ fn detached_call_blocks_session_switch_extraction_and_rewind() {
     }
     let first = need!(world.get::<Conversation>(agent).and_then(|c| c.id(0)));
     let mut notices = world.resource::<Messages<Notice>>().get_cursor_current();
-    rewind_at(world, agent, first);
+    rewind_at(world, agent, first, None);
     assert!(
         notices
             .read(world.resource::<Messages<Notice>>())
@@ -627,6 +680,7 @@ fn r1_stale_checkout_retires_the_fork_completed_after_the_view_changed() {
             },
             versions: (v, v),
             abandoned: Vec::new(),
+            window: None,
         },
     );
     assert!(world.query::<&Plan>().iter(world).next().is_some());
@@ -718,6 +772,7 @@ fn leaving_a_ghost_branch_retires_only_the_untouched_unreferenced_fork() {
                 action: Selection::SwitchToExistingTip(root),
                 versions,
                 abandoned: Vec::new(),
+                window: None,
             },
         );
         world.flush();
@@ -784,7 +839,7 @@ fn a_rewind_past_a_stopped_turn_keeps_each_of_its_calls_answered() {
     let conversation = need!(world.get::<Conversation>(agent));
     let last = conversation.entries().rfind(|entry| entry.is_users_own());
     let last = need!(last.map(|entry| entry.id));
-    rewind_at(world, agent, last);
+    rewind_at(world, agent, last, None);
     run_until(&mut app, &wakes, |world| {
         world.resource::<ShownAgent>().0 != Some(agent)
     });

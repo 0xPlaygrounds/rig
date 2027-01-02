@@ -60,7 +60,9 @@ impl Desk {
                             agent: agent.to_owned(),
                             ..target
                         };
-                        data = json!({"ok":{"show":rig_nodes::Page::key_of(&shown)}});
+                        if let Some(show) = data.pointer_mut("/ok/show") {
+                            *show = Value::String(rig_nodes::Page::key_of(&shown));
+                        }
                     }
                     Ok(data)
                 }

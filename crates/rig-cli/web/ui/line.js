@@ -1,6 +1,8 @@
 // The line to write in, with the keys of the terminal: files after @, commands after /, what was written
 // before in this project, and the person's own keys from settings.toml. What the session knows of these is asked of it.
 
+import { asked } from './asked.js'
+
 /** What is before the caret, from the @ on, if a file is being named there. */
 export const names = text => /(?:^|\s)@(?:"[^"]*|[^\s"]*)$/.test(text)
 
@@ -57,10 +59,10 @@ export const line = page => {
   // --- the list over the line: files after @, commands after /. It only looks at what is written.
   const list = Object.assign(document.createElement('div'), { id: 'paths' })
   list.setAttribute('role', 'listbox')
-  let [items, chosen, shut, asked, start] = [[], 0, null, 0, 0]
+  let [items, chosen, shut, query, start] = [[], 0, null, 0, 0]
   /** Whether the person went to the chosen one, and whether they sent the commands away. */
   let [picked, hushed] = [false, false]
-  function close() { asked++; items = []; picked = false; shut?.(); shut = null }
+  function close() { query++; items = []; picked = false; shut?.(); shut = null }
   function choose(now) {
     chosen = now
     for (const [i, node] of [...list.children].entries()) node.setAttribute('aria-selected', i === chosen)
@@ -112,7 +114,8 @@ export const line = page => {
   }
   async function look(event) {
     const { line: box, target } = page
-    const mine = ++asked
+    if (event?.target === box) select(null)
+    const mine = ++query
     const before = box?.value.slice(0, box.selectionStart) ?? ''
     if (!box || box.selectionStart !== box.selectionEnd) return close()
     if (!names(before)) {
@@ -125,10 +128,10 @@ export const line = page => {
     const from = Math.max(0, before.length - 1000)
     let told
     try { told = await ask({ op: 'complete', text: before.slice(from) }, target) } catch (error) { console.warn(`no files: ${error?.text ?? error?.message ?? error} (${error?.why ?? ""})`); told = { items: [] } }
-    if (mine !== asked || page.target !== target) return
+    if (mine !== query || page.target !== target) return
     const found = told.items ?? []
     start = from + (told.start ?? 0)
-    if (told.more) setTimeout(() => { if (mine === asked) look() }, 150)
+    if (told.more) setTimeout(() => { if (mine === query) look() }, 150)
     if (!found.length) { items = []; if (!told.more) close(); return }
     show(found, 'Files', one => page.row('', one.path), take)
     choose(0)
@@ -156,10 +159,15 @@ export const line = page => {
     const { target } = page
     const its = known.get(target)
     if (target === null || its && Date.now() - its.asked < 30_000) return its?.comes
-    const now = { before: its?.before, keys: its?.keys, asked: Date.now() }
+    const now = { before: its?.before, keys: its?.keys, rewind: its?.rewind, asked: Date.now() }
     known.set(target, now)
     now.comes = ask({ op: 'writing' }, target).then(
-      told => { [now.before, now.keys] = [told.before ?? [], told.keys ?? {}]; if (page.target === target) keys = now.keys },
+      told => {
+        now.rewind = told.rewind
+        now.before = told.before ?? []
+        now.keys = told.keys ?? {}
+        if (page.target === target) keys = now.keys
+      },
       // A session of an older build. What was said in this conversation is there all the same.
       () => { now.before ??= [] })
     if (now.keys) keys = now.keys
@@ -214,6 +222,49 @@ export const line = page => {
     if (box?.value !== refused) refused = null
     if (walk && box?.value !== walk.shows) leaves()
   })
+  // Alt+Up reads the transcript. Plain Up still walks what the person typed.
+  let selected
+  function select(item) {
+    selected?.nodes.forEach(node => node.removeAttribute('aria-current'))
+    selected = item
+    if (!item) return
+    for (const node of item.nodes) node.setAttribute('aria-current', 'true')
+    item.nodes[0].scrollIntoView({ block: 'nearest' })
+  }
+  function step(up) {
+    const chat = page.$('log').querySelector('.chat:not([hidden])')
+    if (!chat) return
+    // A message can span reasoning, text and attachments. A call also has a mark of its own.
+    const marks = [], messages = new Map()
+    for (const node of chat.children) {
+      const id = node.dataset.id
+      const message = /^(m[0-9]+)[./][0-9]+$/.exec(id)?.[1]
+      if (message) {
+        if (!messages.has(message)) {
+          const item = { id: message, message, nodes: [] }
+          messages.set(message, item)
+          marks.push(item)
+        }
+        messages.get(message).nodes.push(node)
+      }
+      if (!message || id.includes('/')) marks.push({ id, nodes: [node] })
+    }
+    const at = marks.findIndex(item => item.id === selected?.id)
+    if (at < 0 && !up) return
+    if (up && at === 0) return page.$('older').click()
+    select(at < 0 ? marks.at(-1) : marks[at + (up ? -1 : 1)])
+  }
+  async function rewind() {
+    const { target } = page
+    const { message } = selected
+    if (!message) return page.notice('Select a message with Alt+Up, then press Enter to branch.')
+    select(null)
+    const still = asked()
+    try {
+      const { show, draft } = await page.call(target, { op: 'rewind', message })
+      page.comes(still, show, page.$('composer'), () => { if (draft) page.put(show, draft) })
+    } catch (error) { if (page.target === target) page.notice(error.text) }
+  }
   // --- words that no model got yet
   const waits = () => page.rows.some(({ kind }) => kind === 'waiting')
   /** Takes them back, before what is in the line. One of them if `newest`. */
@@ -245,12 +296,13 @@ export const line = page => {
     hear: { chat: learn },
     mark() {
       // Where the caret is matters when the person comes back.
-      if (page.target !== last) { leave(); leaves(); last = page.target; refused = null; close(); keys = known.get(page.target)?.keys ?? keys }
+      if (page.target !== last) { leave(); leaves(); select(null); last = page.target; refused = null; close(); keys = known.get(page.target)?.keys ?? keys }
       learn()
     },
     /** A command is run when its whole name is there. What only looks like one is said by a second Enter, and all else as it is written. */
     takes(box) {
       const text = box.value
+      if (text.trim()) select(null)
       const { target } = page
       close()
       hushed = false
@@ -279,6 +331,15 @@ export const line = page => {
       if (bound(event, 'prefix')) return done(page.menu)
       const named = Object.keys(moves).find(name => bound(event, name))
       if (named) return done(() => page.command(moves[named]))
+      if (alt && !ctrl && !meta && !shift && (key === 'ArrowUp' || key === 'ArrowDown')) return done(() => step(key === 'ArrowUp'))
+      if (selected?.nodes.some(node => node.isConnected) && plain) {
+        if (key === 'Escape') return done(() => select(null))
+        if (key === 'Enter') {
+          const enabled = known.get(page.target)?.rewind
+          if (enabled === undefined) return done(() => page.notice('Rewind is not known for this session. Press Esc to return to the input.'))
+          if (enabled) return done(rewind)
+        }
+      }
       const only = ctrl && !alt && !meta && !shift ? key.toLowerCase() : ''
       const way = plain && key === 'ArrowUp' || only === 'p' ? 1 : plain && key === 'ArrowDown' || only === 'n' ? -1 : 0
       if (items.length) {

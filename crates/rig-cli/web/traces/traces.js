@@ -146,10 +146,10 @@ export const traces = {
   keys: [
     tell({ ...world, agents: [...agents, agent('k3', 'sett')] }, chat(LAPTOP, [text('$laptop')])),
     { shows: '$laptop' },
-    { key: 'Alt+ArrowDown' }, { sent: [{ t: 'show', target: SERVER }] },
+    { key: 'Alt+PageDown' }, { sent: [{ t: 'show', target: SERVER }] },
     tell(chat(SERVER, [text('$server')])),
     { shows: '$server' },
-    { key: 'Alt+ArrowUp' }, { sent: [{ t: 'show', target: LAPTOP }] },
+    { key: 'Alt+PageUp' }, { sent: [{ t: 'show', target: LAPTOP }] },
   ],
   // A long chat begins with its newest rows. Older ones come when asked for.
   older: [

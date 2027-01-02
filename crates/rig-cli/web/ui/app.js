@@ -489,10 +489,10 @@ addEventListener('keydown', event => {
 let pressed = null
 $('stop').onpointerdown = () => { pressed = { target, turn: runs } }
 $('stop').onclick = () => { const now = pressed ?? { target, turn: runs }; pressed = null; rig.send({ t: 'stop', ...now }) }
-// Alt with an arrow is the agent before or after, with a digit one of the first nine.
+// Alt+PageUp and Alt+PageDown include helpers. Alt with a digit goes by number.
 addEventListener('keydown', event => {
   if (!event.altKey || event.isComposing) return
-  const step = { ArrowUp: -1, ArrowDown: 1 }[event.key]
+  const step = { PageUp: -1, PageDown: 1 }[event.key]
   const digit = /^Digit([1-9])$/.exec(event.code)?.[1]
   if (!step && !digit) return
   event.preventDefault()

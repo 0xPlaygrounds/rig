@@ -10,6 +10,7 @@ use rig_harness::rig_ecs::commands::{Args, SlashCommand, run_chosen};
 use rig_harness::workspace::{HeldTerminal, TerminalInput};
 use rig_nodes::SessionCommand;
 use serde_json::json;
+use std::sync::OnceLock;
 
 type Job = (String, Request, mpsc::Sender<Answer>);
 pub(super) struct Actions(mpsc::Sender<Job>);
@@ -63,8 +64,19 @@ pub(super) fn install(app: &mut App) -> Actions {
                 _ if !allowed => Reply::Rejected(Reject::Denied),
                 Op::CloseAgent { .. } => close(world, &target.agent),
                 Op::Command { id, command, .. } => {
-                    apply(world, &peer, &target.agent, &id, &command, &mut recent)
-                        .unwrap_or_else(Reply::Rejected)
+                    match apply(
+                        world,
+                        &peer,
+                        &target.agent,
+                        &id,
+                        &command,
+                        &mut recent,
+                        &tell,
+                    ) {
+                        Ok(Some(reply)) => reply,
+                        Ok(None) => continue,
+                        Err(why) => Reply::Rejected(why),
+                    }
                 }
                 _ => Reply::Rejected(Reject::Invalid),
             };
@@ -77,7 +89,7 @@ pub(super) fn install(app: &mut App) -> Actions {
 struct Receipt {
     key: String,
     hash: String,
-    reply: Reply,
+    reply: Arc<OnceLock<Reply>>,
 }
 
 fn apply(
@@ -87,15 +99,17 @@ fn apply(
     id: &str,
     command: &SessionCommand,
     recent: &mut VecDeque<Receipt>,
-) -> Result<Reply, Reject> {
+    tell: &mpsc::Sender<Answer>,
+) -> Result<Option<Reply>, Reject> {
     let entity = agent(world, target).ok_or(Reject::Missing)?;
     if matches!(command, SessionCommand::Put { .. }) {
         return world
             .resource_mut::<crate::files::Files>()
-            .put(peer, entity, command);
+            .put(peer, entity, command)
+            .map(Some);
     }
     if command.reads() {
-        return Ok(execute(world, entity, command));
+        return Ok(Some(execute(world, entity, command)));
     }
     if !(1..=128).contains(&id.len()) {
         return Err(Reject::Invalid);
@@ -105,11 +119,17 @@ fn apply(
     let hash = content_hash(&serde_json::to_vec(command).map_err(|_| Reject::Invalid)?).0;
     if let Some(old) = recent.iter().find(|old| old.key == key) {
         return if old.hash == hash {
-            Ok(old.reply.clone())
+            old.reply.get().cloned().map(Some).ok_or(Reject::Uncertain)
         } else {
             Err(Reject::Conflict)
         };
     }
+    let rewind = match command {
+        SessionCommand::Rewind { message } => {
+            Some(message.parse::<MessageId>().map_err(|_| Reject::Invalid)?)
+        }
+        _ => None,
+    };
     // A reload can keep the same incarnation but lose the reply. Claim the ID
     // before running a plugin, without writing arguments or notices to disk.
     let dir = RigHome::of(world).node().join("commands");
@@ -124,16 +144,38 @@ fn apply(
     std::fs::File::open(dir)
         .and_then(|dir| dir.sync_all())
         .map_err(|_| Reject::Unsaved)?;
-    let reply = execute(world, entity, command);
+    let receipt = Arc::new(OnceLock::new());
     if recent.len() == 32 {
         recent.pop_front();
     }
     recent.push_back(Receipt {
         key,
         hash,
-        reply: reply.clone(),
+        reply: receipt.clone(),
     });
-    Ok(reply)
+    // The kernel makes the fork later in the frame. Never wait on the app thread.
+    if let Some(id) = rewind {
+        let tell = tell.clone();
+        rig_basics::sessions::forks::rewind_at(
+            world,
+            entity,
+            id,
+            Some(Arc::new(move |result| {
+                let reply = match result {
+                    Ok((show, draft)) => {
+                        Reply::Command(json!({"ok":{"show": show.0, "draft": draft}}))
+                    }
+                    Err(notice) => invalid(&notice.text),
+                };
+                let _ = receipt.set(reply.clone());
+                let _ = tell.send(Answer::Said(reply));
+            })),
+        );
+        return Ok(None);
+    }
+    let reply = execute(world, entity, command);
+    let _ = receipt.set(reply.clone());
+    Ok(Some(reply))
 }
 
 fn invalid(text: &str) -> Reply {
@@ -186,7 +228,9 @@ fn execute(world: &mut World, entity: Entity, command: &SessionCommand) -> Reply
         SessionCommand::Image { row, at } => {
             crate::files::image(world, entity, row, *at).unwrap_or(Reply::Rejected(Reject::Missing))
         }
-        SessionCommand::Put { .. } => Reply::Rejected(Reject::Invalid),
+        SessionCommand::Put { .. } | SessionCommand::Rewind { .. } => {
+            Reply::Rejected(Reject::Invalid)
+        }
         SessionCommand::Presentation { width } => super::presentation::read(world, entity, *width),
         SessionCommand::Work => Reply::Command(json!({"ok": super::work::read(world, entity)})),
         SessionCommand::Rename { name, session } => profile::rename(world, entity, name, *session),

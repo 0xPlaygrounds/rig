@@ -60,7 +60,7 @@ export async function open() {
     async key(chord) {
       if (chord === 'Tab') return send({ queue: true })
       const at = agents.findIndex(agent => agent.target === target)
-      const step = { 'Alt+ArrowUp': -1, 'Alt+ArrowDown': 1 }[chord]
+      const step = { 'Alt+PageUp': -1, 'Alt+PageDown': 1 }[chord]
       show(agents[(at + step + agents.length) % agents.length])
     },
     screen: async () => ({ readable: rows().filter(Boolean), laid: rows().filter(Boolean) }),

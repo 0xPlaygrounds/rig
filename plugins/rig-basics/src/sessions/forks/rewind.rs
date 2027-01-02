@@ -40,5 +40,5 @@ fn rewind(
         return;
     };
     view.selected = None;
-    commands.queue(move |world: &mut World| rewind_at(world, agent, id));
+    commands.queue(move |world: &mut World| rewind_at(world, agent, id, None));
 }
