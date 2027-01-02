@@ -279,6 +279,9 @@ pub fn touches(agent: Agent, [elsewhere, hand]: [&(dyn Fn() + Sync); 2], all: &s
         glows(&seen, Mood::Stopped).then_some(seen)
     });
     keep("09-stopped.png", &red);
+    // Long enough for someone who is only just looking up, and then she goes.
+    thread::sleep(Duration::from_millis(1_800));
+    assert!(glows(&camera(&host), Mood::Stopped), "she is red no more");
     until("the fox to go", || {
         fox(&camera(&host)).is_none().then_some(())
     });
