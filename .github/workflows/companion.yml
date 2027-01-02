@@ -6,31 +6,6 @@ on:
 permissions:
   contents: read
 jobs:
-  line:
-    name: The line, without its repair and with it
-    if: ${{ !contains(github.event.head_commit.message, '[spoken]') && !contains(github.event.head_commit.message, '[sides]') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 50
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-          fetch-depth: 20
-      - uses: ./.github/actions/rust-setup
-        with:
-          components: clippy, rustfmt
-          alsa: "true"
-      - run: |
-          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev
-          export RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
-          test="cargo test --locked -p rig-computer-use --lib -- toy::body"
-          git checkout -q 9abf76868b9066aac0b72112e574ca256a2c331d
-          echo "== WITHOUT"; if $test; then echo "== IT DOES NOT FAIL"; exit 1; fi
-          git checkout -q "$GITHUB_SHA"
-          echo "== WITH"; $test
-          cargo fmt --check -p rig-computer-use
-          cargo clippy --locked --no-deps --all-targets -p rig-computer-use -- -D warnings
-          cargo clippy --locked --no-deps --all-targets -p rig-computer-use --features companion-trial -- -D warnings
   sides:
     name: Voice, the fox and the lints
     runs-on: ubuntu-24.04
