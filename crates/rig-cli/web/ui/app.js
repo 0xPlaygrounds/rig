@@ -519,6 +519,8 @@ const page = {
   /** The line to write in, and a way to write there as the person would. */
   get line() { return target === null ? null : box.of(target) },
   write(text, from = this.line.selectionStart, to = this.line.selectionEnd) { const { line } = this; line.focus(); line.setRangeText(text, from, to, 'end'); line.dispatchEvent(new InputEvent('input', { bubbles: true })) },
+  /** Puts `text` before what is in the line of `whose`, who need not be in sight. */
+  put(whose, text) { const line = box.of(whose); line.value = [text, line.value].filter(words => words.trim()).join('\n\n'); box.typed(whose); if (whose === target) grow(line) },
   notice: text => hear.notice({ text }),
   /** Sends what is in the line, as Enter does. */
   submit: () => submit(target),

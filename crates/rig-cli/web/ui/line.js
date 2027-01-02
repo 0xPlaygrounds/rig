@@ -34,8 +34,13 @@ export async function patient(page, request, whose) {
 /** What is typed for a command, without a / before it. */
 const word = ({ name }) => name.replace(/^\//, '')
 /** The command whose whole name is in `text`, with nothing after it that it does not take. */
-export const called = (all, text) => /^\/[^\n]*$/.test(text)
-  ? all.find(one => text.trimEnd() === `/${word(one)}` || one.args && text.startsWith(`/${word(one)} `)) : undefined
+export const called = (all, text) => all.find(one => text.trimEnd() === `/${word(one)}` || one.args && text.startsWith(`/${word(one)}`) && /\s/.test(text[word(one).length + 1]))
+/** Why `text` is no command though it looks like one, as the terminal says it. A name with a second / is a path. */
+export function refusal(all, text) {
+  const [, name, rest] = /^(\/[^\s/]+)(?:\s+([^]*))?$/.exec(text.trimEnd()) ?? []
+  if (!name) return null
+  return all.some(one => `/${word(one)}` === name) ? `${name} takes no text after it: “${rest}”.` : `Unknown command ${name}.`
+}
 /** The commands that `text` may become: those that begin so, that have it in their name, and that are told of with it. */
 export function offered(all, text) {
   if (!/^\/[^\n]*$/.test(text)) return []
@@ -136,6 +141,15 @@ export const line = page => {
   /** The keys that were told last. They are the same person's until the next agent's are known. */
   let keys = {}
   const before = () => known.get(page.target)?.before ?? []
+  /** By agent, the drafts that were thrown away in this window, each with the row it came after. */
+  const thrown = new Map()
+  function keep(draft, whose) {
+    const text = draft.trim()
+    if (!text) return
+    thrown.set(whose, [...thrown.get(whose) ?? [], { text, after: whose === page.target ? page.rows.at(-1)?.id : null }])
+    // A session of an older build has no place for it. In this window it is there all the same.
+    ask({ op: 'keep', text }, whose).catch(() => {})
+  }
   /** Asks what this agent's session knows, unless that was done a moment ago. */
   function learn() {
     const { target } = page
@@ -153,9 +167,18 @@ export const line = page => {
   /** Where the person is in it, and what they had written. */
   let walk = null
   const written = () => {
-    const here = page.rows.filter(({ kind, by }) => kind === 'user' && !by).map(({ text }) => text)
-    const all = [...before(), ...here]
+    const { rows } = page
+    const own = thrown.get(page.target) ?? []
+    const after = id => own.filter(one => one.after === id).map(({ text }) => text)
+    const here = rows.flatMap(({ id, kind, by, text }) => [...kind === 'user' && !by ? [text] : [], ...after(id)])
+    const loose = own.filter(one => rows.every(({ id }) => id !== one.after)).map(({ text }) => text)
+    const all = [...before(), ...loose, ...here]
     return all.filter((text, i) => all.lastIndexOf(text) === i)
+  }
+  /** One who changes a text that came back goes on with that. What they had written before is kept. */
+  function leaves(whose = page.target) {
+    if (walk) keep(walk.own, whose)
+    walk = null
   }
   function go(by) {
     const box = page.line
@@ -166,15 +189,28 @@ export const line = page => {
       Promise.resolve(learn()).then(() => { if (page.target === target && page.line.value === text) go(by) })
       return
     }
-    const all = walk && walk.shows === box.value ? walk.all : written()
-    if (!walk || walk.shows !== box.value) walk = { all, at: 0, own: box.value, shows: box.value }
+    if (walk?.shows !== box.value) { leaves(); walk = { all: written(), at: 0, own: box.value, shows: box.value } }
+    const { all } = walk
     const at = back(all, walk.at, by)
     if (at === walk.at) return
     const text = at ? all[all.length - at] : walk.own
-    page.write(text, 0, box.value.length)
     Object.assign(walk, { at, shows: text })
+    page.write(text, 0, box.value.length)
     close()
   }
+  /** Empties the line. What was in it can be had back with Up. */
+  function empty() {
+    const text = page.line.value
+    if (walk?.shows !== text) { leaves(); keep(text, page.target) } else leaves()
+    page.write('', 0, text.length)
+  }
+  /** What was said to be no command. Sent once more as it is, it is a message. */
+  let refused = null
+  page.$('composer').addEventListener('input', () => {
+    const { line: box } = page
+    if (box?.value !== refused) refused = null
+    if (walk && box?.value !== walk.shows) leaves()
+  })
   // --- words that no model got yet
   const waits = () => page.rows.some(({ kind }) => kind === 'waiting')
   /** Takes them back, before what is in the line. One of them if `newest`. */
@@ -182,8 +218,7 @@ export const line = page => {
     const { target } = page
     const { texts = [] } = await ask({ op: 'unsent', newest }, target).catch(() => ({}))
     if (!texts.length) return
-    if (page.target !== target) return page.notice(`Not sent: ${texts.join(' / ')}`)
-    page.write([...texts, page.line.value].filter(text => text.trim()).join('\n\n'), 0, page.line.value.length)
+    page.put(target, texts.join('\n\n'))
   }
   /** Whether the caret is in the first line of what is written, or for -1 in the last. */
   const edge = (box, by) => box.selectionStart === box.selectionEnd && !(by > 0 ? box.value.slice(0, box.selectionStart) : box.value.slice(box.selectionEnd)).includes('\n')
@@ -217,10 +252,10 @@ export const line = page => {
     mark() {
       // Where the caret is matters when the person comes back.
       if (page.target !== last[0]) leave()
-      if (page.target !== last[0]) { last = [page.target, last[0]]; walk = null; close(); keys = known.get(page.target)?.keys ?? keys }
+      if (page.target !== last[0]) { leaves(last[0]); last = [page.target, last[0]]; refused = null; close(); keys = known.get(page.target)?.keys ?? keys }
       learn()
     },
-    /** A command is run when its whole name is there. All else is said as it is written. */
+    /** A command is run when its whole name is there. What only looks like one is said by a second Enter, and all else as it is written. */
     takes(box) {
       const text = box.value
       const { target } = page
@@ -229,8 +264,14 @@ export const line = page => {
       if (!text.startsWith('/') || box.uploads?.length) return false
       const one = called(page.commands(), text)
       if (one) { run(one); return true }
-      const comes = /^\/[^\s/]+(?: [^\n]*)?$/.test(text) && page.commandsCome()
-      if (!comes) return false
+      const why = refusal(page.commands(), text)
+      if (!why || refused === text) return false
+      const comes = page.commandsCome()
+      if (!comes) {
+        refused = text
+        page.notice(`${page.older.has(target) ? 'This session runs an older Rig, which takes no commands here.' : why} Enter sends it to the model as it is.`)
+        return true
+      }
       // One who is quicker than the list of commands waits for it, as /quit is not for the model.
       comes.then(() => { if (page.target === target && box.value === text) page.submit() }, error => page.notice(`Not sent, as the commands of this session are not known: ${error.text}`))
       return true
@@ -262,7 +303,7 @@ export const line = page => {
       if (way === 1 && box.value === '' && waits()) return done(() => takeBack(true))
       if (only === 'j') return done(() => page.write('\n'))
       // With something selected it copies, as anywhere in a browser.
-      if (only === 'c' && box.value && box.selectionStart === box.selectionEnd && getSelection().isCollapsed) return done(() => page.write('', 0, box.value.length))
+      if (only === 'c' && box.value && box.selectionStart === box.selectionEnd && getSelection().isCollapsed) return done(empty)
       if (way && edge(box, way) && (only || box.value === '' || walk?.shows === box.value)) return done(() => go(way))
       return false
     },

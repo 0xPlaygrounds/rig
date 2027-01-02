@@ -891,6 +891,20 @@ fn a_refused_message_stays_and_holds_up_nobody() {
     assert_eq!(letters(&page), both.get(1..).unwrap_or_default());
 }
 
+/// Words that no model got are the draft of their agent, whoever is in sight.
+#[test]
+fn what_is_taken_back_stands_before_the_draft_and_once() {
+    let mut page = Page::default();
+    let key = Page::key_of(&list("").target);
+    page.takes_back(&key, &[]);
+    assert_eq!(drafts(&mut page), Vec::<String>::new());
+    page.takes_back(&key, &["one", "two"]);
+    page.takes_back(&key, &["one", "two"]);
+    assert_eq!(drafts(&mut page), ["one\n\ntwo"]);
+    page.takes_back(&key, &["zero"]);
+    assert_eq!(drafts(&mut page), ["zero\n\none\n\ntwo"]);
+}
+
 /// A message ends the draft that it was, and no other.
 #[test]
 fn a_message_leaves_a_draft_that_is_something_else() {

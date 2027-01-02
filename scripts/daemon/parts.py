@@ -70,14 +70,26 @@ def commands(page, line):
     key('Enter')
     check('one that was gone to runs', (value(), runs()[1:]) == ('', ['/models']), (value(), runs()))
     was = prompts()
-    for words in ('/home/gsc', '/hepl', '/help me', '/model/x'):
+    for words in ('/home/gsc', '/model/x', '/tmp/plan: here?'):
         line.press_sequentially(words)
         check(f'{words}: no list, and all of it in the line', (rows.count(), value()) == (0, words), (rows.all_inner_texts(), value()))
         key('Enter')
         was.append(words)
         check(f'{words} is said as written', (value(), prompts()) == ('', was), (value(), prompts()))
+    for words, why in (('/hepl', 'Unknown command /hepl.'), ('/hepl me', 'Unknown command /hepl.'), ('/help me', '/help takes no text after it: “me”.')):
+        for again in (False, True):
+            line.press_sequentially(words)
+            key('Enter')
+            said = page.locator('#notices').inner_text()
+            check(f'{words} is refused, and stays in the line{", also when it is typed anew" if again else ""}', (value(), prompts()) == (words, was) and f'{why} Enter sends it to the model as it is.' in said, (value(), prompts(), said))
+            if not again:
+                key('Control+c')
+        key('Enter')
+        was.append(words)
+        check(f'{words} is said by the next Enter', (value(), prompts()) == ('', was), (value(), prompts()))
     line.press_sequentially('/home')
     check('one that is only told of with the word is there and not marked', '/cd' in rows.first.inner_text() and marked.count() == 0, rows.all_inner_texts())
+    key('Enter')
     key('Enter')
     was.append('/home')
     check('so Enter says the word, and the list goes', (prompts(), rows.count()) == (was, 0), prompts())
@@ -85,6 +97,7 @@ def commands(page, line):
     key('Escape')
     page.keyboard.type('d')
     check('Esc closes the list for good and keeps the words', (value(), rows.count()) == ('/mod', 0), value())
+    key('Enter')
     key('Enter')
     was.append('/mod')
     check('and then Enter says them', prompts() == was, prompts())
@@ -105,6 +118,53 @@ def commands(page, line):
     key('Escape')
     line.click()
     key('Control+c')
+
+
+
+def words(page, line):
+    """Nothing that somebody wrote is lost by a quick hand."""
+    key, value = page.keyboard.press, line.input_value
+    names = page.locator('#agents button:visible')
+    said = [{'kind': 'user', 'id': '1', 'text': 'sent'}, {'kind': 'waiting', 'id': '2', 'text': 'for later'}]
+    chat = lambda rows: page.evaluate('message => hear([message])', {'t': 'chat', 'target': 'a', 'rows': rows, 'first': 0, 'place': '', 'pending': []})
+    names.first.click()
+    chat(said)
+    key('Control+c')
+    page.evaluate("globalThis.waiting = ['for later']; globalThis.lag = 300")
+    key('ArrowUp')
+    key('F7')
+    page.keyboard.type('of the second')
+    page.wait_for_timeout(600)
+    check('what was taken back is not written to another agent', value() == 'of the second', value())
+    kept = page.evaluate("sent.findLast(it => it.t === 'draft' && it.target === 'a')?.text")
+    check('but is the draft of its own', kept == 'for later', kept)
+    key('Control+c')
+    names.first.click()
+    check('and in its line', value() == 'for later', value())
+    page.evaluate('globalThis.lag = 0')
+    chat(said[:1])
+    key('Control+c')
+    line.press_sequentially('a long thought')
+    key('Control+j')
+    line.press_sequentially('of two lines')
+    key('Control+c')
+    key('Control+p')
+    thought = 'a long thought\nof two lines'
+    check('Ctrl+C keeps a draft where Ctrl+P finds it', value() == thought, value())
+    check('and it is kept in the project', page.evaluate("asked.findLast(([, it]) => it.op === 'keep' && it.text.startsWith('a long'))") == ['a', {'op': 'keep', 'text': thought}])
+    key('Control+n')
+    line.press_sequentially('half')
+    key('Control+p')
+    line.press_sequentially(', changed')
+    key('Control+c')
+    found = []
+    for _ in range(3):
+        key('Control+p')
+        found.append(value())
+    check('so is one that stood behind another, and that one as it was changed', found[:2] == [thought + ', changed', 'half'], found)
+    for _ in range(3):
+        key('Control+n')
+    check('and the line is empty again', value() == '', value())
 
 
 def ends(page):
@@ -313,6 +373,7 @@ with sync_playwright() as play:
         early.wait_for_timeout(300)
         check('and so does what was written before', box.input_value() == 'older\nof two lines', box.input_value())
         early.close()
+        words(page, line)
         commands(page, line)
         ends(page)
         quick = open_.new_page()
