@@ -797,21 +797,13 @@ async fn call(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, Stat
             return Err(StatusCode::FORBIDDEN);
         }
         if request.get("op").and_then(Value::as_str) == Some("session")
+            && request.get("action").and_then(Value::as_str) == Some("close")
             && let Some(key) = &target
+            && inner.page.has_draft(key)
         {
-            let action = request.get("action").and_then(Value::as_str);
-            if matches!(action, Some("end" | "close"))
-                && let Some(why) = inner.page.stale(key)
-            {
-                return Ok(
-                    json!({"ok":{"failed":format!("Session {why}. Try again when it answers.")}}),
-                );
-            }
-            if action == Some("close") && inner.page.has_draft(key) {
-                return Ok(
-                    json!({"ok":{"failed":"There is a message for it that was not sent. Send or clear it first."}}),
-                );
-            }
+            return Ok(
+                json!({"ok":{"failed":"There is a message for it that was not sent. Send or clear it first."}}),
+            );
         }
         let target = match target {
             Some(key) => match inner.page.listing(&key) {

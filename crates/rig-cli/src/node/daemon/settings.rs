@@ -254,12 +254,14 @@ async fn session(
                         op: Op::List,
                     })
                     .await;
-                let Ok(Reply::Agents { agents, .. }) = reply else {
-                    return if matches!(action, Wanted::End { .. }) {
-                        json!({"failed":"The session is not answering. Nothing was stopped."})
-                    } else {
-                        json!({"busy":true})
-                    };
+                let agents = match reply {
+                    Ok(Reply::Agents { agents, .. }) => agents,
+                    _ if matches!(action, Wanted::Fresh { .. }) => return json!({"busy":true}),
+                    Ok(Reply::Rejected(reject)) => return refused(reject),
+                    Ok(Reply::Failed(why)) => return json!({"failed":why}),
+                    _ => {
+                        return json!({"failed":"The session is not answering. Nothing was stopped."});
+                    }
                 };
                 let mut working = agents
                     .iter()
@@ -305,13 +307,7 @@ async fn session(
         Ok(Reply::Rejected(Reject::Uncertain)) | Err(Lost::Unknown) => json!({"unknown": true}),
         // This one only asks, and is asked again.
         Ok(Reply::Rejected(Reject::Busy)) | Err(Lost::Unsent) if again => json!({"unknown": true}),
-        Ok(Reply::Rejected(reject)) => json!({"failed": match reject {
-            Reject::Denied => "That machine does not allow it.",
-            Reject::Busy => "It has too much to do. Try again.",
-            Reject::Missing => "It is not there, so nothing was done.",
-            Reject::Stale => "The session restarted. Choose the agent again.",
-            _ => "It was not understood there. Is Rig on that machine up to date?",
-        }}),
+        Ok(Reply::Rejected(reject)) => refused(reject),
         Err(Lost::Unsent) => json!({"failed": "That machine cannot be reached. Nothing was done."}),
         Ok(Reply::Choices {
             model,
@@ -320,6 +316,17 @@ async fn session(
         }) => json!({"model": model, "models": models, "folder": folder}),
         Ok(_) => json!({"taken": true}),
     }
+}
+
+fn refused(reject: Reject) -> Value {
+    json!({"failed": match reject {
+        Reject::Denied => "That machine does not allow it.",
+        Reject::Busy => "It has too much to do. Try again.",
+        Reject::Uncertain => "There was no answer. Nothing was stopped.",
+        Reject::Missing => "It is not there, so nothing was done.",
+        Reject::Stale => "The session restarted. Choose the agent again.",
+        _ => "It was not understood there. Is Rig on that machine up to date?",
+    }})
 }
 
 /// Whether something answers the call `op`, whatever else it needs.

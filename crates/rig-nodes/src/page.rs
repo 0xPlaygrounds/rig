@@ -685,7 +685,7 @@ impl Page {
         Some((view.target.clone(), view.incarnation.clone()))
     }
 
-    /// Why this listing cannot be used to close an agent or end the session.
+    /// Why this view shows the last known roster instead of a fresh one.
     pub fn stale(&self, key: &str) -> Option<&str> {
         let view = self.views.iter().find(|view| view.key == key)?;
         view.stale

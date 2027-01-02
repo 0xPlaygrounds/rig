@@ -21,7 +21,7 @@ use std::{
     os::unix::fs::{FileTypeExt, PermissionsExt},
     path::PathBuf,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -31,23 +31,13 @@ use tokio::{
 };
 use uuid::Uuid;
 
-fn not_answering() -> String {
-    let now = std::time::SystemTime::UNIX_EPOCH
-        .elapsed()
-        .unwrap_or_default()
-        .as_secs();
-    format!(
-        "not answering since {:02}:{:02}:{:02} UTC",
-        now / 3600 % 24,
-        now / 60 % 60,
-        now % 60
-    )
-}
+const ROSTER_AGE: Duration = Duration::from_secs(4);
 
 type Wire = BufReader<UnixStream>;
 type Work = (String, Request, oneshot::Sender<Reply>);
 struct Owner {
     row: SessionRow,
+    answered: (Instant, SystemTime),
     tree_known: bool,
     continues: bool,
     about: bool,
@@ -57,6 +47,31 @@ struct Owner {
     commands: u64,
     queue: mpsc::Sender<Work>,
 }
+impl Owner {
+    fn old(&self) -> bool {
+        self.answered.0.elapsed() > ROSTER_AGE
+    }
+
+    fn listing(&self) -> SessionRow {
+        let mut row = self.row.clone();
+        row.why = self.old().then(|| {
+            let then = self
+                .answered
+                .1
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            format!(
+                "not answering since {:02}:{:02}:{:02} UTC",
+                then / 3600 % 24,
+                then / 60 % 60,
+                then % 60
+            )
+        });
+        row
+    }
+}
+
 /// Whom the companion of this desktop is for. Written by this process alone.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct Pick {
@@ -201,7 +216,7 @@ impl Desk {
         let owners = self.owners.lock().await;
         let row = owners.values().find(|it| it.row.incarnation == run);
         if let Some(owner) = row {
-            return Ok(Reply::Started(self.known(owner.row.clone())));
+            return Ok(Reply::Started(self.known(owner.listing())));
         }
         drop(owners);
         Ok(match fs::optional(fs::read_to_string(self.ended(run)))? {
@@ -393,7 +408,7 @@ impl Desk {
             })
             .collect();
         futures::future::join_all(owners.into_iter().map(
-            |(mut row, (knows, commands, tree_known), queue)| async move {
+            |(row, (knows, commands, tree_known), queue)| async move {
                 let target = Target {
                     node: self.node.id(),
                     session: row.id.clone(),
@@ -436,34 +451,32 @@ impl Desk {
                     Some((agents, tree))
                 }
                 .await;
-                // Cache state and parentage together. A late reply alone is not a refresh.
-                if let Some(owner) = self.owners.lock().await.get_mut(&row.id)
-                    && owner.queue.same_channel(&queue)
-                {
-                    match fresh {
-                        Some((agents, tree)) => {
-                            owner.row.agents = agents;
-                            owner.row.tree = tree;
-                            owner.tree_known = true;
-                            owner.row.why = None;
-                        }
-                        None => {
-                            owner.row.why.get_or_insert_with(not_answering);
-                        }
+                // Keep parentage and agents from one complete answer, never a replaced owner.
+                let mut row = {
+                    let mut owners = self.owners.lock().await;
+                    let owner = owners.get_mut(&row.id)?;
+                    if owner.queue.same_channel(&queue)
+                        && let Some((agents, tree)) = fresh
+                    {
+                        owner.row.agents = agents;
+                        owner.row.tree = tree;
+                        owner.tree_known = true;
+                        owner.answered = (Instant::now(), SystemTime::now());
                     }
-                    row.clone_from(&owner.row);
-                } else {
-                    row.why = Some(not_answering());
-                }
+                    owner.listing()
+                };
                 if !about {
                     for agent in &mut row.agents {
                         agent.about = None;
                     }
                 }
-                self.known(row)
+                Some(self.known(row))
             },
         ))
         .await
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// Whose each helper of a session is. None if it did not say.
@@ -532,10 +545,10 @@ impl Desk {
             _ => {}
         }
         let queue = self.owners.lock().await.get(&req.target.session).map(|o| {
-            let knows = (o.continues, o.closes, o.row.why.clone());
+            let knows = (o.continues, o.closes);
             (o.row.incarnation.clone(), o.queue.clone(), knows)
         });
-        let Some((current, queue, (continues, closes, stale))) = queue else {
+        let Some((current, queue, (continues, closes))) = queue else {
             return Ok(Reply::Rejected(Reject::Missing));
         };
         if let Op::Attached { incarnation, op } = req.op {
@@ -554,13 +567,6 @@ impl Desk {
                 return Ok(Reply::Rejected(Reject::Invalid));
             }
             req.op = *op;
-        }
-        if matches!(req.op, Op::Stop { .. } | Op::CloseAgent { .. })
-            && let Some(why) = stale
-        {
-            return Ok(Reply::Failed(format!(
-                "Session {why}. Try again when it answers."
-            )));
         }
         // An old session cannot parse the extra field. Never turn a continuation
         // silently into an ordinary send, which would also change its receipt.
@@ -691,7 +697,7 @@ impl Desk {
         };
         let owners = self.owners.lock().await;
         if let Some(owner) = owners.get(session) {
-            return Ok(Reply::Sessions(vec![owner.row.clone()]));
+            return Ok(Reply::Sessions(vec![owner.listing()]));
         }
         let known: BTreeSet<_> = owners.values().map(|o| o.row.incarnation.clone()).collect();
         drop(owners);
@@ -747,9 +753,13 @@ impl Desk {
         let misses = if ended { (pick.misses + 1).min(3) } else { 0 };
         let mut next = None;
         if misses == 3 {
+            // A companion without a page does not otherwise refresh local rosters.
+            if self.owners.lock().await.values().any(Owner::old) {
+                self.sessions(&self.node.id(), false).await;
+            }
             let first = self.owners.lock().await.values().find_map(|owner| {
                 let row = &owner.row;
-                if row.why.is_some() {
+                if owner.old() {
                     return None;
                 }
                 let agent = row
@@ -970,6 +980,7 @@ impl Desk {
             id.clone(),
             Owner {
                 row,
+                answered: (Instant::now(), SystemTime::now()),
                 tree_known: false,
                 queue,
                 about,
