@@ -10,6 +10,7 @@ globalThis.sent = []; globalThis.asked = []
 globalThis.rig = { send: message => sent.push(structuredClone(message)), listen: hear => { globalThis.hear = hear }, call: async (target, request) => {
   asked.push([target, request])
   if (request.op === 'writing') return { keys: { next: 'f7', sub_next: 'f8' }, before: target === 'a' ? ['oldest', 'older\\nof two lines'] : [] }
+  if (request.op === 'unsent' && globalThis.lag) await new Promise(resolve => setTimeout(resolve, lag))
   if (request.op === 'unsent') return { texts: request.newest ? [globalThis.waiting?.pop()].filter(Boolean) : (globalThis.waiting ?? []).splice(0) }
   if (request.op === 'complete') {
     if (request.text.endsWith('@slow')) { globalThis.slow = (globalThis.slow ?? 0) + 1; if (slow < 3) return { items: [], more: true, start: request.text.length - 5 } }
@@ -17,7 +18,8 @@ globalThis.rig = { send: message => sent.push(structuredClone(message)), listen:
     const word = /@"?([^@]*)$/.exec(request.text)[1]
     return { more: false, start: request.text.lastIndexOf('@'), items: all.filter(([path]) => path.includes(word === 'slow' ? '' : word)).map(([path, text, folder]) => ({ path, text, folder })) }
   }
-  return {}
+  // What other parts ask for is not looked at here.
+  return { commands: [], notices: [], work: [], question: null, sections: [] }
 } }
 '''
 bad = []
@@ -142,6 +144,14 @@ with sync_playwright() as play:
         page.keyboard.press('Escape')
         page.wait_for_function("() => sent.some(it => it.t === 'stop')")
         check('Esc gives the others back, before what is there, and then stops that turn', value() == 'first\n\nsecond' and page.evaluate("sent.findLast(it => it.t === 'stop').turn") == 't1', value())
+        page.keyboard.press('Control+c'); page.evaluate("sent.length = 0; globalThis.waiting = ['late']; globalThis.lag = 1500")
+        chat(('user', 'go'), ('waiting', 'late'))
+        page.keyboard.press('Escape')
+        page.wait_for_function("() => sent.some(it => it.t === 'stop')", timeout=1300)
+        check('a slow session does not hold up the stop', value() == '', value())
+        page.wait_for_function("() => document.querySelector('#line textarea:not([hidden])').value !== ''")
+        check('and its words come back all the same', value() == 'late', value())
+        page.evaluate('globalThis.lag = 0')
         chat(('user', 'go'))
         page.keyboard.press('Control+c'); page.evaluate('sent.length = 0')
         page.keyboard.press('Escape')

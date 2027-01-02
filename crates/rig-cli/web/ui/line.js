@@ -49,7 +49,7 @@ export const line = page => {
     // No name of a file is longer, and the whole of a long message is nobody's business here.
     const from = Math.max(0, before.length - 1000)
     let told
-    try { told = await ask({ op: 'complete', text: before.slice(from) }, target) } catch { told = { items: [] } }
+    try { told = await ask({ op: 'complete', text: before.slice(from) }, target) } catch (error) { console.warn(`no files: ${error?.text ?? error?.message ?? error} (${error?.why ?? ""})`); told = { items: [] } }
     if (mine !== asked || page.target !== target) return
     items = told.items ?? []
     start = from + (told.start ?? 0)
@@ -104,8 +104,7 @@ export const line = page => {
   /** Takes them back, before what is in the line. One of them if `newest`. */
   async function takeBack(newest) {
     const { target } = page
-    const late = new Promise(resolve => setTimeout(resolve, 600, {}))
-    const { texts = [] } = await Promise.race([ask({ op: 'unsent', newest }, target).catch(() => ({})), late])
+    const { texts = [] } = await ask({ op: 'unsent', newest }, target).catch(() => ({}))
     if (!texts.length) return
     if (page.target !== target) return page.notice(`Not sent: ${texts.join(' / ')}`)
     page.write([...texts, page.line.value].filter(text => text.trim()).join('\n\n'), 0, page.line.value.length)
@@ -161,7 +160,9 @@ export const line = page => {
       }
       if (plain && key === 'Escape' && page.agent?.turn && waits()) {
         const { target, agent: { turn } } = page
-        return done(() => takeBack(false).finally(() => page.send({ t: 'stop', target, turn })))
+        // The turn is stopped once they are back, or soon all the same. However late they come, they are not lost.
+        const soon = new Promise(resolve => setTimeout(resolve, 800))
+        return done(() => Promise.race([takeBack(false), soon]).finally(() => page.send({ t: 'stop', target, turn })))
       }
       if (way === 1 && box.value === '' && waits()) return done(() => takeBack(true))
       if (only === 'j') return done(() => page.write('\n'))
