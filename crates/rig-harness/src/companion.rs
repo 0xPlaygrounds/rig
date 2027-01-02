@@ -1,5 +1,5 @@
-//! Whom the person talks to through the fox and the voice: agent 33, or an
-//! agent they picked, on any of their machines.
+//! The agent addressed by the desktop fox and voice input. Selecting another
+//! agent to watch does not change this target.
 //!
 //! The fox and the voice spawn [`Words`] for a picked agent. Whatever reaches
 //! that agent sends them and keeps the [`Reply`] beside them up to date.
@@ -11,11 +11,12 @@
 //! let mut app = App::new();
 //! app.init_resource::<Companion>();
 //! let mut companion = app.world_mut().resource_mut::<Companion>();
-//! assert_eq!(companion.words("hello"), None, "agent 33");
+//! assert_eq!(companion.words("hello"), None);
 //! companion.pick(Some(Partner::default()));
-//! let words: Option<Words> = companion.words("hello");
-//! let words = app.world_mut().spawn(words.unwrap()).id();
+//! let words: Words = companion.words("hello").ok_or("no partner")?;
+//! let words = app.world_mut().spawn(words).id();
 //! assert_eq!(app.world().get::<Reply>(words), Some(&Reply::Waiting));
+//! # Ok::<(), &str>(())
 //! ```
 
 use crate::prelude::*;
@@ -32,11 +33,8 @@ pub struct Partner {
     pub name: String,
 }
 
-/// Whom the person talks to. None is agent 33 of this session. Saved with the
-/// session by the plugin that reaches other machines: after a restart nothing
-/// said to the picked agent may go to 33.
-///
-/// A copy says whom something was begun for, such as a recording.
+/// The selected partner, or the local agent when none is selected.
+/// Clone this before recording to detect a change with [`Self::is_still`].
 #[derive(Resource, Reflect, Clone, Debug, Default, PartialEq, Eq)]
 #[reflect(Resource, Saved, Default)]
 pub struct Companion {
@@ -50,11 +48,8 @@ pub struct Companion {
     near: Option<AgentId>,
 }
 
-/// Finds whom the person talks to in this session where nobody of another one is
-/// picked, before anything of a frame needs it: the agent that the node of this machine
-/// has as picked, if it is one of this session. Else the one of a session from when it
-/// was always the agent "orchestrator". Else the first ordinary agent. It is never the one
-/// on the screen, which may be watched without talking to it.
+/// Updates the local target before each frame. Prefer the node's selection
+/// in this session, then a restored `orchestrator`, then the first live root.
 pub fn add_near(app: &mut App) {
     if !app.world().contains_resource::<Kept>() {
         app.init_resource::<Companion>()
@@ -135,7 +130,7 @@ impl Companion {
         self.partner.is_none()
     }
 
-    /// Turns to `partner`, or to 33.
+    /// Selects `partner`, or the local agent for `None`.
     pub fn pick(&mut self, partner: Option<Partner>) {
         if self.partner != partner {
             self.partner = partner;
@@ -143,7 +138,7 @@ impl Companion {
         }
     }
 
-    /// `text` as said to the picked agent. None if that is 33.
+    /// Addresses `text` to the selected partner. Returns `None` for local input.
     pub fn words(&self, text: impl Into<String>) -> Option<Words> {
         Some(Words {
             to: self.partner.clone()?,

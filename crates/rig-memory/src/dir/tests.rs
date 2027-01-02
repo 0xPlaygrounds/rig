@@ -44,7 +44,10 @@ impl Fault {
 
     pub(super) fn sync(&self, path: &Path) -> io::Result<()> {
         if path.is_dir()
-            && let Some(kind) = *self.2.lock().expect("fault")
+            && let Some(kind) = *self
+                .2
+                .lock()
+                .map_err(|_| io::Error::other("poisoned fault"))?
         {
             return Err(kind.into());
         }
@@ -547,10 +550,10 @@ fn a_sync_keeps_everything_written_before_it() {
     let (store, _, writer) = running(&dir);
     // Through a pointer to a pointer, as a host can hold it.
     let store = Arc::new(Box::new(store));
-    store.write_file("blobs/a", b"image").expect("blob");
+    assert!(store.write_file("blobs/a", b"image").is_ok());
     let said = |text: &str| Conversation::from_messages([Message::user(text)]);
     writer.save("main", &mut said("go"));
-    writer.flush().expect("write");
+    assert!(writer.flush().is_ok());
     // The files are new.
     let unsynced = store.unsynced();
     assert!(unsynced.len() >= 2, "{unsynced:?}");
@@ -558,16 +561,17 @@ fn a_sync_keeps_everything_written_before_it() {
 
     writer.open_log("child", Some("main"));
     writer.save("child", &mut said("task"));
-    writer.flush().expect("write");
+    assert!(writer.flush().is_ok());
     assert!(!store.unsynced().is_empty());
-    Store::sync(&store).expect("synced");
+    assert!(Store::sync(&store).is_ok());
     assert_eq!(store.unsynced(), BTreeMap::new());
 
     // What comes after is at risk again, but not what was synced.
-    let held = fs::metadata(dir.join("logs/child.jsonl"))
-        .expect("log")
-        .len();
-    store.append_log("child", held, b"{}\n").expect("append");
+    let Ok(log) = fs::metadata(dir.join("logs/child.jsonl")) else {
+        panic!("missing child log");
+    };
+    let held = log.len();
+    assert!(store.append_log("child", held, b"{}\n").is_ok());
     let unsynced = store.unsynced();
     assert_eq!(unsynced.get(&dir.join("logs/child.jsonl")), Some(&held));
 }
@@ -583,7 +587,10 @@ fn a_folder_that_cannot_be_synced_stops_nothing() {
     ] {
         let dir = scratch("no-folder-sync");
         let (store, fault, writer) = running(&dir);
-        *fault.2.lock().expect("fault") = Some(kind);
+        *fault
+            .2
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(kind);
         let mut said = Conversation::from_messages([Message::user("go")]);
         writer.save("main", &mut said);
         assert_eq!(writer.sync().is_ok(), goes_on, "{kind}");
@@ -630,7 +637,7 @@ fn the_cost_of_a_sync_with_twenty_agents() {
         }
         let began = std::time::Instant::now();
         let done = if syncs { writer.sync() } else { writer.flush() };
-        done.expect("written");
+        assert!(done.is_ok(), "{done:?}");
         began.elapsed()
     };
     for syncs in [false, true] {
@@ -651,13 +658,14 @@ fn the_cost_of_a_sync_with_twenty_agents() {
         });
         for (logs, mut times) in [("existing", existing), ("new", new.collect())] {
             times.sort_unstable();
-            let at = |part: usize| times.get((times.len() - 1) * part / 100).copied();
-            println!(
-                "20 {logs} logs, {what}: p50={:?} p95={:?} max={:?}",
-                at(50).expect("times"),
-                at(95).expect("times"),
-                at(100).expect("times")
-            );
+            let Some(max) = times.last() else {
+                panic!("no timings");
+            };
+            let at = |part: usize| times.get((times.len() - 1) * part / 100);
+            let (Some(p50), Some(p95)) = (at(50), at(95)) else {
+                panic!("missing percentile");
+            };
+            println!("20 {logs} logs, {what}: p50={p50:?} p95={p95:?} max={max:?}");
         }
         let _ = fs::remove_dir_all(&dir);
     }

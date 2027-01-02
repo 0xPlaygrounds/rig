@@ -44,6 +44,9 @@ It runs on Linux and macOS with Rust 1.97.1 or newer.
 
 - `/plugins` lists the plugins and turns each one on or off.
 - `/help` lists every command.
+- To keep sessions running after you disconnect, enable the optional
+  [node plugin](plugins/rig-node/README.md) with `rig plugin enable rig_node::RigNodePlugin`.
+  Start `rig` in your project, then use `rig node open` to see it in a browser.
 - `rig -p "fix the failing test"` answers one prompt and exits. Add `--json`
   to get the run as JSON lines.
 - `rig --json` stays running for a script or another agent to drive: one

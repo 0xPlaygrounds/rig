@@ -11,7 +11,11 @@ that read one log the second is refused. Database stores ship in `rig-sqlite` (`
 and `rig-postgres` (`PostgresSessionStore`) behind their `memory` feature. Feature `test-utils`
 adds `conformance::check_store`, the contract suite every store's tests run against it.
 
-`Writer::save` drains changes for notifications. Check `flush` for persistence.
+`Writer::save` drains changes for notifications. `Writer::flush` writes pending
+records. With `DirStore`, call `Writer::sync` before acknowledging a write
+that must survive a power loss. A failed sync stops logging. Custom `Store`
+implementations must implement `sync` for all preceding writes. Stores that
+already make each write durable can return `Ok(())`.
 A full disk pauses a `DirStore` writer only when it can prove the append wrote
 no bytes. The next flush rechecks the expected length and writes pending
 records child-first. While paused, `failure()` is set but `is_live()` stays

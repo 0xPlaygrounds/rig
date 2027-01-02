@@ -20,13 +20,14 @@ It generates a small Cargo project for the agent under `RIG_HOME` (default
 runs it. `settings.toml` is the one file you edit: its `[plugins]` table holds
 only your changes to rig's built-in list (`enable`, `disable`, the branches
 of the plugin tree in `off`, such as `rig-basics/sessions`, and
-`[[plugins.extra]]` crates). Turning a plugin on or off rebuilds the agent at
-the next start. Plugins sharing a crate rebuild together when its features
-change.
+`[[plugins.extra]]` crates). Ordinary installs rebuild the agent at the next start when the plugin
+selection changes. A launcher built with `prebuilt-agent` instead selects
+from the built-ins compiled into its packaged agent. Adding a missing plugin
+requires a new build.
 
 On Linux and macOS, `rig plugin enable rig_tui::WindowPlugin` adds the graphical
 backend to the generated agent. `rig --window` opens it even without a
-terminal. With this plugin enabled, bare `rig` on a terminal also opens a
+terminal. With the window plugin enabled and the node plugin off, bare `rig` on a terminal also opens a
 window: on Linux when `WAYLAND_DISPLAY` or `DISPLAY` is set, on a Mac when it
 runs at its screen, not over SSH. If the local display socket is unavailable,
 it stays on the terminal. Use `rig --terminal` to

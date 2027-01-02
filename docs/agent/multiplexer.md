@@ -52,7 +52,10 @@ terminal keeps its existing shared editor.
 
 ## Give an agent controls
 
-Run `/controls` on the agent to see its settings. In a new session all three sets start off. Replace `on` with `off` to revoke one. Grant them only to trusted agents.
+Run `/controls` on the agent to see its settings. With the controls plugin loaded,
+the first ordinary agent in a new session gets all three sets by default.
+Set `controls = false` under `[orchestrator]` to start without these grants.
+Replace `on` with `off` to revoke a set. Grant them only to trusted agents.
 
 - `/controls agents on` lets the agent read conversations, direct work, start, rename and close agents and answer questions. The sender hears about questions, failures and results. Stopping a turn does not wake its sender.
 - `/controls rig on` allows slash commands, including settings changes and reload. The requesting agent can continue after a rebuild or hear why it failed.
@@ -62,7 +65,9 @@ Run `/controls` on the agent to see its settings. In a new session all three set
 
 Keep the plugin enabled. The saved agent with ID `orchestrator` keeps its conversation and model. On first restore it gets all three sets once. Later changes, including turning them all off, are saved. It may now be closed like other agents. It no longer speaks for the user. Check `/agent` before using a number from an old conversation. A fresh session has no reserved number or special agent.
 
-The old `[orchestrator] model` entry no longer selects a model. It remains in `settings.toml` and Rig can report the unread table. You can remove it. Use `/model` on the agent to change its model.
+In a new session, `[orchestrator] model` now selects the first agent's model
+unless you pass `--model` or set `controls = false`. Resuming keeps saved
+grants. Use `/model` on the agent to change its model.
 
 ## Rename an agent
 
