@@ -7,6 +7,7 @@
 //! runs while voice is on ([`Down`] in, [`Up`] out). A device is open only
 //! while it records or plays.
 
+use std::borrow::Borrow;
 use std::collections::VecDeque;
 use std::future::pending;
 use std::path::Path;
@@ -65,6 +66,8 @@ pub struct TtsSettings {
     pub model: Option<String>,
     /// Default `marin`; needed with another server.
     pub voice: Option<String>,
+    /// How fast it speaks. Default 1, and 1.35 is brisk.
+    pub speed: Option<f32>,
     /// As [`SttSettings::key_env`].
     pub key_env: Option<String>,
 }
@@ -87,6 +90,9 @@ const LONGEST: usize = 300;
 const MANNERS: &str = "Voice is on: the user may speak to you, and your answers are read aloud. \
     Answer briefly, in plain sentences, with what matters first. Code blocks, tables and links are \
     not read. What they said was transcribed, so a word may be misheard.";
+
+pub mod call;
+mod lane;
 
 /// The [`NAME`] when `name` is it.
 pub(crate) fn named(name: &str) -> Option<&'static str> {
@@ -319,7 +325,10 @@ pub(crate) fn open(world: &mut World, me: Entity, settings: &VoiceSettings) -> R
         tts: speaks
             .client
             .audio_generation(speaks.or("model", &tts.model, GPT_4O_MINI_TTS)?),
-        voice: speaks.or("voice", &tts.voice, voice)?,
+        voice: (
+            speaks.or("voice", &tts.voice, voice)?,
+            tts.speed.unwrap_or(1.0),
+        ),
         hears: hears.named("speech to text"),
         speaks: speaks.named("text to speech"),
         devices: world.resource::<Devices>().clone(),
@@ -678,7 +687,8 @@ struct Worker {
     wanted: Arc<Mutex<Option<u32>>>,
     stt: Model<Transcriptions>,
     tts: Model<Speech>,
-    voice: String,
+    /// By name, and how fast.
+    voice: (String, f32),
     /// The two services, for a failure.
     hears: String,
     speaks: String,
@@ -776,26 +786,15 @@ impl Worker {
                             (self.tell)(Up::Heard(to, Ok(String::new())));
                             continue;
                         }
-                        let request = TranscriptionRequest::new(audio::wav(&samples, RATE))
-                            .filename("speech.wav".to_owned())
-                            .content_type("audio/wav");
-                        let (call, hears) = (self.stt.call(request), self.hears.clone());
-                        heard.push_back(async move {
-                            let heard = match tokio::time::timeout(PATIENCE, call).await {
-                                Ok(answer) => answer
-                                    .map(|answer| answer.text)
-                                    .map_err(|error| failure(&hears, &error)),
-                                Err(_) => Err(failure(&hears, &"no answer in a minute")),
-                            };
-                            Up::Heard(to, heard)
-                        }.boxed_local());
+                        let text = transcribe(&self.stt, &self.hears, &samples, RATE);
+                        heard.push_back(text.map(move |text| Up::Heard(to, text)).boxed_local());
                     },
                     Some(Down::Say(text)) => if !failed {
                         let (say, _) = speech.get_or_insert_with(|| {
                             let (say, texts) = unbounded();
                             let (tts, voice) = (self.tts.clone(), self.voice.clone());
                             let (speaks, open) = (self.speaks.clone(), self.devices.speaker.clone());
-                            (say, speak(tts, voice, speaks, open, texts).boxed_local())
+                            (say, speak(tts, voice, speaks, move || open(), texts).boxed_local())
                         });
                         let _ = say.unbounded_send(text);
                     },
@@ -827,6 +826,29 @@ impl Worker {
     }
 }
 
+/// What `service` hears in `samples`, or why that is not known.
+fn transcribe(
+    stt: &Model<Transcriptions>,
+    service: &str,
+    samples: &[i16],
+    rate: u32,
+) -> LocalBoxFuture<'static, Result<String, String>> {
+    let samples = audio::resample(samples, rate, RATE);
+    let request = TranscriptionRequest::new(audio::wav(&samples, RATE))
+        .filename("speech.wav".to_owned())
+        .content_type("audio/wav");
+    let (call, service) = (stt.call(request), service.to_owned());
+    async move {
+        match tokio::time::timeout(PATIENCE, call).await {
+            Ok(answer) => answer
+                .map(|answer| answer.text)
+                .map_err(|error| failure(&service, &error)),
+            Err(_) => Err(failure(&service, &"no answer in a minute")),
+        }
+    }
+    .boxed_local()
+}
+
 /// How the failure of `service` is reported.
 fn failure(service: &str, why: &dyn std::fmt::Display) -> String {
     format!("{service} failed: {why}. Check that table and that its server runs")
@@ -835,15 +857,16 @@ fn failure(service: &str, why: &dyn std::fmt::Display) -> String {
 /// Says `texts` in order until none is left and the speaker is silent. The
 /// next one's audio is asked for as soon as the last one's came, which is
 /// while it still plays. Dropping this silences it.
-async fn speak(
+async fn speak<D: Borrow<Device>>(
     tts: Model<Speech>,
-    voice: String,
+    (voice, speed): (String, f32),
     service: String,
-    open: Arc<dyn Fn() -> Result<Device, String> + Send + Sync>,
+    open: impl FnOnce() -> Result<D, String>,
     mut texts: UnboundedReceiver<String>,
 ) -> Result<(), String> {
     let failed = |why: &dyn std::fmt::Display| failure(&service, why);
     let speaker = open().map_err(|why| format!("cannot speak: {why}"))?;
+    let speaker: &Device = speaker.borrow();
     let play = |pcm: &[u8]| {
         let samples = pcm.chunks_exact(2).filter_map(|pair| pair.try_into().ok());
         let samples: Vec<_> = samples.map(i16::from_le_bytes).collect();
@@ -853,7 +876,9 @@ async fn speak(
     loop {
         if let Some(Some(text)) = texts.next().now_or_never() {
             silent = false;
-            let request = AudioGenerationRequest::new(text, &voice).format(AudioEncoding::Pcm);
+            let request = AudioGenerationRequest::new(text, &voice)
+                .speed(speed)
+                .format(AudioEncoding::Pcm);
             let mut audio = tts.stream(request).map_err(|error| failed(&error))?;
             let mut held = VecDeque::<u8>::new();
             loop {

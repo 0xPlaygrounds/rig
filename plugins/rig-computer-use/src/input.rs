@@ -261,6 +261,19 @@ impl Input {
         moved
     }
 
+    /// Down here for a while, then over there, and up there after a moment.
+    #[cfg(feature = "companion-trial")]
+    pub fn slide(&mut self, from: [u32; 2], to: [u32; 2]) -> Result<(), String> {
+        self.move_to(from)?;
+        pause(50);
+        self.hands.press(Button::Left, 1)?;
+        pause(900);
+        let moved = self.move_to(to);
+        pause(700);
+        self.hands.release(Button::Left, 1)?;
+        moved
+    }
+
     /// Down by `notches`, or up when negative.
     pub fn scroll(&mut self, at: [u32; 2], notches: i32) -> Result<(), String> {
         self.move_to(at)?;

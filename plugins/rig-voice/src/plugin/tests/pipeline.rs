@@ -539,6 +539,25 @@ fn the_openai_key_goes_to_openai_alone() {
 }
 
 #[test]
+fn configured_speed_is_sent_to_the_speech_service() {
+    let plain = json!({"base_url": LOCAL, "model": "kokoro", "voice": "af_bella"});
+    let brisk = json!({"base_url": LOCAL, "model": "kokoro", "voice": "af_bella", "speed": 1.35});
+    for (name, tts, sent) in [
+        ("pipeline-brisk", brisk, 1.35),
+        ("pipeline-plain", plain, 1.0),
+    ] {
+        let mut talk = talk(name, "how is it", json!({}), tts);
+        talk.speak();
+        talk.says(&["typed answer"]);
+        let asked = talk.services.asked.lock().expect("services");
+        let (.., body) = asked.last().expect("speech");
+        let body: Value = serde_json::from_str(body).expect("a body");
+        let got = body.get("speed").and_then(Value::as_f64).expect("a speed");
+        assert!((got - sent).abs() < 1e-6, "{name}: {got}");
+    }
+}
+
+#[test]
 fn unusable_settings_are_refused_by_name() {
     let cases = [
         (

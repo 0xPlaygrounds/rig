@@ -13,12 +13,8 @@ repository = "https://github.com/0xPlaygrounds/rig"
 [lints]
 workspace = true
 
-[[bin]]
-name = "rig-companion"
-required-features = ["companion"]
-
 [features]
-# The fox as a program of its own, which speaks with the node: `rig-companion`.
+# The fox as a program of its own, which speaks with the node: `rig-companion`, in rig-voice.
 companion = ["dep:rig-nodes", "dep:uuid"]
 # It writes down what she shows, and brings a mouse and a keyboard, for its trial on CI.
 companion-trial = ["companion"]

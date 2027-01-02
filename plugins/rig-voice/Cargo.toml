@@ -7,6 +7,12 @@ publish = false
 # Its own workspace for now: not yet a member of the rig workspace, so the
 # workspace lints and lockfile do not cover it. See README.md.
 [workspace]
+members = ["companion"]
+
+[features]
+# Recordings in place of the devices, and a log of when what was heard and said, for the
+# trial of the companion on CI.
+companion-trial = []
 
 [lints.clippy]
 # As the rig workspace has it: Bevy queries are long types.
@@ -25,7 +31,7 @@ serde_json = "1"
 regex = "1"
 # The default microphone and speaker.
 cpal = "0.18"
-tokio = { version = "1", features = ["macros", "rt", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 futures = "0.3"
 
 [dev-dependencies]
@@ -35,6 +41,7 @@ rig-harness-test-support = { path = "../../test-support/rig-harness-test-support
 # The agent project patches these itself.
 [patch.crates-io]
 rig-basics = { path = "../../plugins/rig-basics" }
+rig-computer-use = { path = "../../plugins/rig-computer-use" }
 rig-core = { path = "../../crates/rig-core" }
 rig-derive = { path = "../../crates/rig-derive" }
 rig-ecs = { path = "../../crates/rig-ecs" }
@@ -43,6 +50,7 @@ rig-harness-protocol = { path = "../../crates/rig-harness-protocol" }
 rig-http = { path = "../../crates/rig-http" }
 rig-markdown = { path = "../../crates/rig-markdown" }
 rig-memory = { path = "../../crates/rig-memory" }
+rig-nodes = { path = "../../crates/rig-nodes" }
 rig-reqwest = { path = "../../crates/rig-reqwest" }
 rig-tools = { path = "../../crates/rig-tools" }
 rig-tui = { path = "../../plugins/rig-tui" }

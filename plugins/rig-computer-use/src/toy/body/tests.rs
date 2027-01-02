@@ -20,9 +20,10 @@ use rig_tui::crossterm::event::KeyCode as code;
 use rig_tui::{InputAction, KeyBinding, KeyPress, KeyScope, RatatuiTerminal, TuiSurfacePlugin};
 
 use super::*;
+use crate::figure::Talk;
 use crate::fox::Look;
 use crate::fox::Mood;
-use crate::toy::Did;
+use crate::toy::{CanCall, Did};
 
 mod drawn;
 
@@ -215,6 +216,12 @@ impl Fox {
         }
     }
 
+    /// Where the small microphone is, if it is there.
+    fn mark(&mut self) -> Option<Rect> {
+        let mut lives = self.app.world_mut().query::<&Life>();
+        lives.single(self.app.world()).ok()?.mark
+    }
+
     fn button(&mut self, state: ButtonState) {
         let window = self.window;
         self.app.world_mut().write_message(MouseButtonInput {
@@ -371,6 +378,103 @@ fn held_still_she_is_the_talk_key_where_there_is_voice() {
     holds(&mut fox, Vec2::new(-30.0, 0.0));
     fox.button(ButtonState::Released);
     assert!(fox.talked().is_empty(), "she was carried");
+}
+
+#[test]
+fn let_go_of_on_the_small_microphone_the_call_stays_open() {
+    let mut fox = Fox::new(1.0);
+    fox.app.init_resource::<CanTalk>();
+    fox.app.init_resource::<CanCall>();
+    let holds = |fox: &mut Fox| {
+        fox.goes(head().center());
+        fox.button(ButtonState::Pressed);
+        assert_eq!(fox.mark(), None, "not before she is held for long");
+        std::thread::sleep(HOLD);
+        fox.frames(1);
+        assert_eq!(fox.talked(), [true]);
+        let mark = fox.mark();
+        assert!(mark.is_some(), "it is there while she is held");
+        mark.unwrap_or_default()
+    };
+    let mark = holds(&mut fox);
+    assert!(mark.max.y < head().min.y, "above her");
+    let solid = fox.app.world().get::<Solid>(fox.window);
+    let solid = solid.is_some_and(|solid| solid.0.iter().any(|it| it.contains(mark.center())));
+    assert!(solid, "the mouse is still hers there");
+    fox.goes(mark.center());
+    fox.button(ButtonState::Released);
+    assert_eq!(fox.told(), [Did::Stays]);
+    assert!(fox.talked().is_empty(), "the key is not up");
+    assert_eq!(fox.mark(), None);
+
+    // In the open call a press ends it, however long it is.
+    fox.show(Look {
+        talk: Talk::Open,
+        hears: true,
+        ..look(Mood::Listening)
+    });
+    fox.goes(head().center());
+    fox.button(ButtonState::Pressed);
+    std::thread::sleep(HOLD);
+    fox.frames(2);
+    assert_eq!(fox.mark(), None);
+    fox.button(ButtonState::Released);
+    assert_eq!(fox.told(), [Did::Called]);
+    assert!(fox.talked().is_empty());
+
+    // Let go of anywhere else, or nowhere, the microphone closes.
+    fox.show(look(Mood::Resting));
+    for at in [Some(mark.center() - Vec2::new(60.0, 0.0)), None] {
+        holds(&mut fox);
+        fox.goes(mark.center());
+        fox.frames(1);
+        if let Some(mut window) = fox.app.world_mut().get_mut::<Window>(fox.window) {
+            window.set_cursor_position(at);
+        }
+        fox.button(ButtonState::Released);
+        assert_eq!(fox.talked(), [false]);
+        assert!(fox.told().is_empty());
+    }
+}
+
+#[test]
+fn the_small_microphone_keeps_clear_of_the_edges() {
+    let (her, size) = (head(), Vec2::new(960.0, 540.0));
+    let middle = her.center();
+    for at in [
+        Vec2::new(20.0, 20.0),
+        Vec2::new(940.0, 20.0),
+        Vec2::new(20.0, 520.0),
+        Vec2::new(940.0, 520.0),
+        Vec2::new(480.0, 270.0),
+    ] {
+        let corner = at - middle;
+        let mark = mark::place(her, Some((corner, size)));
+        let on_screen = Rect::from_corners(mark.min + corner, mark.max + corner);
+        let all = Rect::from_corners(Vec2::ZERO, size).inflate(-10.0);
+        assert!(
+            all.contains(on_screen.min) && all.contains(on_screen.max),
+            "{at}: {on_screen:?}"
+        );
+        assert!(mark.intersect(her).is_empty(), "not on her");
+    }
+}
+
+#[test]
+fn a_finger_that_turns_back_again_and_again_pets_her() {
+    let mut fox = Fox::new(1.0);
+    let start = fox.place().unwrap_or_default();
+    let on_her = start.as_vec2() + head().center();
+    fox.goes(head().center());
+    fox.app.world_mut().resource_mut::<Mouse>().0 = Some(on_her);
+    fox.button(ButtonState::Pressed);
+    for by in [12.0, 24.0, 8.0, -4.0, 12.0, 24.0, 8.0, -4.0, 12.0, 24.0] {
+        fox.app.world_mut().resource_mut::<Mouse>().0 = Some(on_her + Vec2::new(by, 0.0));
+        fox.frames(1);
+    }
+    assert_eq!(fox.place(), Some(start), "she is where she was");
+    fox.button(ButtonState::Released);
+    assert!(fox.told().is_empty());
 }
 
 #[test]

@@ -538,7 +538,7 @@ fn answer(mut told: MessageReader<Did>, mut shown: ResMut<Shown>, mut log: ResMu
     for did in told.read() {
         shown.0.line = *did == Did::Called;
         match did {
-            Did::Called => {}
+            Did::Called | Did::Stays => {}
             Did::Wrote(Some(text)) => log.say(format!("wrote {text}")),
             Did::Wrote(None) => log.say("never mind"),
         }
