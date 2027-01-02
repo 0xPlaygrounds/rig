@@ -1199,7 +1199,7 @@ fn a_window_does_not_open_on_an_agent_that_is_gone() {
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(turns(&mut words), [b.clone()]);
+    assert_eq!(turns(&mut words), std::slice::from_ref(&b));
     words.listed("n", Ok(listed(&["b"])));
     assert!(turns(&mut words).is_empty());
 
