@@ -648,11 +648,11 @@ fn every_fox_shows_every_mood_on_a_desktop() {
         for fox in 0..6 {
             rig.after(|| rig.order(&format!("fox {fox}")), &["fox", "\n"]);
             // Until she became that one, and said her name.
-            sleep(Duration::from_secs(4));
+            sleep(Duration::from_millis(1_500));
             let mut tiles = Vec::new();
             for look in 0..LOOKS {
                 rig.after(|| rig.order(&format!("look {look}")), &["look", "\n"]);
-                sleep(Duration::from_millis(1_200));
+                sleep(Duration::from_millis(700));
                 let shot = rig.shot("HEADLESS-1");
                 let [wide, high] = shot.size;
                 let area = [wide - TILE[0], high - TILE[1], TILE[0], TILE[1]];

@@ -16,7 +16,7 @@ mod draw;
 mod line;
 mod stroke;
 
-pub use draw::{BLACK, Canvas, Colour, Eyes, Pose, draw};
+pub use draw::{BLACK, Canvas, Colour, Eyes, LINE, Pose, REST, draw};
 pub use line::{Fox, Line};
 pub use stroke::Stroke;
 
@@ -51,6 +51,8 @@ enum Gene {
     TailCurl,
     Tails,
     Tip,
+    /// Of a time in which foxes had colours.
+    #[allow(dead_code, reason = "the genes after it keep their place")]
     Tone,
     Mark,
     Open,
@@ -148,16 +150,6 @@ impl Genome {
             tail_curl: between(-0.04, -0.21, Gene::TailCurl),
             tails: 1 + (gene(Gene::Tails).powi(2) * 3.2).floor() as i32,
             tip: one_of([Tip::Hollow, Tip::Solid, Tip::Dots], gene(Gene::Tip)),
-            tone: one_of(
-                [
-                    [[233, 236, 245], [138, 143, 156]],
-                    [[255, 244, 226], [232, 121, 58]],
-                    [[192, 202, 245], [122, 162, 247]],
-                    [[255, 255, 255], [74, 78, 90]],
-                    [[255, 178, 122], [255, 241, 220]],
-                ],
-                gene(Gene::Tone),
-            ),
             mark: one_of(
                 [
                     Mark::None,
@@ -255,8 +247,6 @@ pub struct Build {
     tail_curl: f64,
     tails: i32,
     tip: Tip,
-    /// Of her lines, and of what sets off from them.
-    tone: [[u8; 3]; 2],
     mark: Mark,
     /// Whether her feet have no line below them.
     open: bool,

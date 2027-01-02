@@ -29,7 +29,7 @@ fn boxed(picture: &Picture) -> bool {
     let (pixels, [width, _]) = picture.shown();
     // Its rim, which goes along above and below the text.
     let beside = [x - 90, y - 22, 50, 44];
-    let ours = |pixel: &&[u8; 4]| **pixel == [156, 143, 138, 255];
+    let ours = |pixel: &&[u8; 4]| **pixel == [140, 129, 125, 255];
     rows(&pixels, width, beside).any(|row| row.iter().filter(ours).count() >= 20)
 }
 

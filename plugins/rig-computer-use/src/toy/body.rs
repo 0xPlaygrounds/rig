@@ -52,10 +52,10 @@ const WIDEST: f32 = WINDOW[0] / 2.0 - 48.0;
 const CELL: f32 = 9.0;
 
 const DARK: Color = Color::BLACK;
-const EDGE: Color = Color::srgb_u8(138, 143, 156);
+const EDGE: Color = Color::srgb_u8(125, 129, 140);
 /// The one warm colour, of where the person writes.
-const WARM: Color = Color::srgb_u8(232, 121, 58);
-const LIGHT: Color = Color::srgb_u8(214, 219, 232);
+const WARM: Color = Color::srgb_u8(240, 138, 75);
+const LIGHT: Color = Color::srgb_u8(214, 217, 224);
 /// How wide her glow is, in logical pixels.
 const SHINES: f32 = 132.0;
 

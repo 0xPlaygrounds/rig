@@ -3,7 +3,6 @@
 import { readFileSync } from "node:fs";
 import { BOX, GENES, INK, Pix, drawInk, read } from "./ink.js";
 
-// Her line and the rest of her, whatever tone she has on the page or the desktop.
 const [LINE, REST] = ["#aaaaaa", "#bbbbbb"];
 const still = { tones: [[LINE, REST]], t: 0, look: [0, 0], eyes: "open", wag: 0, lift: 0, twitch: 0, blush: 0, energy: 0, mood: "idle", s: { cpu: 0, mem: 0, hot: 0, low: 0 } };
 export const POSES = [
@@ -17,17 +16,14 @@ export const POSES = [
   { ...still, t: 5.2, eyes: "shut", mood: "sleep", wag: 4.2, s: { ...still.s, cpu: 0.8 } },
 ];
 
-// What a pixel is: nothing, black, her line, also where she is tired or busy, the rest of her, or other.
-const KINDS = [null, "#000", [LINE, "#8a8f9c", "#ffd9b8"], REST];
-const kind = colour => { const at = KINDS.findIndex(it => it === colour || (Array.isArray(it) && it.includes(colour))); return at < 0 ? 4 : at; };
+// What a pixel is: nothing, black, her line, or the rest of her.
+const kind = colour => [null, "#000", LINE, REST].indexOf(colour);
 
 // FNV-1a over what each pixel is.
 function hash(genes, pose) {
   const g = Object.fromEntries(GENES.map((name, i) => [name, +genes.slice(i * 2, i * 2 + 2) / 99]));
   const pix = new Pix(...BOX);
-  const build = read(g);
-  build.tone = Array.isArray(build.tone) ? [LINE, REST] : 0;
-  drawInk(pix, pose, build);
+  drawInk(pix, pose, read(g));
   let h = 0x811c9dc5;
   for (const colour of pix.a) h = Math.imul(h ^ kind(colour), 0x01000193) >>> 0;
   return h.toString(16).padStart(8, "0");

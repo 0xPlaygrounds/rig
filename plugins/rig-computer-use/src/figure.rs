@@ -4,7 +4,7 @@
 //! She says after each picture when the next one is due, and at rest that is never: asleep she is one
 //! still picture, and awake she blinks now and then.
 
-use rig_ink::{BLACK, Build, Canvas, Colour, Eyes, Genome, Pose, draw};
+use rig_ink::{BLACK, Build, Canvas, Colour, Eyes, Genome, LINE, Pose, REST, draw};
 
 use crate::fox::Mood;
 use crate::sense::Senses;
@@ -33,8 +33,8 @@ const SAYS: f64 = 4.5;
 const QUIET: f64 = 600.0;
 /// How much stroking it takes until she likes it, in her own pixels.
 const STROKES: f64 = 22.0;
-const PINK: Colour = [255, 122, 144];
-const PALE: Colour = [125, 132, 163];
+/// The one warm colour there is.
+const WARM: Colour = [240, 138, 75];
 
 /// Whether the microphone is open to whoever she is for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -453,9 +453,7 @@ impl Figure {
             asleep,
             twitch: now < self.twitch,
             blush: loves,
-            busy: self.senses.busy(),
             hot: self.senses.hot(),
-            low: self.senses.low(),
             ..Pose::default()
         };
         let mut scene = Scene::default();
@@ -492,7 +490,7 @@ impl Figure {
             Talk::Held => 1,
             Talk::None => i32::from(self.mood == Mood::Listening),
         };
-        if pose.low && pose.eyes == Eyes::Open {
+        if self.senses.low() && pose.eyes == Eyes::Open {
             (pose.eyes, pose.drop) = (Eyes::Half, pose.drop.max(0.6));
         }
         if now >= self.blink && self.mood != Mood::Stopped {
@@ -607,7 +605,7 @@ fn stage(build: &Build, scene: &Scene, mood: Mood) -> Canvas {
 fn beside(stage: &mut Canvas, fox: &Canvas, scene: &Scene, mood: Mood) {
     let [red, green, blue, _] = mood.glow().map(|part| part as u8);
     let colour = match mood {
-        Mood::Resting => PALE,
+        Mood::Resting => REST,
         _ => [red, green, blue],
     };
     let wide = fox.size[0] as i32;
@@ -671,13 +669,13 @@ fn beside(stage: &mut Canvas, fox: &Canvas, scene: &Scene, mood: Mood) {
     if scene.paw != 0 {
         let paw = middle + scene.paw * 4 - 1;
         let ground = AT[1] + FEET - scene.lift;
-        block(paw, ground - 4, [3, 1], colour);
-        block(paw + scene.paw * 2, ground - 6, [1, 1], colour);
+        block(paw, ground - 4, [3, 1], LINE);
+        block(paw + scene.paw * 2, ground - 6, [1, 1], LINE);
     }
     for [x, y] in &scene.hearts {
         let (x, y) = (middle + x, AT[1] + FEET + y);
         for (i, j) in [(0, 0), (2, 0), (0, 1), (1, 1), (2, 1), (1, 2)] {
-            block(x + i, y + j, [1, 1], PINK);
+            block(x + i, y + j, [1, 1], WARM);
         }
     }
 }

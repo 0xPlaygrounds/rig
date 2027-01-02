@@ -7,10 +7,9 @@ use super::{Build, Eye, Mark, Mouth, Sits, Tip, round};
 pub type Colour = [u8; 3];
 /// What is inside her lines.
 pub const BLACK: Colour = [0; 3];
-const PINK: Colour = [255, 157, 157];
-const TIRED: Colour = [138, 143, 156];
-const BUSY: Colour = [255, 217, 184];
-const BELL: Colour = [224, 175, 104];
+/// Her lines, and what sets off from them: her tail, and what she wears.
+pub const LINE: Colour = [255; 3];
+pub const REST: Colour = [125, 129, 140];
 
 /// Her own pixels, each with a colour or none.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,10 +83,8 @@ pub struct Pose {
     pub perk: i32,
     pub twitch: bool,
     pub blush: bool,
-    /// How the computer is: hard at work, hot, or low on battery.
-    pub busy: bool,
+    /// She pants.
     pub hot: bool,
-    pub low: bool,
 }
 
 /// What a shape is made of before it has its line.
@@ -219,7 +216,7 @@ impl Build {
     fn tail(&self, out: &mut Canvas, [mut x, mut y]: [f64; 2], mut turn: f64, i: i32, pose: &Pose) {
         let wag = pose.wag + f64::from(i) * 0.8;
         let swing = 0.012 + pose.energy * 0.07;
-        stroke(out, self.tone[1], f64::INFINITY, |shape| {
+        stroke(out, REST, f64::INFINITY, |shape| {
             for i in 0..=self.tail_length {
                 let along = f64::from(i) / f64::from(self.tail_length);
                 turn += self.tail_curl + (wag - f64::from(i) * 0.35).sin() * swing;
@@ -238,7 +235,7 @@ impl Build {
     }
 
     fn eyes(&self, out: &mut Canvas, x: f64, y: f64, colour: Colour, pose: &Pose) {
-        let (right, sub) = (pose.look[0], self.tone[1]);
+        let right = pose.look[0];
         let wide = i32::from(pose.eyes == Eyes::Wide);
         for side in [-1.0, 1.0] {
             let ex = f64::from(round(x + side * self.head[0] * self.eye_gap - 0.5));
@@ -257,7 +254,7 @@ impl Build {
                 (_, Eye::Anime) => {
                     (-2 - wide..2).for_each(|j| line(-1, j, 3, colour));
                     line(-1 + i32::from(right > 0.3), -1 - wide, 1, BLACK);
-                    line(1, 1, 1, sub);
+                    line(1, 1, 1, REST);
                 }
                 (_, Eye::Dot) => (-wide..1).for_each(|j| line(0, j, 1, colour)),
                 (_, Eye::Sleepy) => {
@@ -272,14 +269,14 @@ impl Build {
                         line(i, j, 1, colour);
                     }
                     let down = if pose.look[1] > 0.0 { 0 } else { -1 };
-                    line(i32::from(right > 0.0), down, 1, sub);
+                    line(i32::from(right > 0.0), down, 1, REST);
                 }
                 (_, Eye::Spark) => {
                     line(0, -1, 1, colour);
                     for j in [0, 1] {
                         line(-1, j, 3, colour);
                         if wide == 0 {
-                            line(0, j, 1, sub);
+                            line(0, j, 1, REST);
                         }
                     }
                     line(0, 2, 1, colour);
@@ -287,20 +284,20 @@ impl Build {
             }
             if pose.blush {
                 let out_from = side * 3.0 - if side < 0.0 { 1.0 } else { 0.0 };
-                out.row(ex + out_from, y + 3.0, 2, PINK);
+                out.row(ex + out_from, y + 3.0, 2, REST);
             }
         }
     }
 
     fn face(&self, out: &mut Canvas, [x, y]: [f64; 2], colour: Colour, pose: &Pose) {
-        let sub = self.tone[1];
+        let sub = REST;
         let x = x + pose.look[0] * 1.6;
         let eyes = f64::from(round(y + pose.look[1] * 0.9 + self.eye_height));
         self.eyes(out, x, eyes, colour, pose);
         let (nose, mouth) = (f64::from(round(x)), eyes + 3.0);
         if pose.hot {
             let pants = f64::from(round((pose.time * 14.0).sin() * 0.5));
-            out.row(nose - 1.0, mouth + 2.0 + pants, 2, PINK);
+            out.row(nose - 1.0, mouth + 2.0 + pants, 2, REST);
         }
         match self.mouth {
             Mouth::Dash => out.row(nose - 1.0, mouth, 2, colour),
@@ -364,13 +361,7 @@ impl Build {
 pub fn draw(build: &Build, pose: &Pose) -> Canvas {
     let mut canvas = Canvas::new(Canvas::FOX);
     let out = &mut canvas;
-    let (middle, sub) = (26.0, build.tone[1]);
-    let colour = match build.tone[0] {
-        _ if pose.low => TIRED,
-        // A warm one is that already.
-        own if pose.busy && own[0] < 240 => BUSY,
-        own => own,
-    };
+    let (middle, colour, sub) = (26.0, LINE, REST);
     let breath = (pose.time * if pose.asleep { 1.4 } else { 2.0 }).sin() * 0.5;
     if pose.asleep {
         build.asleep(out, middle, colour, breath, pose);
@@ -432,9 +423,9 @@ pub fn draw(build: &Build, pose: &Pose) -> Canvas {
         }
         Mark::Bell => {
             out.row(middle - 2.0 + right, neck + 1.0, 5, sub);
-            out.put(middle + right, neck + 2.0, BELL);
-            out.put(middle + right + 1.0, neck + 2.0, BELL);
-            out.put(middle + right, neck + 3.0, BELL);
+            out.put(middle + right, neck + 2.0, REST);
+            out.put(middle + right + 1.0, neck + 2.0, REST);
+            out.put(middle + right, neck + 3.0, REST);
         }
         Mark::None | Mark::Diamond | Mark::Whiskers => {}
     }

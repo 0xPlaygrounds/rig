@@ -165,7 +165,7 @@ fn she_looks_like_a_fox_in_every_mood() {
                 (head().min.x..head().max.x).contains(&x)
             };
             let pixel = pixels.as_chunks::<4>().0.iter().enumerate();
-            let lines = pixel.filter(|(at, pixel)| within(*at) && **pixel == [245, 236, 233, 255]);
+            let lines = pixel.filter(|(at, pixel)| within(*at) && **pixel == [255, 255, 255, 255]);
             let dots = lines.count() as f32 / (scale * 2.0).round().powi(2);
             if !(80.0..260.0).contains(&dots) {
                 wrong.push(format!("{what} at scale {scale}: {dots} of her lines"));

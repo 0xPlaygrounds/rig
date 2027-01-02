@@ -130,7 +130,7 @@ pub fn keep(name: &str, picture: &Picture) {
 pub fn fox(picture: &Picture) -> Option<[u32; 2]> {
     let near = |a: u8, b: u8| a.abs_diff(b) < 6;
     let fur =
-        |[blue, green, red, _]: &[u8; 4]| near(*blue, 245) && near(*green, 236) && near(*red, 233);
+        |[blue, green, red, _]: &[u8; 4]| near(*blue, 255) && near(*green, 255) && near(*red, 255);
     let [width, height] = picture.size;
     // The lower right quarter; icons may have its colour elsewhere.
     let corner = [width * 3 / 4, height / 2, width / 4, height / 2];

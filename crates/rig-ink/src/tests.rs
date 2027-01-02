@@ -22,7 +22,6 @@ fn poses() -> [Pose; 8] {
         Pose {
             drop: 1.0,
             twitch: true,
-            low: true,
             ..pose(2.7, Eyes::Half, [-0.9, 0.9], 0.0, 0.0)
         },
         Pose {
@@ -31,7 +30,6 @@ fn poses() -> [Pose; 8] {
             ..pose(4.1, Eyes::Happy, [0.0; 2], 5.5, 0.9)
         },
         Pose {
-            busy: true,
             hot: true,
             ..pose(0.6, Eyes::Shut, [0.0; 2], 3.3, 0.4)
         },
@@ -41,26 +39,19 @@ fn poses() -> [Pose; 8] {
         },
         Pose {
             asleep: true,
-            busy: true,
             ..pose(5.2, Eyes::Shut, [0.0; 2], 4.2, 0.0)
         },
     ]
 }
 
-const LINE: Colour = [170; 3];
-const REST: Colour = [187; 3];
-
 /// Of what each pixel is, as in `ink-cases.js`.
 fn hash(picture: &Canvas) -> String {
-    let kind = |pixel: &Option<Colour>| match *pixel {
-        None => 0,
-        Some(BLACK) => 1,
-        Some(LINE | [138, 143, 156] | [255, 217, 184]) => 2,
-        Some(REST) => 3,
-        Some(_) => 4,
+    let kind = |pixel: &Option<Colour>| {
+        let kinds = [None, Some(BLACK), Some(LINE), Some(REST)];
+        kinds.iter().position(|kind| kind == pixel).unwrap_or(4) as u32
     };
     let pixels = picture.pixels.iter().map(kind);
-    let hash = pixels.fold(0x811c_9dc5_u32, |hash, kind: u32| {
+    let hash = pixels.fold(0x811c_9dc5_u32, |hash, kind| {
         (hash ^ kind).wrapping_mul(0x0100_0193)
     });
     format!("{hash:08x}")
@@ -76,8 +67,7 @@ fn every_fox_looks_as_on_the_page() {
             continue;
         };
         assert_eq!(genome.digits(), genes);
-        let mut build = genome.build();
-        build.tone = [LINE, REST];
+        let build = genome.build();
         for (at, (pose, wanted)) in poses().iter().zip(hashes.split(' ')).enumerate() {
             all += 1;
             if hash(&draw(&build, pose)) != wanted {
