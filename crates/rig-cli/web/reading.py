@@ -33,6 +33,34 @@ def changes(page):
     assert 'replace_all' in page.locator('.failed').inner_text()
 
 
+def markdown(page):
+    chat(page, dict(kind='agent', text=r"""##### Five
+###### Six
+> ~~strike~~
+> 3. [x] done
+>    - [ ] later
+>      - **deep**
+
+---
+Name | Value
+:--- | ---:
+`a\|b` | *hello*
+<img src=x> | 3
+
+~~~rust
+# literal
+~~~
+"""))
+    answer = page.locator('.answer')
+    for selector, text in [('h5', 'Five'), ('h6', 'Six'), ('blockquote del', 'strike'),
+                           ('ol[start="3"] ul ul strong', 'deep'), ('table td code', 'a|b'),
+                           ('td em', 'hello'), ('pre code', '# literal')]:
+        assert answer.locator(selector).all_text_contents() == [text], selector
+    assert answer.locator('hr').count() == 1 and not answer.locator('img').count()
+    assert answer.locator('input:disabled').count() == 2
+    assert answer.locator('input:checked').count() == 1
+
+
 with sync_playwright() as pw:
     failures = []
     for engine in [pw.firefox, pw.chromium]:
@@ -44,7 +72,7 @@ with sync_playwright() as pw:
         page.route("**/*.woff2", lambda route: route.fulfill(path=WEB / "fonts" / route.request.url.split("/")[-1]))
         page.add_init_script('window.rig = {listen: f => window.tell = f, send() {}}')
         page.goto('http://rig.test/ui/index.html')
-        for check in [changes]:
+        for check in [changes, markdown]:
             try:
                 check(page)
                 print(engine.name, check.__name__, 'ok')
