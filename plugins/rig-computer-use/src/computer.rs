@@ -17,7 +17,7 @@ use rig_harness::rig_tools::process::Process;
 
 use crate::act::{Act, ActArgs};
 use crate::call::{self, Hold};
-use crate::desk::{Desk, Place};
+use crate::desk::{Desk, FRAME, Place};
 use crate::face::{Face, Fox, Worn};
 use crate::fox::Mood;
 use crate::person::Person;
@@ -39,15 +39,12 @@ const ABOUT: &str = "The user's own computer: their screen, mouse, keyboard, win
     have it until your turn ends. `close` only releases control. It never shuts down a virtual desktop. \
     One agent has it at a time. The small fox in the corner is yours, not something on their screen.";
 
-/// How often a picture is taken at most: this screen is large, and often moves somewhere.
-const FRAME: Duration = Duration::from_millis(80);
-
 /// The fox that shows an agent has the computer.
 enum Shows {
     /// Agent 33's, who is there anyway.
     Hers(Worn),
     /// One of its own, where Rig draws no windows. Without one, all else still works.
-    Own(Mutex<Option<Sign>>),
+    Own(Mutex<(Option<Sign>, u32)>),
     /// The companion's, while there is one, or else one of its own.
     Elsewhere(Elsewhere),
 }
@@ -56,18 +53,22 @@ enum Shows {
 struct Elsewhere {
     line: std::os::unix::net::UnixStream,
     own: Arc<Mutex<Spare>>,
+    host: Host,
+    dir: PathBuf,
 }
 
 /// Its own fox, and its mood. `over` once the computer was given back.
 struct Spare {
     sign: Option<Sign>,
+    /// On which screen.
+    on: u32,
     mood: Mood,
     over: bool,
 }
 
 impl Elsewhere {
     /// Asks the node of this machine whether a companion shows it. None without a node.
-    fn ask(host: &Host, dir: &Path) -> Option<Self> {
+    fn ask(host: &Host, dir: &Path, on: u32) -> Option<Self> {
         use std::io::{BufRead, BufReader, Write};
         let home = rig_harness::harness_protocol::Home::from_env();
         let mut line = std::os::unix::net::UnixStream::connect(home.node_socket()).ok()?;
@@ -75,18 +76,18 @@ impl Elsewhere {
         let mut told = BufReader::new(line.try_clone().ok()?).lines();
         let own = Arc::new(Mutex::new(Spare {
             sign: None,
+            on,
             mood: Mood::Looking,
             over: false,
         }));
-        let (host, dir) = (host.clone(), dir.to_owned());
+        let (theirs, folder) = (host.clone(), dir.to_owned());
         let appears = move |own: &Mutex<Spare>| {
             let mut own = lock(own);
             if own.over || own.sign.is_some() {
                 return;
             }
-            fs::remove_file(dir.join("fox")).ok();
             bevy_log::info!("computer: the fox of this session is there");
-            own.sign = host.sign(&dir).ok();
+            own.sign = theirs.sign(&folder, own.on).ok();
             let mood = own.mood;
             if let Some(sign) = &mut own.sign {
                 sign.show(mood);
@@ -112,13 +113,21 @@ impl Elsewhere {
             // The node is gone, and nobody knows what the companion shows.
             appears(&mine);
         });
-        Some(Self { line, own })
+        Some(Self {
+            line,
+            own,
+            host: host.clone(),
+            dir: dir.to_owned(),
+        })
     }
 
-    fn show(&self, mood: Mood) {
+    fn show(&self, mood: Mood, on: u32) {
         use std::io::Write;
         let mut own = lock(&self.own);
         own.mood = mood;
+        if std::mem::replace(&mut own.on, on) != on && own.sign.take().is_some() {
+            own.sign = self.host.sign(&self.dir, on).ok();
+        }
         match &mut own.sign {
             Some(sign) => sign.show(mood),
             None => {
@@ -182,24 +191,36 @@ impl Computer {
         let person = Arc::new(Person::new(TOLD_APART, taken));
         let ear = host.ear(person.clone())?;
         person.greet(Duration::from_secs(5))?;
+        // It begins where the person is: at the window in front.
+        let (mut windows, mut on) = (host.windows()?, 0);
+        if windows.monitors()?.len() > 1 {
+            let all = windows.list()?;
+            let front = all.iter().find(|window| window.focused);
+            on = front
+                .and_then(|window| window.on.first().copied())
+                .unwrap_or(0);
+        }
+        if on == 0 {
+            on = windows.monitors()?.first().map_or(0, |it| it.id);
+        }
         let fox = match hers {
             Some(hers) => Shows::Hers(hers),
-            None => match Elsewhere::ask(&host, &dir) {
+            None => match Elsewhere::ask(&host, &dir, on) {
                 Some(it) => Shows::Elsewhere(it),
-                None => Shows::Own(Mutex::new(host.sign(&dir).ok())),
+                None => Shows::Own(Mutex::new((host.sign(&dir, on).ok(), on))),
             },
         };
-        let mut eye = host.eye(&dir)?;
+        let mut eye = host.eye(&dir, on)?;
         let (shown, size) = first(&mut eye)?;
         let screen = Arc::new(Screen::default());
-        screen.show(shown, size);
+        screen.turn_to(on, shown, size);
         let shared = Arc::downgrade(&screen);
         thread::Builder::new()
             .name("computer-screen".to_owned())
             .spawn(move || follow(&shared, eye, FRAME, || {}))
             .map_err(text)?;
         Ok(Self {
-            desk: Desk::new(host, dir, screen, Some(person.clone()))?,
+            desk: Desk::new(host, dir, screen, Some(person.clone()))?.moves(on),
             person,
             fox,
             _ear: ear,
@@ -207,12 +228,22 @@ impl Computer {
         })
     }
 
+    /// The screen in use.
+    fn on(&self) -> u32 {
+        self.desk.screen.picture().map_or(0, |picture| picture.on)
+    }
+
     fn show(&self, mood: Mood) {
         match &self.fox {
             Shows::Hers(fox) => fox.show(mood),
-            Shows::Elsewhere(it) => it.show(mood),
+            Shows::Elsewhere(it) => it.show(mood, self.on()),
             Shows::Own(fox) => {
-                if let Some(fox) = &mut *lock(fox) {
+                let (fox, on) = &mut *lock(fox);
+                if std::mem::replace(on, self.on()) != *on {
+                    drop(fox.take());
+                    *fox = self.desk.host.sign(&self.desk.dir, *on).ok();
+                }
+                if let Some(fox) = fox {
                     fox.show(mood);
                 }
             }

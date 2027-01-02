@@ -109,7 +109,7 @@ impl Agent {
 /// The screen as it is, looked at without the agent.
 pub fn camera(host: &Host) -> Picture {
     let dir = folder("camera");
-    let seen = make(&dir).and_then(|()| first(&mut host.eye(&dir)?));
+    let seen = make(&dir).and_then(|()| first(&mut host.eye(&dir, 0)?));
     fs::remove_dir_all(&dir).ok();
     assert!(seen.is_ok(), "{:?}", seen.err());
     let (pixels, size) = seen.unwrap_or_default();

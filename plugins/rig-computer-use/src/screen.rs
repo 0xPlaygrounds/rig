@@ -67,6 +67,8 @@ pub struct Picture {
     pub count: u64,
     #[cfg(target_os = "linux")]
     pub frame: u64,
+    /// The number of the screen it is of, where there can be several.
+    pub on: u32,
     /// When much of it last changed.
     at: Option<Instant>,
 }
@@ -92,6 +94,7 @@ impl Picture {
         let (pixels, size) = self.shown();
         Ok(Shot {
             count: self.count,
+            on: self.on,
             file: png(&pixels, size)?,
             pixels,
             size,
@@ -135,6 +138,8 @@ impl Picture {
 pub struct Shot {
     /// Which picture it is of.
     pub count: u64,
+    /// Of which screen.
+    pub on: u32,
     pub pixels: Vec<u8>,
     pub size: [u32; 2],
     /// The same as a PNG file.
@@ -290,19 +295,44 @@ impl Wait {
 pub struct Screen {
     /// The newest picture, and why there are no more, once there are none.
     state: Mutex<(Picture, Option<String>)>,
+    /// Counts the eyes that followed it. Only the last one's pictures are taken.
+    eyes: AtomicU32,
     changed: Condvar,
     /// The last picture an agent got: most of an act's time would go into making it again.
     shot: Mutex<Option<Arc<Shot>>>,
 }
 
 impl Screen {
+    #[cfg(any(test, target_os = "linux"))]
     pub fn show(&self, pixels: Vec<u8>, size: [u32; 2]) {
+        let on = lock(&self.state).0.on;
+        self.show_by(self.eyes.load(Ordering::SeqCst), on, pixels, size);
+    }
+
+    /// Goes over to the screen `on`, which looks like this, and gives the number of who follows it.
+    pub fn turn_to(&self, on: u32, pixels: Vec<u8>, size: [u32; 2]) -> u32 {
+        let eye = self.eyes.fetch_add(1, Ordering::SeqCst) + 1;
+        self.show_by(eye, on, pixels, size);
+        eye
+    }
+
+    /// Whether this eye is still the one.
+    fn is_followed_by(&self, eye: u32) -> bool {
+        self.eyes.load(Ordering::SeqCst) == eye
+    }
+
+    fn show_by(&self, eye: u32, on: u32, pixels: Vec<u8>, size: [u32; 2]) {
         let before = lock(&self.state).0.clone();
-        let much = differs(&before, &pixels, size);
+        let much = before.on != on || differs(&before, &pixels, size);
         let mut state = lock(&self.state);
+        if !self.is_followed_by(eye) {
+            return;
+        }
+        state.1 = None;
         state.0 = Picture {
             pixels: Arc::new(pixels),
             size,
+            on,
             count: before.count + 1,
             #[cfg(target_os = "linux")]
             frame: {
@@ -320,8 +350,12 @@ impl Screen {
         self.changed.notify_all();
     }
 
-    fn end(&self, why: String) {
-        lock(&self.state).1 = Some(why);
+    fn end(&self, eye: u32, why: String) {
+        let mut state = lock(&self.state);
+        if self.is_followed_by(eye) {
+            state.1 = Some(why);
+        }
+        drop(state);
         self.changed.notify_all();
     }
 
@@ -405,21 +439,28 @@ impl Screen {
 }
 
 /// Shows on `screen` what `eye` sees, at most every `every`, and calls `new` for each picture, until
-/// it sees no more or the screen is dropped.
+/// it sees no more, another one follows, or the screen is dropped.
 pub fn follow(screen: &Weak<Screen>, mut eye: Eye, every: Duration, new: impl Fn()) {
+    let Some(number) = screen.upgrade().map(|it| it.eyes.load(Ordering::SeqCst)) else {
+        return;
+    };
     loop {
         thread::sleep(every);
         let next = eye.next();
         let Some(screen) = screen.upgrade() else {
             return;
         };
+        if !screen.is_followed_by(number) {
+            return;
+        }
         match next {
             Ok(Some((pixels, size))) => {
-                screen.show(pixels, size);
+                let on = lock(&screen.state).0.on;
+                screen.show_by(number, on, pixels, size);
                 new();
             }
             Ok(None) => {}
-            Err(why) => return screen.end(why),
+            Err(why) => return screen.end(number, why),
         }
     }
 }

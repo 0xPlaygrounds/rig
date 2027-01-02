@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::desk::Area;
 use crate::person::Person;
 use crate::system::Hands;
 
@@ -171,7 +172,9 @@ pub enum Button {
 pub struct Input {
     hands: Hands,
     /// The size of the picture that places are in.
-    size: [u32; 2],
+    pub size: [u32; 2],
+    /// Where that picture is among several screens.
+    pub area: Option<Area>,
     /// Whoever sits there, if this is their computer: input ends when they touch theirs.
     person: Option<Arc<Person>>,
     /// Where the mouse is.
@@ -189,6 +192,7 @@ impl Input {
         Self {
             hands,
             size,
+            area: None,
             person,
             at: [0, 0],
             done: Instant::now(),
@@ -225,7 +229,7 @@ impl Input {
     }
 
     pub fn move_to(&mut self, at: [u32; 2]) -> Result<(), String> {
-        self.hands.move_to(at, self.size)?;
+        self.hands.move_to(at, self.size, self.area)?;
         self.at = at;
         Ok(())
     }
