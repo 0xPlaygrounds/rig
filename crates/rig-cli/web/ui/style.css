@@ -114,7 +114,7 @@ pre { margin: 12px 0; padding: 10px 14px; background: var(--card); border-left: 
 
 /* A finger needs more room than a mouse. */
 @media (any-pointer: coarse) { :root { --touch: 44px; } }
-@media (max-width: 1100px) { :root { --edge: 44px; --touch: 40px; } }
+@media (max-width: 1100px) { :root { --edge: 44px; --touch: 40px; } #agents { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); } }
 @media (max-width: 560px) { :root { --edge: 14px; } #trim { display: none; } }
 @media (max-height: 640px) {
   #fox { width: 80px; height: 65px; margin-bottom: 12px; }

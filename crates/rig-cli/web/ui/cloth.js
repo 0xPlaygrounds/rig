@@ -175,7 +175,7 @@ function wave(put, length, s) {
     if (middle) dot(2, COPPER);
     if (kind === 0 && d === 1) dot(2, BONE);
     if (s.finish === 2 && middle) dot(5, s.b);
-    if (s.finish === 3 && d < 3) dot(5 - step, SHADE);
+    if (s.finish === 3 && middle) dot(6, SHADE);
   });
 }
 
