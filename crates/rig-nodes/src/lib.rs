@@ -18,7 +18,7 @@ pub use network::pairing::{PairCheck, PairedNode};
 #[cfg(feature = "network")]
 pub use network::{Grant, Grants, Link, Node, Pending};
 
-pub use page::{Action, Agent, Desk, Lost, Machine, Message, Page, Sending, Tell};
+pub use page::{Action, Agent, AnswerDraft, Desk, Lost, Machine, Message, Page, Sending, Tell};
 pub use reader::{Change, Reader};
 
 /// The most bytes that a request takes as JSON.

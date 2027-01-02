@@ -792,9 +792,12 @@ async fn call(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, Stat
                     json!({"ok":{"failed":format!("Session {why}. Try again when it answers.")}}),
                 );
             }
-            if action == Some("close") && inner.page.has_draft(key) {
+            if matches!(action, Some("end" | "close"))
+                && (request.get("unsent") == Some(&Value::Bool(true))
+                    || inner.page.has_draft(key, action == Some("end")))
+            {
                 return Ok(
-                    json!({"ok":{"failed":"There is a message for it that was not sent. Send or clear it first."}}),
+                    json!({"ok":{"failed":"A message, file or answer was not sent. Send or clear it first."}}),
                 );
             }
         }
