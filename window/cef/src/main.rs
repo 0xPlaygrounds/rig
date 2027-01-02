@@ -41,6 +41,21 @@ fn run() -> Result<ExitCode, String> {
     if smoke() {
         return smoke_test(args.as_main_args(), &mut app);
     }
+    if blocked() {
+        eprintln!(
+            "rig-window-cef: this system does not let the window shut its page in, so it is not \
+             opened. The page opens in your browser."
+        );
+        let opens = std::process::Command::new("xdg-open")
+            .arg(page_file(false)?)
+            .status();
+        let opens = opens.map_err(|why| why.to_string())?;
+        return Ok(if opens.success() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
     let home = home()?.join("window");
     let settings = Settings {
         // Without it the program has to be owned by root, or the kernel has to allow namespaces.
@@ -196,6 +211,14 @@ wrap_render_handler! {
     }
 }
 
+/// Whether this system keeps Chromium from shutting its pages in, as Ubuntu does. No window is
+/// opened then: a page that an agent wrote would run with all that the person may do.
+fn blocked() -> bool {
+    let on = |name: &str| std::fs::read_to_string(format!("/proc/sys/{name}")).unwrap_or_default();
+    on("kernel/apparmor_restrict_unprivileged_userns").trim() == "1"
+        || on("user/max_user_namespaces").trim() == "0"
+}
+
 /// The home that the node belongs to.
 fn home() -> Result<PathBuf, String> {
     let set = std::env::var_os("RIG_HOME").map(PathBuf::from);
@@ -203,10 +226,10 @@ fn home() -> Result<PathBuf, String> {
     set.or_else(usual).ok_or_else(|| "no home".to_owned())
 }
 
-/// Asks the node for its page, or for the one that is built in. The address has a code that
-/// works once, so it comes in a private file and is never on a command line.
-fn address(built_in: bool) -> Result<Url, String> {
-    let open = || -> std::io::Result<String> {
+/// Asks the node for its page, or for the one that is built in. It comes in a private file, as
+/// its address has a code that works once, which no list of processes may show.
+fn page_file(built_in: bool) -> Result<PathBuf, String> {
+    let open = || -> std::io::Result<PathBuf> {
         let home = home().map_err(std::io::Error::other)?;
         let mut node = UnixStream::connect(home.join("node/control.sock"))?;
         node.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -214,11 +237,14 @@ fn address(built_in: bool) -> Result<Url, String> {
         node.write_all(format!("{{\"open\":\"{which}\"}}\n").as_bytes())?;
         let mut file = String::new();
         BufReader::new(node).read_line(&mut file)?;
-        let file = file.trim().trim_matches('"');
-        std::fs::read_to_string(file)
+        Ok(file.trim().trim_matches('"').into())
     };
-    let page = open()
-        .map_err(|why| format!("the node does not answer ({why}). Start it with rig node serve"))?;
+    open().map_err(|why| format!("the node does not answer ({why}). Start it with rig node serve"))
+}
+
+/// The address in that file.
+fn address(built_in: bool) -> Result<Url, String> {
+    let page = std::fs::read_to_string(page_file(built_in)?).map_err(|why| why.to_string())?;
     let url = page
         .split("url=")
         .nth(1)
@@ -250,6 +276,8 @@ wrap_app! {
                 line.append_switch_with_value(Some(&name), Some(&value));
                 line.append_switch(Some(&CefString::from("enable-wayland-ime")));
             }
+            let [name, value] = ["class", "rig-window"].map(CefString::from);
+            line.append_switch_with_value(Some(&name), Some(&value));
             let [name, value] = ["password-store", "basic"].map(CefString::from);
             line.append_switch_with_value(Some(&name), Some(&value));
         }

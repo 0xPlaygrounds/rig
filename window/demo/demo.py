@@ -204,7 +204,7 @@ def main():
             sys.stdin.readline()
             return 0
         # One that is Rig's own asks the node itself.
-        return sp.call(sys.argv[1:] if 'rig-window' in sys.argv[1] else [*sys.argv[1:], address], env=ENV)
+        return sp.call(sys.argv[1:] if 'rig-window' in sys.argv[1] or 'measure' in sys.argv[1] else [*sys.argv[1:], address], env=ENV)
     finally:
         try:
             ask({'shutdown': True})
