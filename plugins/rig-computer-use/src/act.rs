@@ -228,6 +228,9 @@ pub fn answer(
         Act::Look => {
             if let Some(name) = &args.screen {
                 let (all, on) = desk.monitors()?;
+                if all.is_empty() {
+                    return Err("there is only the one screen here".to_owned());
+                }
                 let names: Vec<_> = all.iter().map(|it| it.name.as_str()).collect();
                 let found = all.iter().find(|it| it.name.eq_ignore_ascii_case(name));
                 let found = found.ok_or_else(|| {
