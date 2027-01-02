@@ -1,0 +1,33 @@
+# Temporary: pictures of the page. On this branch alone.
+name: Page shots
+on:
+  push:
+    branches: [nodes/page-shots]
+permissions:
+  contents: read
+jobs:
+  shots:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - run: |
+          export LAB=/tmp/demo
+          mkdir "$LAB"
+          bash scripts/daemon/build.sh
+          python3 -m venv "$LAB/python"
+          "$LAB/python/bin/pip" install -q playwright
+          "$LAB/python/bin/playwright" install --with-deps firefox
+          sudo apt-get install -y --no-install-recommends xvfb xauth imagemagick fonts-dejavu
+          timeout 900 xvfb-run -a -s '-screen 0 1500x1100x24' "$LAB/python/bin/python" -u scripts/daemon/shots.py || {
+            find "$LAB" -name "*.log" -exec tail -30 {} \;
+            exit 1
+          }
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: page-shots
+          path: shots
