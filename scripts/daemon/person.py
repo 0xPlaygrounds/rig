@@ -282,6 +282,7 @@ def news():
         ('the list of agents', lambda: command('T'), lambda: over('.agent-switch'), True),
         ('the question', lambda: command('E'), lambda: control('Confirmation').get_by_role('button', name='End the session', exact=True), False),
     ]
+    offers = lambda: control('Confirmation').get_by_role('button', name=re.compile('^Show '))
     told = lambda: frame().locator('#notices').inner_text()
     writes = lambda: frame().locator('body').evaluate("() => document.activeElement.value ?? ''")
     wrong = []
@@ -308,6 +309,8 @@ def news():
                 # It is held still until something is open, as one is that has much to put away.
                 held, = [row['pid'] for row in roster() if row['id'] != first['id']]
                 frame().locator('#agents button').filter(has_not_text='homestead').click()
+                # Who got there by himself needs no offer any more.
+                expect(offers()).to_have_count(0)
                 sure = control('Confirmation').get_by_role('button', name='End the session', exact=True)
                 # A busy machine may have to be asked again, and the page says so.
                 for _ in range(5):
@@ -392,8 +395,8 @@ def news():
             if row['id'] != first['id']:
                 sp.run([a.env['CROSS_RIG'], 'node', 'stop', row['id'], '--yes'], env=a.env, check=True, stdout=sp.DEVNULL)
         expect(tabs()).to_have_count(1, timeout=20000)
-        if control('Confirmation').is_visible():
-            press('Escape')
+        # Nor does anybody for what is gone.
+        expect(offers()).to_have_count(0)
     name.unlink()
     assert not wrong, wrong
     print('PASS news that comes by itself leaves a list, a form and a question as they are')
@@ -528,6 +531,16 @@ def person():
         control('Confirmation').get_by_role('button', name='All right', exact=True).click()
         expect(box()).to_have_value('not sent')
         box().fill('')
+    # What stands in the way of ending the session is named, and can be gone to.
+    frame().locator('#agents button').first.click()
+    box().fill('left behind')
+    frame().locator('#agents button').last.click()
+    command('E')
+    expect(control('Confirmation')).to_contain_text('It is with house · PleaseRun the roof')
+    control('Confirmation').get_by_role('button', name='Show it', exact=True).click()
+    expect(box()).to_have_value('left behind')
+    box().fill('')
+    frame().locator('#agents button').last.click()
     for left in (2, 1):
         command('x') if left == 2 else page.keyboard.press('F9')
         wait(lambda: len(roster()[0]['agents']) == left)
@@ -653,6 +666,12 @@ def picks(first):
         if '"made"' in answer.text():
             time.sleep(3)
         route.fulfill(response=answer)
+    # What was written to it long ago and never sent is in its way.
+    expect(box()).to_have_value('half a tho')
+    command('E')
+    expect(control('Confirmation')).to_contain_text('It is with house · PleaseRun the roof')
+    assert len(roster()) == 1
+    box().fill('')
     ends(0)
     page.route('**/call', late)
     begins('house')

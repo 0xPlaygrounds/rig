@@ -445,7 +445,7 @@ with sync_playwright() as play:
         words(page, line)
         commands(page, line)
         ends(page)
-        many = open_.new_page(viewport={'width': 1000, 'height': 560})
+        many = open_.new_page(viewport={'width': 1000, 'height': 560}, has_touch=True)
         many.add_init_script(RIG)
         many.goto(page.url)
         many.wait_for_function('() => !!globalThis.hear')
@@ -459,6 +459,12 @@ with sync_playwright() as play:
             check(f'{way} goes round to number {which}', here.inner_text().startswith(f'{which}:'), here.inner_text())
             inside, around = here.bounding_box(), row.bounding_box()
             check(f'of thirty agents the one in sight is in the row that is seen, after {way}', around['y'] <= inside['y'] and inside['y'] + inside['height'] <= around['y'] + around['height'] + 1, (here.inner_text(), inside, around))
+        row.evaluate('it => { it.scrollTop = 99 }')
+        was = row.evaluate('it => it.scrollTop')
+        world(many, *(agent(f'n{i}', f'an agent with a long name, number {i}', i) for i in range(1, 31)))
+        many.wait_for_timeout(100)
+        check('the row is scrolled by a finger, and news leaves it there', was > 0 and row.evaluate('it => it.scrollTop') == was, (was, row.evaluate('it => it.scrollTop')))
+        check('and a name is high enough for a finger', many.locator('#agents button').first.bounding_box()['height'] >= 30)
         waits = lambda does, before=lambda: None: (before(), many.evaluate("import('./asked.js').then(({ asked }) => { window.still = asked() })"), does(), many.evaluate('still()'))[3]
         down, up, press = many.keyboard.down, many.keyboard.up, many.keyboard.press
         tells = lambda what: many.evaluate(what)

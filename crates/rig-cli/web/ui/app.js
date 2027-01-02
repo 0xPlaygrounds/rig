@@ -320,11 +320,8 @@ let told = false
 
 /** Says which agent is shown, and offers to stop it while it works. */
 let [busy, runs] = [false, null]
-/** Which button was brought into sight last, and among how many. */
-let inRow
 function mark() {
   for (const [key, button] of buttons) { button.setAttribute('aria-current', key === target); const its = agents.find(agent => agent.target === key); if (its) kit(button, its) }
-  if (inRow !== (inRow = `${buttons.size} ${target}`)) buttons.get(target)?.scrollIntoView({ block: 'nearest' })
   const agent = agents.find(agent => agent.target === target) ?? {}
   ;[busy, runs] = [agent.busy, agent.turn ?? null]
   $('talk').hidden = target === null || target === fox || agent.state === 'Unknown'
@@ -520,10 +517,10 @@ const page = {
   /** The rows of the conversation in sight, as Rig told them. */
   get rows() { return view?.seen.map(told => JSON.parse(told)) ?? [] },
   unsent(agent, session) {
-    return agents.some(({ target, group }) => {
+    return agents.find(({ target, group }) => {
       if (session ? group !== agent.group : target !== agent.target) return false
-      const line = box.all.get(target)
-      return line?.value.trim() || line?.uploads?.length || line?.answer
+      const line = box.of(target)
+      return line.value.trim() || line.uploads?.length || line.answer
     })
   },
   /** The line to write in, and a way to write there as the person would. */

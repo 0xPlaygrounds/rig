@@ -165,8 +165,8 @@ pre, code, .tool { font-variant-ligatures: none; }
   /* Above the extended hit areas of the status buttons below. */
   #line button { position: relative; z-index: 1; padding: 0 1ch; }
   #send { display: block; color: var(--warm); font-weight: 700; }
-  #agents { overflow: visible; padding-bottom: 6px; }
-  #agents button::after { content: ""; position: absolute; inset: -8px 0 -10px; }
+  #agents { --high: calc(var(--row) + 14px); max-height: calc(2 * var(--high)); }
+  #agents button { height: var(--high); }
   #status { overflow: visible; }
   #status button { position: relative; }
   #status button::after { content: ""; position: absolute; inset: -10px -1ch -6px; }

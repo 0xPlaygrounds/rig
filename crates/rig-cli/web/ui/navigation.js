@@ -2,14 +2,17 @@
 import { form } from './list.js'
 
 export function navigation(page) {
-  let open
+  const bar = page.$('agents')
+  let open, seen
+  const scroll = () => bar.querySelector('[aria-current=true]')?.scrollIntoView({ block: 'nearest' })
   function mark() {
     if (open && open.target !== page.target) open.close()
-    const bar = page.$('agents')
-    const button = bar.querySelector('[aria-current=true]')
-    button?.scrollIntoView({ block: 'nearest' })
+    // Not with every news, or nobody could look at the others in the row.
+    const now = `${bar.childElementCount} ${page.target}`
+    if (now !== seen) scroll()
+    seen = now
   }
-  new ResizeObserver(mark).observe(page.$('agents'))
+  new ResizeObserver(scroll).observe(bar)
   function choose(all, sending = false) {
     open?.close()
     const panel = page.row('agent-switch', '')
