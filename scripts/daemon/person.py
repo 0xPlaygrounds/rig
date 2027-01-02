@@ -157,6 +157,16 @@ def small(what, does, *given):
         box().fill('')
 
 
+def known(what, does):
+    """A fault that is known and named. It does not make the run red, and says so once it is gone."""
+    try:
+        does()
+    except Exception as why:
+        print('KNOWN', what, '|', ' '.join(str(why).split())[:300], flush=True)
+    else:
+        print('REPAIRED', what, '| make it a step like the others', flush=True)
+
+
 def commands_of_the_session():
     page.keyboard.press('/')
     page.keyboard.type('help')
@@ -202,6 +212,18 @@ def renames():
     expect(frame().locator('.over')).to_have_count(0, timeout=15000)
     has_the_keys('page', 'after a rename')
     print('PASS a new name is in the row, and the form is closed')
+
+
+def rename_without_a_pause():
+    """What is typed at once after a command that opens a field belongs to the field. Known to miss until
+    the keys live in one document: it lands in the message box, and Enter sends it."""
+    command('r')
+    page.keyboard.type('thatcher')
+    page.keyboard.press('Enter')
+    expect(tabs().filter(has_text='thatcher').first).to_be_visible(timeout=6000)
+    expect(frame().locator('.over')).to_have_count(0, timeout=6000)
+    assert any(row.get('name') == 'thatcher' for row in roster()), roster()
+    print('PASS a name typed without a pause is the name')
 
 
 def no_name():
@@ -491,6 +513,8 @@ try:
         try:
             person()
             small('touch', on_touch, browser)
+            # Last, as a miss sends what was typed to an agent.
+            known('a name typed without a pause after Ctrl+B r', rename_without_a_pause)
         except BaseException:
             page.screenshot(path='page.png')
             print('commands:', page.locator('#commands').is_visible(), '| bar:', page.locator('#bar').inner_text())
