@@ -3,10 +3,10 @@ import json
 import subprocess as sp
 from lab import LAB, Machine, pair, wait
 from pathlib import Path
-from model import serve
+from model import offers, requests, serve
 
 
-def notifications(machine, run, session, new):
+def window(machine, run, session, new):
     from playwright.sync_api import sync_playwright, expect
     log = LAB/'notified'
     log.write_text('')
@@ -15,7 +15,7 @@ def notifications(machine, run, session, new):
         page = browser.new_page()
         page.goto(Path(a.ask({'open': 'current'})).as_uri(), wait_until='commit')
         frame = page.frame_locator('iframe.shown')
-        tabs = frame.locator('#agents button')
+        tabs = frame.locator(f'#agents button[title^="{machine.name} /"]')
         expect(tabs).to_have_count(2, timeout=20000)
         tabs.filter(has_text='billing api').click()
         background = tabs.filter(has_text='Flour Mill')
@@ -37,6 +37,12 @@ def notifications(machine, run, session, new):
         (folder/'release').unlink()
         run('send', session, 'PleaseRun a second time', new)
         expect(background).to_have_attribute('data-state', 'Working', timeout=15000)
+        wait(lambda: len((folder/'began').read_text().splitlines()) == 2, 15)
+        queued = run('call', session, body=dict(op='run', line='/update'))
+        assert 'rig updates and restarts once' in str(queued), queued
+        cancelled = run('call', session, body=dict(op='run', line='/update cancel'))
+        assert 'Queued update cancelled.' in str(cancelled), cancelled
+        print('PASS', machine.name, 'queued and cancelled /update during held work', flush=True)
         (folder/'release').touch()
         expect(background).to_have_attribute('data-state', 'Done', timeout=15000)
         page.wait_for_timeout(1500)
@@ -46,11 +52,140 @@ def notifications(machine, run, session, new):
         ask()
         assert log.read_text().count('asks') == 1, log.read_text()
         answer()
+        for index in range(18):
+            result = run('call', session, body=dict(op='create_agent', name=f'Bakery helper {index}', folder=''))
+            assert result.get('ok'), result
+        expect(tabs).to_have_count(20, timeout=15000)
+        def choose(key, name):
+            frame.locator('#line textarea:visible').press('Control+b')
+            expect(page.locator('#commands')).to_be_visible()
+            page.keyboard.press(key)
+            panel = frame.locator('.agent-switch')
+            expect(panel).to_be_visible()
+            panel.locator('input').fill(name)
+            panel.locator('input').press('Enter')
+            shown = frame.locator('#agents [aria-current=true]')
+            expect(shown).to_contain_text(name)
+            expect(shown).to_be_in_viewport(ratio=0.95)
+        choose('A', 'Bakery helper 17')
+        choose('T', 'billing api')
+        line = frame.locator('#line textarea:visible')
+        line.fill('draft for billing')
+        line.press('Control+b')
+        expect(page.locator('#commands')).to_be_visible()
+        page.keyboard.press('s')
+        panel = frame.locator('.agent-switch')
+        expect(panel).to_be_visible()
+        panel.locator('input').fill(machine.name + ' Flour Mill')
+        panel.locator('input').press('Enter')
+        message = panel.locator('textarea')
+        work = f'Deliver bread for {machine.name}'
+        message.fill(work)
+        message.press('Enter')
+        wait(lambda: any(work in turn[-1] and 'PleaseRun in your folder' in turn[0] for turn in requests), 15)
+        expect(frame.locator('#agents [aria-current=true]')).to_contain_text('billing api')
+        expect(line).to_have_value('draft for billing')
+        print('PASS', machine.name, 'sent to another agent without switching or replacing the draft', flush=True)
+        print('PASS', machine.name, 'Ctrl+B A and T select visible agents among twenty', flush=True)
+        line.fill('')
+        def slash(name):
+            line.press('/')
+            page.locator('#find').fill(name)
+            page.locator('#list [role=option]').filter(has_text='/'+name).first.click(timeout=10000)
+
+        slash('help')
+        panel = frame.locator('.session-command')
+        expect(panel.locator('.reply')).to_contain_text('/fruit')
+        panel.get_by_text('Close', exact=True).click()
+        slash('fruit')
+        question = frame.locator('.session-question')
+        expect(question).to_contain_text('Which fruit?')
+        question.get_by_text('Pear', exact=True).click()
+        question.get_by_placeholder('Your answer').fill('with sugar')
+        question.get_by_text('Answer', exact=True).click()
+        expect(question).not_to_be_visible()
+        slash('picked')
+        expect(panel.locator('.reply')).to_contain_text('p: with sugar')
+        panel.get_by_text('Close', exact=True).click()
+        def key(k):
+            line.press('Control+b')
+            expect(page.locator('#commands')).to_be_visible()
+            page.keyboard.press(k)
+        def models():
+            slash('model')
+            command = frame.get_by_label('Command', exact=True)
+            command.fill('/model')
+            command.press('Enter')
+            menu = frame.locator('.session-picker')
+            expect(menu).to_be_visible()
+            return menu
+        models().locator('input').press('Escape')
+        expect(frame.locator('.session-picker')).not_to_be_visible()
+        menu = models()
+        menu.get_by_role('option').filter(has_text='ollama/qwen3 ').first.click()
+        expect(menu).not_to_be_visible()
+        wait(lambda: run('call', session, body=dict(op='model_options'))['ok']['model'] == 'ollama/qwen3', 10)
+        print('PASS', machine.name, 'cancel then choose a model from a live slash picker', flush=True)
+        line.fill('keep this text')
+        key('w')
+        menu = frame.locator('.session-picker')
+        expect(menu).to_be_visible()
+        menu.get_by_role('option').filter(has_text='bakery').first.click()
+        terminal = frame.locator('.held-terminal')
+        expect(terminal).to_be_visible()
+        terminal.press('h')
+        terminal.press('i')
+        terminal.press('Enter')
+        expect(terminal).to_contain_text('hi')
+        attachment = run('call', session, body=dict(op='terminal'))['ok']['terminal']
+        assert attachment['name'] == 'bakery'
+        assert 'error' in run('call', session, body=dict(op='terminal_key', id='expired', key='z'))
+        terminal.press('Control+b')
+        expect(page.locator('#commands')).to_be_visible()
+        page.keyboard.press('W')
+        expect(terminal).not_to_be_visible()
+        assert 'error' in run('call', session, body=dict(op='terminal_paste', id=attachment['id'], text='late'))
+        expect(line).to_have_value('keep this text')
+        line.fill('')
+        print('PASS', machine.name, 'held terminal input and return to draft', flush=True)
+        slash('agents')
+        command = frame.get_by_label('Command', exact=True)
+        command.fill('/agents --all')
+        command.press('Enter')
+        menu = frame.locator('.session-picker')
+        expect(menu).to_be_visible()
+        menu.get_by_role('option').filter(has_text='Flour Mill').first.click()
+        expect(frame.locator('#agents [aria-current=true]')).to_contain_text('Flour Mill')
+        choose('T', 'billing api')
+        print('PASS', machine.name, 'an /agents --all selection changes the displayed agent', flush=True)
+        key('r')
+        name = frame.get_by_label('Rename agent', exact=True)
+        name.fill('Flour Office')
+        name.press('Enter')
+        expect(frame.locator('.agent-profile')).not_to_be_visible()
+        expect(tabs.filter(has_text='Flour Office')).to_have_count(1)
+        key('m')
+        model = frame.get_by_label('Model', exact=True)
+        model.fill('ollama/qwen3')
+        model.press('Enter')
+        expect(frame.locator('.agent-profile')).not_to_be_visible()
+        key('t')
+        frame.get_by_label('New agent name').fill('Window baker')
+        folder = frame.get_by_label('Working directory')
+        folder.fill('other folder')
+        folder.press('Enter')
+        expect(frame.locator('#agents [aria-current=true]')).to_contain_text('Window baker', timeout=15000)
+        print('PASS', machine.name, 'Chromium /help, question, answer, rename, model, named agent', flush=True)
+        previous = run('list')[0]
+        key('R')
+        wait(lambda: any(s['id'] == session and s['pid'] != previous['pid'] for s in run('list')), 90)
+        print('PASS', machine.name, 'Ctrl+B R reloads in the same session', flush=True)
         browser.close()
         print('PASS', machine.name, 'one notification for an unseen question and a completed turn, none when disabled', flush=True)
 
 
 def scenario():
+    sp.run(['cargo', 'build', '--locked', '-p', 'rig-workspaces', '--no-default-features', '--bin', 'rig-hold'], check=True)
     fixture = LAB/'questions'
     fixture.mkdir()
     harness = Path.cwd()/'crates/rig-harness'
@@ -66,8 +201,12 @@ rig-harness = {{ path = "{harness}" }}
 ''')
     (fixture/'questions.rs').write_bytes(Path(__file__).with_name('questions.rs').read_bytes())
     for owner in (a, b):
+        settings = owner.home/'settings.toml'
+        settings.write_text(settings.read_text().replace('enable = [', 'enable = ["rig_basics::agent_picker::AgentPickerPlugin", "rig_basics::orchestrator::OrchestratorPlugin", '))
         with (owner.home/'settings.toml').open('a') as settings:
             settings.write(f'\n[[plugins.extra]]\ncrate = "questions"\npath = "{fixture}"\nplugin = "questions::Questions"\n')
+            settings.write(f'\n[[plugins.extra]]\ncrate = "rig-workspaces"\npath = "{Path.cwd()}/plugins/rig-workspaces"\nplugin = "rig_workspaces::WorkspacesPlugin"\n')
+        sp.run([Path.cwd()/'target/debug/rig-hold', 'start', 'bakery', '--', '/bin/cat'], cwd=owner.work, env=owner.env, check=True)
         sp.run([owner.env['CROSS_RIG'], 'build'], cwd=owner.work, env=owner.env, check=True)
     pair(a, b)
     peer = a.ask({'status': True})['peers'][0][0]
@@ -90,6 +229,15 @@ rig-harness = {{ path = "{harness}" }}
             return run('call', row['id'], body=dict(op=op, **fields))
 
         try:
+            controls = call('run', line='/controls screen on')
+            assert 'unavailable' in str(controls), controls
+            assert 'unavailable' in str(call('run', line='/controls'))
+            probe = f'Inspect screen grants on {machine.name}'
+            run('send', row['id'], probe)
+            tools = wait(lambda: next((v for k, v in offers.items() if probe in k), None), 15)
+            assert not tools.intersection({'look', 'type_text', 'press_keys', 'switch_agent'}), tools
+            assert 'this screen: off' in str(call('run', line='/controls screen off'))
+            print('PASS', machine.name, 'screen grant reports unavailable in a held terminal', flush=True)
             listing = call('commands')
             assert any(c['name'] == '/help' and c['help'] for c in listing.get('ok', {}).get('commands', [])), listing
             answer = call('run', line='/help')
@@ -109,6 +257,22 @@ rig-harness = {{ path = "{harness}" }}
             writing = call('writing')['ok']
             assert writing['before'] == [] and isinstance(writing['keys'], dict), writing
             print('PASS', machine.name, 'files, helpers and what the line goes by', flush=True)
+            assert 'ok' in call('run', line='/model')
+            picker = call('picker')['ok']['picker']
+            assert picker['title'] == 'Model'
+            assert all('command' not in item for item in picker['items'])
+            which = dict(id=picker['id'], revision=picker['revision'])
+            assert call('choose', **which, items=['bad'])['error']['why'] == 'invalid'
+            assert call('cancel', id=picker['id'], revision='old')['error']['why'] == 'gone'
+            assert call('cancel', **which) == {'ok': {}}
+            assert 'ok' in call('run', line='/model')
+            second = call('picker')['ok']['picker']
+            assert call('cancel', **which)['error']['why'] == 'gone'
+            item = next(i for i in second['items'] if i['label'].startswith('ollama/qwen3-coder '))
+            assert call('choose', id=second['id'], revision=second['revision'], items=[item['id']]) == {'ok': {}}
+            assert call('picker')['ok']['picker'] is None
+            assert call('model_options')['ok']['model'] == 'ollama/qwen3-coder'
+            print('PASS', machine.name, 'live model picker, cancel and stale selection', flush=True)
             assert 'ok' in call('run', line='/fruit')
             result = call('question')
             assert 'ok' in result, result
@@ -159,7 +323,7 @@ rig-harness = {{ path = "{harness}" }}
             assert 'error' in call('create_agent', name='bad', folder='missing')
             assert len(run('list')[0]['agents']) == 2
             print('PASS', machine.name, 'named agent, own working directory', flush=True)
-            notifications(machine, run, row['id'], new['agent'])
+            window(machine, run, row['id'], new['agent'])
         except (AssertionError, sp.CalledProcessError) as error:
             failed.append((machine.name, str(error)))
         finally:

@@ -28,7 +28,10 @@ rig-harness's public API. Each plugin is its own name in `[plugins]` of
   conversations. The sender hears about questions and results. `/controls rig on`
   allows running slash commands, including reload and settings changes.
   `/controls screen on` allows reading and operating the terminal view when
-  present. Use `off` to revoke a set. Only grant these to trusted agents.
+  present. For a detached node owner or a session without a terminal,
+  `/controls` reports this grant
+  as unavailable. It does not give an agent control of the browser window.
+  Use `off` to revoke a set. Only grant these to trusted agents.
   A restored legacy orchestrator gets all three once and keeps its history;
 - `agent_picker`: `/agents` for orchestrators and active workers, `/agents --all`
   to include idle and finished workers

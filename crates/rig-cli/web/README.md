@@ -134,6 +134,24 @@ Each command has `name` (including the slash), `help`, and `args` (whether
 it accepts text). `notices` contains immediate replies, not the eventual
 result of background work. A lost reply may leave the result uncertain.
 
+When a command opens a picker, type to filter it, press Enter to choose,
+or Escape to cancel. In a part, call `page.checkPicker(target)` after a
+command to show its choices. For a page of your own, read `picker` (null
+when closed) and send the returned item IDs with the same revision:
+
+```js
+const { picker } = await rig.call(target, { op: 'picker' })
+if (picker) {
+  const { id, revision } = picker
+  await rig.call(target, { op: 'cancel', id, revision })
+}
+```
+
+For `choose`, include `items` (an array of IDs) and, if the picker accepts
+free text, optional `text`. A changed list refuses an older selection.
+When `/agents` selects an agent, `choose` returns `show`, the target key
+for a page to display. Only the window that made the choice follows it.
+
 ## Questions
 
 `await rig.call(target, {op:'question'})` returns `question`, null or the oldest
@@ -207,3 +225,23 @@ when a background agent asks a question or finishes work. The message
 names the agent, not the content of the question. Set `notify = false`
 under `[multiplexer]` on the session machine to disable this. Linux needs
 `notify-send` and a notification service in the window node's environment.
+
+## Agent and workspace keys
+
+After Ctrl+B, `T` lists agents and active helpers. `A` includes idle helpers.
+Filter by machine, name, number or status. `s` picks a destination for a
+literal message without leaving the current agent or changing its draft.
+`R` runs `/reload` on the selected session. Use `/update` from the command
+list when that session provides it.
+
+With `rig-workspaces` enabled on the owner, `w` opens the workspace picker,
+`{` and `}` step through workspaces and `W` detaches. The window shows the
+owner's active held terminal. The terminal and window share the workspace,
+not independent copies. A paired page with access to the session can read
+it and send input. Do not enter secrets in a shared terminal.
+
+`rig.call(target, {op: 'terminal'})` gives `terminal`, either null or an
+object with `name`, `id` and visible `text`. Send the same `id` with
+`terminal_key` (`key` in Rig notation), `terminal_paste` (`text`) or
+`terminal_size` (`cols`, `rows`). A detached view cannot send input to the
+next attachment.

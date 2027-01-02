@@ -56,6 +56,20 @@ pub struct Cursor {
 pub enum SessionCommand {
     Commands,
     Work,
+    Terminal,
+    TerminalKey {
+        id: String,
+        key: String,
+    },
+    TerminalPaste {
+        id: String,
+        text: String,
+    },
+    TerminalSize {
+        id: String,
+        cols: u16,
+        rows: u16,
+    },
     Run {
         line: String,
     },
@@ -63,6 +77,18 @@ pub enum SessionCommand {
         name: String,
         #[serde(default)]
         session: bool,
+    },
+    Picker,
+    Choose {
+        id: String,
+        revision: String,
+        #[serde(default)]
+        items: Vec<String>,
+        text: Option<String>,
+    },
+    Cancel {
+        id: String,
+        revision: String,
     },
     ModelOptions,
     Model {
@@ -92,7 +118,12 @@ impl SessionCommand {
     pub fn capability(&self) -> u64 {
         match self {
             Self::Commands | Self::Run { .. } => 1,
+            Self::Terminal
+            | Self::TerminalKey { .. }
+            | Self::TerminalPaste { .. }
+            | Self::TerminalSize { .. } => 32,
             Self::Work => 64,
+            Self::Picker | Self::Choose { .. } | Self::Cancel { .. } => 4,
             Self::Question | Self::Answer { .. } => 8,
             Self::Rename { .. } | Self::ModelOptions | Self::Model { .. } => 16,
             Self::Tree | Self::Complete { .. } | Self::Writing => 2,
@@ -109,6 +140,8 @@ impl SessionCommand {
                 | Self::Tree
                 | Self::Complete { .. }
                 | Self::Writing
+                | Self::Terminal
+                | Self::Picker
         )
     }
 }

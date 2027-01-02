@@ -12,6 +12,8 @@ import { panels } from './panels.js'
 import { create } from './create.js'
 import { kin } from './kin.js'
 import { line } from './line.js'
+import { navigation } from './navigation.js'
+import { terminal } from './terminal.js'
 
 export const parts = [
   selection,
@@ -24,4 +26,6 @@ export const parts = [
   create,
   kin,
   line,
+  navigation,
+  terminal,
 ]

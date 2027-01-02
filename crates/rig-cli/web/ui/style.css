@@ -238,3 +238,14 @@ pre, code, .tool { font-variant-ligatures: none; }
 #files > div { padding: 0 1ch 0 3ch; line-height: var(--row); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--grey); cursor: pointer; }
 #files > [aria-selected=true] { background: var(--band); color: var(--text); }
 @media (any-pointer: coarse) { #files > div { line-height: calc(1.6 * var(--row)); } #kin button { height: calc(1.4 * var(--row)); } }
+
+.agent-switch { padding: 1ch var(--edge); }
+.agent-switch textarea, .agent-switch input { width: 100%; background: var(--band); }
+.agent-switch .items { max-height: 40vh; overflow-y: auto; }
+.agent-switch button { display: block; width: 100%; text-align: left; white-space: pre-wrap; }
+.agent-switch button:hover { background: var(--band); }
+.agent-switch [aria-selected=true] { color: var(--warm); font-weight: bold; }
+
+.held-terminal.over { position: fixed; inset: 0 0 calc(3 * var(--row)); max-height: none; z-index: 2; display: flex; flex-direction: column; }
+.held-terminal .title { color: var(--warm); }
+.held-terminal .output { flex: 1; min-height: 0; white-space: pre; overflow: auto; }

@@ -41,6 +41,10 @@ impl TerminalEmulator {
         self.parser.process(bytes);
     }
 
+    pub(super) fn text(&self) -> String {
+        self.parser.screen().contents()
+    }
+
     // A program that clears its screen has still taken ownership of it.
     pub(super) fn has_output(&self) -> bool {
         self.has_output

@@ -1,9 +1,14 @@
 // The session chooses the commands. Arguments and replies never enter a draft.
+import { pickers } from './pickers.js'
+
 export function sessionCommands(page) {
+  const menus = pickers(page)
+  page.checkPicker = menus.check
   const commands = []
   let current, close, request
   function mark() {
     if (!page.call) return
+    menus.mark()
     const target = page.target
     if (current === target) return
     current = target
@@ -40,6 +45,7 @@ export function sessionCommands(page) {
       try {
         const { notices } = await page.call(target, { op: 'run', line: line.value.trim() })
         if (close !== dismiss) return
+        menus.check(target)
         if (!notices.length) return dismiss()
         output.textContent = notices.join('\n')
         run.hidden = true

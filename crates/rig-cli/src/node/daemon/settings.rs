@@ -30,8 +30,27 @@ impl Desk {
                 id,
                 command,
             };
-            return match self.ask(Request { target, op }).await {
-                Ok(Reply::Command(data)) => Ok(data),
+            return match self
+                .ask(Request {
+                    target: target.clone(),
+                    op,
+                })
+                .await
+            {
+                Ok(Reply::Command(mut data)) => {
+                    if let Some(agent) = data
+                        .get("ok")
+                        .and_then(|ok| ok.get("show"))
+                        .and_then(Value::as_str)
+                    {
+                        let shown = Target {
+                            agent: agent.to_owned(),
+                            ..target
+                        };
+                        data = json!({"ok":{"show":rig_nodes::Page::key_of(&shown)}});
+                    }
+                    Ok(data)
+                }
                 Ok(Reply::Rejected(Reject::Missing | Reject::Stale)) => {
                     refused("gone", "Pick the agent again.")
                 }
