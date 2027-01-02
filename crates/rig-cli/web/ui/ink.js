@@ -223,4 +223,4 @@ export function head(canvas, g, ink, ground, awake) {
   pen.fillRect(8, top + 5, 1, 1)
 }
 
-export { GENES, INK, breed, read, traits, viable }
+export { BOX, breed, drawInk, GENES, INK, Pix, read, traits, viable }
