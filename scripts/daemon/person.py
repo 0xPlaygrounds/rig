@@ -54,18 +54,63 @@ def command(key):
     page.keyboard.press(key)
 
 
-def keeps_the_keys():
-    """The list of commands has the keys though the page takes the focus."""
-    page.keyboard.press('Control+b')
-    expect(page.locator('#commands')).to_be_visible()
+def has_the_keys(who, after):
+    """A bare key lands with `who`: the page, the form, the search of the list, or the list, which takes it and writes nothing."""
+    # Long enough for a hand, and no locator, as that would put the focus where it ought to be.
+    page.wait_for_timeout(150)
+    read = lambda: dict(page=box().input_value(), form=page.input_value('#folder'), find=page.input_value('#find'))
+    before = read()
+    page.keyboard.press('q')
+    page.wait_for_timeout(50)
+    got = [name for name, text in read().items() if text == before[name] + 'q']
+    assert got == ([] if who == 'list' else [who]), (after, 'wanted', who, 'got', got, page.evaluate('document.activeElement.id || document.activeElement.localName'))
+    if got:
+        page.keyboard.press('Backspace')
+    open_now = [page.locator(it).is_visible() for it in ('#commands', '#launch')]
+    assert open_now[0] == (who in ('list', 'find')), (after, open_now)
+
+
+def takes():
+    """A page that takes the focus, as its script can at any time."""
     box().evaluate('it => it.focus()')
-    page.wait_for_timeout(100)
-    page.keyboard.press('n')
-    expect(page.locator('#launch')).to_be_visible()
-    page.locator('#folder').press('Escape')
-    expect(page.locator('#launch')).to_be_hidden()
-    assert box().input_value() == ''
-    print('PASS the list of commands keeps the keys though the page takes them')
+
+
+def every_way():
+    """Whoever is open has the keys, else the page, by each way in and out, and also when the page takes them."""
+    press = page.keyboard.press
+    beside = lambda: page.mouse.click(300, 300)
+    form = lambda: (press('Control+b'), press('n'))
+    again = lambda: (page.reload(), box().wait_for())
+    ways = [
+        ('the list, Esc', [(lambda: press('Control+b'), 'list'), (lambda: press('Escape'), 'page')]),
+        ('the list, Ctrl+B', [(lambda: press('Control+b'), 'list'), (lambda: press('Control+b'), 'page')]),
+        ('the list, a click beside it', [(lambda: press('Control+b'), 'list'), (beside, 'page')]),
+        # The first one is to go to the session before, and there is only one.
+        ('the list, Enter on what cannot be done, then on what can', [(lambda: press('Control+b'), 'list'), (lambda: press('Enter'), 'list'), (lambda: press('0'), 'page')]),
+        ('the list, Enter', [(lambda: press('Control+b'), 'list'), (lambda: [press('ArrowDown') for _ in range(5)] + [press('Enter')], 'form'), (lambda: press('Escape'), 'page')]),
+        ('the list with its search, Esc', [(lambda: press('/'), 'find'), (lambda: press('Escape'), 'page')]),
+        ('the list, a reload', [(lambda: press('Control+b'), 'list'), (again, 'page')]),
+        ('the form, Esc', [(form, 'form'), (lambda: press('Escape'), 'page')]),
+        ('the form, a click in the page and back', [(form, 'form'), (beside, 'page'), (lambda: page.mouse.click(*middle('#folder')), 'form'), (lambda: press('Escape'), 'page')]),
+        ('the form, the list over it', [(form, 'form'), (lambda: press('Control+b'), 'list'), (lambda: press('Escape'), 'form'), (lambda: press('Escape'), 'page')]),
+        ('a click in the conversation', [(beside, 'page')]),
+        ('the form, a reload', [(form, 'form'), (again, 'page')]),
+    ]
+    for name, steps in ways:
+        for taken in (False, True):
+            has_the_keys('page', f'before {name}')
+            for at, (does, who) in enumerate(steps):
+                does()
+                if taken and who != 'page':
+                    page.wait_for_timeout(50)
+                    takes()
+                has_the_keys(who, f'{name}, step {at + 1}{", and the page took them" if taken else ""}')
+    print(f'PASS the keys are where they belong, by {len(ways)} ways in and out, each also with a page that takes them')
+
+
+def middle(what):
+    it = page.locator(what).bounding_box()
+    return it['x'] + it['width']/2, it['y'] + it['height']/2
 
 
 def uncovered(what):
@@ -124,7 +169,7 @@ def person():
     expect(box()).to_be_focused()
     no_numbers()
     print('PASS the form closes and the new session is in sight')
-    keeps_the_keys()
+    every_way()
 
     first, = roster()
     says('PleaseRun the roof')
@@ -164,6 +209,7 @@ def person():
     uncovered('the form was closed')
     begins(str(a.work/'house'), OTHER)
     # Somebody who writes meanwhile stays where they write.
+    box().click()
     box().fill('half a tho')
     page.locator('#bar button:text("Show it")').wait_for(timeout=90000)
     assert box().input_value() == 'half a tho'

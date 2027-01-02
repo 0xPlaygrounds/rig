@@ -38,3 +38,5 @@ iframe.shown { z-index: 1; pointer-events: auto; }
 #list [aria-disabled=true][aria-selected=true] { background: #2c2e35; }
 #why { padding: 0 1ch; }
 @media (any-pointer: coarse) { #list div { padding-block: 7px; } #corner button, #corner select, #launch input { min-height: 40px; } }
+/* A click beside the list is the tab's, and closes it. */
+body:has(#commands:not([hidden])) iframe { pointer-events: none; }

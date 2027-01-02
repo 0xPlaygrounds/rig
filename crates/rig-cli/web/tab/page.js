@@ -30,7 +30,7 @@ export async function open(src, use) {
     if (source !== frame.contentWindow || port || data !== 'rig') return
     const { port1, port2 } = new MessageChannel()
     port = port1
-    port.onmessage = ({ data: { n, value, error, action, command, then, fault, flood, ready: listens } }) => {
+    port.onmessage = ({ data: { n, value, error, action, command, then, touched, fault, flood, ready: listens } }) => {
       if (flood) { // and it says no more
         port.close()
         faults.push('It says too much')
@@ -40,6 +40,7 @@ export async function open(src, use) {
       if (listens) ready = true
       else if (command) use?.command(command, page)
       else if (then) use?.then(then, page)
+      else if (touched) use?.touched(page)
       else if (fault) { faults.push(fault); use?.fails(new Error(fault), page) }
       else if (action) {
         // As frame.js sends it. What is no JSON could not be told to Rig, nor anything after it.
