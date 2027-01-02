@@ -23,9 +23,10 @@ pub struct Sign {
 }
 
 impl Sign {
-    /// Has it appear with its first mood, keeping its pictures in `dir`.
-    pub fn appear(dir: &Path) -> Result<Self, String> {
-        let dir = dir.join("fox");
+    /// Has it appear on the screen `on` with its first mood, keeping its pictures in `dir`.
+    pub fn appear(dir: &Path, on: u32) -> Result<Self, String> {
+        // Of its own, as the one of another screen ends once its folder is gone.
+        let dir = dir.join(format!("fox-{on}"));
         fs::create_dir(&dir).map_err(text)?;
         for mood in Mood::ALL {
             let file = png(&picture(mood))?;
@@ -40,6 +41,7 @@ impl Sign {
             .arg(std::process::id().to_string())
             .arg((SIDE / SCALE).to_string())
             .arg(MARGIN.to_string())
+            .arg(on.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

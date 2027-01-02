@@ -1,4 +1,4 @@
-//! Seeing the main screen, through ScreenCaptureKit.
+//! Seeing a screen, through ScreenCaptureKit.
 
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -9,10 +9,7 @@ use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
-use objc2_core_foundation::CFRetained;
-use objc2_core_graphics::{
-    CGDisplayCopyDisplayMode, CGDisplayMode, CGMainDisplayID, kCGColorSpaceSRGB,
-};
+use objc2_core_graphics::{CGDirectDisplayID, kCGColorSpaceSRGB};
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
@@ -115,7 +112,7 @@ fn copy(picture: &CVPixelBuffer) -> Option<(Vec<u8>, [u32; 2])> {
     whole.then_some((pixels, [width as u32, height as u32]))
 }
 
-/// Follows the main screen: the system sends a picture whenever something on it changed.
+/// Follows a screen: the system sends a picture whenever something on it changed.
 pub struct Eye {
     stream: Retained<SCStream>,
     receiver: Retained<Receiver>,
@@ -140,7 +137,7 @@ fn reason(error: *mut NSError) -> String {
 }
 
 impl Eye {
-    pub fn open() -> Result<Self, String> {
+    pub fn open(on: CGDirectDisplayID) -> Result<Self, String> {
         let failed = |why: String| format!("macOS does not show the screen: {why}");
         let late = |_| failed("it did not answer in time".to_owned());
         let (tell, told) = channel();
@@ -156,17 +153,13 @@ impl Eye {
         unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&answer) };
         let Content(content) = told.recv_timeout(START).map_err(late)?.map_err(failed)?;
 
-        let main = CGMainDisplayID();
         // SAFETY: these only read.
         let displays = unsafe { content.displays() };
         let display = displays
             .iter()
-            .find(|display| unsafe { display.displayID() } == main);
-        let display = display.ok_or_else(|| failed("it has no main screen".to_owned()))?;
-        // In the screen's own pixels, of which a point may be several.
-        let mode: Option<CFRetained<CGDisplayMode>> = CGDisplayCopyDisplayMode(main);
-        let width = CGDisplayMode::pixel_width(mode.as_deref());
-        let height = CGDisplayMode::pixel_height(mode.as_deref());
+            .find(|display| unsafe { display.displayID() } == on);
+        let display = display.ok_or_else(|| failed("it has no such screen".to_owned()))?;
+        let [width, height] = super::pixels(on);
 
         let frames = Arc::new(Frames::default());
         let receiver = Receiver::alloc().set_ivars(frames);

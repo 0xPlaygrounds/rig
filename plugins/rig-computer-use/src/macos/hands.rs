@@ -3,11 +3,11 @@
 
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton,
-    CGScrollEventUnit,
+    CGDirectDisplayID, CGDisplayBounds, CGEvent, CGEventField, CGEventFlags, CGEventTapLocation,
+    CGEventType, CGMouseButton, CGScrollEventUnit,
 };
 
-use super::{MARK, bounds};
+use super::MARK;
 use crate::input::{Button, Held, Stroke, typed};
 
 /// The Mac's code for each key of a US keyboard, by Linux's.
@@ -100,6 +100,8 @@ const FLAGS: [(u32, u32, CGEventFlags); 4] = [
 ];
 
 pub struct Hands {
+    /// The screen they reach.
+    on: CGDirectDisplayID,
     at: CGPoint,
     /// Which mouse button is down.
     pressed: Option<Button>,
@@ -110,8 +112,9 @@ pub struct Hands {
 }
 
 impl Hands {
-    pub fn new() -> Self {
+    pub fn new(on: CGDirectDisplayID) -> Self {
         Self {
+            on,
             at: CGPoint::ZERO,
             pressed: None,
             flags: CGEventFlags::empty(),
@@ -124,7 +127,7 @@ impl Hands {
     pub fn theirs() -> Self {
         Self {
             mark: 0,
-            ..Self::new()
+            ..Self::new(super::display(0))
         }
     }
 
@@ -151,7 +154,7 @@ impl Hands {
 
     /// To a place in a picture of `size`.
     pub fn move_to(&mut self, at: [u32; 2], size: [u32; 2]) -> Result<(), String> {
-        let screen = bounds();
+        let screen = CGDisplayBounds(self.on);
         let [x, y] = at.map(f64::from);
         let [width, height] = size.map(|side| f64::from(side.max(1)));
         let to = CGPoint::new(

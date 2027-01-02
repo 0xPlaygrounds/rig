@@ -173,6 +173,8 @@ fn the_picture_is_of_the_screen_that_is_worked_on() {
 
     // A window that opens in front brings the picture to its screen.
     two.sway("focus output HEADLESS-1");
+    // Else it would open behind what fills the screen.
+    two.sway("fullscreen disable");
     let opened = agent.done(json!({"action": "open", "argv": ["foot"]}));
     says(&opened, LOW);
 }
@@ -275,7 +277,7 @@ fn a_screen_can_go_and_come_and_turn() {
     says(&agent.done(json!({"action": "look"})), turned);
     let theirs = two.scratch.join("theirs.png");
     let file = theirs.to_string_lossy();
-    run(&two.desktop.desk().host, "grim", &["-o", HIGH.0, &file]);
+    run(&two.desktop.desk().host, "grim", &["-s", "1", "-o", HIGH.0, &file]);
     sees_as_in(&agent, &theirs);
     agent.click([90, 1500]);
     assert_eq!(
