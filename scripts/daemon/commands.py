@@ -1,11 +1,30 @@
 """Window calls against a local owner and one reached through the paired link."""
 import json
 import subprocess as sp
-from lab import Machine, pair, wait
+from lab import LAB, Machine, pair, wait
+from pathlib import Path
 from model import serve
 
 
 def scenario():
+    fixture = LAB/'questions'
+    fixture.mkdir()
+    harness = Path.cwd()/'crates/rig-harness'
+    (fixture/'Cargo.toml').write_text(f'''[package]
+name = "questions"
+version = "0.1.0"
+edition = "2024"
+[lib]
+path = "questions.rs"
+[dependencies]
+bevy_ecs = "=0.20.1"
+rig-harness = {{ path = "{harness}" }}
+''')
+    (fixture/'questions.rs').write_bytes(Path(__file__).with_name('questions.rs').read_bytes())
+    for owner in (a, b):
+        with (owner.home/'settings.toml').open('a') as settings:
+            settings.write(f'\n[[plugins.extra]]\ncrate = "questions"\npath = "{fixture}"\nplugin = "questions::Questions"\n')
+        sp.run([owner.env['CROSS_RIG'], 'build'], cwd=owner.work, env=owner.env, check=True)
     pair(a, b)
     peer = a.ask({'status': True})['peers'][0][0]
     request = dict(node=peer, session='', agent='', op='Sessions')
@@ -21,7 +40,7 @@ def scenario():
                                               input=json.dumps(body), timeout=20))
 
         token = run('start', 'demo')['start']
-        row = wait(lambda: next((s for s in run('list') if s['start'] == token), None), 450)
+        row = wait(lambda: next((s for s in run('list') if s['start'] == token), None), 90)
 
         def call(op, **fields):
             return run('call', row['id'], body=dict(op=op, **fields))
@@ -34,6 +53,41 @@ def scenario():
             assert call('run', line='ordinary words')['error']['why'] == 'invalid'
             assert call('run', line='/missing-command')['error']['why'] == 'invalid'
             print('PASS', machine.name, 'session commands and notices', flush=True)
+            assert 'ok' in call('run', line='/fruit')
+            result = call('question')
+            assert 'ok' in result, result
+            question = result['ok']['question']
+            assert question['title'] == 'Which fruit?' and question['text'] == 'For the pie'
+            def answer(id, choice):
+                return call('answer', question=id, choices=[choice], text='with cream')
+            assert answer('expired', 'p')['error']['why'] == 'gone'
+            assert answer(question['id'], 'unknown')['error']['why'] == 'invalid'
+            assert 'ok' in answer(question['id'], 'p')
+            assert answer(question['id'], 'a')['error']['why'] == 'gone'
+            assert call('run', line='/picked')['ok']['notices'] == ['p: with cream']
+            assert 'ok' in call('run', line='/held-fruit')
+            approval = call('question')['ok']['question']
+            assert not approval['allowed']
+            fields = dict(question=approval['id'], choices=[approval['choices'][0]['id']])
+            assert call('answer', **fields)['error']['why'] == 'refused'
+            with (machine.home/'settings.toml').open('a') as settings:
+                settings.write('\n[page]\ntool_approvals = true\n')
+            assert call('question')['ok']['question']['allowed']
+            assert 'ok' in call('answer', **fields)
+            print('PASS', machine.name, 'only the live question, once; approval gated', flush=True)
+            result = call('rename', name='billing api')
+            assert 'ok' in result, result
+            assert call('rename', name='888')['error']['why'] == 'invalid'
+            assert run('list')[0]['agents'][0]['title'] == 'billing api'
+            assert 'ok' in call('rename', name='kitchen', session=True)
+            wait(lambda: run('list')[0]['name'] == 'kitchen', 5)
+            assert 'ok' in call('model', model='ollama/qwen3-coder')
+            assert call('model', effort='not-an-effort')['error']['why'] == 'invalid'
+            changes = call('model_options')['ok']
+            assert changes['model'] == 'ollama/qwen3-coder', changes
+            if changes['efforts']:
+                assert 'ok' in call('model', effort=changes['efforts'][0]['name'])
+            print('PASS', machine.name, 'agent and session names, model and effort', flush=True)
         except (AssertionError, sp.CalledProcessError) as error:
             failed.append((machine.name, str(error)))
         finally:

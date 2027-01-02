@@ -205,3 +205,14 @@ pre, code, .tool { font-variant-ligatures: none; }
 .tool .printing { max-height: calc(6 * var(--row)); overflow: auto; white-space: pre-wrap; display: flex; flex-direction: column-reverse; }
 .tool.open .printing { max-height: none; }
 .background { white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto; color: var(--grey); max-height: calc(5 * var(--row)); }
+
+.session-question { padding: 1ch var(--edge); overflow-wrap: anywhere; }
+.session-question .title, .session-question button { color: var(--warm); font-weight: bold; }
+.session-question .body { color: var(--grey); white-space: pre-wrap; }
+.session-question label { display: block; cursor: pointer; }
+.session-question input:not([type]), .session-question textarea { display: block; width: 100%; background: var(--band); }
+
+.agent-profile { display: flex; flex-wrap: wrap; align-items: baseline; padding: 1ch var(--edge); gap: 1ch; }
+.agent-profile .title { color: var(--warm); }
+.agent-profile .error { color: var(--red); }
+.agent-profile input { min-width: 10ch; flex: 1; background: var(--band); }
