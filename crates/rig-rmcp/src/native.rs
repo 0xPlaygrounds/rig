@@ -260,10 +260,6 @@ impl Invocation {
                     "MCP tool '{name}' timed out after {:?}",
                     self.timeout.unwrap_or(*timeout)
                 )),
-                // The server's own answer.
-                rmcp::ServiceError::McpError(_) => {
-                    ToolExecutionError::other(format!("MCP tool '{name}' request failed: {error}"))
-                }
                 _ => ToolExecutionError::provider(format!(
                     "MCP tool '{name}' request failed: {error}"
                 )),
