@@ -26,9 +26,7 @@ use axum::response::{IntoResponse, Response};
 use futures::stream;
 use hmac::{Hmac, KeyInit, Mac};
 use rig_harness_protocol::fs::{self, replace};
-use rig_nodes::{
-    Action, AgentState, Desk, Lost, Op, Page, PairedNode, Reject, Reply, Target, Tell,
-};
+use rig_nodes::{Action, Desk, Lost, Op, Page, PairedNode, Reject, Reply, Tell};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -730,10 +728,6 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
             Ok(answer) => Some(answer),
             Err(status) => return no(status, "Not taken"),
         },
-        "/session" => match session(&tab, &head.headers, &body).await {
-            Ok(answer) => Some(answer),
-            Err(status) => return no(status, "Not taken"),
-        },
         "/enter" => enter(&tab, &body),
         "/hello" => hello(&tab, &body),
         "/prove" => prove(&tab, &body),
@@ -787,6 +781,23 @@ async fn call(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, Stat
         if !allowed(&inner, headers) {
             return Err(StatusCode::FORBIDDEN);
         }
+        if request.get("op").and_then(Value::as_str) == Some("session")
+            && let Some(key) = &target
+        {
+            let action = request.get("action").and_then(Value::as_str);
+            if matches!(action, Some("end" | "close"))
+                && let Some(why) = inner.page.stale(key)
+            {
+                return Ok(
+                    json!({"ok":{"failed":format!("Session {why}. Try again when it answers.")}}),
+                );
+            }
+            if action == Some("close") && inner.page.has_draft(key) {
+                return Ok(
+                    json!({"ok":{"failed":"There is a message for it that was not sent. Send or clear it first."}}),
+                );
+            }
+        }
         let target = match target {
             Some(key) => match inner.page.listing(&key) {
                 Some(target) => Some(target),
@@ -809,201 +820,6 @@ async fn call(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, Stat
             Ok(json!({"error": {"text": text, "why": "uncertain"}}))
         }
     }
-}
-
-/// What the person wants of sessions. The page in a frame cannot ask for it.
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum Wanted {
-    Choices {
-        node: String,
-    },
-    Start {
-        node: String,
-        id: String,
-        folder: String,
-        model: Option<String>,
-    },
-    /// What became of the start `id`.
-    Started {
-        node: String,
-        id: String,
-    },
-    /// The session of the agent `target` is to end, with all its agents. Unless the
-    /// person is `sure`, it only says what there is to lose.
-    End {
-        target: String,
-        id: String,
-        sure: bool,
-    },
-    /// The agent `target` is to be closed, and its session goes on.
-    Close {
-        target: String,
-        id: String,
-    },
-    /// An agent like `target`, without its conversation. Unless the person is `sure`,
-    /// not while that one works.
-    Fresh {
-        target: String,
-        id: String,
-        sure: bool,
-    },
-}
-
-/// Whether something works in the session of `target`, or the agent of it, if it names
-/// one. The session itself is asked, as what the page knows is a second old. One that
-/// does not say may work.
-async fn works(router: &Router, target: &Target) -> bool {
-    let mut target = target.clone();
-    let agent = std::mem::take(&mut target.agent);
-    let op = Op::List;
-    let listed = router.ask(rig_nodes::Request { target, op }).await;
-    let Ok(Reply::Agents { agents, .. }) = listed else {
-        return true;
-    };
-    let mut agents = agents.iter();
-    agents.any(|row| {
-        let works = matches!(row.state, AgentState::Working | AgentState::Asking);
-        works && (agent.is_empty() || row.agent == agent)
-    })
-}
-
-/// How many agents the session of `target` has, and how many of them work or ask; nothing
-/// if it does not say.
-async fn losing(router: &Router, target: &Target) -> Option<Value> {
-    let (target, op) = (target.clone(), Op::List);
-    let listed = router.ask(rig_nodes::Request { target, op }).await;
-    let Ok(Reply::Agents { agents, .. }) = listed else {
-        return None;
-    };
-    let works =
-        |row: &&rig_nodes::AgentRow| matches!(row.state, AgentState::Working | AgentState::Asking);
-    let busy = agents.iter().filter(works).count();
-    Some(json!({"agents": agents.len(), "work": busy}))
-}
-
-/// Does it, and says what came of it: `failed` with a reason, `busy`, `unknown`, or what was
-/// asked for. An agent that is new is told by its key.
-async fn session(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, StatusCode> {
-    let wanted = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let sure = match &wanted {
-        Wanted::End { sure, .. } | Wanted::Fresh { sure, .. } => *sure,
-        _ => true,
-    };
-    let (router, request) = {
-        let inner = tab.lock();
-        if !allowed(&inner, headers) {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        let on = |node: String, op| {
-            let node = if node == "local" {
-                inner.node.id()
-            } else {
-                node
-            };
-            let (session, agent) = (String::new(), String::new());
-            let target = Target {
-                node,
-                session,
-                agent,
-            };
-            Some(rig_nodes::Request { target, op })
-        };
-        if let Wanted::End { target, .. } | Wanted::Close { target, .. } = &wanted
-            && let Some(why) = inner.page.stale(target)
-        {
-            return Ok(json!({"failed":format!("Session {why}. Try again when it answers.")}));
-        }
-        let request = match wanted {
-            Wanted::Choices { node } => on(node, Op::Choices),
-            Wanted::Started { node, id } => on(node, Op::Started { id }),
-            Wanted::Start {
-                node,
-                id,
-                folder,
-                model,
-            } => {
-                let resume = None;
-                let op = Op::Start {
-                    id,
-                    folder,
-                    resume,
-                    model,
-                };
-                on(node, op)
-            }
-            Wanted::End { target, id, .. } => {
-                let listing = inner.page.listing(&target);
-                listing.map(|(mut target, incarnation)| {
-                    target.agent.clear();
-                    let op = Op::Stop { id, incarnation };
-                    rig_nodes::Request { target, op }
-                })
-            }
-            Wanted::Close { target, id } => {
-                if inner.page.has_draft(&target) {
-                    let why =
-                        "There is a message for it that was not sent. Send or clear it first.";
-                    return Ok(json!({"failed": why}));
-                }
-                let listing = inner.page.listing(&target);
-                let op = Op::CloseAgent { id };
-                listing.map(|(target, _)| rig_nodes::Request { target, op })
-            }
-            Wanted::Fresh { target, id, .. } => {
-                let listing = inner.page.listing(&target);
-                let op = Op::NewAgent { id, birth: None };
-                listing.map(|(target, _)| rig_nodes::Request { target, op })
-            }
-        };
-        (inner.choice.clone(), request)
-    };
-    let Some(request) = request else {
-        return Ok(json!({"failed": "It is not there any more."}));
-    };
-    if !sure && matches!(request.op, Op::Stop { .. }) {
-        return Ok(match losing(&router, &request.target).await {
-            Some(counts) => json!({"asks": counts}),
-            None => json!({"failed":"The session is not answering. Nothing was stopped."}),
-        });
-    }
-    if !sure && works(&router, &request.target).await {
-        return Ok(json!({"busy": true}));
-    }
-    let mut target = request.target.clone();
-    let again = matches!(request.op, Op::Started { .. });
-    let reply = router.ask(request).await;
-    tab.stirred.notify_one();
-    let made = |target: &Target| json!({"made": Page::key_of(target)});
-    Ok(match reply {
-        Ok(Reply::Started(row)) => {
-            let first = row.agents.first();
-            target.agent = first.map(|it| it.agent.clone()).unwrap_or_default();
-            target.session = row.id;
-            made(&target)
-        }
-        Ok(Reply::Agent(row)) => {
-            target.agent = row.agent;
-            made(&target)
-        }
-        Ok(Reply::Failed(why)) => json!({"failed": why}),
-        Ok(Reply::Rejected(Reject::Uncertain)) | Err(Lost::Unknown) => json!({"unknown": true}),
-        // This one only asks, and is asked again.
-        Ok(Reply::Rejected(Reject::Busy)) | Err(Lost::Unsent) if again => json!({"unknown": true}),
-        Ok(Reply::Rejected(reject)) => json!({"failed": match reject {
-            Reject::Denied => "That machine does not allow it.",
-            Reject::Busy => "It has too much to do. Try again.",
-            Reject::Missing => "It is not there, so nothing was done.",
-            _ => "It was not understood there. Is Rig on that machine up to date?",
-        }}),
-        Err(Lost::Unsent) => json!({"failed": "That machine cannot be reached. Nothing was done."}),
-        Ok(Reply::Choices {
-            model,
-            models,
-            folder,
-        }) => json!({"model": model, "models": models, "folder": folder}),
-        Ok(_) => json!({"taken": true}),
-    })
 }
 
 /// Keeps it from pages of other addresses.

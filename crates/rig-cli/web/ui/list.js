@@ -8,6 +8,20 @@ export const element = (tag, more = {}, ...children) => {
   return node
 }
 export const text = (className, textContent) => element('span', { className, textContent })
+/** In the sandbox forms can't submit. Enter in a field and a click do the same thing. */
+export function form(node, field, accept, close) {
+  node.hidden = false
+  node.onkeydown = event => {
+    if (event.isComposing) return
+    if (event.key === 'Escape') { event.preventDefault(); close() }
+    else if (event.key === 'Enter' && (event.target === field || event.target.matches('input'))) {
+      event.preventDefault()
+      accept()
+    }
+  }
+  field?.focus()
+}
+
 /** `words` with what was searched for marked. */
 export function marked(words, search) {
   const sought = search.toLowerCase().split(/\s+/).filter(Boolean)

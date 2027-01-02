@@ -133,7 +133,7 @@ export const line = page => {
     last: () => page.show(page.agents.find(({ target }) => target === last[1])),
     sub_next: () => page.kin?.(1),
     sub_prev: () => page.kin?.(-1),
-    prefix: () => page.send({ t: 'menu' }),
+    prefix: () => page.menu(),
   }
 
   return {

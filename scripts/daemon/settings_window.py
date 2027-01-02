@@ -14,7 +14,7 @@ def check(browser, owner, folder):
     frame.locator('#line textarea:visible').focus()
     key = page.keyboard.press
     key('/')
-    page.wait_for_selector('#find:visible')
+    frame.locator('#find:visible').wait_for()
     page.keyboard.type('settings')
     key('Enter')
     form = frame.locator('.panel.settings')

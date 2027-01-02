@@ -11,10 +11,9 @@ those in `ui/`. A change is tried in the tab on made-up data, out of sight, and
 offered only if it passed `traces/trial.js`, which is short. Scrolling, long chats
 and the keyboard are tested for the shipped page alone. `$RIG_HOME/node/page-verdict.txt` says what
 came of it. The person changes to it with a click, which
-loads the tab anew. The small button
-in the corner goes back to another page at any time, and so does `rig node open
+loads the tab anew. Ctrl+B then `b` goes back to another page, and so does `rig node open
 --built-in`. This catches accidents, and not a page that means harm: one
-that is in use can send messages to every agent as the person.
+that is in use can send messages to every agent and start or end sessions as the person.
 
 ```sh
 node run.js                       # the client without a browser
@@ -34,13 +33,17 @@ Five rules keep the page apart from what is behind it:
   that is loaded anew gives it to the next one of its tab, which tells Rig before anything else.
 - The page cannot approve a call, pair a machine or change its own version.
 
-`Action` and `Tell` in `crates/rig-nodes/src/page.rs` are all that is said
-between the two, but for `turn`, with which the tab has the page show another agent.
-The strip above the page is the tab's own: sessions are begun and ended there, and
-no version of the page can do that.
+The page owns the menu, session form and confirmations. It uses `rig.call` with
+`{ op: 'session', action, ...fields }`. Use a null target for `choices`, `start`
+and `started` with a machine `node`. A start takes `folder`, optional `model`
+and a fresh `id`. Ask `started` with the same `id` to learn what became of it.
+`close`, `fresh` and `end` name an agent by its target. `end` with `sure: false` returns the
+counts for the confirmation. Only `sure: true` ends the session. `fresh` asks
+for confirmation if the agent is busy. The built-in page always asks before
+ending a session. Only install pages you trust to make these calls.
 
 The outer tab can read the visible agent's virtual desktop with `POST /desktop`
-and the same `x-rig-token` as `/session`. Send `{"target":"opaque key","after":null}`
+and the same `x-rig-token` as `/call`. Send `{"target":"opaque key","after":null}`
 first, then the last `x-rig-frame` string in `after`. Make only one request at a
 time while visible. Discard the picture and cursor on a switch. A 200 holds a
 whole PNG and `x-rig-size` gives the original desktop dimensions. The image can

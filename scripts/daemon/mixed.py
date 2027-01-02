@@ -82,15 +82,15 @@ def by_itself():
 def opens():
     frame.locator('textarea:visible').click()
     page.keyboard.press('Control+b')
-    expect(page.locator('#commands')).to_be_visible()
+    expect(frame.locator('#commands')).to_be_visible()
 
 
 def closes():
     """Nothing is open any more. Esc only where something is, as in the line it stops a turn."""
-    for button in page.locator('#bar button').all()[-1:]:
+    for button in frame.locator('#confirmation button').all()[-1:]:
         button.click()
     for _ in range(5):
-        if not (page.locator('#commands').is_visible() or page.locator('#launch').is_visible() or frame.locator('.over, dialog[open], .panel, #foxes:not([hidden])').count()):
+        if not (frame.locator('#commands').is_visible() or frame.locator('#launch').is_visible() or frame.locator('.over, dialog[open], .panel, #foxes:not([hidden])').count()):
             return
         page.keyboard.press('Escape')
         page.wait_for_timeout(150)
@@ -99,7 +99,7 @@ def closes():
 
 def offers():
     opens()
-    found = page.locator('#list [role=option]').evaluate_all("all => all.map(it => [it.innerText.replace(/\\s+/g, ' ').trim(), it.getAttribute('aria-disabled') === 'true'])")
+    found = frame.locator('#list [role=option]').evaluate_all("all => all.map(it => [it.innerText.replace(/\\s+/g, ' ').trim(), it.getAttribute('aria-disabled') === 'true'])")
     page.keyboard.press('Escape')
     assert len(found) > 15, found
     return found
@@ -107,12 +107,12 @@ def offers():
 
 def does(at, name):
     opens()
-    page.locator('#list [role=option]').nth(at).click()
+    frame.locator('#list [role=option]').nth(at).click()
     page.wait_for_timeout(1500)
-    bar = page.locator('#bar').inner_text() if page.locator('#bar').is_visible() else ''
+    bar = frame.locator('#confirmation').inner_text() if frame.locator('#confirmation').is_visible() else ''
     over = ' / '.join(' '.join(it.split())[:160] for it in frame.locator('.over, dialog[open], .panel').all_inner_texts())
     notices = said()
-    print('DOES', name, '| notices', notices, '| bar', ' '.join(bar.split())[:200], '| over', over[:300], '| form', page.locator('#launch').is_visible(), flush=True)
+    print('DOES', name, '| notices', notices, '| bar', ' '.join(bar.split())[:200], '| over', over[:300], '| form', frame.locator('#launch').is_visible(), flush=True)
     if name.startswith('x '):
         assert 'older Rig' in bar, f'x says {bar!r}'
     # What an older session cannot do says so at once, and opens nothing.

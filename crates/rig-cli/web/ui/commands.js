@@ -1,6 +1,8 @@
 // The session chooses the commands. Arguments and replies never enter a draft.
 import { pickers } from './pickers.js'
 
+import { form } from './list.js'
+
 export function sessionCommands(page) {
   const menus = pickers(page)
   page.checkPicker = menus.check
@@ -32,7 +34,7 @@ export function sessionCommands(page) {
     if (page.target !== target) return
     close?.()
     // In the window it asks, and then ends this session, as Ctrl+B E does.
-    if (name === '/quit') return page.send({ t: 'end' })
+    if (name === '/quit') return page.end()
     const panel = page.row('session-command', '')
     const line = Object.assign(document.createElement('input'), { value: `${name} `, ariaLabel: 'Command' })
     const run = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Run' })
@@ -60,14 +62,9 @@ export function sessionCommands(page) {
         if (error.why !== 'uncertain') { run.disabled = line.disabled = false; line.focus() }
       }
     }
-    panel.onkeydown = event => {
-      if (event.isComposing) return
-      if (event.key === 'Escape') { event.preventDefault(); dismiss() }
-      if (event.key === 'Enter' && event.target === line) { event.preventDefault(); send() }
-    }
     run.onclick = send
-    if (args) line.focus()
-    else send()
+    form(panel, args ? line : null, send, dismiss)
+    if (!args) send()
   }
   return { commands, mark, key(event) {
     if (event.key !== 'Escape' || !close) return false
