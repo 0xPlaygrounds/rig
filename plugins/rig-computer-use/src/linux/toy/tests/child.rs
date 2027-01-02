@@ -165,7 +165,8 @@ impl Plugin for Stand {
         if self.kind == "ink" {
             crate::toy::body::add(app);
             super::super::add(app);
-            app.insert_resource(Shown(moods(Mood::Resting)))
+            app.insert_resource(LongestSleep(crate::toy::REST))
+                .insert_resource(Shown(moods(Mood::Resting)))
                 .add_message::<Did>()
                 .add_systems(Startup, |mut commands: Commands| {
                     let mut window = commands.spawn((FoxWindow, crate::face::surface()));

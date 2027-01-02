@@ -1,7 +1,8 @@
 //! The app's loop without a window. It runs a frame, then sleeps until the
 //! first of: a [`Wake`], the deadline of the next delayed command on Bevy's
 //! clock (a retried model call waits on one), the next [`WakeAt`] on the
-//! wall clock, the shortest [`KeepAwake`] interval, or a second. Frames
+//! wall clock, the shortest [`KeepAwake`] interval, or a second, unless
+//! [`LongestSleep`] has another limit. Frames
 //! never come faster than every 16 ms, however often a streaming reply
 //! wakes the loop; the few frames after a wake come from the kernel (see
 //! [`Wake`]), the same under any loop. Every schedule runs on the main
@@ -16,7 +17,7 @@ use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::SingleThreadedExecutor;
 use rig_ecs::tasks::Wake;
 
-use crate::clock::{Due, KeepAwake, WakeAt};
+use crate::clock::{Due, KeepAwake, LongestSleep, WakeAt};
 
 /// The shortest time between two frames.
 const FRAME: Duration = Duration::from_millis(16);
@@ -122,6 +123,8 @@ impl NextFrame {
                 .map(|queue| queue.submit_at.saturating_sub(time.elapsed()))
                 .min()
         });
+        let longest = world.get_resource::<LongestSleep>();
+        let longest = longest.map_or(IDLE, |longest| longest.0.min(MAX_FRAME_GAP));
         let now = SystemTime::now();
         let alarms = self.alarms.iter(world).map(|alarm| alarm.left(now));
         self.awake
@@ -129,7 +132,7 @@ impl NextFrame {
             .map(|awake| awake.0)
             .chain(delayed)
             .chain(alarms)
-            .fold(IDLE, Duration::min)
+            .fold(longest, Duration::min)
     }
 }
 
