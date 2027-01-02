@@ -28,6 +28,14 @@ fn call(launch: &Launch, target: &Target, op: Op) -> io::Result<Reply> {
     Ok(serde_json::from_value(value)?)
 }
 
+fn peers(launch: &Launch) -> io::Result<Vec<(String, String)>> {
+    let (_, status) = request(&launch.home(), json!({"status":true}))?;
+    let list = status
+        .get("peers")
+        .ok_or_else(|| io::Error::other("no pairing list"))?;
+    Ok(serde_json::from_value(list.clone())?)
+}
+
 pub(super) fn attach(
     launch: &Launch,
     machine: &str,
@@ -37,10 +45,7 @@ pub(super) fn attach(
         return Err("attach at a terminal".into());
     }
     ensure(launch)?;
-    let (_, status) = request(&launch.home(), json!({"status":true}))?;
-    let peers: Vec<(String, String)> =
-        serde_json::from_value(status.get("peers").ok_or("no pairing list")?.clone())?;
-    let (node, _) = peers
+    let (node, _) = peers(launch)?
         .into_iter()
         .find(|(_, name)| name == machine)
         .ok_or("no such paired machine; see rig node status")?;
@@ -83,6 +88,11 @@ pub(super) fn attach(
                         break;
                     }
                     Update::View(reader.clone())
+                }
+                _ if peers(&launch)
+                    .is_ok_and(|known| !known.iter().any(|(id, _)| id == &asked.target.node)) =>
+                {
+                    break;
                 }
                 _ => Update::Offline,
             };

@@ -1,5 +1,5 @@
 """Start four real Rigs and keep four shell commands alive across router death."""
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
 import subprocess as sp
@@ -7,51 +7,8 @@ import sys
 import threading
 from playwright.sync_api import expect, sync_playwright
 from lab import Machine, pair, wait
+from model import Model, requests
 from view import Terminal
-
-requests=[]
-class Model(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.respond({'models': [{'name': 'qwen3', 'model': 'qwen3'}]})
-
-    def respond(self, body, stream=False):
-        data = json.dumps(body)
-        if stream:
-            data = f'data: {data}\n\ndata: [DONE]\n\n'
-        self.send_response(200)
-        self.send_header('Content-Type', 'text/event-stream' if stream else 'application/json')
-        self.send_header('Content-Length', str(len(data)))
-        self.end_headers()
-        self.wfile.write(data.encode())
-
-    def do_POST(self):
-        req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        if self.path.startswith('/api/show'):
-            return self.respond({'capabilities': ['completion', 'tools'],
-                                 'model_info': {'general.context_length': 131072}})
-        messages = req['messages']
-        def text_of(content):
-            if isinstance(content, str):
-                return content
-            return ' '.join(item.get('text', '') for item in content)
-        turns = [text_of(m['content']) for m in messages if m['role'] == 'user']
-        print('model turns:', turns)
-        requests.append(turns)
-        finish = 'stop'
-        message = {'role': 'assistant', 'content': 'Answered ' + turns[-1]}
-        if 'PleaseRun' in turns[-1] and messages[-1]['role'] == 'user':
-            command = 'pwd >> began; while ! test -f release; do sleep .1; done; echo done >> effects; echo finished'
-            function = {'name': 'shell', 'arguments': json.dumps({'command': command})}
-            call = {'index': 0, 'id': 'one', 'type': 'function', 'function': function}
-            message = {'role': 'assistant', 'content': None, 'tool_calls': [call]}
-            finish = 'tool_calls'
-        stream = req.get('stream', False)
-        key = 'delta' if stream else 'message'
-        choice = {'index': 0, key: message, 'finish_reason': finish}
-        usage = {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}
-        self.respond({'id': 'c', 'object': 'chat.completion.chunk' if stream else 'chat.completion',
-                      'created': 0, 'model': 'qwen3', 'choices': [choice], 'usage': usage}, stream)
-
 
 
 def cli(op, node, session='', agent=''):
@@ -118,9 +75,9 @@ def crossing():
             stale={'Attached':dict(incarnation='not-current',op={'Submit':dict(id='stale',text='wrong',queue=False,**{'from':'person'})})}
             assert cli(stale,*target)=={'Rejected':'Stale'}
             remote_view=Terminal(a,a.work,'node','attach','--node','bravo','project bravo',target[2])
-            remote_view.until(b'Connected')
+            remote_view.displayed('Connected')
             remote_view.send(label.encode()+b'\r')
-            remote_view.until(b'Saved')
+            remote_view.displayed('Saved')
             continue
         else:
             answer=cli({'Submit':dict(id='turn',text=label,queue=False,**{'from':'person'})},*target)
@@ -181,7 +138,7 @@ def crossing():
         assert [r['text'] for r in rows if r['kind']=='agent']==['Answered '+label]
     print('PASS changed UDP port, same pairing and remote owners')
     remote_view=Terminal(a,a.work,'node','attach','--node','bravo','project bravo')
-    remote_view.until(b'Answered PleaseRun-bravo-terminal')
+    remote_view.displayed('Answered PleaseRun-bravo-terminal')
     assert remote_view.close()
     print('PASS paired terminal sent by name, detached during shell, returned after restart and UDP change')
     initial=a.ask({'pick':True})

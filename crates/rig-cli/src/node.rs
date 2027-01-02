@@ -12,7 +12,7 @@ use rig_harness_protocol::{
     DescribedSecret, Home, config,
     launch::{Launch, Purpose},
 };
-use rig_nodes::{PAIRING_DEFAULT, PairedNode};
+use rig_nodes::{PAIRING_DEFAULT, PairedNode, SessionRow};
 use serde_json::{Value, json};
 use std::{
     error::Error,
@@ -252,6 +252,19 @@ fn local(home: &Home, session: &str, op: rig_nodes::Op) -> io::Result<rig_nodes:
         json!({"call":{"node":"local","session":session,"agent":"","op":op}}),
     )?;
     Ok(serde_json::from_value(v)?)
+}
+
+/// The one of `rows` with this id, or that is shown by this name.
+fn find<'a>(rows: &'a [SessionRow], wanted: &str) -> Option<&'a SessionRow> {
+    if let Some(row) = rows.iter().find(|row| row.id == wanted) {
+        return Some(row);
+    }
+    let mut matches = rows
+        .iter()
+        .zip(SessionRow::names(rows))
+        .filter(|(_, name)| name == wanted);
+    let (row, _) = matches.next()?;
+    matches.next().is_none().then_some(row)
 }
 
 fn sessions(home: &Home) -> io::Result<Vec<rig_nodes::SessionRow>> {

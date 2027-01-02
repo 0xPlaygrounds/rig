@@ -189,19 +189,10 @@ pub(super) fn select<'a>(
         return Err("no live sessions; run rig to start one".into());
     }
     let row = if let Some(name) = name {
-        if let Some(row) = rows.iter().find(|row| row.id == name) {
-            return Ok(row);
-        }
-        let mut matches = rows.iter().filter(|row| row.name.as_deref() == Some(name));
-        let row = matches.next().ok_or("session is not running")?;
-        if matches.next().is_some() {
-            return Err("several sessions have that name; use an ID".into());
-        }
-        row
+        super::find(rows, name).ok_or("no unique session by that name; use an ID")?
     } else {
-        for (i, row) in rows.iter().enumerate() {
-            let name = row.name.as_deref().unwrap_or_default();
-            eprintln!("{}: {} {}", i + 1, row.id, name.escape_default());
+        for (i, name) in rig_nodes::SessionRow::names(rows).iter().enumerate() {
+            eprintln!("{}: {name}", i + 1);
         }
         eprint!("Session number: ");
         std::io::stderr().flush()?;

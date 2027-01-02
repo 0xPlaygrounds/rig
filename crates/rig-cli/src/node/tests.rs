@@ -29,3 +29,53 @@ fn a_different_protocol_never_starts_another_daemon() {
     assert!(ensure(&launch).is_err());
     assert!(reply.join().is_ok());
 }
+
+#[test]
+fn attachment_prefers_an_id_and_never_guesses_between_matching_names() {
+    let named = |id: &str, name: &str| rig_nodes::SessionRow {
+        first: None,
+        folder: None,
+        id: id.into(),
+        name: Some(name.into()),
+        start: id.into(),
+        incarnation: id.into(),
+        pid: 1,
+        agents: vec![],
+    };
+    let rows = [named("1", "2"), named("2", "shared"), named("3", "shared")];
+    assert_eq!(need_ok!(held::select(&rows, Some("2"))).id, "2");
+    assert!(held::select(&rows, Some("shared")).is_err());
+    assert!(held::select(&rows, Some("absent")).is_err());
+    let collision = [
+        named("1", "roof"),
+        named("2", "roof"),
+        named("3", "roof (1)"),
+    ];
+    assert!(held::select(&collision, Some("roof (1)")).is_err());
+}
+
+#[test]
+fn attaching_does_not_turn_writes_into_reads() {
+    use rig_nodes::Op;
+    let attached = |op| Op::Attached {
+        incarnation: "current".into(),
+        op: Box::new(op),
+    };
+    assert!(attached(Op::Read { after: None }).reads());
+    assert!(
+        !attached(Op::Cancel {
+            id: "cancel".into(),
+            turn: 1
+        })
+        .reads()
+    );
+    assert!(
+        !attached(Op::Submit {
+            id: "send".into(),
+            text: "hello".into(),
+            from: rig_nodes::Origin::Person,
+            queue: false,
+        })
+        .reads()
+    );
+}

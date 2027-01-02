@@ -65,6 +65,17 @@ async fn write(w: &mut Wire, v: Value) -> Result<()> {
     w.get_mut().write_all(format!("{v}\n").as_bytes()).await?;
     Ok(())
 }
+/// What a session's listing says, as `rig_memory::SessionMeta` keeps it.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct Meta {
+    title: Option<String>,
+}
+fn meta(session: &rig_harness_protocol::SessionDir) -> Meta {
+    let file = session.path().join("files/meta.json");
+    let bytes = fs::read(file).unwrap_or_default();
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
 fn safe(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes()
@@ -151,6 +162,15 @@ impl Desk {
         });
         Ok(Reply::Starting)
     }
+    /// `row` with what this home knows of the session by now.
+    fn known(&self, mut row: SessionRow) -> SessionRow {
+        if let Ok(id) = row.id.parse() {
+            let session = self.launcher.home().session(&id);
+            row.name = session.name().ok().flatten();
+            row.first = meta(&session).title;
+        }
+        row
+    }
     /// Refresh live agent lists concurrently. A stalled session must not hide
     /// the others or make the page throw away its drafts.
     async fn sessions(&self, peer: &str) -> Vec<SessionRow> {
@@ -162,11 +182,6 @@ impl Desk {
             .map(|owner| (owner.row.clone(), owner.queue.clone()))
             .collect();
         futures::future::join_all(owners.into_iter().map(|(mut row, queue)| async move {
-            row.name = row
-                .id
-                .parse()
-                .ok()
-                .and_then(|id| self.launcher.home().session(&id).name().ok().flatten());
             let target = Target {
                 node: self.node.id(),
                 session: row.id.clone(),
@@ -190,7 +205,7 @@ impl Desk {
             {
                 row.agents = agents;
             }
-            row
+            self.known(row)
         }))
         .await
     }

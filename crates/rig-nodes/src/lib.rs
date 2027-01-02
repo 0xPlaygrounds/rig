@@ -253,13 +253,55 @@ pub enum AgentState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRow {
     pub id: String,
-    /// The current `/name` on the machine that owns the session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
     pub start: String,
     pub incarnation: String,
     pub pid: u32,
     pub agents: Vec<AgentRow>,
+    /// What the person named it.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The start of the first message to it.
+    #[serde(default)]
+    pub first: Option<String>,
+    /// Where it works.
+    #[serde(default)]
+    pub folder: Option<String>,
+}
+
+impl SessionRow {
+    /// Its name, or else its folder and what it was first asked. Empty if neither is
+    /// known.
+    fn title(&self) -> String {
+        let set = |text: &Option<String>| {
+            let text = text.as_deref().unwrap_or_default();
+            let text: String = text.chars().filter(|it| !it.is_control()).collect();
+            Some(text.trim().to_owned()).filter(|text| !text.is_empty())
+        };
+        if let Some(name) = set(&self.name) {
+            return name;
+        }
+        let first = set(&self.first);
+        let Some(folder) = set(&self.folder) else {
+            return first.unwrap_or_default();
+        };
+        let last = folder.trim_end_matches('/').rsplit('/').next();
+        let last = last.filter(|it| !it.is_empty()).unwrap_or("/");
+        format!("{last} · {}", first.as_deref().unwrap_or("new"))
+    }
+
+    /// What a person calls each of `rows`, in their order. The id is in it only
+    /// where nothing else tells two apart.
+    pub fn names(rows: &[Self]) -> Vec<String> {
+        let titles: Vec<_> = rows.iter().map(Self::title).collect();
+        let name = |(row, title): (&Self, &String)| match title.as_str() {
+            "" => row.id.clone(),
+            _ if titles.iter().filter(|it| *it == title).count() > 1 => {
+                format!("{title} ({})", row.id)
+            }
+            _ => title.clone(),
+        };
+        rows.iter().zip(&titles).map(name).collect()
+    }
 }
 
 /// Apply a response only to the target of the matching request.
