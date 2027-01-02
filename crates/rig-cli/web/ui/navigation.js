@@ -8,13 +8,13 @@ export function navigation(page) {
     button?.scrollIntoView({ block: 'nearest' })
   }
   new ResizeObserver(mark).observe(page.$('agents'))
-  function choose(all) {
+  function choose(all, sending = false) {
     open?.close()
     const panel = page.row('agent-switch', '')
     const remove = page.over(panel)
     const close = () => { remove(); open = null }
     const here = open = { target: page.target, close }
-    const input = Object.assign(document.createElement('input'), { placeholder: all ? 'Every agent' : 'Choose an agent' })
+    const input = Object.assign(document.createElement('input'), { placeholder: sending ? 'Send to agent' : all ? 'Every agent' : 'Choose an agent' })
     const list = page.row('items', '')
     panel.append(input, list)
     let index = 0
@@ -22,8 +22,27 @@ export function navigation(page) {
       if (open !== here) return
       const destination = page.agents.find(it => it.target === agent.target)
       if (!destination || destination.old) return page.notice('That agent is not available.')
+      if (sending) return compose(destination)
       close()
       page.show(destination)
+    }
+    function compose({ target, node, name }) {
+      const message = Object.assign(document.createElement('textarea'), { ariaLabel: 'Message', rows: 3 })
+      const send = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Send' })
+      const cancel = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Cancel', onclick: close })
+      panel.replaceChildren(`Send to ${node} / ${name}`, message, send, cancel)
+      message.focus()
+      send.onclick = () => {
+        if (open !== here || !message.value.trim()) return
+        if (!page.agents.some(agent => agent.target === target && !agent.old)) return page.notice('That agent is not available.')
+        page.send({ t: 'prompt', target, text: message.value })
+        close()
+      }
+      panel.onkeydown = event => {
+        if (event.isComposing) return
+        if (event.key === 'Escape') close()
+        else if (event.key === 'Enter' && event.target === message && !event.shiftKey) { event.preventDefault(); send.click() }
+      }
     }
     function draw() {
       const query = input.value.toLowerCase().trim()
@@ -65,6 +84,7 @@ export function navigation(page) {
     } catch (reason) { if (target === page.target) page.notice(reason.text) }
   }
   return { mark, commands: [
+    { key: 's', name: 'send to an agent', group: 'Sessions', does: () => choose(true, true) },
     { key: 'T', name: 'choose an agent', group: 'Sessions', does: () => choose(false) },
     { key: 'A', name: 'every agent', group: 'Sessions', does: () => choose(true) },
     { key: 'R', name: 'reload this session', group: 'Sessions', does: reload },

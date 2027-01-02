@@ -225,7 +225,7 @@ pre, code, .tool { font-variant-ligatures: none; }
 .new-agent .error { color: var(--red); }
 
 .agent-switch { padding: 1ch var(--edge); }
-.agent-switch input { width: 100%; background: var(--band); }
+.agent-switch textarea, .agent-switch input { width: 100%; background: var(--band); }
 .agent-switch .items { max-height: 40vh; overflow-y: auto; }
 .agent-switch button { display: block; width: 100%; text-align: left; white-space: pre-wrap; }
 .agent-switch button:hover { background: var(--band); }

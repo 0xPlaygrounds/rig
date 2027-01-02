@@ -3,7 +3,7 @@ import json
 import subprocess as sp
 from lab import LAB, Machine, pair, wait
 from pathlib import Path
-from model import offers, serve
+from model import offers, requests, serve
 
 
 def notifications(machine, run, session, new):
@@ -63,7 +63,66 @@ def notifications(machine, run, session, new):
             expect(shown).to_be_in_viewport(ratio=0.95)
         choose('A', 'Bakery helper 17')
         choose('T', 'billing api')
+        line = frame.locator('#line textarea:visible')
+        line.fill('draft for billing')
+        line.press('Control+b')
+        expect(page.locator('#commands')).to_be_visible()
+        page.keyboard.press('s')
+        panel = frame.locator('.agent-switch')
+        expect(panel).to_be_visible()
+        panel.locator('input').fill(machine.name + ' Flour Mill')
+        panel.locator('input').press('Enter')
+        message = panel.locator('textarea')
+        work = f'Deliver bread for {machine.name}'
+        message.fill(work)
+        message.press('Enter')
+        wait(lambda: any(work in turn[-1] and 'PleaseRun in your folder' in turn[0] for turn in requests), 15)
+        expect(frame.locator('#agents [aria-current=true]')).to_contain_text('billing api')
+        expect(line).to_have_value('draft for billing')
+        print('PASS', machine.name, 'sent to another agent without switching or replacing the draft', flush=True)
         print('PASS', machine.name, 'Ctrl+B A and T select visible agents among twenty', flush=True)
+        line.fill('')
+        def slash(name):
+            line.press('/')
+            page.locator('#find').fill(name)
+            page.locator('#list [role=option]').filter(has_text='/'+name).first.click(timeout=10000)
+
+        slash('help')
+        panel = frame.locator('.session-command')
+        expect(panel.locator('.reply')).to_contain_text('/fruit')
+        panel.get_by_text('Close', exact=True).click()
+        slash('fruit')
+        question = frame.locator('.session-question')
+        expect(question).to_contain_text('Which fruit?')
+        question.get_by_text('Pear', exact=True).click()
+        question.get_by_placeholder('Your answer').fill('with sugar')
+        question.get_by_text('Answer', exact=True).click()
+        expect(question).not_to_be_visible()
+        slash('picked')
+        expect(panel.locator('.reply')).to_contain_text('p: with sugar')
+        panel.get_by_text('Close', exact=True).click()
+        def key(k):
+            line.press('Control+b')
+            expect(page.locator('#commands')).to_be_visible()
+            page.keyboard.press(k)
+        key('r')
+        name = frame.get_by_label('Rename agent', exact=True)
+        name.fill('Flour Office')
+        name.press('Enter')
+        expect(frame.locator('.agent-profile')).not_to_be_visible()
+        expect(tabs.filter(has_text='Flour Office')).to_have_count(1)
+        key('m')
+        model = frame.get_by_label('Model', exact=True)
+        model.fill('ollama/qwen3')
+        model.press('Enter')
+        expect(frame.locator('.agent-profile')).not_to_be_visible()
+        key('t')
+        frame.get_by_label('New agent name').fill('Window baker')
+        folder = frame.get_by_label('Working directory')
+        folder.fill('other folder')
+        folder.press('Enter')
+        expect(frame.locator('#agents [aria-current=true]')).to_contain_text('Window baker', timeout=15000)
+        print('PASS', machine.name, 'Chromium /help, question, answer, rename, model, named agent', flush=True)
         browser.close()
         print('PASS', machine.name, 'one notification for an unseen question and a completed turn, none when disabled', flush=True)
 
