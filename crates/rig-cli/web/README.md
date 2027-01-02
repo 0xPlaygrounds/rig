@@ -38,3 +38,31 @@ Five rules keep the page apart from what is behind it:
 between the two, but for `turn`, with which the tab has the page show another agent.
 The strip above the page is the tab's own: sessions are begun and ended there, and
 no version of the page can do that.
+
+## Reading settings
+
+A settings request names a live agent by its opaque `world` key. The owner
+reports the tables read by its installed plugins, not raw TOML. The frame
+bridge calls the same operation as the command below. A `null` target asks
+for the first local session. Without a local session the result is `gone`.
+
+```js
+const form = await rig.call(target, {op: 'settings'})
+const update = await rig.call(target, {op: 'settings', revision: form.revision})
+if (update.sections) render(update.sections)
+```
+
+```sh
+printf '%s\n' '{"op":"settings"}' | rig node json call "$session"
+printf '%s\n' '{"op":"settings"}' | rig node json --node "$machine" call "$session" "$agent"
+```
+
+Scripts pass JSON on stdin, at most 64 KiB. The result has `ok` with the
+form or `error` with `why` and `text`. The page gets the form directly, or
+its promise rejects with the error. An unchanged revision returns only
+`revision`. Otherwise `sections` lists `{name, description, fields}`. Each
+field has a `path` of literal keys, a `description`, `kind`, `choices`
+(value and label pairs), `default`, `apply` (`now` or `reload`) and `secret`.
+A missing `value` means the file has no public override. A null `default`
+means no literal default is available. Secrets report only `set`, never a
+stored value or default. Do not construct inputs for `unsupported` shapes.

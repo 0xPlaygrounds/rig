@@ -1,4 +1,5 @@
 //! One identity and page per private Rig home. Owners connect back after a restart.
+mod settings;
 use super::tab::Tab;
 use anyhow::{Context, Result, ensure};
 use rig_harness_protocol::{
@@ -738,6 +739,13 @@ impl Desk {
             let revision = set.get("revision").and_then(Value::as_u64);
             let target = serde_json::from_value(set.get("target").context("target")?.clone())?;
             self.turn(revision.context("revision")?, target, false)?
+        } else if let Some(call) = v.get("invoke") {
+            let (target, id, request) = serde_json::from_value(call.clone())?;
+            let response = self
+                .invoke(Some(target), id, "script".into(), request)
+                .await
+                .map_err(|_| anyhow::anyhow!("node unavailable"))?;
+            json!({"response":response})
         } else if let Some(call) = v.get("call") {
             self.call(call.clone()).await?
         } else if let Some(open) = v.get("open") {

@@ -55,6 +55,11 @@ pub struct Cursor {
 pub enum Op {
     /// The running node's build, independent of the builds of its sessions.
     Version,
+    /// The running plugins' settings. A known revision asks only for a change.
+    Settings {
+        incarnation: String,
+        revision: Option<String>,
+    },
     Sessions,
     /// Route a conversation operation only to this live session incarnation.
     Attached {
@@ -344,6 +349,8 @@ impl SessionRow {
 #[serde(deny_unknown_fields)]
 pub enum Reply {
     Version(String),
+    /// Public descriptions and values, or just the unchanged revision.
+    Settings(serde_json::Value),
     Sessions(Vec<SessionRow>),
     Starting,
     /// The session that was started is there.

@@ -1,4 +1,5 @@
 //! One outgoing connection from the session. Losing it never ends the app.
+mod settings;
 use super::*;
 use rig_nodes::{PairedNode, SessionRow};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -77,6 +78,11 @@ pub(super) fn install(app: &mut App) {
     };
     let home = RigHome::of(world);
     let path = home.node();
+    let settings = world
+        .get_resource::<Settings>()
+        .cloned()
+        .unwrap_or_default();
+    let mut form = settings::Form::new(home.settings(), settings);
     let Some(node) = PairedNode::known(&path)
         .ok()
         .flatten()
@@ -149,7 +155,7 @@ pub(super) fn install(app: &mut App) {
     let mut boot = Some(move || {
         let session = id.to_string();
         let _ = std::thread::spawn(move || {
-            let handle = || -> io::Result<()> {
+            let mut handle = || -> io::Result<()> {
                 let stream = UnixStream::connect(path.join("control.sock"))?;
                 let mut reader = BufReader::new(stream);
                 let target = rig_nodes::Target {
@@ -201,7 +207,19 @@ pub(super) fn install(app: &mut App) {
                             .flatten()
                             .is_some_and(|v| v.contains(&sender))
                     };
-                    let reply = if let Op::Stop {
+                    let reply = if let Op::Settings {
+                        incarnation: expected,
+                        revision,
+                    } = &request.op
+                    {
+                        if expected != &incarnation {
+                            Reply::Rejected(Reject::Stale)
+                        } else if !valid() {
+                            Reply::Rejected(Reject::Denied)
+                        } else {
+                            form.read(revision.as_deref())
+                        }
+                    } else if let Op::Stop {
                         incarnation: expected,
                         ..
                     } = &request.op
