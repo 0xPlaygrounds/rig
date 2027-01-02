@@ -44,7 +44,7 @@ const SCOPES: &[(&str, &str)] = &[
     ("punctuation.definition.string", "string"),
     ("constant.numeric", "number"),
     ("constant", "constant"),
-    ("variable.language", "constant"),
+    ("variable.language", "keyword"),
     ("support.constant", "constant"),
     ("keyword.other.unit", "number"),
     ("keyword.operator.word", "keyword"),
@@ -188,7 +188,14 @@ fn paint(
     let mut put = |stack: &ScopeStack, to: usize| -> Option<()> {
         let text = line.get(at..to)?;
         let end = unit + text.encode_utf16().count();
-        if let Some(kind) = kind(stack, text.trim()).filter(|_| !text.trim().is_empty()) {
+        if stack
+            .as_slice()
+            .first()
+            .is_some_and(|it| NAMED.contains(it))
+            && kind(stack, text.trim()).is_none()
+        {
+            names(text, line.get(to..).unwrap_or_default(), unit, pieces);
+        } else if let Some(kind) = kind(stack, text.trim()).filter(|_| !text.trim().is_empty()) {
             match pieces.last_mut() {
                 Some(last) if last.1 == unit && last.2 == kind => last.1 = end,
                 _ => pieces.push((unit, end, kind)),
@@ -205,10 +212,104 @@ fn paint(
     Some(unit - from)
 }
 
+/// The name of a value in JSON, which is a string as well.
+static KEY: LazyLock<Scope> =
+    LazyLock::new(|| Scope::new("meta.mapping.key.json").unwrap_or_default());
+
 /// Words that begin something, which some grammars take for the type that can stand there.
 const BEGINS: [&str; 9] = [
     "let", "const", "static", "var", "def", "fn", "type", "function", "auto",
 ];
+
+/// The languages whose grammars leave names in expressions without a word on them, and in
+/// which a name with a capital is a type.
+static NAMED: LazyLock<Vec<Scope>> = LazyLock::new(|| {
+    let named = [
+        "source.rust",
+        "source.js",
+        "source.ts",
+        "source.tsx",
+        "source.python",
+        "source.java",
+        "source.kotlin",
+        "source.swift",
+        "source.cs",
+        "source.go",
+    ];
+    named.iter().filter_map(|it| Scope::new(it).ok()).collect()
+});
+
+/// Words of today's Rust that its grammar does not know.
+const NEWER: [&str; 4] = ["async", "await", "dyn", "try"];
+
+/// Names in a piece that the grammar says nothing of: a type has a capital and small
+/// letters, and what is called has `(` or `::<` behind it.
+fn names(text: &str, rest: &str, from: usize, pieces: &mut Vec<Piece>) {
+    let numbered = |kind: &str| {
+        KINDS
+            .iter()
+            .position(|it| *it == kind)
+            .and_then(|it| u8::try_from(it).ok())
+    };
+    let part = |it: char| it.is_alphanumeric() || it == '_';
+    let (mut at, mut unit) = (0, from);
+    while let Some(left) = text.get(at..).filter(|it| !it.is_empty()) {
+        let inside = left.starts_with(part);
+        let end = left.find(|it| part(it) != inside).unwrap_or(left.len());
+        let word = left.get(..end).unwrap_or_default();
+        let units = word.encode_utf16().count();
+        let after = left.get(end..).filter(|it| !it.is_empty()).unwrap_or(rest);
+        let kind = if !inside || word.starts_with(|it: char| it.is_ascii_digit()) {
+            None
+        } else if NEWER.contains(&word) {
+            numbered("keyword")
+        } else if word.starts_with(char::is_uppercase) && word.contains(char::is_lowercase) {
+            numbered("type")
+        } else if after.starts_with('(') || after.starts_with("::<") {
+            numbered("function")
+        } else {
+            None
+        };
+        pieces.extend(kind.map(|kind| (unit, unit + units, kind)));
+        (at, unit) = (at + end, unit + units);
+    }
+}
+
+/// Texts painted lately, the newest last, so that one that streams is gone on with.
+pub(super) struct Painter(Vec<(String, String, Painted)>);
+
+/// How many of them are kept.
+const KEPT: usize = 8;
+/// More than this is not painted: nobody reads it, and it would take a second.
+pub(super) const LONGEST: usize = 512 * 1024;
+
+impl Painter {
+    pub(super) const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// The pieces of `text` in the language or file `named`; none when that is unknown.
+    pub(super) fn paint(&mut self, named: &str, text: &str) -> Vec<Piece> {
+        let Some(syntax) = grammar(named).filter(|_| text.len() <= LONGEST) else {
+            return Vec::new();
+        };
+        let goes_on = |(of, old, painted): &(String, String, Painted)| {
+            of == named
+                && old
+                    .get(..painted.done.0)
+                    .is_some_and(|done| text.starts_with(done))
+        };
+        let found = self.0.iter().enumerate().filter(|(_, it)| goes_on(it));
+        let found = found.max_by_key(|(_, it)| it.2.done.0).map(|(at, _)| at);
+        let mut painted = found.map_or_else(|| Painted::new(syntax), |at| self.0.remove(at).2);
+        let Some(pieces) = painted.go_on(text) else {
+            return Vec::new();
+        };
+        self.0.drain(..(self.0.len() + 1).saturating_sub(KEPT));
+        self.0.push((named.to_owned(), text.to_owned(), painted));
+        pieces
+    }
+}
 
 /// What the innermost scope that says anything says of `word`.
 fn kind(stack: &ScopeStack, word: &str) -> Option<u8> {
@@ -216,6 +317,7 @@ fn kind(stack: &ScopeStack, word: &str) -> Option<u8> {
     for scope in stack.as_slice().iter().rev() {
         if let Some((_, kind)) = RULES.iter().find(|(begins, _)| begins.is_prefix_of(*scope)) {
             return match KINDS.get(usize::from(*kind)) {
+                Some(&"string") if stack.as_slice().contains(&KEY) => numbered("property"),
                 Some(&"type") if BEGINS.contains(&word) => numbered("keyword"),
                 Some(&"operator") if word.starts_with(char::is_alphabetic) => numbered("keyword"),
                 _ => Some(*kind),

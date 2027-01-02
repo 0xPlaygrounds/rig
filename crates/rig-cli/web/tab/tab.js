@@ -187,6 +187,12 @@ function asked(action) {
   deliver(action.t === 'draft' || action.t === 'place' ? 250 : 0)
 }
 
+/** What is what in code that the page shows, also while it is opened. It is asked of this machine alone, and kept nowhere. */
+async function paints({ id, named, text }, page) {
+  const pieces = token && typeof named === 'string' && typeof text === 'string' && await post('paint', { named, text }, { 'x-rig-token': token }).catch(() => null)
+  page.tell([{ t: 'painted', id, pieces: pieces || null }]).catch(() => {})
+}
+
 /** Says what becomes of what the person does now. */
 function away() {
   note(stream.held.length ? 'Rig is away. What you wrote since is not saved yet.' : 'Rig is restarting. You can go on writing.')
@@ -217,7 +223,7 @@ let live = null
 let pages = []
 let trying = Promise.resolve()
 /** What the page in use can do here. One that is not yet, or no more, can do nothing. */
-const inUse = { touched: page => { if (page === live) { aside = true; keys() } }, asked: (action, page) => { if (page === live) asked(action) }, command: (key, page) => { if (page === live) command(key) }, then: (key, page) => { if (page === live && !menu.hidden) pressed({ key }) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
+const inUse = { touched: page => { if (page === live) { aside = true; keys() } }, asked: (action, page) => { if (action.t === 'paint') paints(action, page); else if (page === live) asked(action) }, command: (key, page) => { if (page === live) command(key) }, then: (key, page) => { if (page === live && !menu.hidden) pressed({ key }) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
 
 // Who has the keys: the list of commands while it is open, else the form, else the page.
 // This is the only place that gives them. Whatever opens, closes or takes them calls `keys`.

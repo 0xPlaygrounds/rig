@@ -17,7 +17,7 @@ const [file, folder] = process.argv.slice(2)
 const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]()
 /** `more`: another file that opens a tab. `built-in`: the same, with the page that is built in. `down`, `up`: Rig ends and comes back. `long`, `longer`: a conversation of 500 answers, or of 1500. */
 const rig = async word => { console.log(word); return JSON.parse((await lines.next()).value) }
-const shipped = Object.fromEntries(await Promise.all(['index.html', 'style.css', 'app.js', 'boxes.js', 'cloth.js', 'foxes.js', 'ink.js', 'markdown.js'].map(async name => [name, await readFile(new URL(`ui/${name}`, import.meta.url), 'utf8')])))
+const shipped = Object.fromEntries(await Promise.all(['index.html', 'style.css', 'app.js', 'boxes.js', 'cloth.js', 'code.js', 'foxes.js', 'ink.js', 'markdown.js'].map(async name => [name, await readFile(new URL(`ui/${name}`, import.meta.url), 'utf8')])))
 
 const until = async (what, holds, ms = 20_000) => {
   let last

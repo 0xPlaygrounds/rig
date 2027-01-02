@@ -1,6 +1,8 @@
 // Markdown as DOM nodes. Text from a model only ever becomes text: nothing
 // here parses HTML.
 
+import { all } from './code.js'
+
 export const element = (tag, props = {}, ...children) => {
   const node = Object.assign(document.createElement(tag), props)
   node.append(...children)
@@ -87,7 +89,10 @@ function draw(block) {
   const lines = block.split('\n')
   if (/^ *(```|~~~)/.test(block)) {
     const closed = lines.length > 1 && /^ *(```|~~~)/.test(lines.at(-1))
-    return element('pre', {}, element('code', {}, ...lined(lines.slice(1, closed ? -1 : undefined).join('\n'))))
+    const code = element('code', {}, ...lined(lines.slice(1, closed ? -1 : undefined).join('\n')))
+    const named = /^ *(?:`+|~+) *\{?\.?([^\s,}`]+)/.exec(lines[0])?.[1]
+    if (named) all(code, named)
+    return element('pre', {}, code)
   }
   const heading = /^(#{1,4}) +/.exec(lines[0])
   if (heading && lines.length === 1) return element(`h${heading[1].length}`, {}, ...inline(block.slice(heading[0].length)))

@@ -37,6 +37,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc};
 
 use super::daemon::Desk as Router;
+use super::paint::Painter;
 
 /// How long the code of `rig node open` can be used.
 const CODE: Duration = Duration::from_secs(60);
@@ -86,12 +87,13 @@ const FONTS: [(&str, &[u8]); 2] = [
 ];
 /// What goes into each version of the page.
 const FRAME: &str = web!("tab/frame.js");
-const PAGE: [(&str, &str); 8] = [
+const PAGE: [(&str, &str); 9] = [
     ("index.html", web!("ui/index.html")),
     ("style.css", web!("ui/style.css")),
     ("app.js", web!("ui/app.js")),
     ("boxes.js", web!("ui/boxes.js")),
     ("cloth.js", web!("ui/cloth.js")),
+    ("code.js", web!("ui/code.js")),
     ("foxes.js", web!("ui/foxes.js")),
     ("ink.js", web!("ui/ink.js")),
     ("markdown.js", web!("ui/markdown.js")),
@@ -698,6 +700,7 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
             Ok(answer) => Some(answer),
             Err(status) => return no(status, "Not taken"),
         },
+        "/paint" => paint(&tab, &head.headers, &body).await,
         "/enter" => enter(&tab, &body),
         "/hello" => hello(&tab, &body),
         "/prove" => prove(&tab, &body),
@@ -718,6 +721,29 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
             ))
         },
     )
+}
+
+/// Code that the page shows, in the language or the file `named`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Shown {
+    named: String,
+    text: String,
+}
+
+/// What is what in it. It comes from the page and goes back to it, and is kept nowhere.
+async fn paint(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Option<Value> {
+    static PAINTER: Mutex<Painter> = Mutex::new(Painter::new());
+    if !allowed(&tab.lock(), headers) {
+        return None;
+    }
+    let Shown { named, text } = serde_json::from_slice(body).ok()?;
+    let paints = move || {
+        let mut painter = PAINTER.lock().unwrap_or_else(PoisonError::into_inner);
+        painter.paint(&named, &text)
+    };
+    let pieces = tokio::task::spawn_blocking(paints).await.ok()?;
+    Some(json!(pieces))
 }
 
 /// What the person wants of sessions. The page in a frame cannot ask for it.

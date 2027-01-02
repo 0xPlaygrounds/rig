@@ -47,7 +47,8 @@ export async function open(src, use) {
         // Half of a pair of letters is none, and nobody but JavaScript can read it.
         try { action = JSON.parse(JSON.stringify(action), (_, value) => typeof value === 'string' ? value.toWellFormed() : value) } catch { return }
         if (Object(action) !== action) return
-        if (use) use.asked(action, page); else said.push(action)
+        // On trial it counts only what the page does for the person.
+        if (use) use.asked(action, page); else if (action.t !== 'paint') said.push(action)
       }
       else { const { resolve, reject } = waits.get(n) ?? {}; waits.delete(n); if (error === undefined) resolve?.(value); else reject?.(new Error(error)) }
     }
