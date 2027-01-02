@@ -3,6 +3,7 @@
 Nothing may put a notice up by itself, and what the older session cannot do says so or is not offered."""
 import os
 from pathlib import Path
+import signal
 import sys
 from playwright.sync_api import expect, sync_playwright
 from lab import LAB, Machine, wait
@@ -36,62 +37,124 @@ assert 'older Rig' in str(said), f'these sessions are not of the older build: {s
 print('PASS two sessions of the older build are under the new node', flush=True)
 
 wrong = []
-with sync_playwright() as pw:
-    browser = getattr(pw, sys.argv[1] if len(sys.argv) > 1 else 'chromium').launch()
-    page = browser.new_page(viewport={'width': 1280, 'height': 800})
-    page.on('pageerror', lambda why: wrong.append(f'page error: {why}'))
-    page.goto(Path(a.ask({'open': 'current'})).as_uri(), wait_until='commit')
-    frame = page.frame_locator('iframe.shown')
-    expect(frame.locator('#agents button')).to_have_count(2, timeout=20000)
-    frame.locator('body').evaluate("() => { window.seen = []; new MutationObserver(all => { for (const m of all) for (const it of m.addedNodes) if (it.textContent) seen.push(it.textContent) }).observe(document.getElementById('notices'), { childList: true }) }")
-    said = lambda: frame.locator('body').evaluate('() => seen.splice(0)')
+
+
+class Late(Exception):
+    """A step took longer than it may."""
+
+
+def late(*_):
+    raise Late('it took longer than it may')
+
+
+signal.signal(signal.SIGALRM, late)
+
+
+def step(what, does, seconds=25):
+    """Each step has a limit of its own. One that fails is pictured and noted, and the next one goes on."""
+    signal.alarm(seconds)
+    try:
+        return does()
+    except (Exception, Late) as why:
+        signal.alarm(0)
+        wrong.append(f'{what}: {" ".join(str(why).split())[:300]}')
+        print('MISSED', wrong[-1], flush=True)
+        try:
+            page.screenshot(path=f'mixed-{len(wrong)}.png', timeout=5000)
+        except Exception as no:
+            print('MISSED even a picture:', str(no)[:120], flush=True)
+    finally:
+        signal.alarm(0)
+
+
+def by_itself():
     for at in (0, 1, 0):
         frame.locator('#agents button').nth(at).click()
         page.wait_for_timeout(5000)
         for notice in said():
             wrong.append(f'by itself: {notice}')
     print('NOTE by itself:', wrong or 'nothing', flush=True)
-    def opens():
-        frame.locator('textarea:visible').click()
-        page.keyboard.press('Control+b')
-        expect(page.locator('#commands')).to_be_visible()
+
+
+def opens():
+    frame.locator('textarea:visible').click()
+    page.keyboard.press('Control+b')
+    expect(page.locator('#commands')).to_be_visible()
+
+
+def closes():
+    """Nothing is open any more. Esc only where something is, as in the line it stops a turn."""
+    for button in page.locator('#bar button').all()[-1:]:
+        button.click()
+    for _ in range(5):
+        if not (page.locator('#commands').is_visible() or page.locator('#launch').is_visible() or frame.locator('.over, .panel, #foxes:not([hidden])').count()):
+            return
+        page.keyboard.press('Escape')
+        page.wait_for_timeout(150)
+    raise AssertionError(f"still open: {frame.locator('.over, .panel').all_inner_texts()}")
+
+
+def offers():
     opens()
-    offered = page.locator('#list [role=option]').evaluate_all("all => all.map(it => [it.innerText.replace(/\\s+/g, ' '), it.getAttribute('aria-disabled') === 'true'])")
+    found = page.locator('#list [role=option]').evaluate_all("all => all.map(it => [it.innerText.replace(/\\s+/g, ' ').trim(), it.getAttribute('aria-disabled') === 'true'])")
     page.keyboard.press('Escape')
-    assert len(offered) > 15, offered
-    for at, (name, off) in enumerate(offered):
-        if off or name.startswith(('1-9', '[', ']')):
-            print('OFF ', name, flush=True)
-            continue
-        opens()
-        page.locator('#list [role=option]').nth(at).click()
-        page.wait_for_timeout(1500)
-        bar = page.locator('#bar').inner_text() if page.locator('#bar').is_visible() else ''
-        over = ' / '.join(' '.join(it.split())[:160] for it in frame.locator('.over, .panel').all_inner_texts())
-        print('DOES', name, '| notices', said(), '| bar', bar[:200], '| over', over[:300], '| form', page.locator('#launch').is_visible(), flush=True)
-        if name.startswith('x ') and 'older Rig' not in bar:
-            wrong.append(f'x says {bar!r}')
-        if name.startswith('settings'):
-            view = frame.locator('.panel.settings')
-            fields = view.locator('.rows :is(input, select, .switch), .rows small button').count()
-            if 'needs a newer session' not in view.inner_text() or fields:
-                wrong.append(f'the settings offer {fields} fields: {view.inner_text()[:200]!r}')
-        for button in page.locator('#bar button').all()[-1:]:
-            button.click()
-        for _ in range(4):
-            if page.locator('#commands').is_visible() or page.locator('#launch').is_visible() or frame.locator('.over, .panel, #foxes:not([hidden])').count():
-                page.keyboard.press('Escape')
-                page.wait_for_timeout(150)
+    assert len(found) > 15, found
+    return found
+
+
+def does(at, name):
+    opens()
+    page.locator('#list [role=option]').nth(at).click()
+    page.wait_for_timeout(1500)
+    bar = page.locator('#bar').inner_text() if page.locator('#bar').is_visible() else ''
+    over = ' / '.join(' '.join(it.split())[:160] for it in frame.locator('.over, .panel').all_inner_texts())
+    print('DOES', name, '| notices', said(), '| bar', ' '.join(bar.split())[:200], '| over', over[:300], '| form', page.locator('#launch').is_visible(), flush=True)
+    if name.startswith('x '):
+        assert 'older Rig' in bar, f'x says {bar!r}'
+    if name.startswith('settings'):
+        view = frame.locator('.panel.settings')
+        expect(view).to_contain_text('needs a newer session', timeout=8000)
+        fields = view.locator('.rows :is(input, select, .switch), .rows small button').count()
+        assert fields == 0, f'the settings offer {fields} fields'
+
+
+def turn():
     box = frame.locator('textarea:visible')
     box.click()
     box.fill('still here')
     box.press('Enter')
     expect(frame.locator('.chat:not([hidden])')).to_contain_text('Answered still here', timeout=20000)
     print('PASS a turn goes through', flush=True)
-    page.screenshot(path='mixed.png')
-    browser.close()
-assert sorted(row['pid'] for row in rows()) == pids, rows()
-a.proc.terminate()
+
+
+try:
+    with sync_playwright() as pw:
+        browser = getattr(pw, sys.argv[1] if len(sys.argv) > 1 else 'chromium').launch()
+        page = browser.new_page(viewport={'width': 1280, 'height': 800})
+        page.set_default_timeout(8000)
+        page.on('pageerror', lambda why: wrong.append(f'page error: {why}'))
+        page.goto(Path(a.ask({'open': 'current'})).as_uri(), wait_until='commit')
+        frame = page.frame_locator('iframe.shown')
+        expect(frame.locator('#agents button')).to_have_count(2, timeout=20000)
+        frame.locator('body').evaluate("() => { window.seen = []; new MutationObserver(all => { for (const m of all) for (const it of m.addedNodes) if (it.textContent) seen.push(it.textContent) }).observe(document.getElementById('notices'), { childList: true }) }")
+        said = lambda: frame.locator('body').evaluate('() => seen.splice(0)')
+        step('what comes by itself', by_itself, 40)
+        for at, (name, off) in enumerate(step('the list', offers) or []):
+            if off or name.startswith(('1-9', '[', ']')):
+                print('OFF ', name, flush=True)
+                continue
+            step(name, lambda: does(at, name))
+            step(f'closing after {name}', closes)
+        step('a turn', turn, 40)
+        page.screenshot(path='mixed.png')
+        browser.close()
+    assert sorted(row['pid'] for row in rows()) == pids, rows()
+    print('PASS both sessions are the same processes', flush=True)
+finally:
+    # What goes on here would keep whoever reads this waiting.
+    for pid in pids:
+        os.kill(pid, signal.SIGTERM)
+    a.proc.terminate()
 for one in wrong:
     print('WRONG', one)
 raise SystemExit(1 if wrong else 0)
