@@ -195,9 +195,9 @@ fn upright(pixels: &[u8], [width, height]: [u32; 2], hangs: Transform) -> (Vec<u
             );
             let x = if mirrored { size[0] - 1 - x } else { x };
             let [x, y] = match hangs {
-                T::_90 | T::Flipped90 => [width - 1 - y, x],
+                T::_90 | T::Flipped90 => [y, height - 1 - x],
                 T::_180 | T::Flipped180 => [width - 1 - x, height - 1 - y],
-                T::_270 | T::Flipped270 => [y, height - 1 - x],
+                T::_270 | T::Flipped270 => [width - 1 - y, x],
                 _ => [x, y],
             };
             let pixel = pixels.get((y * width + x) as usize);
