@@ -1,4 +1,6 @@
 // Session and agent names have distinct owners. Effort belongs to the current model.
+import { form } from './list.js'
+
 export function profile(page) {
   let active
   async function open(kind) {
@@ -9,7 +11,7 @@ export function profile(page) {
     const panel = page.row('agent-profile', '')
     const remove = page.over(panel)
     const close = () => { remove(); active = null }
-    const form = active = { target, close }
+    const opened = active = { target, close }
     const name = kind === 'rename'
     const label = page.row('title', name ? 'Rename agent' : kind === 'effort' ? 'Reasoning effort' : 'Model')
     const input = Object.assign(document.createElement('input'), { ariaLabel: label.textContent })
@@ -38,19 +40,18 @@ export function profile(page) {
     } else {
       input.setAttribute('list', choices.id)
       page.call(target, { op: 'model_options' }).then(options => {
-        if (active !== form) return
+        if (active !== opened) return
         input.placeholder = options[kind] ?? ''
         for (const item of options[`${kind}s`]) choices.append(new Option(item.label ?? item, item.name ?? item))
       }, reason => { error.textContent = reason.text })
     }
-    input.focus()
     save.onclick = async () => {
-      if (target !== page.target || active !== form || save.disabled) return
+      if (target !== page.target || active !== opened || save.disabled) return
       const value = input.value.trim()
       save.disabled = true
       try {
         const reply = await page.call(target, name ? { op: 'rename', name: value, session } : { op: 'model', [kind]: value })
-        if (active !== form) return
+        if (active !== opened) return
         close()
         for (const note of reply.notices ?? []) page.notice(note)
       } catch (reason) {
@@ -58,11 +59,7 @@ export function profile(page) {
         save.disabled = reason.why === 'uncertain'
       }
     }
-    panel.onkeydown = event => {
-      if (event.isComposing) return
-      if (event.key === 'Escape') close()
-      if (event.key === 'Enter' && event.target === input) { event.preventDefault(); save.click() }
-    }
+    form(panel, input, () => save.click(), close)
   }
   return {
     commands: [

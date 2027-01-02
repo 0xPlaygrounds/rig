@@ -30,5 +30,17 @@
   <button id="menu" type="button" title="Commands, Ctrl+B">≡</button>
 </div>
 <nav id="agents" aria-label="Agents"></nav>
+<div id="corner">
+  <div id="confirmation" role="status" aria-label="Session" hidden></div>
+  <form id="launch" aria-label="New session" hidden>
+    <b>New session</b>
+    <label>Machine <select id="machine" required></select></label>
+    <label>Folder <input id="folder" required placeholder="~/project" autocomplete="off" spellcheck="false"></label>
+    <label>Model <select id="start-model"></select></label>
+    <p><button type="button">Start</button><small>Enter starts · Esc closes</small></p>
+    <output id="result"></output>
+  </form>
+  <div id="commands" tabindex="-1" role="dialog" aria-label="Commands" hidden><input id="find" aria-label="Find a command" placeholder="/" autocomplete="off" spellcheck="false"><div id="list" role="listbox"></div><small id="why"></small></div>
+</div>
 </body>
 </html>

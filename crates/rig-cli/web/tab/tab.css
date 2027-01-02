@@ -1,4 +1,4 @@
-/* What is Rig's own, and no page can reach: the commands, a new session, and what it says. All of it comes up in the lower right corner, over the page. */
+/* The tab owns the page and the way back. */
 @font-face { font-family: "JetBrains Mono"; src: url(JetBrainsMono-Regular.woff2); font-weight: 400; }
 @font-face { font-family: "JetBrains Mono"; src: url(JetBrainsMono-Bold.woff2); font-weight: 700; }
 html, body { height: 100%; margin: 0; overflow: hidden; background: #000000; color: #ffffff; color-scheme: dark; }
@@ -10,36 +10,9 @@ iframe { grid-area: 1 / 1; width: 100%; height: 100%; border: 0; z-index: 0; poi
 iframe.shown { z-index: 1; pointer-events: auto; }
 #left { grid-area: 1 / 1; z-index: 1; overflow: auto; padding: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 #left:empty { display: none; }
-/* The commands cover the corner as in the terminal. What Rig says stays above the line to write in. */
-#corner { position: absolute; z-index: 2; right: 0; bottom: 0; max-width: 100%; max-height: 100%; display: flex; flex-direction: column; align-items: flex-end; gap: 1px; }
-#corner:has(#bar:not([hidden])) { bottom: 5.5rem; }
-#corner > * { max-width: 100%; background: #000000; border: 1px solid #7d818c; }
-#bar { padding: 4px 1ch; border-color: #f08a4b; }
-#corner button, #corner select, #launch input { font: inherit; color: inherit; background: #1b1c21; border: 1px solid #7d818c; border-radius: 0; padding: 1px 1ch; }
-#corner button { cursor: pointer; }
-#bar button { margin-left: 1ch; }
-#corner button:hover, #corner :is(button, input, select):focus-visible { border-color: #f08a4b; color: #f08a4b; outline: 0; }
-#launch { display: grid; gap: 4px; padding: 6px 1ch; width: 54ch; box-sizing: border-box; }
-#launch label { display: grid; grid-template-columns: 9ch 1fr; align-items: center; }
-#launch :is(input, select) { min-width: 0; width: 100%; box-sizing: border-box; }
-#launch p { display: flex; gap: 2ch; align-items: center; margin: 0; }
-#corner small { font-size: 1em; color: #a3a7b1; }
-#result { overflow-wrap: anywhere; }
-#result:empty, #why:empty { display: none; }
-#commands { outline: 0; display: flex; flex-direction: column; width: 42ch; max-height: 100vh; box-sizing: border-box; }
-#list { overflow-y: auto; }
-#find { font: inherit; color: inherit; background: #1b1c21; border: 0; outline: 0; padding: 0 1ch; }
-#corner #find:focus-visible { color: #ffffff; }
-#list b { display: block; padding: 0 1ch; color: #7d818c; font-weight: 400; }
-#list div { display: flex; gap: 1ch; padding: 0 1ch; cursor: pointer; }
-#list kbd { flex: none; width: 11ch; font: inherit; font-weight: 700; }
-#list [aria-selected=true] { background: #ffffff; color: #000000; }
-#list [aria-disabled=true] { color: #5d6069; }
-#list [aria-disabled=true][aria-selected=true] { background: #2c2e35; }
-#why { padding: 0 1ch; }
-@media (any-pointer: coarse) { #list div { padding-block: 7px; } #corner button, #corner select, #launch input { min-height: 40px; } }
-/* A click beside the list is the tab's, and closes it. */
-body:has(#commands:not([hidden])) iframe { pointer-events: none; }
+#bar { position: absolute; z-index: 2; right: 0; bottom: 5.5rem; max-width: 100%; background: #000; border: 1px solid #f08a4b; padding: 4px 1ch; }
+#bar button { margin-left: 1ch; font: inherit; color: inherit; background: #1b1c21; border: 1px solid #7d818c; padding: 1px 1ch; cursor: pointer; }
+#bar button:hover { border-color: #f08a4b; color: #f08a4b; }
 
 /* A read-only 1280 by 800 desktop takes at most half of the window. */
 body:has(#desktop:not([hidden])) { grid-template-columns: minmax(0, 1fr) min(50vw, 160vh); }

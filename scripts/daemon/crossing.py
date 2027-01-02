@@ -19,7 +19,9 @@ def cli(op, node, session='', agent=''):
 def open_page():
     path = a.ask({'open':'current'})
     page.goto(Path(path).as_uri(),wait_until='commit')
-    page.wait_for_selector('#machine option',state='attached')
+    ui=page.frame_locator('iframe.shown')
+    ui.locator('#machine option').first.wait_for(state='attached')
+    return ui
 
 
 def roster(node):
@@ -86,7 +88,7 @@ def scripts():
 
 
 def crossing():
-    open_page()
+    ui=open_page()
     pair(a,b)
     peer=a.ask({'status':True})['peers'][0][0]
     nodes=[('local',a), (peer,b)]
@@ -98,11 +100,11 @@ def crossing():
             (m.work/folder).mkdir()
         page.keyboard.press('Control+b')
         page.keyboard.press('n')
-        page.select_option('#machine',node)
-        page.fill('#folder','page')
+        ui.locator('#machine').select_option(node)
+        ui.locator('#folder').fill('page')
         print('page start',m.name)
-        page.click('#launch button')
-        expect(page.locator('#launch')).to_be_hidden(timeout=450000)
+        ui.locator('#launch button').click()
+        expect(ui.locator('#launch')).to_be_hidden(timeout=450000)
         assert cli({'Start':dict(id='terminal',folder='terminal',resume=None)},node)=='Starting'
     owners=[]
     for node,m in nodes:

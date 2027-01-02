@@ -20,7 +20,7 @@ def pictures(page):
     def command(key):
         frame().locator('textarea:visible').focus()
         page.keyboard.press('Control+b')
-        expect(page.locator('#commands')).to_be_visible()
+        expect(frame().locator('#commands')).to_be_visible()
         page.keyboard.press(key)
     frame().locator('#agents button').nth(7).wait_for(timeout=20000)
     for wide, high in SIZES:

@@ -34,7 +34,7 @@ export async function open(src, use) {
     if (source !== frame.contentWindow || port || data !== 'rig') return
     const { port1, port2 } = new MessageChannel()
     port = port1
-    port.onmessage = ({ data: { n, value, error, action, command, then, touched, call, fault, flood, ready: listens } }) => {
+    port.onmessage = ({ data: { n, value, error, action, call, fault, flood, ready: listens } }) => {
       if (flood) { // and it says no more
         port.close()
         faults.push('It says too much')
@@ -42,9 +42,6 @@ export async function open(src, use) {
         return
       }
       if (listens) ready = true
-      else if (command) use?.command(command, page)
-      else if (then) use?.then(then, page)
-      else if (touched) use?.touched(page)
       else if (call) use?.calls(call, page)
       else if (fault) { faults.push(fault); use?.fails(new Error(fault), page) }
       else if (action) {
@@ -52,7 +49,7 @@ export async function open(src, use) {
         // Half of a pair of letters is none, and nobody but JavaScript can read it.
         try { action = JSON.parse(JSON.stringify(action), (_, value) => typeof value === 'string' ? value.toWellFormed() : value) } catch { return }
         if (Object(action) !== action) return
-        if (use) use.asked(action, page); else if (!['commands', 'paint', 'end'].includes(action.t)) said.push(action) // on trial it counts what the page does for the person
+        if (use) use.asked(action, page); else if (action.t !== 'paint') said.push(action) // on trial it counts what the page does for the person
       }
       else { const { resolve, reject } = waits.get(n) ?? {}; waits.delete(n); if (error === undefined) resolve?.(value); else reject?.(new Error(error)) }
     }

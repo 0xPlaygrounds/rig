@@ -61,6 +61,13 @@ with sync_playwright() as play:
         kin = page.locator('#kin button:visible')
         value = lambda: line.input_value()
 
+        page.keyboard.press('Control+b')
+        page.keyboard.press('r')
+        page.keyboard.type('thatcher')
+        page.keyboard.press('Enter')
+        renamed, sent = page.evaluate("[asked.filter(([, request]) => request.op === 'rename'), sent.filter(it => it.t === 'prompt' || it.t === 'draft')]")
+        check('an immediate name goes only to rename', renamed == [['a', {'op': 'rename', 'name': 'thatcher', 'session': False}]] and not sent and not value(), (renamed, sent, value()))
+
         check('only agents that the person made are in the row of names', names.count() == 2, names.all_inner_texts())
         check('the one with a helper that works says so', names.first.locator('.mark').inner_text() == '●', names.first.inner_text())
         check('its helpers have a row, with itself first', kin.count() == 3 and 'main' in kin.first.inner_text(), kin.all_inner_texts())

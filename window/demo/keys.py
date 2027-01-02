@@ -45,7 +45,7 @@ def main():
         key(letter, letter)
         says(f'{what}: the next letter is in the message', box() == before + letter)
 
-    is_open = lambda: page.run("!document.getElementById('commands').hidden")
+    is_open = lambda: inner.run("!document.getElementById('commands').hidden")
     sight = "document.querySelector('#agents [aria-current=true]').innerText"
     was = inner.run(sight)
     click(*inner.run("(() => { const it = document.querySelectorAll('#agents button')[2].getBoundingClientRect(); return [it.x + 30, it.y + 10] })()"))

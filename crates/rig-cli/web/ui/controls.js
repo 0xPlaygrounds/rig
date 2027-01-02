@@ -1,0 +1,237 @@
+// The menu and session controls live beside the message box. Choosing a command
+// opens its field before the browser delivers the next key.
+import { element, finds, form } from './list.js'
+
+export function controls(page, commands, hear, prefix) {
+  const { $, show } = page
+  const launch = $('launch'), folder = $('folder'), machine = $('machine'), model = $('start-model')
+  const menu = $('commands'), find = $('find'), list = $('list'), bar = $('confirmation')
+  const current = () => page.agent?.group && page.agent
+  const listed = () => page.agents.filter(agent => agent.number)
+  let before, acts = 0, made, ending, back
+  function send(action) {
+    if (action.t === 'show') before = page.target
+    if (['show', 'prompt', 'draft'].includes(action.t)) acts++
+    rig.send(action)
+  }
+  function note(text, ...buttons) {
+    const close = () => { bar.hidden = true; page.line?.focus() }
+    bar.replaceChildren(text, ...buttons.map(([textContent, run]) => element('button', {
+      textContent, onclick() { close(); run?.() },
+    })))
+    form(bar, null, null, close)
+    if (!buttons.length) setTimeout(() => { if (bar.textContent === text) bar.hidden = true }, 6000)
+  }
+  const ask = (action, fields, target = null) => page.call(target, { op: 'session', action, ...fields })
+    .catch(error => error.why === 'uncertain' ? { unknown: true } : { failed: error.text })
+
+  // A new agent may arrive after its answer. Don't take someone away from a new draft.
+  function arrivals() {
+    if (ending && !page.agents.some(agent => agent.group === ending.group)) {
+      const { name, since } = ending
+      ending = null
+      note(`${name} has ended.`)
+      if (since === acts && !current()) show(page.agents.find(agent => agent.group))
+    }
+    const agent = made && page.agents.find(agent => agent.group && agent.target === made.target)
+    if (!agent) return
+    const { since } = made
+    made = null
+    if (since === acts) show(agent)
+    else note(`${agent.name} is ready.`, ['Show it', () => show(agent)])
+  }
+  async function act(action, agent = current(), sure = false) {
+    if (!agent) return
+    const { target, group, session: name } = agent
+    const since = acts
+    const answer = await ask(action, { sure }, target)
+    const again = () => act(action, agent, true)
+    if (answer.asks) {
+      const { agents, work } = answer.asks
+      const busy = work ? `, and ${work === 1 ? 'one still works' : `${work} still work`}` : ''
+      note(`End the session ${name}? ${agents === 1 ? 'Its one agent' : `All ${agents} agents of it`} will stop${busy}. What was said stays saved.`, ['End the session', again], ['Keep it'])
+    } else if (action === 'end') {
+      if (answer.failed) return note(`${name} was not ended. ${answer.failed}`)
+      note(answer.unknown ? `It is not known whether ${name} ends. If it does, it goes from the list.` : `${name} is ending.`)
+      ending = { group, name, since }
+    } else if (action === 'close') {
+      if (answer.failed) return note(`${agent.name} was not closed. ${answer.failed}`, ['All right'])
+      if (!answer.unknown && page.target === target) {
+        const all = listed(), at = all.findIndex(one => one.target === target)
+        const near = [...all.slice(at + 1), ...all.slice(0, at).reverse()]
+        show(near.find(one => one.group === group) ?? near[0])
+      }
+      note(answer.unknown ? `It is not known whether ${agent.name} was closed. If it was, it goes from the list.` : `${agent.name} was closed. What was said stays saved.`)
+    } else if (answer.busy) {
+      note(`${agent.name} is still working. It goes on beside the new agent.`, ['Start a new agent', again], ['Leave it'])
+    } else if (answer.made) made = { target: answer.made, since }
+    else note(answer.failed ? `No new agent. ${answer.failed}` : 'It is not known whether there is a new agent. If there is, it comes into the list.')
+    arrivals()
+  }
+
+  hear.versions = message => { back = message.back }
+  hear.machines = ({ peers }) => {
+    const selected = machine.options.length ? machine.value : 'local'
+    machine.replaceChildren(new Option('This machine', 'local'), ...peers.map(([id, name]) => new Option(name, id)))
+    machine.value = selected
+  }
+  const result = $('result')
+  async function choices() {
+    const node = machine.value
+    model.replaceChildren(new Option('the usual one', ''))
+    const { model: usual, models = [], folder: where, failed } = await ask('choices', { node })
+    if (node !== machine.value) return
+    if (failed) result.value = failed
+    model.replaceChildren(new Option(usual ?? 'the usual one', ''), ...models.map(name => new Option(name)))
+    folder.title = where ? `A whole path, one from ~, or one from ${where}` : ''
+  }
+  machine.onchange = () => { result.value = ''; choices() }
+  // The sandbox allows scripts but not native form submission.
+  const button = launch.querySelector('button')
+  button.onclick = async () => {
+    if (button.disabled || !launch.reportValidity()) return
+    const node = machine.value, id = crypto.randomUUID(), since = acts
+    button.disabled = true
+    result.value = 'Starting. The first time on a machine this takes some minutes.'
+    let answer = await ask('start', { node, id, folder: folder.value.trim(), model: model.value || null })
+    while (!answer.made && !answer.failed) {
+      await new Promise(done => setTimeout(done, 500))
+      answer = await ask('started', { node, id })
+    }
+    button.disabled = false
+    result.value = answer.failed ? `Not started. ${answer.failed}` : ''
+    if (answer.failed) return start()
+    folder.value = ''
+    made = { target: answer.made, since }
+    leave()
+    arrivals()
+  }
+
+  const step = by => {
+    const all = listed(), at = all.findIndex(agent => agent.target === page.target)
+    show(all[(at + by + all.length) % all.length])
+  }
+  const needs = () => {
+    const others = listed().filter(agent => agent.target !== page.target)
+    return others.find(agent => agent.state === 'Waiting') ?? others.find(agent => agent.unseen)
+  }
+  const previous = () => page.agents.find(agent => agent.target === before)
+  const alone = () => listed().length < 2 && 'There is only one.'
+  const absent = () => !current() && 'No session is in sight.'
+  const zoom = by => rig.send({ t: 'zoom', by })
+  const own = [
+    ['[', 'previous', () => step(-1), alone],
+    [']', 'next', () => step(1), alone],
+    ['1-9', 'by its number', null, () => 'Press the number itself. Ctrl and the number does it at once.'],
+    ['a', 'next that needs you', () => show(needs()), () => !needs() && 'Nobody needs you now.'],
+    ['Backspace', 'last shown', () => show(previous()), () => !previous() && 'There was none before.'],
+    ['n', 'new session', () => { start(); choices() }],
+    ['t', 'new agent in this session', () => act('fresh'), absent],
+    ['x', 'close this agent', () => act('close'), absent],
+    ['E', 'end the whole session', () => act('end'), absent],
+    ['f', 'foxes', hear.foxes, null, 'Foxes'],
+    ['v', 'talk to this one', () => {
+      send({ t: 'companion', target: page.target })
+      note(`What you say, and the fox, go to ${current().name} now.`)
+    }, absent, 'Foxes'],
+    ['d', 'show or hide the virtual desktop', () => rig.send({ t: 'desktop' }), null, 'This window'],
+    ['+', 'larger letters', () => zoom(1), null, 'This window'],
+    ['-', 'smaller letters', () => zoom(-1), null, 'This window'],
+    ['0', 'letters as in the terminal', () => zoom(0), null, 'This window'],
+    ['b', 'back to another page', () => rig.send({ t: 'back' }), () => !back && 'No agent has changed the page.', 'This window'],
+  ].map(([key, name, does, why, group = 'Sessions']) => ({ key, name, does, why, group }))
+
+  const command = key => own.find(one => one.key === key).does()
+  let chosen, rows, field, returnTo
+  function start() {
+    field = folder
+    form(launch, folder, () => button.click(), leave)
+  }
+  function leave() {
+    launch.hidden = true
+    field = null
+    page.line?.focus()
+  }
+  function shut() {
+    const to = returnTo
+    menu.hidden = true
+    field = launch.contains(to) ? to : null
+    if (to?.getClientRects().length && to !== document.body && to !== $('menu')) to.focus()
+    else page.line?.focus()
+  }
+  addEventListener('focusin', event => {
+    if (field && !(menu.hidden ? launch : menu).contains(event.target)) field.focus()
+  })
+  addEventListener('pointerdown', event => {
+    if (!menu.hidden && !menu.contains(event.target)) shut()
+    if (menu.hidden) field = launch.contains(event.target) ? folder : null
+  }, true)
+  function draw() {
+    const extra = commands()
+    const all = extra.some(one => one.key === 't') ? own.filter(one => one.key !== 't') : own
+    const groups = Map.groupBy([...all, ...extra], one => one.group ?? 'This page')
+    rows = []
+    list.replaceChildren()
+    for (const [group, items] of groups) {
+      const matching = items.filter(one => finds(find.value, one.name, one.key ?? ''))
+      if (!matching.length) continue
+      list.append(element('b', { textContent: group }))
+      for (const one of matching) {
+        const row = element('div', { role: 'option', ariaDisabled: !!one.why?.(), onclick: () => run(one) }, element('kbd', {}, one.key), one.name)
+        list.append(row)
+        rows.push({ one, row })
+      }
+    }
+    move(0)
+  }
+  function move(by) {
+    chosen = Math.max(0, Math.min(chosen + by, rows.length - 1))
+    for (const [index, { row }] of rows.entries()) row.ariaSelected = index === chosen
+    rows[chosen]?.row.scrollIntoView({ block: 'nearest' })
+    $('why').textContent = rows.length ? rows[chosen].one.why?.() || '' : 'No command has these words.'
+  }
+  function open(search = false) {
+    find.hidden = !search
+    find.value = ''
+    chosen = 0
+    returnTo = document.activeElement
+    field = find.hidden ? menu : find
+    form(menu, field, () => run(rows[chosen]?.one), shut)
+    draw()
+  }
+  function run(one) {
+    if (!one) return
+    if (one.why?.()) { chosen = rows.findIndex(row => row.one === one); move(0); return }
+    shut()
+    field = null
+    one.does()
+  }
+  function keys({ key, ctrlKey, altKey, metaKey }) {
+    const number = /^[1-9]$/.test(key)
+    const by = { ArrowUp: -1, ArrowDown: 1, PageUp: -8, PageDown: 8 }[key]
+    if (key === '=') key = '+'
+    if (ctrlKey && key === 'b' && !altKey && !metaKey) {
+      if (menu.hidden) open()
+      else { shut(); prefix() }
+    } else if (!menu.hidden) {
+      if (key === 'Escape' || key === 'Enter') return false
+      if (by) move(by)
+      else if (!find.hidden || ctrlKey || altKey || metaKey) return false
+      else if (number) { shut(); show(listed().find(agent => agent.number === Number(key))) }
+      else run(rows.find(row => row.one.key === key)?.one)
+    } else if (altKey || metaKey) return false
+    else if (ctrlKey && number) show(listed().find(agent => agent.number === Number(key)))
+    else if (ctrlKey && ['+', '-', '0'].includes(key)) command(key)
+    else if (!ctrlKey && key === 'F9') command('x')
+    else return false
+    return true
+  }
+  addEventListener('keydown', event => {
+    if (event.isComposing || !keys(event)) return
+    event.preventDefault()
+    event.stopImmediatePropagation()
+  }, true)
+  $('menu').onclick = () => open()
+  find.oninput = () => { chosen = 0; draw() }
+  return { send, arrivals, menu: open, end: () => command('E'), commandsChanged() { if (!menu.hidden) draw() } }
+}

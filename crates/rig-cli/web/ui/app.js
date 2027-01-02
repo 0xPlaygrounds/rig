@@ -2,6 +2,7 @@
 // prompt, show, stop, draft, place, older, whole, companion, dismiss, again. All
 // that the person did is told to Rig at once, and a replacement is told everything
 // again. ../README.md lists the messages.
+import { controls } from './controls.js'
 import { boxes } from './boxes.js'
 import * as code from './code.js'
 import { cutName, embroider } from './cloth.js'
@@ -232,7 +233,7 @@ const box = boxes(whose => {
   node.onkeydown = event => press(event, whose)
   $('line').insertBefore(node, $('send'))
   return node
-}, rig.send)
+}, action => page.send(action))
 /** Has the conversation and the box of the agent in sight take the place of the others. */
 function turn() {
   ;({ target } = box)
@@ -389,8 +390,6 @@ const hear = {
     if (fox != null && agents.length && !agents.some(agent => agent.target === fox)) $('nodes').append(row('', 'The agent you talk to cannot be reached now. What you say goes to no other.'))
     mark()
   },
-  /** The person is taken to an agent that they had made, or from one that they ended. */
-  turn({ target: next }) { show(agents.find(({ target }) => target === next)) },
   /** The person wants to see the foxes. */
   foxes() { family.open(hers ?? INK) },
   drafts({ drafts, carets }) { box.drafts(drafts, carets) },
@@ -436,8 +435,6 @@ const hear = {
 
 /** How far back the words in the box are of those the person sent here, or -1 for their own. */
 let recalled = -1
-let asksMenu = -1e9
-addEventListener('blur', () => { asksMenu = -1e9 })
 const sent = () => view.seen.map(told => JSON.parse(told)).filter(({ kind, by }) => kind === 'user' && !by).map(({ text }) => text).reverse()
 function recall(step, whose) {
   const [all, node] = [sent(), box.of(whose)]
@@ -455,12 +452,7 @@ function press(event, whose) {
   if (!event.isComposing && hooks.some(part => part.key?.(event, box.of(whose)))) return event.preventDefault()
   const plain = !event.isComposing && !event.ctrlKey && !event.altKey && !event.metaKey
   if (plain && event.key === 'Escape') { event.preventDefault(); if (runs !== null) rig.send({ t: 'stop', target, turn: runs }); return }
-  // Until the list of commands has the keys, which takes a moment, what is typed is for it.
-  if (plain && event.timeStamp - asksMenu < 700) {
-    if (event.key.length === 1) { event.preventDefault(); return rig.send({ t: 'menu', find: true, text: event.key }) }
-    if (['Enter', 'Escape', 'ArrowUp', 'ArrowDown'].includes(event.key)) { event.preventDefault(); return rig.send({ t: 'menu', find: true, key: event.key }) }
-  }
-  if (plain && event.key === '/' && box.of(whose).value === '') { event.preventDefault(); asksMenu = event.timeStamp; return rig.send({ t: 'menu', find: true }) }
+  if (plain && event.key === '/' && box.of(whose).value === '') { event.preventDefault(); return page.menu(true) }
   const edge = { ArrowUp: 1, ArrowDown: -1 }[event.key]
   if (plain && edge && !event.shiftKey && recall(edge, whose)) return event.preventDefault()
   // As in the terminal: Enter says it now, and Tab once the turn is over. Without a turn, Tab goes on to the next control.
@@ -479,7 +471,6 @@ $('composer').onsubmit = event => {
   if (box.enter(target, {})) { grow(box.of(target)); place = ''; keep(); go() }
   box.of(target).focus()
 }
-$('menu').onclick = () => rig.send({ t: 'menu' })
 $('talk').onclick = () => rig.send({ t: 'companion', target })
 /** Chromium lets no frame take the keys before the window gave them to it. Then they are for the message box, unless something else has them. */
 addEventListener('focus', () => { if (target !== null && document.activeElement === document.body) box.of(target).focus() })
@@ -507,15 +498,11 @@ addEventListener('keydown', event => {
 
 // --- the parts in files of their own
 
-let begun = false
-
 /** What a part can use. It asks for what is now, and keeps nothing of it. */
 const page = {
-  $, send: rig.send, row, show,
+  $, row, show,
   /** Asks the node: `page.call(page.target, { op: 'commands' })`. Gives its answer, or fails with `{ text, why }`. */
   call: rig.call,
-  /** Tells the tab the commands of all parts anew, after one has others. */
-  commandsChanged() { if (begun) offer() },
   /** The key of the agent in sight, the agent, and all of them. */
   get target() { return target },
   get agent() { return agents.find(agent => agent.target === target) },
@@ -538,24 +525,18 @@ const page = {
   over(node) {
     node.classList.add('over')
     $('composer').prepend(node)
-    // The key that opened it is still on its way, and must not press what has the keys now.
-    const from = performance.now()
-    node.addEventListener('click', event => { if (event.detail === 0 && event.isTrusted && performance.now() - from < 250) { event.preventDefault(); event.stopImmediatePropagation() } }, true)
     return () => { node.remove(); page.line?.focus() }
   },
 }
-hooks.push(...parts.map(part => part(page) ?? {}))
 const commands = () => hooks.flatMap(part => part.commands ?? [])
-const offer = () => rig.send({ t: 'commands', list: commands().map(({ key, name, group }) => ({ key, name, group })) })
-begun = true
-if (commands().length) offer()
-/** The person took one in the list of commands. */
-hear.command = ({ name }) => commands().find(one => one.name === name)?.does()
+Object.assign(page, controls(page, commands, hear, () => each('hearPrefix')))
+hooks.push(...parts.map(part => part(page) ?? {}))
 
 cutName($('name'))
 rig.listen(messages => {
   look() // or go() would undo a scroll that was not told of yet
   for (const message of messages) { hear[message.t]?.(message); for (const part of hooks) part.hear?.[message.t]?.(message) }
+  page.arrivals()
   dress()
   go()
 })

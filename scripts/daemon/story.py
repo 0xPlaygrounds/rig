@@ -11,8 +11,9 @@ from view import Terminal
 def open_tab():
     tab = browser.new_page()
     tab.goto(Path(a.ask({'open':'current'})).as_uri(),wait_until='commit')
-    tab.wait_for_selector('#machine option',state='attached')
-    return tab,tab.frame_locator('iframe.shown')
+    frame=tab.frame_locator('iframe.shown')
+    frame.locator('#machine option').first.wait_for(state='attached')
+    return tab,frame
 
 
 def show(title):
@@ -22,10 +23,10 @@ def show(title):
 def start(node, folder):
     page.keyboard.press('Control+b')
     page.keyboard.press('n')
-    page.select_option('#machine',node)
-    page.fill('#folder',folder)
-    page.click('#launch button')
-    expect(page.locator('#launch')).to_be_hidden(timeout=450000)
+    frame.locator('#machine').select_option(node)
+    frame.locator('#folder').fill(folder)
+    frame.locator('#launch button').click()
+    expect(frame.locator('#launch')).to_be_hidden(timeout=450000)
     show(folder+' · new')
     row,=sessions(a,node)
     return dict(node=node,session=row['id'],agent=row['agents'][0]['agent'])

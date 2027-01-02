@@ -1,4 +1,6 @@
 // The new agent starts on the selected agent's machine, not where the window is.
+import { form } from './list.js'
+
 export function create(page) {
   let active, made
   function open() {
@@ -9,7 +11,7 @@ export function create(page) {
     const panel = page.row('new-agent', '')
     const remove = page.over(panel)
     const close = () => { remove(); active = null }
-    const form = active = { target, close }
+    const opened = active = { target, close }
     const field = (ariaLabel, placeholder) => Object.assign(document.createElement('input'), { ariaLabel, placeholder })
     const name = field('New agent name', 'Name (optional)')
     const folder = field('Working directory', 'Directory (leave blank for the same one)')
@@ -17,13 +19,12 @@ export function create(page) {
     const cancel = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Cancel', onclick: close })
     const error = page.row('error', '')
     panel.append(`New agent on ${page.agent.node}`, name, folder, submit, cancel, error)
-    name.focus()
     submit.onclick = async () => {
-      if (active !== form || target !== page.target || submit.disabled) return
+      if (active !== opened || target !== page.target || submit.disabled) return
       submit.disabled = true
       try {
         const reply = await page.call(target, { op: 'create_agent', name: name.value, folder: folder.value })
-        if (active !== form) return
+        if (active !== opened) return
         close()
         made = { target, key: reply.made }
         mark()
@@ -32,13 +33,7 @@ export function create(page) {
         submit.disabled = why.why === 'uncertain'
       }
     }
-    panel.onkeydown = event => {
-      if (event.isComposing) return
-      if (event.key === 'Escape') close()
-      if (event.key !== 'Enter' || ![name, folder].includes(event.target)) return
-      event.preventDefault()
-      submit.click()
-    }
+    form(panel, name, () => submit.click(), close)
   }
   function mark() {
     if (active && active.target !== page.target) active.close()

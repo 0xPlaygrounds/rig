@@ -60,7 +60,7 @@ def window(machine, run, session, new):
         expect(tabs).to_have_count(20, timeout=15000)
         def choose(key, name):
             frame.locator('#line textarea:visible').press('Control+b')
-            expect(page.locator('#commands')).to_be_visible()
+            expect(frame.locator('#commands')).to_be_visible()
             page.keyboard.press(key)
             panel = frame.locator('.agent-switch')
             expect(panel).to_be_visible()
@@ -74,7 +74,7 @@ def window(machine, run, session, new):
         line = frame.locator('#line textarea:visible')
         line.fill('draft for billing')
         line.press('Control+b')
-        expect(page.locator('#commands')).to_be_visible()
+        expect(frame.locator('#commands')).to_be_visible()
         page.keyboard.press('s')
         panel = frame.locator('.agent-switch')
         expect(panel).to_be_visible()
@@ -92,8 +92,8 @@ def window(machine, run, session, new):
         line.fill('')
         def slash(name):
             line.press('/')
-            page.locator('#find').fill(name)
-            page.locator('#list [role=option]').filter(has_text='/'+name).first.click(timeout=10000)
+            frame.locator('#find').fill(name)
+            frame.locator('#list [role=option]').filter(has_text='/'+name).first.click(timeout=10000)
 
         slash('help')
         panel = frame.locator('.session-command')
@@ -111,7 +111,7 @@ def window(machine, run, session, new):
         panel.get_by_text('Close', exact=True).click()
         def key(k):
             line.press('Control+b')
-            expect(page.locator('#commands')).to_be_visible()
+            expect(frame.locator('#commands')).to_be_visible()
             page.keyboard.press(k)
         def models():
             slash('model')
@@ -143,7 +143,7 @@ def window(machine, run, session, new):
         assert attachment['name'] == 'bakery'
         assert 'error' in run('call', session, body=dict(op='terminal_key', id='expired', key='z'))
         terminal.press('Control+b')
-        expect(page.locator('#commands')).to_be_visible()
+        expect(frame.locator('#commands')).to_be_visible()
         page.keyboard.press('W')
         expect(terminal).not_to_be_visible()
         assert 'error' in run('call', session, body=dict(op='terminal_paste', id=attachment['id'], text='late'))

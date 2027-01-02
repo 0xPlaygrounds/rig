@@ -17,27 +17,14 @@
     if (port) port.postMessage(message); else early.push(message)
   }
 
-  /** When the commands were asked for. Until they have the keys, which takes a moment, what is pressed is for them too. */
-  let handing = -1e9
-  addEventListener('blur', () => { handing = -1e9 })
+  // Listen before the page, even one that takes every key for itself.
+  let prefix = false
   addEventListener('keydown', event => {
-    if (!event.isTrusted || event.timeStamp - handing > 700 || ['Control', 'Shift', 'Alt', 'Meta'].includes(event.key)) return
-    event.preventDefault()
-    event.stopImmediatePropagation()
-    post({ then: event.key })
+    if (!event.isTrusted || event.isComposing || ['Control', 'Shift', 'Alt', 'Meta'].includes(event.key)) return
+    if (prefix && event.key === 'b' && !event.ctrlKey) post({ action: { t: 'back' } })
+    prefix = event.ctrlKey && event.key === 'b' && !prefix
   }, true)
-  // These keys are Rig's, and no page gets them. One that a script made up is none.
-  addEventListener('keydown', event => {
-    const key = event.key === '=' ? '+' : event.key
-    if (!event.isTrusted || event.isComposing || event.altKey || event.metaKey || !(event.ctrlKey ? /^[b0-9+-]$/ : /^F9$/).test(key)) return
-    event.preventDefault()
-    event.stopImmediatePropagation()
-    if (key === 'b') handing = event.timeStamp
-    post({ command: key })
-  }, true)
-
-  // A click into the page says that the person wants to write here, also beside an open form.
-  addEventListener('pointerdown', event => { if (event.isTrusted) post({ touched: true }) }, true)
+  addEventListener('blur', () => { prefix = false })
 
   /** Where `word` is laid out, and where it can be read now. */
   function count(word) {
@@ -133,10 +120,6 @@
   const typed = () => [...document.querySelectorAll('textarea, input:not([type]), input[type=text]')].find(node => node.getClientRects().length)
   const cursor = () => { const at = typed(); return at && { from: at.selectionStart, to: at.selectionEnd, has: document.activeElement === at } }
   const point = ({ from, to, has }) => { const at = typed(); if (has) at?.focus(); at?.setSelectionRange(from, to) }
-  /** What had the keys last in the page. It forgets that itself when the tab takes them. */
-  let had = null
-  addEventListener('focusin', ({ target }) => { had = target }, true)
-  const keys = () => { const to = had?.isConnected && had.getClientRects().length ? had : typed(); to?.focus(); return !!to }
   /** Calls that wait for an answer, by number. */
   const calls = new Map()
   let called = 0
@@ -146,7 +129,7 @@
     post({ call: { n: called, target: target ?? null, request: JSON.parse(JSON.stringify(request)) } })
   })
   const answered = ({ n, answer }) => { const it = calls.get(n); calls.delete(n); if (answer && 'ok' in answer) it?.resolve(answer.ok); else it?.reject(answer?.error ?? { why: 'uncertain', text: 'There was no answer.' }) }
-  const asks = { answered, keys, count, control, textBox, drawn, cursor, point, alive: () => true, size: now => { document.documentElement.style.fontSize = `${now}px` }, ...trial ? act : {} }
+  const asks = { answered, count, control, textBox, drawn, cursor, point, alive: () => true, size: now => { document.documentElement.style.fontSize = `${now}px` }, ...trial ? act : {} }
 
   const take = {
     tell({ messages }) { if (typeof hear !== 'function') throw new Error('The page did not call rig.listen'); hear(messages) },

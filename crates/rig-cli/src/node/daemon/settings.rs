@@ -1,10 +1,11 @@
 //! Calls shared by the installed page, replacement pages and shell scripts.
 use super::*;
-use rig_nodes::Lost;
+use rig_nodes::{AgentState, Lost, Page};
 
 #[derive(serde::Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Call {
+    Session(Wanted),
     Settings {
         revision: Option<String>,
     },
@@ -83,28 +84,16 @@ impl Desk {
                 "This version of Rig does not recognize that call.",
             );
         };
-        let (target, incarnation) = match target {
-            Some(pair) => pair,
-            None => {
-                let owners = self.owners.lock().await;
-                let Some(row) = owners.values().next().map(|o| &o.row) else {
-                    return refused("gone", "Start a local session to see its settings.");
-                };
-                (
-                    Target {
-                        node: self.node.id(),
-                        session: row.id.clone(),
-                        agent: String::new(),
-                    },
-                    row.incarnation.clone(),
-                )
+        let (revision, edit) = match call {
+            Call::Session(wanted) => {
+                let answer = session(self, target, id, wanted).await;
+                return Ok(json!({"ok":answer}));
             }
-        };
-        let op = match call {
             Call::CreateAgent { name, folder } => {
-                if target.agent.is_empty() {
+                let Some((target, incarnation)) = target.filter(|(it, _)| !it.agent.is_empty())
+                else {
                     return refused("gone", "Choose an agent to copy.");
-                }
+                };
                 let birth = rig_nodes::Birth {
                     incarnation,
                     name,
@@ -140,11 +129,32 @@ impl Desk {
                     _ => refused("refused", "This session cannot make that agent."),
                 };
             }
-            Call::Settings { revision } => Op::Settings {
+            Call::Settings { revision } => (revision, None),
+            Call::Edit(edit) => (None, Some(edit)),
+        };
+        let (target, incarnation) = match target {
+            Some(pair) => pair,
+            None => {
+                let owners = self.owners.lock().await;
+                let Some(row) = owners.values().next().map(|o| &o.row) else {
+                    return refused("gone", "Start a local session to see its settings.");
+                };
+                (
+                    Target {
+                        node: self.node.id(),
+                        session: row.id.clone(),
+                        agent: String::new(),
+                    },
+                    row.incarnation.clone(),
+                )
+            }
+        };
+        let op = match edit {
+            None => Op::Settings {
                 incarnation,
                 revision,
             },
-            Call::Edit(edit) => Op::EditSettings {
+            Some(edit) => Op::EditSettings {
                 incarnation,
                 id,
                 page,
@@ -164,6 +174,147 @@ impl Desk {
             Reply::Rejected(Reject::Busy) => Err(Lost::Unsent),
             _ => refused("refused", OLDER),
         }
+    }
+}
+
+/// A session call names an agent by its opaque key, or a machine for a new session.
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum Wanted {
+    Choices {
+        node: String,
+    },
+    Start {
+        node: String,
+        id: String,
+        folder: String,
+        model: Option<String>,
+    },
+    Started {
+        node: String,
+        id: String,
+    },
+    End {
+        sure: bool,
+    },
+    Close,
+    Fresh {
+        sure: bool,
+    },
+}
+
+async fn session(
+    router: &Desk,
+    listing: Option<(Target, String)>,
+    id: String,
+    wanted: Wanted,
+) -> Value {
+    let on = |node: String, op| rig_nodes::Request {
+        target: Target {
+            node: if node == "local" {
+                router.node.id()
+            } else {
+                node
+            },
+            session: String::new(),
+            agent: String::new(),
+        },
+        op,
+    };
+    let request = match wanted {
+        Wanted::Choices { node } => on(node, Op::Choices),
+        Wanted::Started { node, id } => on(node, Op::Started { id }),
+        Wanted::Start {
+            node,
+            id,
+            folder,
+            model,
+        } => on(
+            node,
+            Op::Start {
+                id,
+                folder,
+                resume: None,
+                model,
+            },
+        ),
+        action => {
+            let Some((mut target, incarnation)) = listing else {
+                return json!({"failed":"Pick an agent first."});
+            };
+            if matches!(
+                action,
+                Wanted::End { sure: false } | Wanted::Fresh { sure: false }
+            ) {
+                let mut session = target.clone();
+                let agent = std::mem::take(&mut session.agent);
+                let reply = router
+                    .ask(rig_nodes::Request {
+                        target: session,
+                        op: Op::List,
+                    })
+                    .await;
+                let Ok(Reply::Agents { agents, .. }) = reply else {
+                    return if matches!(action, Wanted::End { .. }) {
+                        json!({"failed":"The session is not answering. Nothing was stopped."})
+                    } else {
+                        json!({"busy":true})
+                    };
+                };
+                let mut working = agents
+                    .iter()
+                    .filter(|row| matches!(row.state, AgentState::Working | AgentState::Asking));
+                if matches!(action, Wanted::End { .. }) {
+                    return json!({"asks":{"agents":agents.len(), "work":working.count()}});
+                }
+                if working.any(|row| row.agent == agent) {
+                    return json!({"busy":true});
+                }
+            }
+            let op = match action {
+                Wanted::End { .. } => {
+                    target.agent.clear();
+                    Op::Stop { id, incarnation }
+                }
+                Wanted::Close => Op::CloseAgent { id },
+                Wanted::Fresh { .. } => Op::NewAgent { id, birth: None },
+                _ => return json!({"failed":"Invalid session action."}),
+            };
+            rig_nodes::Request { target, op }
+        }
+    };
+    let mut target = request.target.clone();
+    let again = matches!(request.op, Op::Started { .. });
+    let reply = router.ask(request).await;
+    let made = |target: &Target| json!({"made": Page::key_of(target)});
+    match reply {
+        Ok(Reply::Started(row)) => {
+            let first = row.agents.first();
+            target.agent = first.map(|it| it.agent.clone()).unwrap_or_default();
+            target.session = row.id;
+            made(&target)
+        }
+        Ok(Reply::Agent(row)) => {
+            target.agent = row.agent;
+            made(&target)
+        }
+        Ok(Reply::Failed(why)) => json!({"failed": why}),
+        Ok(Reply::Rejected(Reject::Uncertain)) | Err(Lost::Unknown) => json!({"unknown": true}),
+        // This one only asks, and is asked again.
+        Ok(Reply::Rejected(Reject::Busy)) | Err(Lost::Unsent) if again => json!({"unknown": true}),
+        Ok(Reply::Rejected(reject)) => json!({"failed": match reject {
+            Reject::Denied => "That machine does not allow it.",
+            Reject::Busy => "It has too much to do. Try again.",
+            Reject::Missing => "It is not there, so nothing was done.",
+            _ => "It was not understood there. Is Rig on that machine up to date?",
+        }}),
+        Err(Lost::Unsent) => json!({"failed": "That machine cannot be reached. Nothing was done."}),
+        Ok(Reply::Choices {
+            model,
+            models,
+            folder,
+        }) => json!({"model": model, "models": models, "folder": folder}),
+        Ok(_) => json!({"taken": true}),
     }
 }
 

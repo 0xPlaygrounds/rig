@@ -36,7 +36,7 @@ def check(machine, page):
     assert seen[0]['after'] is None and seen[-1]['after'] is not None, seen
     for visible in [False, True]:
         page.keyboard.press('Control+b')
-        page.locator('#commands').wait_for()
+        page.frame_locator('iframe.shown').locator('#commands').wait_for()
         page.keyboard.press('d')
         view.wait_for(state='visible' if visible else 'hidden', timeout=5000)
         if not visible:

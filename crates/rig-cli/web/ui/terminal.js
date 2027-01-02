@@ -91,7 +91,7 @@ export function terminal(page) {
       refresh()
     } catch (reason) { if (target === page.target) page.notice(reason.text) }
   }
-  return { mark, hear: { prefix() { panel?.prefix() } }, commands: [
+  return { mark, hearPrefix() { panel?.prefix() }, commands: [
     ['w', 'choose a workspace', 'pick'], ['W', 'return to this Rig', 'local'],
     ['{', 'previous workspace', 'prev'], ['}', 'next workspace', 'next'],
   ].map(([key, name, action]) => ({ key, name, group: 'Workspaces', does: () => run(action) })) }
