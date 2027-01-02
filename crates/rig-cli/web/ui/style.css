@@ -158,3 +158,8 @@ pre { margin: var(--row) 0; padding: 0 1ch; background: var(--bar); border-left:
 .answer :is(th, td) { padding: 0 1ch; border: 1px solid var(--rim); text-align: left; }
 .answer table .right { text-align: right; }
 .answer table .center { text-align: center; }
+
+/* The last prompt above the viewport */
+#stage > #pinned { position: absolute; left: var(--edge); right: var(--edge); height: var(--row); padding: 0 1ch; background: var(--band); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; user-select: none; }
+#pinned::before { content: "› "; color: var(--grey); }
+#pinned::after { content: attr(data-prompt); font-weight: 700; }

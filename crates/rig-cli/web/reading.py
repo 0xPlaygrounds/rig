@@ -95,6 +95,24 @@ def selection(page):
     copied(text[1:-1], 2)
 
 
+def sticky(page):
+    reply = dict(kind='notice', text='more\n' * 80)
+    chat(page, dict(kind='user', text='first'), reply,
+         dict(kind='user', text='next\nquestion'), reply)
+    pin = page.locator('#pinned')
+    pin.wait_for(state='visible')
+    assert pin.get_attribute('data-prompt') == 'next question'
+    prompt = page.locator('.user').last
+    prompt.evaluate("n => n.scrollIntoView({block:'start'})")
+    page.locator('#log').evaluate('n => n.scrollTop += 8')
+    pin.wait_for(state='hidden')
+    page.locator('#log').evaluate('n => n.scrollTop -= 300')
+    pin.wait_for(state='visible')
+    assert pin.get_attribute('data-prompt') == 'first'
+    page.locator('#log').evaluate('n => n.scrollTop = 0')
+    pin.wait_for(state='hidden')
+
+
 with sync_playwright() as pw:
     failures = []
     for engine in [pw.firefox, pw.chromium]:
@@ -108,7 +126,7 @@ with sync_playwright() as pw:
         page.set_content('<iframe sandbox="allow-scripts" style="position:fixed;inset:0;border:0;width:100%;height:100%" src="http://rig.test/ui/index.html"></iframe>')
         frame = page.frames[1]
         frame.wait_for_function('typeof tell === "function"')
-        for check in [changes, markdown, selection]:
+        for check in [changes, markdown, selection, sticky]:
             try:
                 check(frame)
                 print(engine.name, check.__name__, 'ok')
