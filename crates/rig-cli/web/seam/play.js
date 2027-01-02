@@ -64,7 +64,8 @@ const act = {
     async () => `${word} should be there once: ${JSON.stringify(await page.count(word))}`),
   hides: (page, word) => until(page, async () => (await page.count(word)).there === 0, () => `${word} is still there`),
   box: (page, text) => until(page, async () => await page.box() === text, async () => `The message box holds ${JSON.stringify(await page.box())}, not ${JSON.stringify(text)}`),
-  drafted: (page, draft) => until(page, () => isDeepStrictEqual(page.said.findLast(({ t }) => t === 'draft'), { t: 'draft', ...draft }), () => `The draft ${JSON.stringify(draft)} was not kept`),
+  // Where the cursor is in it, as `at`, is up to the page.
+  drafted: (page, { target, text }) => until(page, () => { const last = page.said.findLast(({ t }) => t === 'draft'); return last?.target === target && last.text === text }, () => `The draft ${JSON.stringify(draft)} was not kept`),
   /** Exactly these actions since the last look, so neither one twice nor one elsewhere. */
   async sent(page, wanted) {
     const same = () => isDeepStrictEqual(asked(page), wanted)

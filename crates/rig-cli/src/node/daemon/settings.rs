@@ -12,7 +12,8 @@ enum Call {
         name: String,
         folder: String,
     },
-    #[serde(untagged)]
+    /// A form of its own, which is asked first.
+    #[serde(skip)]
     Edit(rig_nodes::SettingsEdit),
 }
 
@@ -71,7 +72,8 @@ impl Desk {
                 _ => refused("refused", "This session cannot take that command."),
             };
         }
-        let Ok(call) = serde_json::from_value::<Call>(request) else {
+        let edit = serde_json::from_value(request.clone()).map(Call::Edit);
+        let Ok(call) = edit.or_else(|_| serde_json::from_value::<Call>(request)) else {
             return refused(
                 "invalid",
                 "This version of Rig does not recognize that call.",
@@ -159,4 +161,18 @@ impl Desk {
             _ => refused("refused", "This session could not provide its settings."),
         }
     }
+}
+
+/// Whether something answers the call `op`, whatever else it needs.
+#[cfg(test)]
+pub(in crate::node) fn is_answered(op: &str) -> bool {
+    fn knows<T: serde::de::DeserializeOwned>(op: &str) -> bool {
+        let Err(why) = serde_json::from_value::<T>(json!({"op": op})) else {
+            return true;
+        };
+        !why.to_string().contains("unknown variant")
+    }
+    knows::<Call>(op)
+        || knows::<rig_nodes::SettingsEdit>(op)
+        || knows::<rig_nodes::SessionCommand>(op)
 }

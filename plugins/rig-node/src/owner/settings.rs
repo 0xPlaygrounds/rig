@@ -55,7 +55,7 @@ impl Form {
             .history
             .back()
             .is_some_and(|last| last.after == hash && last.inverse.is_some());
-        let data = json!({"revision":revision,"changes":true,"sections":self.readers.sections(&file),"history":history,"undo":undo});
+        let data = json!({"changes":true,"revision":revision,"sections":self.readers.sections(&file),"history":history,"undo":undo});
         if data.to_string().len() > 500 * 1024 {
             return Reply::Rejected(Reject::Invalid);
         }

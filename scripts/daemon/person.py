@@ -527,9 +527,10 @@ try:
         page.on('pageerror', lambda why: print('browser error', why))
         try:
             person()
-            small('touch', on_touch, browser)
             # Last, as a miss sends what was typed to an agent.
             known('a name typed without a pause after Ctrl+B r', rename_without_a_pause)
+            # It opens the page anew, which takes the place of this one.
+            small('touch', on_touch, browser)
         except BaseException:
             page.screenshot(path='page.png')
             print('commands:', page.locator('#commands').is_visible(), '| bar:', page.locator('#bar').inner_text())

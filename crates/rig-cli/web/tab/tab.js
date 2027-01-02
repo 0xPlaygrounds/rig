@@ -2,6 +2,7 @@
 // do the same, shows versions of the interface in frames that reach neither it
 // nor the network, and passes JSON between them and Rig. What the person did is
 // Rig's to keep. Until Rig has it, it is here in `stream`, and nowhere else.
+import { desktop } from './desktop.js'
 import { open } from './page.js'
 import { rehearse, sleep } from './play.js'
 import { Stream } from './stream.js'
@@ -118,6 +119,7 @@ const hear = {
   pages({ list }) { [pages, tried, offered] = [list, null, null] },
   offer(version) { offered = version.src; trying = trying.then(() => tries(version)) },
   moved() {
+    desktop.watch(null, null)
     moved = true
     shut()
     // It sends nothing any more.
@@ -171,6 +173,7 @@ function withHeld(messages) {
     if (message.t === 'chat') target ??= message.target
     if ((message.t === 'chat' || message.t === 'pending') && message.target === target) { ({ pending } = message); message.pending = waiting() }
   }
+  desktop.watch(target, token, messages)
   return [...messages, ...arrivals()]
 }
 
@@ -185,6 +188,7 @@ function asked(action) {
   stream.did(action, Date.now())
   if (['show', 'prompt', 'draft'].includes(action.t)) acts++
   if (action.t === 'show') { if (target !== action.target) before = target; [target, pending] = [action.target, []] }
+  if (action.t === 'show') desktop.watch(target, token)
   if (action.t === 'show' || action.t === 'prompt') tellPending()
   if (!token) away()
   deliver(action.t === 'draft' || action.t === 'place' ? 250 : 0)
@@ -230,6 +234,7 @@ function givesUp() {
 
 /** Says what becomes of what the person does now. */
 function away() {
+  desktop.watch(null, null)
   note(stream.held.length ? 'Rig is away. What you wrote since is not saved yet.' : 'Rig is restarting. You can go on writing.')
   tellPending()
 }
@@ -522,6 +527,7 @@ const COMMANDS = [
     ['v', 'talk to this one', () => { asked({ t: 'companion', target }); brief(`What you say, and the fox, go to ${inSight().name} now.`) }, () => !inSight() && 'No session is in sight.'],
   ]],
   ['This window', [
+    ['d', 'show or hide the virtual desktop', desktop.toggle],
     ['+', 'larger letters', () => sized(size * 1.1)],
     ['-', 'smaller letters', () => sized(size / 1.1)],
     ['0', 'letters as in the terminal', () => sized(14.67)],

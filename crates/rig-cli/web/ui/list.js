@@ -58,6 +58,7 @@ export function keyed(root, search, draws, keys, leaves) {
 
 /** One setting's way to be changed, where its value is shown. */
 export function control(one, act) {
+  if (one.reads) return text('note', one.secret ? one.set ? 'Set' : 'Not set' : one.kind === 'switch' ? one.value ?? one.default ? 'on' : 'off' : [one.value ?? one.default ?? one.none ?? 'nothing'].flat().join(', ') || 'nothing')
   if (one.kind === 'unsupported') return text('note', 'Edit in settings.toml')
   const now = one.value ?? one.default
   if (one.kind === 'switch') return element('button', { type: 'button', className: `switch ${now ? 'on' : ''}`, aria: { role: 'switch', 'aria-checked': !!now, 'aria-label': one.title }, onclick: () => act('set', one, !now) }, text('', now ? 'on' : 'off'))
