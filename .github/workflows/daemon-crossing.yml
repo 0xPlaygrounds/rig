@@ -1,0 +1,24 @@
+name: Daemon crossing
+on:
+  push:
+    branches: [nodes/daemon]
+permissions:
+  contents: read
+jobs:
+  crossing:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - run: |
+          export LAB=$(mktemp -d /tmp/c.XXXXXXXX)
+          bash scripts/daemon/build.sh
+          python3 -m venv "$LAB/python"
+          "$LAB/python/bin/pip" install -q playwright
+          timeout 720 "$LAB/python/bin/python" -u scripts/daemon/crossing.py || {
+            find "$LAB" -name "*.log" -exec tail -30 {} \;
+            exit 1
+          }

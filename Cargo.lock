@@ -14846,11 +14846,25 @@ dependencies = [
 name = "rig-cli"
 version = "0.48.0"
 dependencies = [
+ "anyhow",
+ "axum",
  "ctrlc",
+ "futures",
+ "getrandom 0.4.2",
+ "hmac 0.13.0",
+ "iroh",
  "libc",
  "rig-harness-protocol",
- "rig-workspaces",
+ "rig-nodes",
+ "rustix 1.1.4",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
  "socket2 0.6.3",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

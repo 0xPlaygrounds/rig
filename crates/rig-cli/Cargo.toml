@@ -11,6 +11,9 @@ repository = "https://github.com/0xPlaygrounds/rig"
 [lints]
 workspace = true
 
+[features]
+isolated-node = ["rig-nodes/test-utils", "dep:iroh"]
+
 [dependencies]
 rig-harness-protocol = { path = "../rig-harness-protocol", version = "0.48.0" }
 
@@ -18,8 +21,21 @@ rig-harness-protocol = { path = "../rig-harness-protocol", version = "0.48.0" }
 # ending signal on to its agent and waits for it.
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
-# It holds the terminal of `rig node`.
-rig-workspaces = { path = "../../plugins/rig-workspaces", version = "0.48.0", default-features = false }
+anyhow.workspace = true
+axum.workspace = true
+futures.workspace = true
+getrandom = { version = "0.4", features = ["std"] }
+hmac.workspace = true
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"], optional = true }
+rig-nodes = { path = "../rig-nodes", version = "0.48.0", features = ["pairing"] }
+rustix = { workspace = true, features = ["system"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+subtle = "2"
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time"] }
+uuid = { workspace = true, features = ["v4"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Nonblocking local display checks, including Linux abstract X11 sockets.

@@ -266,12 +266,10 @@ fn is_key(key: &str) -> bool {
     hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// A machine, of which one session can be reached. It is asked one question at a
-/// time.
+/// One outstanding read per machine, across all its sessions.
 struct Session {
     node: String,
-    /// Empty until it is known.
-    session: String,
+    listed: bool,
     name: String,
     why: Option<String>,
     /// Whether its agents are to be read.
@@ -414,7 +412,7 @@ impl Page {
             }
             self.sessions.push(Session {
                 node,
-                session: String::new(),
+                listed: false,
                 name,
                 why: None,
                 list: true,
@@ -449,7 +447,7 @@ impl Page {
 
     /// The machine of the agent `key`, while it has not said which agents it has.
     fn unlisted(&self, key: &str) -> Option<&Session> {
-        let mut sessions = self.sessions.iter().filter(|it| it.session.is_empty());
+        let mut sessions = self.sessions.iter().filter(|it| !it.listed);
         sessions.find(|it| key.starts_with(&prefix(&it.node)))
     }
 
@@ -728,7 +726,7 @@ impl Page {
             let letters = self.desk.all.get(&key);
             let mut sessions = self.sessions.iter();
             let session = sessions.find(|it| key.starts_with(&prefix(&it.node)));
-            let status = match session.filter(|it| it.session.is_empty()) {
+            let status = match session.filter(|it| !it.listed) {
                 // One that is about to be listed comes with its name.
                 Some(session) if session.why.is_none() => {
                     letters.filter(|it| !it.out.is_empty())?;
@@ -997,43 +995,59 @@ impl Page {
         let Some(here) = sessions.find(|it| it.node == node) else {
             return;
         };
-        let (rows, problem) = match reply {
-            Ok(Reply::Agents { session, agents }) => {
-                here.session = session;
-                (Some(agents), None)
+        let groups = match reply {
+            Ok(Reply::Agents { session, agents }) => vec![(session, agents)],
+            Ok(Reply::Sessions(rows)) => rows.into_iter().map(|row| (row.id, row.agents)).collect(),
+            Ok(Reply::Rejected(Reject::Denied)) => {
+                here.why = Some("not allowed".into());
+                here.listed = true;
+                self.keep(|view| !view.is_on(node));
+                self.tidy();
+                return;
             }
-            Ok(Reply::Rejected(Reject::Denied)) => (Some(Vec::new()), Some("not allowed")),
-            Ok(Reply::Rejected(reject)) => (None, Some(why(&reject))),
-            Ok(_) => (None, Some("not understood")),
+            Ok(Reply::Rejected(reject)) => {
+                here.why = Some(why(&reject).into());
+                return;
+            }
+            Ok(_) => {
+                here.why = Some("not understood".into());
+                return;
+            }
             Err(_) => return,
         };
-        here.why = problem.map(str::to_owned);
-        let session = here.session.clone();
-        let Some(rows) = rows else { return };
-        // Those of a session that was there before are gone too.
-        let is_listed = |view: &View| {
-            let same = view.target.session == session;
-            same && rows.iter().any(|row| row.agent == view.target.agent)
-        };
-        self.keep(|view| !view.is_on(node) || is_listed(view));
-        for row in rows {
-            let target = Target {
-                node: node.to_owned(),
-                session: session.clone(),
-                agent: row.agent.clone(),
-            };
-            let key = key(&target);
-            self.names.insert(key.clone(), row.title.clone());
-            if let Some(letters) = self.desk.all.get_mut(&key) {
-                letters.name.clone_from(&row.title);
-            }
-            match self.views.iter_mut().find(|view| view.key == key) {
-                Some(view) => view.row = row,
-                None => self.views.push(View {
-                    // One in sight is read at once.
-                    read: self.desk.shown.as_ref() == Some(&key),
-                    ..View::new(key, target, row)
-                }),
+        here.listed = true;
+        here.why = None;
+        self.keep(|view| {
+            !view.is_on(node)
+                || groups.iter().any(|(id, rows)| {
+                    view.target.session == *id
+                        && rows.iter().any(|row| row.agent == view.target.agent)
+                })
+        });
+        let multiple = groups.len() > 1;
+        for (session, rows) in groups {
+            for mut row in rows {
+                if multiple {
+                    row.title = format!("{session} / {}", row.title);
+                }
+                let target = Target {
+                    node: node.to_owned(),
+                    session: session.clone(),
+                    agent: row.agent.clone(),
+                };
+                let key = key(&target);
+                self.names.insert(key.clone(), row.title.clone());
+                if let Some(letters) = self.desk.all.get_mut(&key) {
+                    letters.name.clone_from(&row.title);
+                }
+                match self.views.iter_mut().find(|view| view.key == key) {
+                    Some(view) => view.row = row,
+                    None => self.views.push(View {
+                        // One in sight is read at once.
+                        read: self.desk.shown.as_ref() == Some(&key),
+                        ..View::new(key, target, row)
+                    }),
+                }
             }
         }
         self.tidy();

@@ -97,6 +97,7 @@ async function greet() {
   const let_in = await post('prove', { word, other: theirs.other, proof: await proof(key, 'tab', word, theirs.other) })
   if (!let_in) return 'lost'
   token = let_in.token
+  document.querySelector('#machine').replaceChildren(new Option('This machine', 'local'), ...let_in.peers.map(([id, name]) => new Option(name, id)))
   // Rig was updated.
   if (build !== null && build !== let_in.build && await delivered()) { location.reload(); await new Promise(() => {}) }
   build = let_in.build
@@ -315,4 +316,20 @@ if (moved) {
   const left = document.getElementById('left')
   const before = JSON.parse(sessionStorage.getItem('left') ?? '{"did":[]}').did
   for (const { t, target, text } of [...before, ...stream.held.map(({ action }) => action)]) if (t === 'prompt' || t === 'draft' && text) left.append(Object.assign(document.createElement('p'), { textContent: `Not sent to ${names.get(target) ?? 'an agent'}: ${text}` }))
+}
+
+const launch = document.querySelector('#launch')
+launch.onsubmit = async event => {
+  event.preventDefault()
+  if (!token) return away()
+  const target = {node: launch.querySelector('#machine').value, session: '', agent: ''}
+  const folder = launch.querySelector('#folder').value
+  const result = launch.querySelector('#result')
+  const button = launch.querySelector('button')
+  button.disabled = true
+  result.value = ''
+  const op = {Start: {id: crypto.randomUUID(), folder, resume: null}}
+  const reply = await post('start', {target, op}, {'x-rig-token': token}).catch(() => null)
+  result.value = reply === 'Starting' ? 'Starting' : 'Not confirmed. Check the session list.'
+  button.disabled = false
 }

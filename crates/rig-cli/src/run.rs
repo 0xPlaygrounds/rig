@@ -235,6 +235,10 @@ pub fn run(
         && (invocation.is_headless()
             || !terminal
             || command.is_some_and(|command| !command.terminal));
+    #[cfg(unix)]
+    if !headless && !safe && invocation.command.is_none() && crate::node::enabled(home)? {
+        crate::node::ensure(home)?;
+    }
     let mut ended = run_agent(launch, run.dir(), invocation, headless, claimed, running)?;
     ended.screen.close(ended.said);
     // The run's own cleanup, before the signal ends the launcher.

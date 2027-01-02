@@ -11,12 +11,13 @@
 
 #![cfg(unix)]
 
+#[cfg(test)]
 mod companion;
 mod host;
 mod list;
+mod owner;
 mod queue;
 mod rows;
-mod tab;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;

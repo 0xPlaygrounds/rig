@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Rig</title>
+<link rel="stylesheet" href="tab.css">
+<script type="module" src="tab.js"></script>
+</head>
+<body><details id="start"><summary>New session</summary>
+<form id="launch"><label>Machine <select id="machine"></select></label>
+<label>Folder <input id="folder" required pattern="[a-zA-Z0-9_\-]{1,64}"></label>
+<button>Start</button><output id="result"></output></form></details><div id="bar" role="status" hidden></div><div id="left"></div><button id="back" type="button" title="Use another page" hidden>⟲</button></body>
+</html>

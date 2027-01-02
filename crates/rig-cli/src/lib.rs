@@ -134,14 +134,6 @@ const AGENTS: &str = include_str!("help-agents.txt");
 /// Runs the `rig` command on this process's arguments and environment, and
 /// returns its exit code; every failure is printed to stderr first.
 pub fn main() -> ExitCode {
-    // `rig node start` runs this program again to hold the terminal.
-    #[cfg(unix)]
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|word| word == rig_workspaces::hold::holder::READY_FLAG)
-    {
-        return rig_workspaces::hold::cli::main();
-    }
     let mut launch = match Launch::from_process() {
         Ok(launch) => launch,
         Err(failure) => {

@@ -53,14 +53,34 @@ pub struct Cursor {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Op {
+    Sessions,
+    Start {
+        id: String,
+        folder: String,
+        resume: Option<String>,
+    },
+    Stop {
+        id: String,
+        incarnation: String,
+    },
+    /// Another agent beside the target, with its model and tools and nothing of
+    /// its conversation. The same id makes it once.
+    NewAgent {
+        id: String,
+    },
     /// What changed since the `through` of an earlier reply, or the newest of
     /// it all.
-    Read { after: Option<Cursor> },
+    Read {
+        after: Option<Cursor>,
+    },
     /// The session of the node that can be reached, and its agents. Of the
     /// target only the node matters.
     List,
     /// The rows above the row `before`, for a reader that stands at `at`.
-    Older { at: Cursor, before: usize },
+    Older {
+        at: Cursor,
+        before: usize,
+    },
     /// All of the row with the id `row`, which was [`cut`](Row::cut), for a
     /// reader that stands at `at`. It comes in parts: `from` is how many bytes
     /// of it came before.
@@ -79,13 +99,23 @@ pub enum Op {
         queue: bool,
     },
     /// Stops the turn that a reply named, and no later one.
-    Cancel { id: String, turn: u64 },
+    Cancel {
+        id: String,
+        turn: u64,
+    },
 }
 
 impl Op {
     /// Whether it only asks, and changes nothing.
     pub fn reads(&self) -> bool {
-        !matches!(self, Self::Submit { .. } | Self::Cancel { .. })
+        !matches!(
+            self,
+            Self::Submit { .. }
+                | Self::Cancel { .. }
+                | Self::Start { .. }
+                | Self::Stop { .. }
+                | Self::NewAgent { .. }
+        )
     }
 }
 
@@ -208,10 +238,25 @@ pub enum AgentState {
     Uncertain,
 }
 
+/// A running session and the incarnation that can be stopped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRow {
+    pub id: String,
+    pub start: String,
+    pub incarnation: String,
+    pub pid: u32,
+    pub agents: Vec<AgentRow>,
+}
+
 /// Apply a response only to the target of the matching request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Reply {
+    Sessions(Vec<SessionRow>),
+    Starting,
+    Stopping,
+    /// The agent that was made, once it is saved.
+    Agent(AgentRow),
     /// The newest rows of the conversation, as many as fit. They replace what
     /// the reader has. `first` is the place of the first of them, and so how
     /// many older ones there are for [`Op::Older`].

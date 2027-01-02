@@ -291,6 +291,24 @@ impl PairedNode {
         Self::bind(dir, Some(name), Endpoint::builder(presets::N0)).await
     }
 
+    /// The crossing runs two separate processes with only loopback discovery.
+    #[cfg(feature = "test-utils")]
+    pub async fn isolated(
+        dir: &Path,
+        name: &str,
+        port: u16,
+        lookup: iroh::address_lookup::memory::MemoryLookup,
+    ) -> Result<(Self, iroh::EndpointAddr)> {
+        let builder = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, port))?
+            .relay_mode(iroh::RelayMode::Disabled)
+            .address_lookup(lookup);
+        let node = Self::bind(dir, Some(name), builder).await?;
+        let address = node.node.address();
+        Ok((node, address))
+    }
+
     async fn bind(dir: &Path, name: Option<&str>, builder: Builder) -> Result<Self> {
         let (store, key) = Store::open(dir, name)?;
         let endpoint = builder
@@ -336,8 +354,19 @@ impl PairedNode {
     pub fn link_to(&self, pairing: &str) -> Option<Link> {
         let book = self.pairing.lock();
         let pin = book.store.active().find(|pin| pin.pairing == pairing)?;
-        let conn = book.outgoing.get(&pin.id)?;
-        conn.close_reason().is_none().then(|| Link(conn.clone()))
+        // A restarted peer can reach us even if its old address is stale here.
+        book.outgoing
+            .get(&pin.id)
+            .filter(|c| c.close_reason().is_none())
+            .cloned()
+            .or_else(|| {
+                book.incoming
+                    .iter()
+                    .rev()
+                    .filter_map(WeakConnectionHandle::upgrade)
+                    .find(|c| c.remote_id() == pin.id && c.close_reason().is_none())
+            })
+            .map(Link)
     }
 
     pub fn name(&self) -> String {
@@ -522,7 +551,7 @@ impl PairedNode {
         out
     }
 
-    async fn dial(&self, id: EndpointId) -> Result<Connection> {
+    async fn dial(&self, id: EndpointId) -> Result<(Connection, String)> {
         let with = || self.pairing.lock().store.with(id).context("unpaired");
         let pairing = with()?;
         let conn = self.node.endpoint.connect(id, PAIRED).await?;
@@ -531,12 +560,16 @@ impl PairedNode {
         send.finish()?;
         ensure!(recv.read_to_end(8).await? == b"ready", "not admitted");
         let mut book = self.pairing.lock();
-        ensure!(book.store.with(id) == Some(pairing), "unpaired");
+        ensure!(book.store.with(id).as_ref() == Some(&pairing), "unpaired");
         book.outgoing.insert(id, conn.clone());
-        Ok(conn)
+        Ok((conn, pairing))
     }
 
-    async fn reconnect(&self) {
+    async fn reconnect<H, F>(&self, handler: Arc<H>)
+    where
+        H: Fn(Pending) -> F + Send + Sync + 'static,
+        F: Future<Output = Reply> + Send + 'static,
+    {
         let mut attempts = JoinSet::new();
         let mut dialing = HashSet::new();
         loop {
@@ -552,10 +585,13 @@ impl PairedNode {
             for id in missing {
                 if dialing.insert(id) {
                     let this = self.clone();
+                    let handler = handler.clone();
                     attempts.spawn(async move {
                         // Redial a lost link at once, but pace failed attempts.
-                        if let Ok(Ok(conn)) = timeout(DEADLINE, this.dial(id)).await {
-                            conn.closed().await;
+                        if let Ok(Ok((conn, peer))) = timeout(DEADLINE, this.dial(id)).await {
+                            this.node
+                                .serve_link(conn, peer, this.pairing.grants.clone(), handler)
+                                .await;
                         } else {
                             tokio::time::sleep(Duration::from_secs(3)).await;
                         }
@@ -579,9 +615,10 @@ impl PairedNode {
         H: Fn(Pending) -> F + Send + Sync + 'static,
         F: Future<Output = Reply> + Send + 'static,
     {
+        let handler = Arc::new(handler);
         tokio::select! {
-            () = self.reconnect() => {},
-            () = self.node.serve(self.pairing.grants.clone(), handler) => {},
+            () = self.reconnect(handler.clone()) => {},
+            () = self.node.serve(self.pairing.grants.clone(), move |p| handler(p)) => {},
         }
     }
 

@@ -25,7 +25,7 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures::stream;
 use hmac::{Hmac, KeyInit, Mac};
-use rig_harness::harness_protocol::fs::replace;
+use rig_harness_protocol::fs::replace;
 use rig_nodes::{Action, Desk, Lost, Op, Page, PairedNode, Reply, Tell};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -34,7 +34,7 @@ use subtle::ConstantTimeEq;
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc};
 
-use crate::companion::{Choice, Reach};
+use super::daemon::Desk as Router;
 
 /// How long the code of `rig node open` can be used.
 const CODE: Duration = Duration::from_secs(60);
@@ -57,7 +57,7 @@ const USED: [&str; 2] = ["page-used", "page-before"];
 
 macro_rules! web {
     ($path:literal) => {
-        include_str!(concat!("../web/", $path))
+        include_str!(concat!("../../web/", $path))
     };
 }
 
@@ -139,7 +139,7 @@ struct Inner {
     /// One that did not pass, or failed in use. It is not offered again.
     refused: Option<String>,
     page: Page,
-    choice: Choice,
+    choice: Arc<Router>,
     /// What the person is told of this start, each time a page is loaded.
     notice: Option<String>,
 }
@@ -421,9 +421,8 @@ impl Tab {
     pub(crate) fn open(
         home: PathBuf,
         node: PairedNode,
-        reach: Reach,
+        reach: Arc<Router>,
         runtime: &Handle,
-        choice: Choice,
     ) -> std::io::Result<Self> {
         let file = home.join("tab");
         let mut notice = None;
@@ -465,7 +464,7 @@ impl Tab {
             seen: None,
             refused: None,
             page,
-            choice,
+            choice: reach.clone(),
             notice,
         };
         inner.save()?;
@@ -527,7 +526,7 @@ impl Tab {
     }
 
     /// Asks for what is new while a tab listens, and tells it.
-    async fn run(self, reach: Reach) {
+    async fn run(self, reach: Arc<Router>) {
         let mut round = tokio::time::interval(ROUND);
         round.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -552,10 +551,10 @@ impl Tab {
                     }
                     goes
                 });
-                if let Some((target, name)) = inner.page.picked() {
-                    inner.choice.pick(target, name);
+                if let Some((target, _)) = inner.page.picked() {
+                    inner.choice.pick(target);
                 }
-                let now = inner.choice.now(|it| inner.page.key(it).is_some());
+                let now = inner.choice.now();
                 inner.page.companion(now);
                 let tells = inner.page.tells();
                 if !tells.is_empty() {
@@ -666,6 +665,25 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
         return no(StatusCode::PAYLOAD_TOO_LARGE, "Too long");
     };
     let answer = match path.as_str() {
+        "/start" => {
+            let router = {
+                let inner = tab.lock();
+                if !allowed(&inner, &head.headers) {
+                    return no(StatusCode::FORBIDDEN, "Not allowed");
+                }
+                inner.choice.clone()
+            };
+            let Ok(request) = serde_json::from_slice::<rig_nodes::Request>(&body) else {
+                return no(StatusCode::BAD_REQUEST, "Invalid request");
+            };
+            if !matches!(request.op, Op::Start { .. }) {
+                return no(StatusCode::BAD_REQUEST, "Not a start");
+            }
+            Some(match router.ask(request).await {
+                Ok(reply) => json!(reply),
+                Err(_) => json!({"error":"Start not confirmed. Check the session list."}),
+            })
+        }
         "/enter" => enter(&tab, &body),
         "/hello" => hello(&tab, &body),
         "/prove" => prove(&tab, &body),
@@ -817,7 +835,7 @@ fn prove(tab: &Tab, body: &[u8]) -> Option<Value> {
     for (.., text) in OURS {
         build.update(Sha256::digest(text));
     }
-    Some(json!({"token": token, "build": hex(&build.finalize())}))
+    Some(json!({"token": token, "build": hex(&build.finalize()), "peers":inner.node.peers()}))
 }
 
 /// What is new, a line of JSON each, until the tab is gone or another is in use.

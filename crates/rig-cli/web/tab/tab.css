@@ -9,3 +9,7 @@ iframe.shown { z-index: 1; pointer-events: auto; }
 #bar button { margin-left: 10px; font: inherit; }
 #left { position: absolute; inset: 0; z-index: 1; overflow: auto; padding: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 #left:empty { display: none; }
+
+#start { position: absolute; z-index: 2; right: 34px; top: 0; padding: 4px 10px; background: #2b3040; border-radius: 6px; }
+#start summary { cursor: pointer; }
+#launch { display: grid; gap: 10px; padding: 12px 0; }
