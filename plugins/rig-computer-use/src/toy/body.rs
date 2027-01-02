@@ -1,4 +1,4 @@
-//! Draws the fox in her window, and moves her.
+//! Draws the fox in her window, as `figure` has her.
 //!
 //! She is Bevy UI under a camera of her own, whose target is her window. `frame` has that camera draw
 //! only when there is something new. What moves her asks for the next frame it needs, and at rest she
@@ -10,7 +10,7 @@ mod hands;
 
 use std::time::Duration;
 
-use bevy::asset::{Assets, RenderAssetUsages};
+use bevy::asset::{AssetEventSystems, Assets, Handle, RenderAssetUsages};
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ClearColorConfig, RenderTarget};
 use bevy::image::{Image, ImageSampler};
@@ -31,34 +31,34 @@ use bevy_ecs::prelude::*;
 use rig_basics::orchestrator::TalkKey;
 use rig_harness::prelude::*;
 
-use super::{FoxWindow, Mouse, Shown, Solid, ToySystems, WINDOW, her};
-use crate::fox::{DOTS, HEAD_AT, Mood, Part, SIDE, glows, parts};
+use super::{FoxWindow, Hers, Mouse, Mused, Shown, Solid, ToySystems, WINDOW, her};
+use crate::figure::{Around, CELL as OWN, Figure, Hand, Picture, STAGE};
+use crate::fox::{GLOW, Mood, glows};
+use crate::sense::Feeler;
 use frame::Seen;
 use hands::{HOLD, Held};
 
 /// How high the box beside her is with one row, level with her, and what each more adds.
 const BOX: f32 = 32.0;
 const ROW: f32 = 21.0;
-/// Between it and her head.
+/// Between it and her.
 const GAP: f32 = 4.0;
 /// Its edge, as wide as one of her own pixels, and from its end to its text, the edge included.
 const RIM: f32 = 2.0;
 const PAD: f32 = 12.0;
 /// The widest it can be.
-const WIDEST: f32 = (WINDOW[0] - HEAD_AT[2] as f32) / 2.0 - GAP;
+const WIDEST: f32 = WINDOW[0] / 2.0 - 48.0;
 /// How wide a cell of Rig's text is, but for what makes it whole pixels of the screen.
 const CELL: f32 = 9.0;
 
-const DARK: Color = Color::srgb_u8(30, 22, 19);
-const EDGE: Color = Color::srgb_u8(226, 112, 58);
-const LIGHT: Color = Color::srgb_u8(255, 241, 220);
+const DARK: Color = Color::BLACK;
+const EDGE: Color = Color::srgb_u8(138, 143, 156);
+/// The one warm colour, of where the person writes.
+const WARM: Color = Color::srgb_u8(232, 121, 58);
+const LIGHT: Color = Color::srgb_u8(214, 219, 232);
+/// How wide her glow is, in logical pixels.
+const SHINES: f32 = 132.0;
 
-/// A step of her wobble once she is dropped, and where each has her.
-const SHAKE: Duration = Duration::from_millis(70);
-const SHAKES: [i32; 5] = [1, -1, 1, -1, 0];
-/// How long a blink is, and at least how long until the next.
-const BLINK: Duration = Duration::from_millis(130);
-const OPEN: Duration = Duration::from_secs(4);
 /// Whether a window's place is among all screens, as the mouse's is, or on its own.
 const AMONG_ALL: bool = cfg!(target_os = "macos");
 
@@ -67,23 +67,21 @@ const AMONG_ALL: bool = cfg!(target_os = "macos");
 struct Body {
     camera: Entity,
     glow: Entity,
-    head: Entity,
-    ears: Entity,
-    eyes: Entity,
+    figure: Entity,
+    picture: Handle<Image>,
     number: Entity,
     board: Entity,
 }
 
-/// What she is in the middle of. All times are since Rig began.
+/// What she is in the middle of.
 #[derive(Component)]
 struct Life {
-    mood: Mood,
-    /// When she came into that mood.
-    since: Duration,
-    /// The next blink is due from here on, and the last one is over at the other.
-    blink: Duration,
-    shut: Duration,
-    dropped: Option<Duration>,
+    figure: Figure,
+    /// Where she is in her window, in logical pixels, and what was drawn of her last.
+    at: Rect,
+    drawn: Option<Picture>,
+    /// Where the mouse was on her, without a button.
+    strokes: Option<Vec2>,
     held: Option<Held>,
     /// How wide what is beside her can be, in logical pixels, how many rows it has at most, and
     /// whether it grows up from her.
@@ -95,7 +93,12 @@ struct Life {
 /// Draws her in the entity with [`FoxWindow`] while there is one.
 pub fn add(app: &mut App) {
     frame::add(app);
-    app.init_resource::<Mouse>()
+    let wake = app.world().get_resource::<Wake>().cloned();
+    let feeler = wake.map_or_else(Feeler::none, Feeler::start);
+    app.insert_resource(Feels(feeler))
+        .init_resource::<Mouse>()
+        .init_resource::<Hers>()
+        .init_resource::<Mused>()
         .add_message::<TalkKey>()
         .add_observer(appear)
         .add_observer(leave)
@@ -112,7 +115,9 @@ pub fn add(app: &mut App) {
         .add_systems(
             PostUpdate,
             (
-                move_about.before(UiSystems::Prepare),
+                move_about
+                    .before(UiSystems::Prepare)
+                    .before(AssetEventSystems),
                 (beside::place, frame::draw)
                     .chain()
                     .after(UiSystems::PostLayout)
@@ -123,6 +128,10 @@ pub fn add(app: &mut App) {
         );
 }
 
+/// What she feels of the computer.
+#[derive(Resource)]
+struct Feels(Feeler);
+
 /// An image this wide of `pixels`.
 fn sheet(width: usize, pixels: Vec<u8>, sampler: ImageSampler) -> Image {
     let size = Extent3d {
@@ -131,7 +140,7 @@ fn sheet(width: usize, pixels: Vec<u8>, sampler: ImageSampler) -> Image {
         depth_or_array_layers: 1,
     };
     let (kind, format) = (TextureDimension::D2, TextureFormat::Rgba8UnormSrgb);
-    let mut image = Image::new(size, kind, pixels, format, RenderAssetUsages::RENDER_WORLD);
+    let mut image = Image::new(size, kind, pixels, format, RenderAssetUsages::default());
     image.sampler = sampler;
     image
 }
@@ -147,6 +156,8 @@ fn appear(
     added: On<Add<FoxWindow>>,
     images: Option<ResMut<Assets<Image>>>,
     time: Res<Time<Real>>,
+    hers: Res<Hers>,
+    feels: Res<Feels>,
     mut commands: Commands,
 ) {
     let Some(mut images) = images else {
@@ -166,31 +177,26 @@ fn appear(
     let camera = commands.spawn((Camera2d, camera, target, layers, Msaa::Off));
     let camera = camera.id();
 
-    let glow = images.add(sheet(SIDE, glows(), ImageSampler::linear()));
-    let head = images.add(sheet(DOTS[0], parts(), ImageSampler::nearest()));
+    let figure = Figure::new(hers.0.clone(), time.elapsed_secs_f64());
+    let glow = images.add(sheet(GLOW, glows(), ImageSampler::linear()));
+    let picture = images.add(sheet(STAGE[0], pixels(&figure), ImageSampler::nearest()));
+    feels.0.is_needed(true);
     let whole = Node {
         position_type: PositionType::Absolute,
         width: percent(100),
         height: percent(100),
         ..Default::default()
     };
-    let shown = |image, rect| {
+    let shown = |image| {
         let image = ImageNode {
             image,
-            rect,
             image_mode: NodeImageMode::Stretch,
             ..Default::default()
         };
         (Seen, image, whole.clone())
     };
-    let glow = commands.spawn(shown(glow, None)).id();
-    let [ears, face, eyes] = [Part::Ears, Part::Face, Part::Shut]
-        .map(|part| shown(head.clone(), in_sheet(part.row(), DOTS)))
-        .map(|part| commands.spawn(part).id());
-    let head = commands
-        .spawn((Seen, whole.clone()))
-        .add_children(&[ears, face, eyes])
-        .id();
+    let glow = commands.spawn(shown(glow)).id();
+    let drawn = commands.spawn(shown(picture.clone())).id();
     let number = (
         Seen,
         Text::default(),
@@ -212,7 +218,7 @@ fn appear(
     };
     let middle = commands
         .spawn(middle)
-        .add_children(&[glow, head, number])
+        .add_children(&[glow, drawn, number])
         .id();
 
     let written = commands.spawn((Seen, beside::grid(window))).id();
@@ -222,7 +228,7 @@ fn appear(
         min_height: px(BOX),
         padding: UiRect::axes(px(PAD - RIM), px(4)),
         border: UiRect::all(px(RIM)),
-        border_radius: BorderRadius::all(px(BOX / 2.0)),
+        border_radius: BorderRadius::all(px(2.0 * RIM)),
         align_items: AlignItems::Center,
         ..Default::default()
     };
@@ -231,13 +237,11 @@ fn appear(
         .add_child(written)
         .id();
 
-    let now = time.elapsed();
     let life = Life {
-        mood: Mood::Resting,
-        since: now,
-        blink: now + OPEN,
-        shut: now,
-        dropped: None,
+        at: bounds(&figure),
+        figure,
+        drawn: None,
+        strokes: None,
         held: None,
         room: WIDEST,
         rows: 1,
@@ -246,9 +250,8 @@ fn appear(
     let body = Body {
         camera,
         glow,
-        head,
-        ears,
-        eyes,
+        figure: drawn,
+        picture,
         number,
         board,
     };
@@ -263,18 +266,33 @@ fn appear(
 }
 
 /// All of her goes with her window.
-fn leave(_: On<Remove<FoxWindow>>, bodies: Query<(Entity, &Body)>, mut commands: Commands) {
+fn leave(
+    _: On<Remove<FoxWindow>>,
+    bodies: Query<(Entity, &Body)>,
+    feels: Res<Feels>,
+    mut commands: Commands,
+) {
+    feels.0.is_needed(false);
     for (body, parts) in &bodies {
         commands.entity(parts.camera).despawn();
         commands.entity(body).despawn();
     }
 }
 
-/// Her head in her window, in logical pixels.
-fn head() -> Rect {
-    let [left, top, wide, high] = HEAD_AT.map(|side| side as f32);
-    let from = her().min + Vec2::new(left, top);
-    Rect::from_corners(from, from + Vec2::new(wide, high))
+/// Where she is in her window, in logical pixels.
+fn bounds(figure: &Figure) -> Rect {
+    let [left, top, right, bottom] = figure.bounds(WINDOW);
+    Rect::new(left, top, right, bottom)
+}
+
+/// Her picture as red, green, blue and alpha.
+fn pixels(figure: &Figure) -> Vec<u8> {
+    let pixels = figure.stage().pixels.into_iter();
+    let pixels = pixels.flat_map(|pixel| match pixel {
+        Some([red, green, blue]) => [red, green, blue, 255],
+        None => [0; 4],
+    });
+    pixels.collect()
 }
 
 /// Where her window is, in logical pixels, once it is anywhere.
@@ -296,7 +314,7 @@ fn screen<'a>(
     let Some(at) = place(window).filter(|_| AMONG_ALL) else {
         return named;
     };
-    let at = at + head().center();
+    let at = at + her().center();
     let has = |screen: &&Monitor| {
         let size = Vec2::new(screen.physical_width as f32, screen.physical_height as f32);
         let (corner, scale) = (
@@ -308,9 +326,9 @@ fn screen<'a>(
     screens.iter().find(has).or(named)
 }
 
-/// Where her head's middle is on her screen, and among all, in logical pixels.
+/// Where her middle is on her screen, and among all, in logical pixels.
 fn middle(window: &Window, screen: &Monitor) -> Option<[Vec2; 2]> {
-    let at = place(window)? + head().center();
+    let at = place(window)? + her().center();
     let corner = screen.physical_position.as_vec2() / window.scale_factor();
     Some(if AMONG_ALL {
         [at - corner, at]
@@ -324,11 +342,15 @@ fn columns(room: f32) -> u16 {
     ((room - 2.0 * PAD) / (CELL + 0.5)).max(1.0) as u16
 }
 
-/// Whether the box goes to the right of her, and how much room it has there, with her middle here on a
-/// screen this `wide`.
-fn side(middle: f32, wide: f32) -> (bool, f32) {
-    let taken = HEAD_AT[2] as f32 / 2.0 + GAP;
-    let [left, right] = [middle, wide - middle].map(|room| (room - taken).clamp(0.0, WIDEST));
+/// Whether the box goes to the right of her, and how much room it has there, with the middle of her
+/// window here on a screen this `wide`, and her own shape there in it.
+fn side(middle: f32, wide: f32, her: Rect) -> (bool, f32) {
+    let own = WINDOW[0] / 2.0;
+    let [left, right] = [
+        middle - (own - her.min.x),
+        wide - middle - (her.max.x - own),
+    ]
+    .map(|room| (room - GAP).clamp(0.0, WIDEST));
     (right > left, left.max(right))
 }
 
@@ -361,7 +383,7 @@ fn show(
         Some((here, size / window.scale_factor()))
     });
     let (here, size) = on_screen.unwrap_or((Vec2::MAX, Vec2::MAX));
-    let (right, room) = side(here.x, size.x);
+    let (right, room) = side(here.x, size.x, life.at);
     (life.up, life.rows) = rows(here.y, size.y);
     life.room = room;
     if let Ok(mut node) = nodes.get_mut(body.board) {
@@ -376,11 +398,10 @@ fn show(
         } else {
             (level, Val::Auto)
         };
-        let there = px(head().max.x + GAP);
         (new.left, new.right) = if right {
-            (there, Val::Auto)
+            (px(life.at.max.x + GAP), Val::Auto)
         } else {
-            (Val::Auto, there)
+            (Val::Auto, px(WINDOW[0] - life.at.min.x + GAP))
         };
         node.set_if_neq(new);
     }
@@ -391,14 +412,14 @@ fn show(
 
     let mut now = Vec::new();
     if look.hears {
-        now.push(head());
+        now.push(life.at);
     }
     if look.line {
         let wide = f32::from(columns(room)) * CELL + 2.0 * PAD;
         let left = if right {
-            head().max.x + GAP
+            life.at.max.x + GAP
         } else {
-            head().min.x - GAP - wide
+            life.at.min.x - GAP - wide
         };
         let top = her().center().y - BOX / 2.0;
         now.push(Rect::new(left, top, left + wide, top + BOX));
@@ -408,66 +429,64 @@ fn show(
     }
 }
 
-/// How she moves in a mood: how long a step is, none for one that is still, and in each step how far
-/// up her head is, how far down her ears, and how far right her eyes, in her own pixels.
-fn steps(mood: Mood) -> (u64, [[i32; 3]; 4]) {
-    let rest = [0; 3];
-    match mood {
-        Mood::Resting | Mood::Listening => (0, [rest; 4]),
-        // Her eyes go over the screen.
-        Mood::Looking => (450, [[0, 0, -1], rest, [0, 0, 1], rest]),
-        // She nods along.
-        Mood::Acting => (250, [rest, [1, 0, 0], rest, [1, 0, 0]]),
-        // Now and then her ears twitch.
-        Mood::Thinking => (400, [rest, rest, rest, [0, 1, 0]]),
-        Mood::Stopped => (0, [[0, 1, 0]; 4]),
+/// Where the mouse is from her when it is this far, in logical pixels: not on her, where it is no way
+/// to look.
+fn towards(mouse: Vec2) -> [i32; 2] {
+    if mouse.length() < 32.0 {
+        return [0; 2];
     }
+    mouse.normalize_or_zero().round().as_ivec2().to_array()
 }
 
-/// Where her eyes go for a mouse this far from them, in logical pixels.
-fn towards(mouse: Vec2) -> IVec2 {
-    if mouse.length() < HEAD_AT[2] as f32 {
-        return IVec2::ZERO;
-    }
-    mouse.normalize_or_zero().round().as_ivec2()
+/// How far the mouse went over her without a button since the last frame, in logical pixels.
+fn strokes(life: &mut Life, window: &Window) -> f64 {
+    let on_her = window.cursor_position();
+    let on_her = on_her.filter(|at| life.held.is_none() && life.at.contains(*at));
+    let was = std::mem::replace(&mut life.strokes, on_her);
+    let far = was.zip(on_her).map(|(was, now)| was.distance(now));
+    f64::from(far.unwrap_or_default())
 }
 
-/// Has her move as her mood, a drag, the mouse and a blink have it.
+/// Has her live, and draws her anew when she looks different.
 fn move_about(
     time: Res<Time<Real>>,
     shown: Res<Shown>,
     mouse: Res<Mouse>,
+    hers: Res<Hers>,
+    feels: Res<Feels>,
     window: Single<(&Window, Option<&OnMonitor>), With<FoxWindow>>,
     screens: Query<&Monitor>,
     body: Single<(Entity, &Body, &mut Life, Has<KeepAwake>)>,
     mut nodes: Query<&mut Node>,
-    mut images: Query<&mut ImageNode>,
+    mut shows: Query<&mut ImageNode>,
+    mut images: ResMut<Assets<Image>>,
+    mut mused: ResMut<Mused>,
     mut commands: Commands,
 ) {
     let (window, on) = *window;
     let (id, body, mut life, awake) = body.into_inner();
-    let (now, mood, scale) = (time.elapsed(), shown.0.mood, window.scale_factor());
-    if life.mood != mood {
-        (life.mood, life.since) = (mood, now);
-    }
-    let (every, steps) = steps(mood);
-    let long = now.saturating_sub(life.since).as_millis() as u64;
-    let step = long.checked_div(every).unwrap_or(0) % 4;
-    let [up, mut ears, right] = steps.get(step as usize).copied().unwrap_or_default();
-    let (mut head, mut eyes) = (IVec2::new(0, -up), IVec2::new(right, 0));
-    // Until when she stays as she is now.
-    let mut next = (every > 0).then_some(Duration::from_millis(every));
-
+    let life = &mut *life;
+    let (now, look, scale) = (time.elapsed_secs_f64(), &shown.0, window.scale_factor());
     let screen = self::screen(window, on, &screens);
-    if mood != Mood::Looking
-        && let Some([_, middle]) = screen.and_then(|screen| self::middle(window, screen))
-        && let Some(mouse) = mouse.0
-    {
-        eyes = towards(mouse / scale - middle);
-    }
-    if life.held.as_ref().is_some_and(|held| held.dragged) {
-        ears = 1;
-    }
+    let middle = screen.and_then(|screen| self::middle(window, screen));
+    let away = middle.zip(mouse.0);
+    let away = away.map(|([_, middle], mouse)| mouse / scale - middle);
+    let around = Around {
+        mood: look.mood,
+        talk: look.talk,
+        reached: look.reached,
+        beside: look.line || look.said.is_some(),
+        hand: match &life.held {
+            Some(held) if held.dragged => Hand::Carries,
+            Some(_) => Hand::Down,
+            None => Hand::None,
+        },
+        stroked: strokes(life, window),
+        mouse: away.map_or([0; 2], towards),
+        senses: feels.0.felt(),
+    };
+    life.figure.become_fox(&hers.0, now);
+    let mut next = life.figure.lives(now, &around).map(Duration::from_secs_f64);
     // The frame in which a press has become a long one.
     if let Some(held) = life
         .held
@@ -478,61 +497,39 @@ fn move_about(
         let left = left + Duration::from_millis(1);
         next = Some(next.map_or(left, |next| next.min(left)));
     }
-    if let Some(dropped) = life.dropped {
-        let shake = now.saturating_sub(dropped).as_millis() / SHAKE.as_millis();
-        if let Some(aside) = SHAKES.get(shake as usize) {
-            head.x = *aside;
-            ears = aside.abs();
-            next = Some(SHAKE);
-        } else {
-            life.dropped = None;
+    if life.figure.is_new(&mut life.drawn) {
+        life.at = bounds(&life.figure);
+        if let Some(mut image) = images.get_mut(&body.picture) {
+            image.data = Some(pixels(&life.figure));
+        }
+        if let Ok(mut show) = shows.get_mut(body.figure) {
+            show.set_changed();
         }
     }
-    // A blink begins in a frame that there is anyway, and asks only for its own end.
-    if now >= life.blink {
-        life.shut = now + BLINK;
-        let more = u64::from(now.subsec_millis()) * 4;
-        life.blink = life.shut + OPEN + Duration::from_millis(more);
-    }
-    let look = if now < life.shut {
-        let left = life.shut - now;
-        next = Some(next.map_or(left, |next| next.min(left)));
-        Part::Shut
-    } else {
-        Part::Eyes(mood)
-    };
+    let says = life.figure.says().map(str::to_owned);
+    mused.set_if_neq(Mused(says));
 
     // Whole pixels of the screen for each of hers.
-    let dot = (HEAD_AT[2] as f32 / DOTS[0] as f32 * scale)
-        .round()
-        .max(1.0);
-    let size = Vec2::from(DOTS.map(|dots| dots as f32)) * dot;
-    let corner = ((her().size() * scale - size) / 2.0).round();
-    for (part, at, size) in [
-        (body.head, corner + head.as_vec2() * dot, Some(size)),
-        (body.ears, Vec2::new(0.0, ears as f32 * dot), None),
-        (body.eyes, eyes.as_vec2() * dot, None),
+    let dot = (OWN as f32 * scale).round().max(1.0);
+    let size = Vec2::from(STAGE.map(|side| side as f32)) * dot;
+    for (part, size) in [
+        (body.figure, size),
+        (body.glow, Vec2::splat((SHINES * scale).round())),
     ] {
         let Ok(mut node) = nodes.get_mut(part) else {
             continue;
         };
+        let corner = ((her().size() * scale - size) / 2.0).round() / scale;
         let mut new = node.clone();
-        (new.left, new.top) = (px(at.x / scale), px(at.y / scale));
-        if let Some(size) = size {
-            (new.width, new.height) = (px(size.x / scale), px(size.y / scale));
-        }
+        (new.left, new.top) = (px(corner.x), px(corner.y));
+        (new.width, new.height) = (px(size.x / scale), px(size.y / scale));
         node.set_if_neq(new);
     }
-    let glow = Mood::ALL.iter().position(|one| *one == mood).unwrap_or(0);
-    for (part, rect) in [
-        (body.glow, in_sheet(glow, [SIDE; 2])),
-        (body.eyes, in_sheet(look.row(), DOTS)),
-    ] {
-        if let Ok(image) = images.get_mut(part) {
-            image
-                .map_unchanged(|image| &mut image.rect)
-                .set_if_neq(rect);
-        }
+    let glow = Mood::ALL.iter().position(|one| *one == look.mood);
+    if let Ok(image) = shows.get_mut(body.glow) {
+        image
+            .map_unchanged(|image| &mut image.rect)
+            .set_if_neq(in_sheet(glow.unwrap_or(0), [GLOW; 2]));
     }
 
     if let Some(next) = next {

@@ -126,11 +126,11 @@ pub fn keep(name: &str, picture: &Picture) {
     assert_eq!(kept, Ok(()), "{name}");
 }
 
-/// Where in the picture the fox is, by its fur.
+/// Where in the picture the fox is, by her lines.
 pub fn fox(picture: &Picture) -> Option<[u32; 2]> {
     let near = |a: u8, b: u8| a.abs_diff(b) < 6;
     let fur =
-        |[blue, green, red, _]: &[u8; 4]| near(*blue, 58) && near(*green, 112) && near(*red, 226);
+        |[blue, green, red, _]: &[u8; 4]| near(*blue, 245) && near(*green, 236) && near(*red, 233);
     let [width, height] = picture.size;
     // The lower right quarter; icons may have its colour elsewhere.
     let corner = [width * 3 / 4, height / 2, width / 4, height / 2];

@@ -278,6 +278,8 @@ impl Face {
                 true => Mood::Listening,
                 false => worn.unwrap_or(own),
             },
+            talk: crate::figure::Talk::None,
+            reached: true,
             hears: hears(mood),
             number: self.number.filter(|_| worn.is_some()),
             line,
@@ -344,6 +346,8 @@ pub fn add(app: &mut App, host: Host) {
     add_near(app);
     let resting = Look {
         mood: Mood::Resting,
+        talk: crate::figure::Talk::None,
+        reached: true,
         hears: true,
         number: None,
         line: false,

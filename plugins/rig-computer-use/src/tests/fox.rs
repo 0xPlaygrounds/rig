@@ -27,13 +27,10 @@ fn boxed(picture: &Picture) -> bool {
         return false;
     };
     let (pixels, [width, _]) = picture.shown();
-    // Between the box's edge and her ear there is always some of it, without text.
-    let beside = [x - 60, y - 4, 24, 8];
-    let ours = |[blue, green, red, _]: &[u8; 4]| {
-        (24..40).contains(red) && red.checked_sub(*blue).is_some_and(|by| by > 6) && red > green
-    };
-    let found = rows(&pixels, width, beside).flatten();
-    found.filter(|pixel| ours(pixel)).count() > 40
+    // Its rim, which goes along above and below the text.
+    let beside = [x - 90, y - 22, 50, 44];
+    let ours = |pixel: &&[u8; 4]| **pixel == [156, 143, 138, 255];
+    rows(&pixels, width, beside).any(|row| row.iter().filter(ours).count() >= 20)
 }
 
 /// Someone at their computer, who works in an editor.

@@ -19,7 +19,7 @@ use rig_tui::{
     TerminalSizing, Theme, TuiSurface,
 };
 
-use super::{Body, DARK, EDGE, LIGHT, Life, columns};
+use super::{Body, DARK, LIGHT, Life, WARM, columns};
 use crate::toy::{Did, FoxWindow, Shown};
 
 /// Whose cells are [`CELL`](super::CELL) wide.
@@ -158,7 +158,7 @@ pub fn write(
     let mut lines = text.written.3.clone();
     let mut cursor = None;
     if open {
-        let who = Span::styled(WHO, Style::new().fg(terminal_colour(EDGE)));
+        let who = Span::styled(WHO, Style::new().fg(terminal_colour(WARM)));
         let wide = who.width() as u16;
         let (typed, column) = editor.row(room.saturating_sub(wide));
         let mut line = Line::from(who);

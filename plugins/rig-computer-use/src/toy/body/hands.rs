@@ -5,12 +5,11 @@ use std::time::{Duration, Instant};
 use bevy::input::ButtonState;
 use bevy::input::mouse::{MouseButton, MouseButtonInput};
 use bevy::math::Vec2;
-use bevy::time::{Real, Time};
 use bevy::window::{Window, WindowPosition};
 use bevy_ecs::prelude::*;
 use rig_basics::orchestrator::{CanTalk, TalkKey};
 
-use super::{Life, head, place};
+use super::{Life, place};
 use crate::toy::{Did, FoxWindow, Mouse, Shown};
 
 /// How far the mouse goes, in logical pixels, before a press is a drag. A finger is never quite still.
@@ -36,7 +35,6 @@ pub fn be_touched(
     mut buttons: MessageReader<MouseButtonInput>,
     mouse: Res<Mouse>,
     shown: Res<Shown>,
-    time: Res<Time<Real>>,
     window: Single<(Entity, &mut Window), With<FoxWindow>>,
     life: Single<&mut Life>,
     mut did: MessageWriter<Did>,
@@ -54,7 +52,7 @@ pub fn be_touched(
         if input.state == ButtonState::Pressed {
             let on_her = window
                 .cursor_position()
-                .is_some_and(|at| head().contains(at));
+                .is_some_and(|at| life.at.contains(at));
             let from = place(&window).unwrap_or_default();
             let grab = mouse.0.map(|mouse| mouse / window.scale_factor() - from);
             life.held = (on_her && shown.0.hears).then_some(Held {
@@ -69,7 +67,7 @@ pub fn be_touched(
         carry(&mut life, &mut window, &mouse);
         match life.held.take() {
             Some(held) if held.talks => _ = keys.write(TalkKey::Up(Instant::now())),
-            Some(held) if held.dragged => life.dropped = Some(time.elapsed()),
+            Some(held) if held.dragged => {}
             Some(_) => _ = did.write(Did::Called),
             None => {}
         }

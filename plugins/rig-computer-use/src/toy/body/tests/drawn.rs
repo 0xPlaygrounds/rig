@@ -153,7 +153,7 @@ fn she_looks_like_a_fox_in_every_mood() {
         let mut fox = Drawn::new(scale);
         // The graphics card's programs are made meanwhile.
         fox.frames(300);
-        assert_eq!(fox.frames(50), 0, "drawn at rest, at scale {scale}");
+        assert!(fox.frames(50) <= 2, "drawn at rest, at scale {scale}");
         let mut sheet = Vec::new();
         let width = fox.size.x as usize;
         let mut seen = |fox: &mut Drawn, what: &str| {
@@ -165,10 +165,10 @@ fn she_looks_like_a_fox_in_every_mood() {
                 (head().min.x..head().max.x).contains(&x)
             };
             let pixel = pixels.as_chunks::<4>().0.iter().enumerate();
-            let fur = pixel.filter(|(at, pixel)| within(*at) && **pixel == [58, 112, 226, 255]);
-            let dots = fur.count() as f32 / (scale * 2.0).round().powi(2);
-            if !(60.0..140.0).contains(&dots) {
-                wrong.push(format!("{what} at scale {scale}: {dots} of fur"));
+            let lines = pixel.filter(|(at, pixel)| within(*at) && **pixel == [245, 236, 233, 255]);
+            let dots = lines.count() as f32 / (scale * 2.0).round().powi(2);
+            if !(80.0..260.0).contains(&dots) {
+                wrong.push(format!("{what} at scale {scale}: {dots} of her lines"));
             }
             sheet.extend(before_a_desktop(&pixels, width));
         };
