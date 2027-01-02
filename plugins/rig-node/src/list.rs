@@ -7,6 +7,7 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::Reasoning;
 use rig_harness::rig_core::conversation::{Conversation, TurnEnd};
 use rig_harness::rig_core::message::{Message, UserContent};
+use rig_harness::rig_ecs::turn::BackgroundWork;
 use rig_nodes::{About, AgentRow, AgentState};
 
 use crate::rows::{is_said, kept, loses_a_call};
@@ -52,14 +53,23 @@ pub(crate) struct Lines<'w, 's> {
             Option<&'static Connection>,
         ),
     >,
+    background: BackgroundWork<'w, 's>,
     /// What each did when last asked, and since when.
     clock: Local<'s, HashMap<Entity, (String, u64)>>,
 }
 
 impl Lines<'_, '_> {
+    /// Whether it has no turn, and yet something it began still runs.
+    pub(crate) fn behind(&self, agent: Entity, activity: &Activity) -> bool {
+        matches!(activity.status, ActivityStatus::Idle) && self.background.for_agent(agent)
+    }
+
     pub(crate) fn of(&mut self, agent: Entity, activity: &Activity) -> Option<About> {
         let (model, effort, usage, stale, connection) = self.agents.get(agent).ok()?;
-        let doing = activity.status.to_string();
+        let doing = match self.behind(agent, activity) {
+            true => "working in the background".to_owned(),
+            false => activity.status.to_string(),
+        };
         let now = now_ms();
         let begun = self
             .clock
@@ -118,11 +128,11 @@ fn keeps(conversation: &Conversation) -> bool {
 }
 
 /// The row of the agent `id`. `waits` says that it has something in its inbox that goes
-/// along with its next turn.
+/// along with its next turn, and `behind` that it works in the background.
 pub(crate) fn listed(
     id: &AgentId,
     (title, name): (Option<&AgentTitle>, Option<&Name>),
-    activity: &Activity,
+    (activity, behind): (&Activity, bool),
     (conversation, waits): (&Conversation, bool),
     coming: Option<&str>,
     about: Option<About>,
@@ -131,6 +141,7 @@ pub(crate) fn listed(
         .map(|title| title.0.trim())
         .filter(|title| !title.is_empty());
     let state = match &activity.status {
+        ActivityStatus::Idle if behind => AgentState::Working,
         ActivityStatus::Idle => ended(conversation),
         ActivityStatus::Asking(_) => AgentState::Asking,
         _ => AgentState::Working,

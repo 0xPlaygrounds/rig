@@ -124,6 +124,16 @@ def on_touch(browser):
     print('PASS with touch too the page is as high as its window, and never scrolls as a whole')
 
 
+def another():
+    """One more agent in this session, by its form and bare keys: no name, and the same folder."""
+    command('t')
+    expect(frame().locator('.new-agent')).to_be_visible()
+    page.wait_for_timeout(300)
+    page.keyboard.press('Enter')
+    page.keyboard.press('Enter')
+    expect(frame().locator('.new-agent')).to_have_count(0, timeout=15000)
+
+
 def asks_the_node():
     """What parts of the page ask the node through the tab: the commands of the session, one of them, and a name."""
     page.keyboard.press('/')
@@ -134,10 +144,20 @@ def asks_the_node():
     expect(reply).to_contain_text('/model', timeout=15000)
     page.keyboard.press('Escape')
     expect(frame().locator('.session-command')).to_have_count(0)
+    # However fast somebody types: what comes before the list has the keys is for it too.
+    for _ in range(12):
+        page.wait_for_timeout(30)
+        page.keyboard.type('/help')
+        page.keyboard.press('Enter')
+        expect(reply).to_contain_text('/model', timeout=5000)
+        page.keyboard.press('Escape')
+        expect(frame().locator('.session-command')).to_have_count(0)
     command('r')
     page.keyboard.type('roofer')
     page.keyboard.press('Enter')
     expect(tabs().first).to_contain_text('roofer', timeout=15000)
+    # Until the answer is there the form stays, and has the keys.
+    expect(frame().locator('.over')).to_have_count(0, timeout=15000)
     has_the_keys('page', 'after a rename')
     gone = frame().locator('body').evaluate("() => rig.call('k0', { op: 'commands' }).then(() => 'answered', ({ why }) => why)")
     unknown = frame().locator('body').evaluate("() => rig.call(null, { op: 'unheard of' }).then(() => 'answered', ({ why }) => why)")
@@ -221,12 +241,10 @@ def person():
     looks()
     page.click('#bar button:text("Keep it")')
     assert len(roster()) == 1
-    command('t')
-    expect(page.locator('#bar')).to_contain_text('still working')
-    page.click('#bar button:text("Start a new agent")')
+    another()
     expect(shown()).to_contain_text('new agent', timeout=15000)
     assert len(roster()) == 1 and len(roster()[0]['agents']) == 2
-    print('PASS a working session asks before it ends, and before a new agent')
+    print('PASS a working agent is not closed, and its session only asks')
 
     says('paint the door')
     wait(lambda: asked('paint the door') is not None)
@@ -239,7 +257,7 @@ def person():
     assert (a.work/'house/effects').read_text().splitlines() == ['done']
     wait(lambda: all(agent['state'] == 'done' for agent in roster()[0]['agents']))
     expect(frame().locator('#agents [data-state=Done]')).to_have_count(2, timeout=15000)
-    command('t')
+    another()
     expect(tabs()).to_have_count(3, timeout=15000)
     expect(shown()).to_contain_text('new agent', timeout=15000)
     assert page.locator('#bar').is_hidden()

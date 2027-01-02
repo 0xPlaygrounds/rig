@@ -176,8 +176,10 @@ pub struct Agent {
     pub turn: Option<String>,
     /// Whether this may have changed since.
     pub old: bool,
+    /// The agent it is a helper of, if it is one. That one is in the list too.
+    pub of: Option<String>,
     /// What the person calls it by: the next one after the highest there is, and its own
-    /// until it ends. 0 of one that is in no list.
+    /// until it ends. 0 of a helper, and of one that is in no list.
     pub number: usize,
     /// Whether it ended a turn that the person has not looked at.
     pub unseen: bool,
@@ -308,6 +310,8 @@ struct View {
     /// What the person calls its session, and which run of it that is.
     session: String,
     incarnation: String,
+    /// The key of the agent it is a helper of.
+    of: Option<String>,
     number: usize,
     unseen: bool,
     /// A message did not get through, so none is tried before the next round.
@@ -330,6 +334,7 @@ impl View {
             fox: None,
             session: String::new(),
             incarnation: String::new(),
+            of: None,
             number: 0,
             unseen: false,
             rests: false,
@@ -390,6 +395,7 @@ impl View {
             busy: self.reader.turn().is_some() || state == "Working",
             turn: self.turn(),
             old,
+            of: self.of.clone(),
             number: self.number,
             unseen: self.unseen,
             about: self.row.about.clone(),
@@ -810,6 +816,7 @@ impl Page {
                 busy: false,
                 turn: None,
                 old: false,
+                of: None,
                 number: 0,
                 unseen: false,
                 about: None,
@@ -1068,7 +1075,7 @@ impl Page {
                 let named = named.map(|(row, name)| {
                     // The id of the only one tells nobody anything.
                     let says = !alone || name != row.id;
-                    let called = (name, row.incarnation, says, row.fox);
+                    let called = (name, row.incarnation, says, row.fox, row.tree);
                     (row.id, row.agents, Some(called))
                 });
                 named.collect()
@@ -1100,10 +1107,27 @@ impl Page {
                 })
         });
         for (session, rows, called) in groups {
-            let single = rows.len() == 1;
-            let (name, incarnation, says, fox) = called.unwrap_or_default();
+            let (name, incarnation, says, fox, tree) = called.unwrap_or_default();
+            // One whose agent is not listed is as any other.
+            let above = |agent: &str| {
+                let of = tree.get(agent).filter(|of| of.as_str() != agent)?;
+                let listed = rows.iter().any(|row| row.agent == *of);
+                listed.then(|| of.clone())
+            };
+            let of: BTreeMap<String, String> = (rows.iter())
+                .filter_map(|row| Some((row.agent.clone(), above(&row.agent)?)))
+                .collect();
+            let single = rows.len() == of.len() + 1;
             for mut row in rows {
-                if says {
+                let of = of.get(&row.agent).map(|of| {
+                    key(&Target {
+                        node: node.to_owned(),
+                        session: session.clone(),
+                        agent: of.clone(),
+                    })
+                });
+                // A helper is beside its agent, whose name has the session's.
+                if says && of.is_none() {
                     row.title = match single {
                         true => name.clone(),
                         false => format!("{name} / {}", row.title),
@@ -1120,7 +1144,10 @@ impl Page {
                     letters.name.clone_from(&row.title);
                 }
                 let (name, incarnation) = (name.clone(), incarnation.clone());
-                let next = self.views.iter().map(|view| view.number).max().unwrap_or(0) + 1;
+                let next = match of {
+                    Some(_) => 0,
+                    None => self.views.iter().map(|view| view.number).max().unwrap_or(0) + 1,
+                };
                 let shown = self.desk.shown.as_ref() == Some(&key);
                 match self.views.iter_mut().find(|view| view.key == key) {
                     Some(view) => {
@@ -1129,11 +1156,15 @@ impl Page {
                         };
                         view.unseen |= works(&view.row) && !works(&row) && !shown;
                         view.fox.clone_from(&fox);
+                        if view.of != of {
+                            (view.of, view.number) = (of, next);
+                        }
                         (view.row, view.session, view.incarnation) = (row, name, incarnation);
                     }
                     None => self.views.push(View {
                         // One in sight is read at once.
                         read: shown,
+                        of,
                         number: next,
                         fox: fox.clone(),
                         session: name,

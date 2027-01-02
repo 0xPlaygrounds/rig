@@ -1,6 +1,5 @@
 #![allow(clippy::disallowed_methods, reason = "test fixtures")]
 
-
 use super::*;
 
 fn scratch() -> PathBuf {

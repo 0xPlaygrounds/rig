@@ -199,3 +199,11 @@ const { made } = await rig.call(target, {op:'create_agent', name:'review', folde
 ```sh
 printf '%s\n' '{"op":"create_agent","name":"review","folder":"tests"}' | rig node json call "$session" "$agent"
 ```
+
+## Desktop notifications
+
+While the window is connected, its node asks the desktop to notify you
+when a background agent asks a question or finishes work. The message
+names the agent, not the content of the question. Set `notify = false`
+under `[multiplexer]` on the session machine to disable this. Linux needs
+`notify-send` and a notification service in the window node's environment.

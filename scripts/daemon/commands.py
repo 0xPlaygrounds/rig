@@ -6,6 +6,50 @@ from pathlib import Path
 from model import serve
 
 
+def notifications(machine, run, session, new):
+    from playwright.sync_api import sync_playwright, expect
+    log = LAB/'notified'
+    log.write_text('')
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(args=['--no-sandbox'])
+        page = browser.new_page()
+        page.goto(Path(a.ask({'open': 'current'})).as_uri(), wait_until='commit')
+        frame = page.frame_locator('iframe.shown')
+        tabs = frame.locator('#agents button')
+        expect(tabs).to_have_count(2, timeout=20000)
+        tabs.filter(has_text='billing api').click()
+        background = tabs.filter(has_text='Flour Mill')
+        def ask():
+            assert 'ok' in run('call', session, new, body=dict(op='run', line='/fruit'))
+            expect(background).to_have_attribute('data-state', 'Waiting', timeout=10000)
+            page.wait_for_timeout(1500)
+        ask()
+        assert log.read_text().count('asks') == 1, log.read_text()
+        page.reload(wait_until='commit')
+        expect(background).to_have_attribute('data-state', 'Waiting', timeout=10000)
+        assert log.read_text().count('asks') == 1, log.read_text()
+        def answer():
+            q = run('call', session, new, body=dict(op='question'))['ok']['question']
+            assert 'ok' in run('call', session, new, body=dict(op='answer', question=q['id'], choices=['a']))
+            expect(background).not_to_have_attribute('data-state', 'Waiting', timeout=10000)
+        answer()
+        folder = machine.work/'demo'/'other folder'
+        (folder/'release').unlink()
+        run('send', session, 'PleaseRun a second time', new)
+        expect(background).to_have_attribute('data-state', 'Working', timeout=15000)
+        (folder/'release').touch()
+        expect(background).to_have_attribute('data-state', 'Done', timeout=15000)
+        page.wait_for_timeout(1500)
+        assert log.read_text().count('finished') == 1, log.read_text()
+        with (machine.home/'settings.toml').open('a') as config:
+            config.write('\n[multiplexer]\nnotify = false\n')
+        ask()
+        assert log.read_text().count('asks') == 1, log.read_text()
+        answer()
+        browser.close()
+        print('PASS', machine.name, 'one notification for an unseen question and a completed turn, none when disabled', flush=True)
+
+
 def scenario():
     fixture = LAB/'questions'
     fixture.mkdir()
@@ -53,6 +97,18 @@ rig-harness = {{ path = "{harness}" }}
             assert call('run', line='ordinary words')['error']['why'] == 'invalid'
             assert call('run', line='/missing-command')['error']['why'] == 'invalid'
             print('PASS', machine.name, 'session commands and notices', flush=True)
+            (machine.work/'demo/two words.md').write_text('')
+            (machine.work/'demo/src').mkdir()
+            (machine.work/'demo/src/ink.rs').write_text('')
+            found = wait(lambda: (said := call('complete', text='see @ink')['ok'])['items'] and said)
+            assert [it['text'] for it in found['items']] == ['@src/ink.rs'] and found['start'] == 4, found
+            quoted = call('complete', text='@two')['ok']['items']
+            assert [it['text'] for it in quoted] == ['@"two words.md"'], quoted
+            tree = call('tree')['ok']['agents']
+            assert len(tree) == 1 and tree[0]['of'] is None and tree[0]['background'] is False, tree
+            writing = call('writing')['ok']
+            assert writing['before'] == [] and isinstance(writing['keys'], dict), writing
+            print('PASS', machine.name, 'files, helpers and what the line goes by', flush=True)
             assert 'ok' in call('run', line='/fruit')
             result = call('question')
             assert 'ok' in result, result
@@ -103,6 +159,7 @@ rig-harness = {{ path = "{harness}" }}
             assert 'error' in call('create_agent', name='bad', folder='missing')
             assert len(run('list')[0]['agents']) == 2
             print('PASS', machine.name, 'named agent, own working directory', flush=True)
+            notifications(machine, run, row['id'], new['agent'])
         except (AssertionError, sp.CalledProcessError) as error:
             failed.append((machine.name, str(error)))
         finally:
@@ -113,6 +170,10 @@ rig-harness = {{ path = "{harness}" }}
 
 serve()
 a, b = Machine('alpha'), Machine('bravo')
+notify = LAB/'notify-send'
+notify.write_text(f'#!/bin/sh\necho "$*" >> "{LAB}/notified"\n')
+notify.chmod(0o700)
+a.env['PATH'] = f"{LAB}:{a.env['PATH']}"
 a.start()
 b.start()
 try:

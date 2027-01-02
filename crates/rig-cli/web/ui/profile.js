@@ -18,14 +18,19 @@ export function profile(page) {
     const save = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Save' })
     const back = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Cancel', onclick: close })
     panel.append(label, input, choices, save, back, error)
-    let session = false
+    // The row of names shows an agent's own only beside others of its session.
+    let session = name && page.agents.filter(({ group, number }) => number && group === page.agent?.group).length === 1
     if (name) {
-      const which = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Rename session instead' })
+      const which = Object.assign(document.createElement('button'), { type: 'button' })
+      const says = () => {
+        label.textContent = input.ariaLabel = session ? 'Rename session' : 'Rename agent'
+        which.textContent = session ? 'Rename agent instead' : 'Rename session instead'
+      }
+      says()
       panel.append(which)
       which.onclick = () => {
         session = !session
-        label.textContent = input.ariaLabel = session ? 'Rename session' : 'Rename agent'
-        which.textContent = session ? 'Rename agent instead' : 'Rename session instead'
+        says()
         input.value = ''
         input.focus()
       }

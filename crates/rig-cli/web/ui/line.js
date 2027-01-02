@@ -1,0 +1,146 @@
+// The line to write in, with the keys of the terminal: files after @, what was written before in this
+// project, and the person's own keys from settings.toml. What the session knows of these is asked of it.
+
+/** What is before the caret, from the @ on, if a file is being named there. */
+export const names = text => /(?:^|\s)@(?:"[^"]*|[^\s"]*)$/.test(text)
+
+/** Whether `event` is the key that settings.toml calls `name`, such as `f6` or `alt+shift+n`. */
+export function isKey(event, name) {
+  const parts = name.toLowerCase().split('+')
+  const key = parts.pop() || '+'
+  const held = { ctrl: event.ctrlKey, alt: event.altKey, shift: event.shiftKey, super: event.metaKey }
+  const named = { esc: 'escape', space: ' ', pageup: 'pageup', pagedown: 'pagedown', up: 'arrowup', down: 'arrowdown', left: 'arrowleft', right: 'arrowright' }[key] ?? key
+  // A sign is typed with Shift on some keyboards and without on others.
+  const shifted = key.length > 1 || /[a-z0-9]/.test(key)
+  return event.key.toLowerCase() === named && Object.entries(held).every(([mod, is]) => mod === 'shift' && !shifted || is === parts.includes(mod))
+}
+
+/** The keys of the terminal, where settings.toml has no others. Ctrl+B is the window's own. */
+const USUAL = { next: 'f7', prev: 'f6', sub_next: 'shift+f7', sub_prev: 'shift+f6', attention: 'f8', last: 'shift+f8' }
+
+/** Goes through `all`, the newest last, from `at` steps back; 0 is what the person had written. */
+export const back = (all, at, by) => Math.max(0, Math.min(all.length, at + by))
+
+export const line = page => {
+  const ask = (request, whose = page.target) => (page.call ?? rig.call)(whose, request)
+
+  // --- files after @
+  const list = Object.assign(document.createElement('div'), { id: 'files' })
+  list.setAttribute('role', 'listbox')
+  list.setAttribute('aria-label', 'Files')
+  let [items, chosen, shut, asked, start] = [[], 0, null, 0, 0]
+  function close() { asked++; items = []; shut?.(); shut = null }
+  function choose(now) {
+    chosen = (now + items.length) % items.length
+    for (const [i, node] of [...list.children].entries()) node.setAttribute('aria-selected', i === chosen)
+    list.children[chosen]?.scrollIntoView({ block: 'nearest' })
+  }
+  function take(one) {
+    const text = one.folder ? one.text.replace(/"$/, '') : `${one.text} `
+    const at = start
+    close()
+    page.write(text, at, page.line.selectionStart)
+  }
+  async function look() {
+    const { line: box, target } = page
+    const mine = ++asked
+    const before = box?.value.slice(0, box.selectionStart) ?? ''
+    if (!box || box.selectionStart !== box.selectionEnd || !names(before)) return close()
+    // No name of a file is longer, and the whole of a long message is nobody's business here.
+    const from = Math.max(0, before.length - 1000)
+    let told
+    try { told = await ask({ op: 'complete', text: before.slice(from) }, target) } catch { told = { items: [] } }
+    if (mine !== asked || page.target !== target) return
+    items = told.items ?? []
+    start = from + (told.start ?? 0)
+    if (told.more) setTimeout(() => { if (mine === asked) look() }, 150)
+    if (!items.length) { if (!told.more) close(); return }
+    list.replaceChildren(...items.map(one => {
+      const node = page.row('', one.path)
+      node.setAttribute('role', 'option')
+      // Before the line loses the keys.
+      node.onpointerdown = event => { event.preventDefault(); take(one) }
+      return node
+    }))
+    if (!shut) { const over = page.over(list); shut = () => { const box = document.activeElement; over(); if (box !== document.body) box?.focus() } }
+    choose(0)
+  }
+  page.$('composer').addEventListener('input', look)
+  page.$('composer').addEventListener('focusout', () => setTimeout(() => { if (items.length && document.activeElement !== page.line) close() }))
+
+  // --- what was written before, and the keys
+  let [keys, before, known] = [{}, [], null]
+  /** By agent, as those of another machine have another project. */
+  async function learn() {
+    const { target } = page
+    if (target === null || target === known) return
+    known = target
+    ;[keys, before, walk] = [{}, [], null]
+    try {
+      const told = await ask({ op: 'writing' }, target)
+      if (page.target === target) [keys, before] = [told.keys ?? {}, told.before ?? []]
+    } catch { /* A session of an older build. What was said in this conversation is there all the same. */ }
+  }
+  /** Where the person is in it, and what they had written. */
+  let walk = null
+  const written = () => {
+    const here = page.rows.filter(({ kind, by }) => kind === 'user' && !by).map(({ text }) => text)
+    const all = [...before, ...here]
+    return all.filter((text, i) => all.lastIndexOf(text) === i)
+  }
+  function go(by) {
+    const box = page.line
+    const all = walk && walk.shows === box.value ? walk.all : written()
+    if (!walk || walk.shows !== box.value) walk = { all, at: 0, own: box.value, shows: box.value }
+    const at = back(all, walk.at, by)
+    if (at === walk.at) return
+    const text = at ? all[all.length - at] : walk.own
+    page.write(text, 0, box.value.length)
+    Object.assign(walk, { at, shows: text })
+    close()
+  }
+  /** Whether the caret is in the first line of what is written, or for -1 in the last. */
+  const edge = (box, by) => box.selectionStart === box.selectionEnd && !(by > 0 ? box.value.slice(0, box.selectionStart) : box.value.slice(box.selectionEnd)).includes('\n')
+
+  let last = [null, null]
+  const tops = () => page.agents.filter(({ number }) => number)
+  const top = () => { let agent = page.agent; for (let i = 0; i < 9 && agent?.of; i++) agent = page.agents.find(({ target }) => target === agent.of) ?? { ...agent, of: null }; return agent }
+  const beside = by => { const all = tops(); const at = all.findIndex(({ target }) => target === top()?.target); if (all.length) page.show(all[(at + by + all.length) % all.length]) }
+  const own = {
+    next: () => beside(1),
+    prev: () => beside(-1),
+    attention: () => page.show(page.agents.find(agent => agent.target !== page.target && (agent.state === 'Waiting' || agent.unseen))),
+    last: () => page.show(page.agents.find(({ target }) => target === last[1])),
+    sub_next: () => page.kin?.(1),
+    sub_prev: () => page.kin?.(-1),
+    prefix: () => page.send({ t: 'menu' }),
+  }
+
+  return {
+    hear: { chat: learn },
+    mark() {
+      if (page.target !== last[0]) { last = [page.target, last[0]]; close() }
+      learn()
+    },
+    key(event, box) {
+      if (event.isComposing) return false
+      const { key, ctrlKey: ctrl, altKey: alt, metaKey: meta, shiftKey: shift } = event
+      const plain = !ctrl && !alt && !meta && !shift
+      const done = does => { event.preventDefault(); does(); return true }
+      const named = Object.keys(own).find(name => (keys[name] ?? USUAL[name]) && isKey(event, keys[name] ?? USUAL[name]))
+      if (named) return done(own[named])
+      const only = ctrl && !alt && !meta && !shift ? key.toLowerCase() : ''
+      const way = plain && key === 'ArrowUp' || only === 'p' ? 1 : plain && key === 'ArrowDown' || only === 'n' ? -1 : 0
+      if (items.length) {
+        if (way) return done(() => choose(chosen - way))
+        if (plain && (key === 'Enter' || key === 'Tab')) return done(() => take(items[chosen]))
+        if (plain && key === 'Escape') return done(close)
+      }
+      if (only === 'j') return done(() => page.write('\n'))
+      // With something selected it copies, as anywhere in a browser.
+      if (only === 'c' && box.value && box.selectionStart === box.selectionEnd && getSelection().isCollapsed) return done(() => page.write('', 0, box.value.length))
+      if (way && edge(box, way) && (only || box.value === '' || walk?.shows === box.value)) return done(() => go(way))
+      return false
+    },
+  }
+}

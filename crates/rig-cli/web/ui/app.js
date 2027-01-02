@@ -456,7 +456,10 @@ function press(event, whose) {
   const plain = !event.isComposing && !event.ctrlKey && !event.altKey && !event.metaKey
   if (plain && event.key === 'Escape') { event.preventDefault(); if (runs !== null) rig.send({ t: 'stop', target, turn: runs }); return }
   // Until the list of commands has the keys, which takes a moment, what is typed is for it.
-  if (plain && event.timeStamp - asksMenu < 700 && event.key.length === 1) { event.preventDefault(); return rig.send({ t: 'menu', find: true, text: event.key }) }
+  if (plain && event.timeStamp - asksMenu < 700) {
+    if (event.key.length === 1) { event.preventDefault(); return rig.send({ t: 'menu', find: true, text: event.key }) }
+    if (['Enter', 'Escape', 'ArrowUp', 'ArrowDown'].includes(event.key)) { event.preventDefault(); return rig.send({ t: 'menu', find: true, key: event.key }) }
+  }
   if (plain && event.key === '/' && box.of(whose).value === '') { event.preventDefault(); asksMenu = event.timeStamp; return rig.send({ t: 'menu', find: true }) }
   const edge = { ArrowUp: 1, ArrowDown: -1 }[event.key]
   if (plain && edge && !event.shiftKey && recall(edge, whose)) return event.preventDefault()
@@ -498,7 +501,8 @@ addEventListener('keydown', event => {
   if (!step && !digit) return
   event.preventDefault()
   const at = agents.findIndex(agent => agent.target === target)
-  show(agents[digit ? digit - 1 : (at + step + agents.length) % agents.length])
+  // The helpers of an agent are in the list too, and have no number.
+  show(digit ? agents.find(({ number }) => number === Number(digit)) : agents[(at + step + agents.length) % agents.length])
 })
 
 // --- the parts in files of their own
@@ -523,7 +527,14 @@ const page = {
   write(text, from = this.line.selectionStart, to = this.line.selectionEnd) { const { line } = this; line.focus(); line.setRangeText(text, from, to, 'end'); line.dispatchEvent(new InputEvent('input', { bubbles: true })) },
   notice: text => hear.notice({ text }),
   /** Puts `node` over the line to write in, until the function that it gives is called. */
-  over(node) { node.classList.add('over'); $('composer').prepend(node); return () => { node.remove(); page.line?.focus() } },
+  over(node) {
+    node.classList.add('over')
+    $('composer').prepend(node)
+    // The key that opened it is still on its way, and must not press what has the keys now.
+    const from = performance.now()
+    node.addEventListener('click', event => { if (event.detail === 0 && event.isTrusted && performance.now() - from < 250) { event.preventDefault(); event.stopImmediatePropagation() } }, true)
+    return () => { node.remove(); page.line?.focus() }
+  },
 }
 hooks.push(...parts.map(part => part(page) ?? {}))
 const commands = () => hooks.flatMap(part => part.commands ?? [])
