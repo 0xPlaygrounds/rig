@@ -219,10 +219,19 @@ fn full_covers_workspace_and_example_targets() {
             !tested.contains(name) || !store(own.clone()),
             "{name} compiles a store"
         );
-        // Every feature still runs: in the test run unless it brings in a
-        // store, and every feature of a package the service check runs.
+        // The packaged launcher runs separately from source-build tests.
         for f in package.feature_names() {
             if tested.contains(name) {
+                if (name, f) == ("rig-cli", "prebuilt-agent") {
+                    assert!(!own.contains(f));
+                    assert!(all.iter().any(|c| {
+                        c.id == "default-check"
+                            && c.steps
+                                .iter()
+                                .any(|s| s.args.windows(2).any(|w| w == ["--features", f]))
+                    }));
+                    continue;
+                }
                 let kept = own.contains(f) || store(BTreeSet::from([f.to_owned()]));
                 assert!(kept, "tests drops {name}/{f}");
             }
@@ -345,6 +354,9 @@ fn full_runs_every_library_doctest_once() {
         let mut own: Vec<&str> = own.collect();
         own.sort_unstable();
         let mut declared: Vec<&str> = package.feature_names().collect();
+        if name == "rig-cli" {
+            declared.retain(|&f| f != "prebuilt-agent");
+        }
         declared.sort_unstable();
         if name != "rig" {
             assert_eq!(own, declared, "{name}");

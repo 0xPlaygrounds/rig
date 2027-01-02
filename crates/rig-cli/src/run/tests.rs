@@ -482,6 +482,24 @@ fn a_staged_file_that_is_no_build_starts_the_good_build() {
     }
 }
 
+#[cfg(all(unix, feature = "prebuilt-agent"))]
+#[test]
+fn packaged_start_stages_the_supplied_agent() {
+    let home = TempHome::created("rig-launch", "packaged");
+    let launch = need_ok!(no_launcher(&home));
+    let session = SessionId::generate();
+    let artifact = build::artifact(&home);
+    let agent = format!(
+        "test -n \"$RIG_BUILT_INS\" || exit 1\n{}",
+        describe_stub("")
+    );
+    need_ok!(write_script(&artifact, &agent));
+    let failed = need_ok!(rebuild(&launch, Some(&session), BuildOutput::LogOnly, true));
+    assert!(failed.is_none());
+    let staged = need_ok!(fs::read(home.staged_for(&session)));
+    assert_eq!(staged, need_ok!(fs::read(artifact)));
+}
+
 /// A start whose settings name a plugin rig does not know, or a local
 /// crate that is not there or whose `Cargo.toml` is not TOML, refuses,
 /// naming the mistake and the fix, and runs no build: the previous one was

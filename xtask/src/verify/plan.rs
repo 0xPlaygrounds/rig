@@ -479,11 +479,12 @@ fn main_run(graph: &Graph, name: &str, features: &Features) -> Option<Features> 
     if OWN_CHECK.contains(&name) || STORES.contains(&name) || package.untested_example {
         return None;
     }
-    Some(without_stores(graph, p, features))
+    Some(main_features(graph, p, features))
 }
 
-/// Package `p`'s `features`, without the features that bring in a store.
-fn without_stores(graph: &Graph, p: usize, features: &Features) -> Features {
+/// Keep stores and the packaged launcher in their own runs. Cargo unifies
+/// rig-cli features with the facade binary, whose tests exercise Cargo builds.
+fn main_features(graph: &Graph, p: usize, features: &Features) -> Features {
     let store = |f: &str| {
         graph
             .resolve(p, &Features::Default(BTreeSet::from([f.to_owned()])), true)
@@ -501,7 +502,7 @@ fn without_stores(graph: &Graph, p: usize, features: &Features) -> Features {
     };
     let kept: BTreeSet<String> = requested
         .iter()
-        .filter(|f| !store(f))
+        .filter(|&&f| (graph.name(p), f) != ("rig-cli", "prebuilt-agent") && !store(f))
         .map(|f| (*f).to_owned())
         .collect();
     match features {

@@ -217,6 +217,17 @@ pub(super) fn all() -> Vec<Check> {
                 // `rig` binary, and its default features turn on every
                 // feature it requires, or cargo refuses `--bin rig`.
                 cargo(&["check", "--locked", "-p", "rig", "--bin", "rig"]),
+                // The workspace tests need the launcher that builds from source.
+                cargo(&[
+                    "test",
+                    "--locked",
+                    "-p",
+                    "rig-cli",
+                    "--lib",
+                    "--features",
+                    "prebuilt-agent",
+                    "packaged_start_stages_the_supplied_agent",
+                ]),
                 // The divan benches compile here and run nowhere in CI.
                 bench("rig-candle", "inference_overhead", None),
                 bench("rig-cassette", "wire", Some("http,jsonl")),
