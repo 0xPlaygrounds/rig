@@ -40,6 +40,8 @@ struct Owner {
     about: bool,
     /// Whether it knows [`Op::CloseAgent`].
     closes: bool,
+    /// The bits of the [`rig_nodes::SessionCommand`]s that it knows.
+    commands: u64,
     queue: mpsc::Sender<Work>,
 }
 /// Whom the companion of this desktop is for. Written by this process alone.
