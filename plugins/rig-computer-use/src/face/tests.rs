@@ -233,7 +233,6 @@ fn she_says_whom_the_words_are_for_while_the_person_speaks_or_writes() {
     face.listening = None;
     face.picked = picked("main on server");
     face.open(None, None);
-    assert!(face.look().other, "nor is it written to 33");
     // The line stays with whom it was opened for.
     face.picked = picked("other");
     assert_eq!(face.look().said.as_deref(), Some("To main on server"));

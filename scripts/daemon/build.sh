@@ -2,6 +2,13 @@
 set -euo pipefail
 : "${LAB:?}" "${GITHUB_WORKSPACE:?}" "${GITHUB_ACTIONS:?}"
 export RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
+plugins='"rig_node::RigNodePlugin"'
+if [ -n "${COMPANION:-}" ]; then
+  plugins="$plugins, \"rig_computer_use::ComputerPlugin\""
+  RUSTFLAGS='-Copt-level=2 -Cdebuginfo=0' cargo build --locked -p rig-computer-use \
+    --features companion-trial --bin rig-companion --target-dir target/fast
+  cp target/fast/debug/rig-companion "$LAB/"
+fi
 cargo build --locked -p rig --no-default-features --features cli,rig-cli/isolated-node --bin rig
 cp target/debug/rig "$LAB/"
 mkdir -p "$LAB/cargo" "$LAB/lookup" "$LAB/seed/rig" "$LAB/seed/work"
@@ -10,7 +17,7 @@ cat >"$LAB/seed/rig/settings.toml" <<SETTINGS
 [model]
 default = "ollama/qwen3"
 [plugins]
-enable = ["rig_node::RigNodePlugin"]
+enable = [$plugins]
 SETTINGS
 (cd "$LAB/seed/work" && env -i PATH="$PATH" HOME="$LAB/seed" RIG_HOME="$LAB/seed/rig" \
   RIG_SOURCE="$GITHUB_WORKSPACE" CARGO_HOME="$LAB/cargo" RUSTFLAGS="$RUSTFLAGS" \

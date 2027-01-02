@@ -170,7 +170,6 @@ impl Plugin for Stand {
             hears: true,
             number: None,
             line: false,
-            other: false,
             said: None,
         };
         app.insert_resource(Shown(resting))

@@ -259,13 +259,13 @@ fn what_waits_for_a_turn_survives_a_restart() -> Result<(), String> {
 #[test]
 fn a_switch_by_voice_is_not_told_again() -> Result<(), String> {
     let (mut app, _, _) = on_call(true, &MemoryStore::default())?;
-    create(app.world_mut(), "api", 2)?;
+    create(app.world_mut(), "api", 3)?;
     multiplexer::select(app.world_mut(), 1);
     app.update();
     notes(app.world());
-    live(&mut app, calls("switch_agent", json!({"agent": 2})))?;
+    live(&mut app, calls("switch_agent", json!({"agent": 3})))?;
     app.update();
-    assert_eq!(roster::selection(app.world()), "Selected: agent 2 (api).");
+    assert_eq!(roster::selection(app.world()), "Selected: agent 3 (api).");
     assert_eq!(notes(app.world()), Vec::<String>::new());
     Ok(())
 }
@@ -285,7 +285,6 @@ fn the_live_model_is_told_what_33_is_then_how_to_speak() -> Result<(), String> {
     let text = instructions(world, me, Some("Call me Sam."));
     let places: Vec<_> = [
         "Own words.",
-        "You are 33, the orchestrator",
         "<rules>\nNever push.",
         "You are on a call",
         "Call me Sam.",

@@ -980,7 +980,7 @@ fn picking_another_agent_during_a_call_says_that_last_words_may_be_lost() {
     talk.pick(Some("a"));
     talk.app.update();
     assert!(talk.app.world().resource::<Live>().session.is_none());
-    assert!(talk.notices().contains("call with 33 is over"));
+    assert!(talk.notices().contains("the call is over"));
 }
 
 /// That a command goes back to 33, in the agents' pass as any does.

@@ -821,7 +821,13 @@ impl Dispatch<WlKeyboard, ()> for Listener {
                 state: WEnum::Value(state),
                 ..
             } => match state {
-                KeyState::Pressed => listener.press(key, false),
+                KeyState::Pressed => {
+                    // Whoever gets a key has the keys, also if that was never said.
+                    if !std::mem::replace(&mut listener.focused, true) {
+                        listener.say(Told::Focused(true));
+                    }
+                    listener.press(key, false);
+                }
                 KeyState::Released => {
                     listener.again.take_if(|(again, _)| *again == key);
                     listener.up(|held, _| held == key);

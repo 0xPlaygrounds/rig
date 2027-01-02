@@ -33,7 +33,6 @@ fn look(mood: Mood) -> Look {
         hears: matches!(mood, Mood::Resting | Mood::Stopped),
         number: None,
         line: false,
-        other: false,
         said: None,
     }
 }
@@ -454,6 +453,40 @@ fn a_line_left_for_another_window_ends_as_with_escape() {
     fox.show(line());
     fox.frames(5);
     assert!(fox.told().is_empty());
+}
+
+/// The desktop takes its time to take the keys back after a line, and tells so when
+/// the next one is open already.
+#[test]
+fn a_line_opened_right_after_another_stays_open() {
+    let mut fox = Fox::new(1.0);
+    let hers = fox.window;
+    fox.open();
+    fox.types(hers, "one");
+    for state in [ButtonState::Pressed, ButtonState::Released] {
+        fox.key(hers, Key::Enter, KeyCode::Enter, state);
+    }
+    fox.frames(1);
+    assert_eq!(fox.told(), [Did::Wrote(Some("one".to_owned()))]);
+    fox.show(look(Mood::Resting));
+    fox.show(line());
+    fox.focus(false);
+    fox.frames(3);
+    assert!(fox.told().is_empty(), "that was the end of the one before");
+    fox.focus(true);
+    fox.types(hers, "two");
+    for state in [ButtonState::Pressed, ButtonState::Released] {
+        fox.key(hers, Key::Enter, KeyCode::Enter, state);
+    }
+    fox.frames(1);
+    assert_eq!(fox.told(), [Did::Wrote(Some("two".to_owned()))]);
+
+    // If the keys don't come back, the person went on elsewhere after all.
+    fox.show(look(Mood::Resting));
+    fox.show(line());
+    fox.focus(false);
+    fox.frames(200);
+    assert_eq!(fox.told(), [Did::Wrote(None)]);
 }
 
 #[test]

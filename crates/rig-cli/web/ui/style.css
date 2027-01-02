@@ -4,6 +4,8 @@ body { display: flex; flex-direction: column; background: #16181d; color: #dfe2e
 button, textarea { font: inherit; color: inherit; background: #1f222a; border: 1px solid #2d313c; border-radius: 6px; }
 /* Each has its place, whatever the others say: a click lands where it was aimed. */
 #agents { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 4px; padding: 6px 12px; }
+/* The one in sight is lighter all over. The left edge says what each does, and nothing else has its colors. */
+#agents [aria-current=true] { background: #2b3040; border-color: #aab1c3; }
 /* The words say it too: a color is never all there is. */
 #agents [data-state=Working] { border-left: 3px solid #7aa2ff; }
 #agents [data-state=Done] { border-left: 3px solid #7bd88f; }
@@ -12,7 +14,6 @@ button, textarea { font: inherit; color: inherit; background: #1f222a; border: 1
 #agents button { padding: 2px 8px; text-align: left; font-size: 13px; line-height: 1.3; }
 #agents .name, #agents .status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #agents .status { color: #8f96a8; font-size: 12px; }
-#agents [aria-current=true] { border-color: #7aa2ff; }
 /* app.js keeps the place itself, in every browser the same way. */
 #log { flex: 1; min-height: 0; overflow-y: auto; padding: 12px; overflow-anchor: none; }
 /* Out of the layout until near, and still found, selected, copied and read aloud. */

@@ -1,9 +1,12 @@
 //! What is beside her, in Rig's own terminal look: what she says, as Rig draws markdown, and the line
 //! the person types, edited as Rig's input is and level with her.
 
+use std::time::Duration;
+
 use bevy::color::ColorToPacked;
 use bevy::math::Vec2;
 use bevy::prelude::{Alpha, ComputedNode, UiGlobalTransform};
+use bevy::time::{Real, Time};
 use bevy::window::Window;
 use bevy_ecs::prelude::*;
 use rig_tui::crossterm::event::{KeyCode, KeyEventKind};
@@ -17,15 +20,15 @@ use rig_tui::{
 };
 
 use super::{Body, DARK, EDGE, LIGHT, Life, columns};
-use crate::fox::Look;
 use crate::toy::{Did, FoxWindow, Shown};
 
 /// Whose cells are [`CELL`](super::CELL) wide.
 const TEXT: f32 = 15.0;
-/// Who is written to. Another agent's name is above the line, which has no room for it.
-fn who(shown: &Look) -> &'static str {
-    if shown.other { "› " } else { "33 › " }
-}
+/// How long the keys take at most to come back for a line that is opened right after
+/// another.
+const RETURN: Duration = Duration::from_millis(500);
+/// What the line begins with. An agent of another session is named above it.
+const WHO: &str = "› ";
 
 /// On the grid beside her.
 #[derive(Component, Default)]
@@ -37,6 +40,11 @@ pub struct Text {
     ended: bool,
     /// Whether her window had the keys in the last frame.
     focused: bool,
+    /// The line was opened before the keys of the one before were taken back, which is
+    /// still to come and is no end of this one.
+    early: bool,
+    /// They were, and if they are not here again by then, the person went on elsewhere.
+    due: Option<Duration>,
     /// What she says as rows, and what of it, how wide and how many they were made for.
     written: (Option<String>, u16, u16, Vec<Line<'static>>),
     /// What is drawn: the rows, how wide they are, and where the cursor is.
@@ -71,13 +79,22 @@ pub fn be_typed(
     keys: EditorKeys,
     window: Single<&Window, With<FoxWindow>>,
     text: Single<(&mut Text, &mut Editor, &SurfaceEvents)>,
+    time: Res<Time<Real>>,
     mut did: MessageWriter<Did>,
 ) {
     let (mut text, mut editor, events) = text.into_inner();
-    let left = text.focused && !window.focused;
+    let mut left = text.focused && !window.focused;
     text.focused = window.focused;
     if !text.open || text.ended {
         return;
+    }
+    if window.focused {
+        text.due = None;
+    } else if left && std::mem::take(&mut text.early) {
+        text.due = Some(time.elapsed() + RETURN);
+        left = false;
+    } else if text.due.is_some_and(|due| due <= time.elapsed()) {
+        left = true;
     }
     let mut over = None;
     for event in &events.0 {
@@ -122,6 +139,7 @@ pub fn write(
     let (mut text, mut editor, mut terminal) = text.into_inner();
     let open = shown.0.line;
     if text.open != open {
+        (text.early, text.due) = (open && text.focused, None);
         editor.clear();
         text.open = open;
         text.ending = None;
@@ -140,7 +158,7 @@ pub fn write(
     let mut lines = text.written.3.clone();
     let mut cursor = None;
     if open {
-        let who = Span::styled(who(&shown.0), Style::new().fg(terminal_colour(EDGE)));
+        let who = Span::styled(WHO, Style::new().fg(terminal_colour(EDGE)));
         let wide = who.width() as u16;
         let (typed, column) = editor.row(room.saturating_sub(wide));
         let mut line = Line::from(who);

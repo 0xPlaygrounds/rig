@@ -98,6 +98,9 @@ struct Toy {
     reads: bool,
     /// What they mean cannot be known, for as long as this line is open.
     deaf: bool,
+    /// How often the keys went although the line is open: each time they are asked for
+    /// anew.
+    lost: u32,
 }
 
 /// A surface on its way.
@@ -238,6 +241,7 @@ fn meet(reaching: Res<Reaching>, mut commands: Commands) {
             keyboard: None,
             reads: false,
             deaf: false,
+            lost: 0,
         }),
         Err(why) => warn!("no fox: this desktop has no place for her: {why}"),
     }
@@ -252,6 +256,14 @@ where
     world.write_message(message);
 }
 
+/// Takes note of `what` in the companion's trial.
+pub(crate) fn trace(what: &str) {
+    if cfg!(feature = "companion-trial") && std::env::var_os("COMPANION_LOG").is_some() {
+        let at = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+        eprintln!("TRACE {} {what}", at.as_millis());
+    }
+}
+
 /// Takes in what the compositor said.
 fn hear(world: &mut World) {
     world.resource_scope(|world, mut toy: Mut<Toy>| {
@@ -262,6 +274,13 @@ fn hear(world: &mut World) {
         let mut her = world.query_filtered::<Entity, (With<FoxWindow>, With<Window>)>();
         let her = her.iter(world).next();
         for told in told {
+            match &told {
+                Told::Focused(it) => trace(&format!("told focused {it}")),
+                Told::Reads(it) => trace(&format!("told reads {it}")),
+                Told::LetGo => trace("told let go"),
+                Told::Key { state, .. } => trace(&format!("told a key {state:?}")),
+                _ => {}
+            }
             // What is about a surface or a key means nothing without her.
             let window = match told {
                 Told::Screens(screens) => {
@@ -292,8 +311,14 @@ fn hear(world: &mut World) {
                     continue;
                 }
                 Told::LetGo => {
+                    let window = her.and_then(|her| world.get::<Window>(her));
                     if !line(world.get_resource::<Shown>()) {
                         toy.unlisten();
+                    } else if window.is_some_and(|window| !window.focused) {
+                        // A line was opened while the keys of the one before were on their
+                        // way back. Where no window takes them, sway then gives them to
+                        // nobody, though she asked for them again.
+                        toy.lost += 1;
                     }
                     continue;
                 }
@@ -643,6 +668,7 @@ fn commit(
     her: Extract<Query<(RenderEntity, &Window, &Solid), With<RawHandleWrapper>>>,
     shown: Extract<Option<Res<Shown>>>,
     mut before: Local<Option<(WlSurface, Asks)>>,
+    mut lost: Local<u32>,
     mut commands: Commands,
 ) {
     let Some(toy) = toy.as_ref() else {
@@ -674,8 +700,19 @@ fn commit(
         solid: solid.0.clone(),
         keys: toy.reads && line(shown.as_ref().map(|shown| &**shown)),
     };
-    if last.as_ref() != Some(&asks) {
+    let anew = std::mem::replace(&mut *lost, toy.lost) != toy.lost && asks.keys;
+    if anew {
+        let none = Asks {
+            keys: false,
+            ..asks.clone()
+        };
+        toy.layers.commit(sheet, &none);
+    }
+    if anew || last.as_ref() != Some(&asks) {
         let had = last.is_some_and(|last| last.keys);
+        if had != asks.keys {
+            trace(&format!("asks for the keys: {}", asks.keys));
+        }
         toy.layers.commit(sheet, &asks);
         if had && !asks.keys {
             toy.layers.let_go();

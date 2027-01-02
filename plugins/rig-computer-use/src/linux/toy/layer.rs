@@ -128,7 +128,7 @@ impl HasDisplayHandle for Sheet {
 }
 
 /// What is asked of the compositor for her surface.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Asks {
     /// From the top left of the free part of the screen, in logical pixels.
     pub place: IVec2,

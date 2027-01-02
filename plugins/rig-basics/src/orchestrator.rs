@@ -56,8 +56,10 @@ pub struct CanTalk;
 #[derive(Component)]
 pub struct Spoken;
 
+/// This run draws its terminal view, which the tools for the screen need.
+#[doc(hidden)]
 #[derive(Resource)]
-struct Screen;
+pub struct Screen;
 
 #[derive(Component, Reflect, Clone, Copy, Debug, Default)]
 #[reflect(Component, Saved, Default, Clone, Debug)]

@@ -105,8 +105,9 @@ def crossing():
             owners.append((s,target,label,m.work/s['start']))
             print('owner',label,s['pid'],s['id'])
     assert len({s['pid'] for s,*_ in owners})==4
-    for s,*_ in owners:
-        select(s)
+    for s,target,*_ in owners:
+        machine='alpha' if target[0]=='local' else 'bravo'
+        expect(select(s).locator('#agents button[aria-current=true] .name')).to_contain_text(machine+' / ')
     print('PASS both sessions on each machine selectable on the same browser page')
     for s,target,label,work in owners:
         if s['start']=='page':

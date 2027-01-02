@@ -6,6 +6,7 @@ import threading
 requests=[]
 models=[]
 offers={}
+COMMAND='pwd >> began; while ! test -f release; do sleep .1; done; echo done >> effects; echo finished'
 
 
 class Model(BaseHTTPRequestHandler):
@@ -40,8 +41,7 @@ class Model(BaseHTTPRequestHandler):
         finish = 'stop'
         message = {'role': 'assistant', 'content': 'Answered ' + turns[-1]}
         if 'PleaseRun' in turns[-1] and messages[-1]['role'] == 'user':
-            command = 'pwd >> began; while ! test -f release; do sleep .1; done; echo done >> effects; echo finished'
-            function = {'name': 'shell', 'arguments': json.dumps({'command': command})}
+            function = {'name': 'shell', 'arguments': json.dumps({'command': COMMAND})}
             call = {'index': 0, 'id': 'one', 'type': 'function', 'function': function}
             message = {'role': 'assistant', 'content': None, 'tool_calls': [call]}
             finish = 'tool_calls'

@@ -69,7 +69,6 @@ mod mac {
             hears: true,
             number: None,
             line: false,
-            other: false,
             said: None,
         };
         let mode = UpdateMode::reactive_low_power(Duration::from_secs(1));

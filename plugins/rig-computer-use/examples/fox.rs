@@ -12,7 +12,6 @@ fn main() -> rig_harness::prelude::AppExit {
     use rig_computer_use::{COMPUTER_TOOL, ComputerPlugin, FoxPlugin};
     use rig_core::Model;
     use rig_harness::prelude::*;
-    use rig_harness::roster::ORCHESTRATOR_ID;
     use rig_harness_test_support::{
         Ended, ToolOutputs, calls, connect, first_agent, hold_turn_calls, log_ended,
         log_tool_outputs, reply,
@@ -76,7 +75,7 @@ fn main() -> rig_harness::prelude::AppExit {
               ends: Option<Res<ExitReason>>,
               mut before: Local<String>| {
                 let mut agents = agents.iter();
-                let agent = agents.find(|(id, _)| **id == *ORCHESTRATOR_ID);
+                let agent = agents.find(|(id, _)| id.0 == "orchestrator");
                 let said = agent.into_iter().flat_map(|(_, all)| all.entries());
                 let said: Vec<String> = said.filter_map(|entry| entry.message.rag_text()).collect();
                 let ended: Vec<String> = ended.0.iter().map(|end| format!("{end:?}")).collect();

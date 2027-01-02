@@ -99,3 +99,14 @@ function draw(block) {
 
 /** Shows `source` in `node`. */
 export const render = (node, source) => node.append(...blocks(source).map(draw))
+
+/** What a tool was told to do, as a person would say it: a command as it is, else the tool and what it is for, and then the rest. `args` is JSON, unless it was shortened. */
+export function called(tool, args) {
+  let given = null
+  try { given = JSON.parse(args) } catch { /* shortened, and shown as it came */ }
+  if (Object(given) !== given || Array.isArray(given)) return `${tool} ${args}`.trim()
+  const main = ['command', 'pattern', 'path'].find(name => typeof given[name] === 'string')
+  const plain = value => typeof value === 'string' ? value : JSON.stringify(value)
+  const rest = Object.entries(given).filter(([name, value]) => name !== main && value !== null).map(([name, value]) => `${name}: ${plain(value)}`)
+  return [main === 'command' ? '' : tool, given[main], rest.length ? `(${rest.join(', ')})` : ''].filter(Boolean).join(' ')
+}
