@@ -39,7 +39,7 @@ export function pickers(page) {
       clearTimeout(timer)
       pending = null
       try {
-        const result = await page.call(target, { op, id, revision, items, text })
+        const result = await page.call(target, { ...op === 'cancel' ? { op: 'cancel' } : { op: 'choose' }, id, revision, items, text })
         if (panel !== here) return
         hide()
         if (result.show) {

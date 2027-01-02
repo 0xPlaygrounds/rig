@@ -59,7 +59,9 @@ export function panels(page) {
         const item = groups.flatMap(g => g.items).find(i => i.key === issue.key)
         if (item) Object.assign(item, issue)
       }
-      form = settings(root, { groups, machine, history: result.history, undo: result.undo, ...place }, act, close)
+      // Rig says whether this session can change them; nobody finds out by trying.
+      const reads = result.changes === true ? '' : 'This session runs an older Rig. You can read its settings here; changing them needs a newer session.'
+      form = settings(root, { groups, machine, reads, history: result.history, undo: result.undo, ...place }, act, close)
       root.focus()
     }
     async function read() {
@@ -75,9 +77,9 @@ export function panels(page) {
       } finally { reading = false }
     }
     async function act(op, item, value) {
-      if ((!item && op !== 'undo') || saving || !current()) return
+      if (form?.reads || (!item && op !== 'undo') || saving || !current()) return
       saving = true
-      const request = { op, revision, path: item?.path }
+      const request = { ...{ set: { op: 'set' }, reset: { op: 'reset' }, undo: { op: 'undo' } }[op], revision, path: item?.path }
       try {
         if (op === 'set') request.value = parse(item, value)
         const result = await call(request)

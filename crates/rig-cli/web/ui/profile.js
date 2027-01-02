@@ -48,7 +48,7 @@ export function profile(page) {
       const value = input.value.trim()
       save.disabled = true
       try {
-        const reply = await page.call(target, name ? { op: kind, name: value, session } : { op: 'model', [kind]: value })
+        const reply = await page.call(target, name ? { op: 'rename', name: value, session } : { op: 'model', [kind]: value })
         if (active !== form) return
         close()
         for (const note of reply.notices ?? []) page.notice(note)

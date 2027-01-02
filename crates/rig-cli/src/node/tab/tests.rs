@@ -51,6 +51,39 @@ fn seat() -> Seat {
     }
 }
 
+/// What the page asks for is written out in its files, and somebody answers each of it. A
+/// view that was joined without its other half shows here.
+#[test]
+fn every_question_of_the_page_has_an_answer() {
+    let mut asked = std::collections::BTreeSet::new();
+    for (file, text) in PAGE.iter().filter(|(name, _)| name.ends_with(".js")) {
+        for (at, line) in text.lines().enumerate() {
+            let code = line.trim_start();
+            if code.starts_with("//") || code.starts_with('*') || code.starts_with("/*") {
+                continue;
+            }
+            let place = format!("{file}:{}: {code}", at + 1);
+            assert!(
+                !code.contains("{ op,") && !code.contains(", op }"),
+                "write the name out: {place}"
+            );
+            for rest in code.split("op: ").skip(1) {
+                let name = rest
+                    .strip_prefix('\'')
+                    .and_then(|rest| rest.split('\'').next());
+                assert!(name.is_some(), "write the name out: {place}");
+                asked.extend(name.map(|name| (name.to_owned(), place.clone())));
+            }
+        }
+    }
+    assert!(asked.len() > 15, "{asked:?}");
+    let missing: Vec<_> = (asked.iter())
+        .filter(|(name, _)| !super::super::daemon::is_answered(name))
+        .collect();
+    assert!(missing.is_empty(), "nobody answers: {missing:#?}");
+    assert!(!super::super::daemon::is_answered("unheard_of"));
+}
+
 /// A build from before refuses a row with more than it knows, and hangs up on a question
 /// that it does not know. Then its sessions would be in no list.
 #[test]

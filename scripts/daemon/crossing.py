@@ -126,8 +126,8 @@ def crossing():
             continue
         if target[0]==peer:
             (b.home/'sessions'/s['id']/'name').write_text('project bravo')
-            stale={'Attached':dict(incarnation='not-current',op={'Submit':dict(id='stale',text='wrong',queue=False,**{'from':'person'})})}
-            assert cli(stale,*target)=={'Rejected':'Stale'}
+            outdated={'Attached':dict(incarnation='not-current',op={'Submit':dict(id='stale',text='wrong',queue=False,**{'from':'person'})})}
+            assert cli(outdated,*target)=={'Rejected':'Stale'}
             remote_view=Terminal(a,a.work,'node','attach','--node','bravo','project bravo',target[2])
             remote_view.displayed('Connected')
             remote_view.send(label.encode()+b'\r')

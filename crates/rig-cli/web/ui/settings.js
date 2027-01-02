@@ -2,7 +2,7 @@
 // one to begin with, and an item has a title, a
 // help sentence, its key, a kind (switch, choice, number, text, list), a default and, when the
 // person changed it, a value. `act('set', item, value)`, `act('reset', item)`
-// say what the person wants. To have another look, change this file or write your own.
+// say what the person wants. With `reads` nothing can be changed, and it is the reason. To have another look, change this file or write your own.
 import { control, element, finds, keyed, marked, text } from './list.js'
 
 /** The settings: groups at the left, and a search through all of them by what they do. */
@@ -27,11 +27,11 @@ export function settings(root, data, act, leaves) {
         element('div', { className: 'what' }, element('b', {}, ...marked(it.title, search.value)), element('p', {}, ...marked(it.help, search.value)),
           it.wrong ? element('p', { className: 'why', role: 'alert', textContent: it.wrong }) : null),
         element('div', { className: 'how' }, control(it, act),
-          element('small', {}, changed ? element('button', { type: 'button', textContent: it.secret ? 'Remove' : `set back to ${it.defaultName ?? (it.kind === 'switch' ? it.default ? 'on' : 'off' : it.default?.length === 0 ? 'nothing' : it.default ?? 'nothing')}`, onclick: () => act('reset', it) }) : text('', 'as it comes'), ` · ${it.when === 'now' ? 'works now' : 'after a reload'}`)))
+          element('small', {}, changed && !it.reads ? element('button', { type: 'button', textContent: it.secret ? 'Remove' : `set back to ${it.defaultName ?? (it.kind === 'switch' ? it.default ? 'on' : 'off' : it.default?.length === 0 ? 'nothing' : it.default ?? 'nothing')}`, onclick: () => act('reset', it) }) : text('', 'as it comes'), ` · ${it.when === 'now' ? 'works now' : 'after a reload'}`)))
     })]).filter(Boolean))
     if (!shown.length) list.replaceChildren(element('p', { className: 'nothing', textContent: 'No setting does that.' }))
     const it = shown[Math.min(at, shown.length - 1)]
-    foot.replaceChildren(text('', '↑↓ move · Enter change · Backspace set back · / search · ←→ group · Esc close'), text('path', it ? `settings.toml  ${it.key}` : ''))
+    foot.replaceChildren(text('', data.reads ? '↑↓ move · / search · ←→ group · Esc close' : '↑↓ move · Enter change · Backspace set back · / search · ←→ group · Esc close'), text('path', it ? `settings.toml  ${it.key}` : ''))
     return shown.length
   }
   function move(by) {
@@ -40,7 +40,8 @@ export function settings(root, data, act, leaves) {
     side.children[index + by]?.click()
     return true
   }
-  const keys = keyed(root, search, draws, {
+  if (data.reads) for (const one of data.groups) for (const it of one.items) it.reads = true
+  const keys = keyed(root, search, draws, data.reads ? { ArrowLeft() { return move(-1) }, ArrowRight() { return move(1) } } : {
     Enter(at) { const it = shown[at]; const field = list.querySelectorAll('.row')[at]?.querySelector('input, select, .switch'); if (it?.kind === 'switch') field.click(); else { field?.focus(); field?.select?.() } return true },
     ' '(at) { if (shown[at]?.kind !== 'switch') return false; act('set', shown[at], !(shown[at].value ?? shown[at].default)); return true },
     Backspace(at) { if (search === document.activeElement) return false; act('reset', shown[at]); return true },
@@ -51,7 +52,7 @@ export function settings(root, data, act, leaves) {
   root.tabIndex = -1
   const header = element('header', {}, element('b', { textContent: `Settings · ${data.machine}` }), search)
   const history = element('details', { className: 'history', open: data.expanded ?? false })
-  if (data.history?.length) {
+  if (data.history?.length && !data.reads) {
     header.append(element('button', { type: 'button', textContent: 'Undo', disabled: !data.undo, onclick: () => act('undo') }))
     history.append(element('summary', { textContent: `Recent changes · ${data.history.length}` }),
       ...data.history.slice().reverse().map(({ path, at, peer, page, undo }) => element('p', {},
@@ -61,7 +62,8 @@ export function settings(root, data, act, leaves) {
   header.append(element('button', { type: 'button', textContent: 'Esc', title: 'Close', onclick: leaves }))
   root.replaceChildren(header, element('div', { className: 'body' }, side, list), foot)
   if (history.childElementCount) header.after(history)
+  if (data.reads) header.after(element('p', { className: 'problem', role: 'status', textContent: data.reads }))
   keys.at = data.at ?? 0
   keys.draw()
-  return { draw: keys.draw, search, place: () => ({ group, at: keys.at, search: search.value, expanded: history.open }) }
+  return { draw: keys.draw, search, reads: !!data.reads, place: () => ({ group, at: keys.at, search: search.value, expanded: history.open }) }
 }

@@ -12,6 +12,8 @@ use rig_harness_protocol::{
 use rig_nodes::{Op, PairedNode, Reject, Reply, Request, SessionCommand, SessionRow, Target};
 use rig_workspaces::hold::{HoldLayout, list_sessions};
 use serde_json::{Value, json};
+#[cfg(test)]
+pub(super) use settings::is_answered;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{OpenOptions, Permissions},

@@ -146,3 +146,14 @@ impl Desk {
         }
     }
 }
+
+/// Whether something answers the call `op`, whatever else it needs.
+#[cfg(test)]
+pub(in crate::node) fn is_answered(op: &str) -> bool {
+    let asked = json!({"op": op});
+    let knows = |why: Option<serde_json::Error>| {
+        why.is_none_or(|why| !why.to_string().contains("unknown variant"))
+    };
+    knows(serde_json::from_value::<Call>(asked.clone()).err())
+        || knows(serde_json::from_value::<rig_nodes::SessionCommand>(asked).err())
+}
