@@ -13,6 +13,7 @@
 
 mod host;
 mod list;
+mod notices;
 mod owner;
 mod queue;
 mod rows;
@@ -393,6 +394,7 @@ struct Agents<'w, 's> {
         ),
         With<Agent>,
     >,
+    notices: Option<Res<'w, notices::Notices>>,
     turns: Query<'w, 's, (&'static Turn, Option<&'static Calls>)>,
     tools: Query<
         'w,
@@ -432,12 +434,15 @@ impl Agents<'_, '_> {
         last: &mut u64,
         read: impl FnOnce(&View) -> T,
     ) -> Option<T> {
-        let (_, _, conversation, active, view, replaced, ..) = self.agents.get_mut(agent).ok()?;
+        let (_, id, conversation, active, view, replaced, ..) = self.agents.get_mut(agent).ok()?;
         let active = active.and_then(|active| self.turns.get(active.turn()).ok());
         let calls = active.and_then(|(_, calls)| calls);
         let partials = calls.into_iter().flat_map(Calls::iter);
         let partials = partials.filter_map(|call| self.partials.get(call).ok());
         let mut live = Live::default();
+        if let Some(notices) = &self.notices {
+            live.notices = notices.lines(id);
+        }
         for partial in partials {
             live.partial.push_str(&partial.text);
             live.reasoning.push_str(&partial.reasoning);

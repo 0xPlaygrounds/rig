@@ -155,3 +155,5 @@ pre { margin: var(--row) 0; padding: 0 1ch; background: var(--bar); border-left:
 .tool .printing { max-height: calc(6 * var(--row)); overflow: auto; white-space: pre-wrap; display: flex; flex-direction: column-reverse; }
 .tool.open .printing { max-height: none; }
 .background { white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto; color: var(--grey); max-height: calc(5 * var(--row)); }
+.work-warning .by { color: var(--warm); }
+.work-error .by { color: var(--red); }

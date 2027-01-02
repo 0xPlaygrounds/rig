@@ -11,6 +11,7 @@ export function work(page) {
       return `${label} · ${clock} · ${heard}`
     })
     if (background?.omitted) lines.push(`${background.omitted} more in the background`)
+    if (omitted) lines.push(`${omitted} more calls running`)
     const text = lines.join('\n')
     if (panel.textContent !== text) panel.textContent = text
     const chat = page.$('log').querySelector('.chat:not([hidden])')
@@ -33,7 +34,6 @@ export function work(page) {
       say(node, 'progress', [held, clock, progress].filter(Boolean).join(' · '))
       say(node, 'printing', output)
     }
-    say(chat, 'omitted', omitted ? `${omitted} more calls running` : '')
     for (const { id, exit, lines } of finished) {
       const node = tool(id)
       if (!node) continue
@@ -54,8 +54,15 @@ export function work(page) {
     } finally { reading = false }
   }
   setInterval(sample, 1000)
-  return { mark() {
-    if (shown !== page.target || page.agent?.state === 'Unknown') panel.textContent = ''
-    shown = page.target
-  } }
+  return {
+    row({ id, by }, node) {
+      if (!id.startsWith('notice ')) return
+      if (by?.endsWith(' warning')) node.classList.add('work-warning')
+      if (by?.endsWith(' error')) node.classList.add('work-error')
+    },
+    mark() {
+      if (shown !== page.target || page.agent?.state === 'Unknown') panel.textContent = ''
+      shown = page.target
+    },
+  }
 }

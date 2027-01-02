@@ -48,6 +48,7 @@ pub(crate) struct Live {
     pub(crate) calls: Vec<(CallRef, bool, Option<(CallStatus, String)>)>,
     /// What the reply on its way has so far.
     pub(crate) partial: String,
+    pub(crate) notices: Vec<crate::notices::Line>,
     pub(crate) reasoning: String,
     pub(crate) opening: Vec<(String, String)>,
     /// The messages the agent has not taken, each with an id of its own.
@@ -219,6 +220,7 @@ fn result_text(result: &ToolResult) -> String {
 struct Rows<'a> {
     rows: Vec<Row>,
     live: &'a Live,
+    notices: std::iter::Peekable<std::slice::Iter<'a, crate::notices::Line>>,
     ends: Ends,
     /// Whether no turn took the entry that is read now.
     kept: bool,
@@ -227,6 +229,17 @@ struct Rows<'a> {
 }
 
 impl Rows<'_> {
+    fn notices(&mut self, here: impl Fn(Option<(MessageId, usize)>) -> bool) {
+        while let Some(line) = self.notices.next_if(|line| here(line.after)) {
+            self.push(
+                line.id.clone(),
+                RowKind::Notice,
+                &line.text,
+                Some(line.by.clone()),
+            );
+        }
+    }
+
     fn push(&mut self, id: String, kind: RowKind, text: &str, by: Option<String>) {
         if !text.trim().is_empty() {
             let (text, cut) = fit(text.trim(), self.whole == Some(id.as_str()));
@@ -261,7 +274,7 @@ impl Rows<'_> {
         let name = id.map_or_else(|| format!("old {}", self.rows.len()), |id| id.to_string());
         match message {
             Message::System { .. } => {}
-            Message::User { content } => self.user(&name, content, author),
+            Message::User { content } => self.user(id, &name, content, author),
             Message::Assistant(reply) => {
                 let facts = id
                     .zip(next)
@@ -273,6 +286,7 @@ impl Rows<'_> {
                 let mut results = answered_by(calls, results).into_iter();
                 let mut place = 0;
                 for (at, block) in reply.content.iter().enumerate() {
+                    self.notices(|after| id.is_some_and(|id| after == Some((id, at))));
                     match block {
                         AssistantContent::Text(text) => {
                             self.push(format!("{name}.{at}"), RowKind::Agent, &text.text, None);
@@ -316,7 +330,13 @@ impl Rows<'_> {
         }
     }
 
-    fn user(&mut self, name: &str, content: &[UserContent], author: Option<&Author>) {
+    fn user(
+        &mut self,
+        message: Option<MessageId>,
+        name: &str,
+        content: &[UserContent],
+        author: Option<&Author>,
+    ) {
         let summary = author == Some(&summary_author());
         let (kind, by) = match author {
             _ if summary => (RowKind::Summary, None),
@@ -335,6 +355,7 @@ impl Rows<'_> {
         };
         let header = author.and_then(Author::header).unwrap_or_default();
         for (at, part) in content.iter().enumerate() {
+            self.notices(|after| message.is_some_and(|id| after == Some((id, at))));
             let id = format!("{name}.{at}");
             match part {
                 UserContent::Text(text) => {
@@ -418,6 +439,7 @@ pub(crate) fn rows(
         rows: Vec::new(),
         live,
         ends: Ends::of(conversation),
+        notices: live.notices.iter().peekable(),
         kept: false,
         whole,
     };
@@ -468,6 +490,7 @@ pub(crate) fn rows(
     for (at, entry) in entries.iter().enumerate() {
         // A summary is newer than what follows it, so no turn begins there.
         let began = entry.id.filter(|_| entry.summary.is_none());
+        all.notices(|after| after.is_none_or(|(id, _)| began.is_some_and(|next| id < next)));
         while let Some((_, id, text, author)) =
             ends.next_if(|(below, ..)| began.zip(*below).is_some_and(|(id, below)| below <= id))
         {
@@ -486,6 +509,7 @@ pub(crate) fn rows(
         all.push(id, RowKind::Notice, &text, None);
         all.sent(author);
     }
+    all.notices(|_| true);
     all.push(
         "thinking".to_owned(),
         RowKind::Notice,
