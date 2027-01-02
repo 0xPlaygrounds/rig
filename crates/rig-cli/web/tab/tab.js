@@ -177,6 +177,7 @@ function withHeld(messages) {
 /** What a page asks for. */
 function asked(action) {
   // It opens the commands, and does none of them.
+  if (action.t === 'commands') return offers(action.list)
   if (action.t === 'menu') { if (menu.hidden) commands(!!action.find); if (finds && action.text) { find.value += action.text; draw() } return }
   if (action.t === 'dismiss' && stream.takesBack(action.id)) return tellPending()
   stream.did(action, Date.now())
@@ -217,7 +218,7 @@ let live = null
 let pages = []
 let trying = Promise.resolve()
 /** What the page in use can do here. One that is not yet, or no more, can do nothing. */
-const inUse = { touched: page => { if (page === live) { aside = true; keys() } }, asked: (action, page) => { if (page === live) asked(action) }, command: (key, page) => { if (page === live) command(key) }, then: (key, page) => { if (page === live && !menu.hidden) pressed({ key }) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
+const inUse = { touched: page => { if (page === live) { aside = true; keys() } }, asked: (action, page) => { if (action.t === 'commands') page.commands = action.list; if (page === live) asked(action) }, command: (key, page) => { if (page === live) command(key) }, then: (key, page) => { if (page === live && !menu.hidden) pressed({ key }) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
 
 // Who has the keys: the list of commands while it is open, else the form, else the page.
 // This is the only place that gives them. Whatever opens, closes or takes them calls `keys`.
@@ -257,6 +258,7 @@ async function first(messages) {
     }
     live = opened
     live.digest = page.digest
+    offers(live.commands)
     live.frame.className = 'shown'
     keys()
     if (page !== pages[0]) { say({ use: page.digest }); note(`The last page failed: ${problem.message}`) }
@@ -472,14 +474,29 @@ const COMMANDS = [
     ['m', 'choose the model', () => {}, () => NOT_YET],
   ]],
 ]
-const all = COMMANDS.flatMap(([, them]) => them)
+const own = COMMANDS.flatMap(([, them]) => them)
+let all = own
+/** The commands of the page in use, among those of Rig. It can add to them, and take none away. */
+let theirs = []
+function offers(list) {
+  if (!Array.isArray(list)) return
+  theirs = list.slice(0, 200).filter(one => typeof one?.name === 'string' && one.name.length < 80).map(({ key, name, group }) => ({ group: typeof group === 'string' ? group.slice(0, 40) : 'This page', one: [typeof key === 'string' && !own.some(([its]) => its === key) ? key.slice(0, 12) : '', name, () => tell([{ t: 'command', name }])] }))
+  all = [...own, ...theirs.map(({ one }) => one)]
+  if (!menu.hidden) draw()
+}
+/** By group, those of Rig first. */
+const groups = () => {
+  const found = COMMANDS.map(([group, them]) => [group, [...them]])
+  for (const { group, one } of theirs) { const its = found.find(([name]) => name === group); if (its) its[1].push(one); else found.push([group, [one]]) }
+  return found
+}
 let chosen = 0
 let finds = false
 const found = () => all.filter(([key, name]) => !finds || find.value.trim().toLowerCase().split(/\s+/).every(word => name.includes(word) || key.toLowerCase() === word))
 function draw() {
   const these = found()
   chosen = Math.min(Math.max(chosen, 0), these.length - 1)
-  list.replaceChildren(...COMMANDS.flatMap(([group, them]) => {
+  list.replaceChildren(...groups().flatMap(([group, them]) => {
     const here = them.filter(one => these.includes(one))
     return here.length ? [Object.assign(document.createElement('b'), { textContent: group }), ...here.map(one => {
       const [key, name, , why] = one

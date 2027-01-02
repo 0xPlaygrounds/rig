@@ -3,7 +3,7 @@
 // person does: with real keys and clicks, and each page in a process of its own.
 // It asks the test around it for what only Rig can do: a line with a word on
 // stdout, and a line of JSON on stdin once it is done.
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { createServer } from 'node:http'
@@ -17,7 +17,7 @@ const [file, folder] = process.argv.slice(2)
 const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]()
 /** `more`: another file that opens a tab. `built-in`: the same, with the page that is built in. `down`, `up`: Rig ends and comes back. `long`, `longer`: a conversation of 500 answers, or of 1500. */
 const rig = async word => { console.log(word); return JSON.parse((await lines.next()).value) }
-const shipped = Object.fromEntries(await Promise.all(['index.html', 'style.css', 'app.js', 'boxes.js', 'cloth.js', 'foxes.js', 'ink.js', 'markdown.js'].map(async name => [name, await readFile(new URL(`ui/${name}`, import.meta.url), 'utf8')])))
+const shipped = Object.fromEntries(await Promise.all((await readdir(new URL('ui/', import.meta.url))).map(async name => [name, await readFile(new URL(`ui/${name}`, import.meta.url), 'utf8')])))
 
 const until = async (what, holds, ms = 20_000) => {
   let last
@@ -288,6 +288,25 @@ await check('2: one that is hidden in the middle of its trial is tried again', a
   await change('rgb(0, 70, 0)')
 })
 
+await check('a part in a file of its own has a command, a key and the rows', async () => {
+  const part = `export const parts = [page => ({ commands: [{ key: 'g', name: 'say hello', group: 'Mine', does: () => page.write('hello ') }], key: event => event.key === 'F9' && (page.write('nine'), true), row(told, node) { node.dataset.mine = told.kind } })]`
+  const before = await shown()
+  await put(color('rgb(0, 50, 90)')({ ...shipped, 'parts.js': part }))
+  await offered()
+  await change('rgb(0, 50, 90)')
+  await empty()
+  await press('Control+B')
+  await until('the list has it', () => tab.outer(() => document.getElementById('commands').innerText.includes('say hello')))
+  await press('g')
+  await until('the command was done', async () => await tab.box() === 'hello ')
+  await press('F9')
+  await until('the key was taken', async () => await tab.box() === 'hello nine')
+  is('a row was given to it', await tab.inner(() => document.querySelectorAll('[data-mine]').length > 0), true)
+  await empty()
+  await put(color(before)(shipped))
+  await offered()
+  await change(before)
+})
 await check('the list of commands keeps the keys though the page takes them', async () => {
   await press('Control+B')
   await until('the list is open', () => tab.outer(() => !document.getElementById('commands').hidden))

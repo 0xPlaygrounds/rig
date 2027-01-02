@@ -137,6 +137,8 @@ pre { margin: var(--row) 0; padding: 0 1ch; background: var(--bar); border-left:
   #status button { position: relative; }
   #status button::after { content: ""; position: absolute; inset: -10px -1ch -6px; }
 }
+/* What a part puts over the line to write in, such as a list to choose from. */
+.over { max-height: 60vh; overflow-y: auto; background: var(--back); border-top: 1px solid var(--rim); }
 /* As the terminal does, what matters least goes first. */
 @media (max-width: 66rem) { #talk span { display: none; } }
 @media (max-width: 56rem) { #others { display: none; } }

@@ -7,12 +7,16 @@ import { cutName, embroider } from './cloth.js'
 import { foxes } from './foxes.js'
 import { INK, fox as foxOn, head, genesOf } from './ink.js'
 import { called, changes, lined, render } from './markdown.js'
+import { parts } from './parts.js'
 
 const $ = id => document.getElementById(id)
 const log = $('log')
 const long = (className, text) => { const node = row(className, ''); node.append(...lined(text)); return node }
 const row = (className, textContent) => Object.assign(document.createElement('div'), { className, textContent })
 
+/** What the parts in files of their own hook into. */
+const hooks = []
+const each = (what, ...given) => { for (const part of hooks) part[what]?.(...given) }
 let agents = []
 let target = null
 /** Whom the fox and the voice speak with. */
@@ -74,6 +78,7 @@ const rowOf = told => {
   node.dataset.id = told.id
   if (above(told)) node.prepend(row('by', above(told)))
   if (told.cut) node.append(wholeOf(told))
+  each('row', told, node)
   return node
 }
 const rowIn = (its, id) => its.node.querySelector(`:scope > [data-id="${CSS.escape(id)}"]`)
@@ -310,6 +315,7 @@ function mark() {
   $('stop').hidden = runs === null
   $('hints').textContent = busy ? 'Enter steers · Tab sends after the turn · Esc stops · Shift+Enter new line · / commands · Ctrl+B commands' : 'Enter sends · Shift+Enter new line · Up earlier words · / commands · Ctrl+B commands'
   says(agent)
+  each('mark', agent)
 }
 /** The line of status: the model, what the agent does and since when, who else works, and how full the context is. */
 function says({ about, status = '', state }) {
@@ -432,6 +438,8 @@ function recall(step, whose) {
   return true
 }
 function press(event, whose) {
+  // A part may take a key of the line, such as one that moves in a list over it.
+  if (!event.isComposing && hooks.some(part => part.key?.(event, box.of(whose)))) return event.preventDefault()
   const plain = !event.isComposing && !event.ctrlKey && !event.altKey && !event.metaKey
   if (plain && event.key === 'Escape') { event.preventDefault(); if (runs !== null) rig.send({ t: 'stop', target, turn: runs }); return }
   // Until the list of commands has the keys, which takes a moment, what is typed is for it.
@@ -480,10 +488,34 @@ addEventListener('keydown', event => {
   show(agents[digit ? digit - 1 : (at + step + agents.length) % agents.length])
 })
 
+// --- the parts in files of their own
+
+/** What a part can use. It asks for what is now, and keeps nothing of it. */
+const page = {
+  $, send: rig.send, row, show,
+  /** The key of the agent in sight, the agent, and all of them. */
+  get target() { return target },
+  get agent() { return agents.find(agent => agent.target === target) },
+  get agents() { return agents },
+  /** The rows of the conversation in sight, as Rig told them. */
+  get rows() { return view?.seen.map(told => JSON.parse(told)) ?? [] },
+  /** The line to write in, and a way to write there as the person would. */
+  get line() { return target === null ? null : box.of(target) },
+  write(text, from = this.line.selectionStart, to = this.line.selectionEnd) { const { line } = this; line.focus(); line.setRangeText(text, from, to, 'end'); line.dispatchEvent(new InputEvent('input', { bubbles: true })) },
+  notice: text => hear.notice({ text }),
+  /** Puts `node` over the line to write in, until the function that it gives is called. */
+  over(node) { node.classList.add('over'); $('composer').prepend(node); return () => { node.remove(); page.line?.focus() } },
+}
+hooks.push(...parts.map(part => part(page) ?? {}))
+const commands = hooks.flatMap(part => part.commands ?? [])
+if (commands.length) rig.send({ t: 'commands', list: commands.map(({ key, name, group }) => ({ key, name, group })) })
+/** The person took one in the list of commands. */
+hear.command = ({ name }) => commands.find(one => one.name === name)?.does()
+
 cutName($('name'))
 rig.listen(messages => {
   look() // or go() would undo a scroll that was not told of yet
-  for (const message of messages) hear[message.t]?.(message)
+  for (const message of messages) { hear[message.t]?.(message); for (const part of hooks) part.hear?.[message.t]?.(message) }
   dress()
   go()
 })

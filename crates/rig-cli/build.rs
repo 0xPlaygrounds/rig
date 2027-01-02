@@ -35,6 +35,7 @@ fn main() {
         .then(|| git(&["rev-parse", "--short=9", "HEAD"]))
         .flatten();
     println!("cargo::rerun-if-changed=build.rs");
+    page(&manifest);
     if commit.is_some() {
         // HEAD names the branch, or the commit when detached. A commit on a
         // branch rewrites its loose ref file, or creates one under
@@ -65,4 +66,21 @@ fn main() {
     };
     println!("cargo::rustc-env=RIG_COMMIT={}", commit.unwrap_or_default());
     println!("cargo::rustc-env=RIG_LONG_VERSION={long}");
+}
+
+/// Writes the list of the files in `web/ui`, which each version of the page begins with, so
+/// that a new one needs no line in Rust.
+fn page(manifest: &std::path::Path) {
+    let folder = manifest.join("web/ui");
+    println!("cargo::rerun-if-changed={}", folder.display());
+    let files = std::fs::read_dir(&folder).into_iter().flatten().flatten();
+    let files = files.filter_map(|file| Some((file.file_name().into_string().ok()?, file.path())));
+    let files: std::collections::BTreeMap<_, _> = files.collect();
+    let list: String = (files.iter())
+        .map(|(name, path)| format!("({name:?}, include_str!({path:?})),\n"))
+        .collect();
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default());
+    if let Err(why) = std::fs::write(out.join("page.rs"), format!("&[\n{list}]\n")) {
+        println!("cargo::error=web/ui: {why}");
+    }
 }

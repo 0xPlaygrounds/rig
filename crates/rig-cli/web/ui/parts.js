@@ -1,0 +1,6 @@
+// The parts of the page that are in files of their own, in the order in which they are asked.
+// Each exports a function that gets `page` and gives what it hooks into; ../README.md tells
+// of both. To add one, write the file and name it here.
+
+export const parts = [
+]

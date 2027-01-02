@@ -75,3 +75,39 @@ field has a `path` of literal keys, a `description`, `kind`, `choices`
 A missing `value` means the file has no public override. A null `default`
 means no literal default is available. Secrets report only `set`, never a
 stored value or default. Do not construct inputs for `unsupported` shapes.
+
+## A part in a file of its own
+
+A view, a command or a key of its own goes into a file in `ui/`, without a line in
+`app.js`, `tab.js` or Rust. Write the file, and name it in `ui/parts.js`:
+
+```js
+import { mine } from './mine.js'
+export const parts = [mine]
+```
+
+A part is a function. It gets `page`, and gives what it hooks into, all of it optional:
+
+```js
+export const mine = page => ({
+  /** By the name of a message of Rig or of the tab, after the page itself has heard it. */
+  hear: { mine(message) {} },
+  /** In the list behind Ctrl+B and /, with a key of its own if that is free. */
+  commands: [{ key: 'g', name: 'say hello', group: 'Mine', does: () => page.write('hello') }],
+  /** A key pressed in the line to write in, before the page looks at it. True if it was for this part. */
+  key: (event, line) => false,
+  /** A row of a conversation that was just drawn: what Rig told, and its node to add to. */
+  row(told, node) {},
+  /** The agent in sight is another one, or something of it changed. */
+  mark(agent) {},
+})
+```
+
+`page` has `target` (the key of the agent in sight), `agent`, `agents`, `rows`, `line` (the
+box to write in), `write(text, from, to)`, `send(message)`, `show(agent)`, `notice(text)`,
+`row(className, text)`, `$` (an element by its id) and `over(node)`, which puts something
+over the line, such as a list to choose from, and gives the function that takes it away.
+Ask it each time, as all of it changes. Its looks go into `style.css` under a name of its own.
+
+What a part sends, Rig has to know: an action is added in `Did` of `src/node/tab.rs`, and is
+only sent by what the person did. The names of Rig's own commands and keys stay as they are.
