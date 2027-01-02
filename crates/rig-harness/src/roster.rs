@@ -14,12 +14,21 @@ use crate::prelude::*;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-/// The number kept for the orchestrator, the root a plugin keeps above the
-/// others. No other root gets it, whether or not an orchestrator runs.
+#[doc(hidden)]
 pub const ORCHESTRATOR_SEAT: usize = 33;
 
-/// The id of the orchestrator's agent in every session.
+#[doc(hidden)]
 pub static ORCHESTRATOR_ID: LazyLock<AgentId> = LazyLock::new(|| AgentId("orchestrator".into()));
+
+/// The first live root in saved seat order, independent of the view.
+pub fn first_ordinary(world: &mut World) -> Option<Entity> {
+    let mut roots = world.query_filtered::<(&AgentId, Entity), (With<Agent>, Without<SpawnedBy>)>();
+    world
+        .get_resource::<Seats>()?
+        .numbered(roots.iter(world))
+        .next()
+        .map(|(_, entity)| entity)
+}
 
 /// Install before creating roots to preserve arrival order. At [`PostStartup`],
 /// live roots keep their saved numbers. Unnumbered roots present at installation
@@ -57,54 +66,34 @@ pub struct Seats(Vec<Option<AgentId>>);
 impl Seats {
     /// The number assigned to this agent, if any.
     pub fn number(&self, id: &AgentId) -> Option<usize> {
-        if *id == *ORCHESTRATOR_ID {
-            return Some(ORCHESTRATOR_SEAT);
-        }
         self.0
             .iter()
             .position(|known| known.as_ref() == Some(id))
             .map(|index| index + 1)
     }
 
-    /// Yield the orchestrator, then live roots in seat order, skipping retired and absent agents.
+    /// Yield live roots in seat order, skipping retired and absent agents.
     /// Supply one value per live root, keyed by its unique session identity.
     pub fn numbered<'a, T>(
         &self,
         roots: impl IntoIterator<Item = (&'a AgentId, T)>,
     ) -> impl Iterator<Item = (usize, T)> {
         let mut live: HashMap<_, _> = roots.into_iter().collect();
-        let first = live.remove(&*ORCHESTRATOR_ID);
-        let first = first.map(|value| (ORCHESTRATOR_SEAT, value));
-        let rest = self.0.iter().enumerate();
-        first
-            .into_iter()
-            .chain(rest.filter_map(move |(at, id)| Some((at + 1, live.remove(id.as_ref()?)?))))
+        self.0
+            .iter()
+            .enumerate()
+            .filter_map(move |(at, id)| Some((at + 1, live.remove(id.as_ref()?)?)))
     }
 
     fn assign(&mut self, id: &AgentId) {
         if self.number(id).is_some() {
             return;
         }
-        if self.0.len() + 1 == ORCHESTRATOR_SEAT {
-            self.0.push(None);
-        }
         self.0.push(Some(id.clone()));
-    }
-
-    /// Move a root that a session saved on the orchestrator's number to the
-    /// next free one.
-    fn clear_orchestrator_seat(&mut self) {
-        let taken = self.0.get_mut(ORCHESTRATOR_SEAT - 1);
-        if let Some(id) = taken.and_then(Option::take) {
-            self.0.push(Some(id));
-        }
     }
 
     /// Resolve a number to its session identity. Check that the root is still live.
     pub fn id(&self, number: usize) -> Option<&AgentId> {
-        if number == ORCHESTRATOR_SEAT {
-            return Some(&*ORCHESTRATOR_ID);
-        }
         self.0.get(number.checked_sub(1)?)?.as_ref()
     }
 }
@@ -150,7 +139,6 @@ fn startup(world: &mut World) {
     };
     let mut roots = world.query_filtered::<&AgentId, (With<Agent>, Without<SpawnedBy>)>();
     world.resource_scope(|world, mut seats: Mut<Seats>| {
-        seats.clear_orchestrator_seat();
         for entity in pending {
             if let Ok(id) = roots.get(world, entity) {
                 seats.assign(id);

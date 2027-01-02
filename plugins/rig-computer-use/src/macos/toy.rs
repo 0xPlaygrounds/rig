@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use bevy::math::{DVec2, IVec2, Rect, Vec2};
-use bevy::window::{PrimaryWindow, RawHandleWrapper, Window, WindowPosition};
+use bevy::window::{RawHandleWrapper, Window, WindowPosition};
 use bevy::winit::{EventLoopProxy, EventLoopProxyWrapper, WinitUserEvent};
 use bevy_ecs::system::NonSendMarker;
 use block2::RcBlock;
@@ -80,11 +80,8 @@ fn hide(added: On<Add<FoxWindow>>, mut windows: Query<&mut Window>) {
 }
 
 /// In a terminal Rig is no program with a menu and a place in the Dock, as winit makes it.
-fn stay_out_of_the_dock(
-    own: Query<(), (With<PrimaryWindow>, Without<FoxWindow>)>,
-    _: NonSendMarker,
-) {
-    if let Some(first) = MainThreadMarker::new().filter(|_| own.is_empty()) {
+fn stay_out_of_the_dock(own: Option<Res<rig_tui::WindowFront>>, _: NonSendMarker) {
+    if let Some(first) = MainThreadMarker::new().filter(|_| own.is_none()) {
         let app = NSApplication::sharedApplication(first);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     }

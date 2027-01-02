@@ -209,6 +209,33 @@ impl Tui {
         execute!(backend, EndSynchronizedUpdate)
     }
 
+    /// Repaint even when a newly attached terminal is the same size.
+    #[cfg(unix)]
+    pub(super) fn refresh_view(&mut self) {
+        self.refresh_input();
+        // Terminal::clear asks for the cursor position, competing with the input thread.
+        if let Err(failure) = queue!(self.terminal.backend_mut(), Clear(ClearType::All)) {
+            error!("could not clear terminal: {failure}");
+        }
+        self.terminal.swap_buffers();
+        self.terminal.swap_buffers();
+    }
+
+    /// Set the current keyboard flags without pushing on every resize.
+    #[cfg(unix)]
+    pub(super) fn refresh_input(&mut self) {
+        let keys = if self.releases { RELEASES } else { KEYS };
+        if let Err(failure) = execute!(
+            self.terminal.backend_mut(),
+            EnableBracketedPaste,
+            EnableFocusChange,
+            MOUSE_ON,
+            Print(format!("\x1b[={};1u", keys.bits()))
+        ) {
+            error!("could not restore terminal input: {failure}");
+        }
+    }
+
     /// Asks the terminal to report key releases, or no longer.
     fn report_releases(&mut self, releases: bool) {
         if self.releases == releases {
@@ -223,6 +250,11 @@ impl Tui {
         };
         if let Err(failure) = asked {
             error!("could not ask the terminal about key releases: {failure}");
+        }
+        // A terminal attached during a hold never saw the original push.
+        #[cfg(unix)]
+        if !releases {
+            self.refresh_input();
         }
     }
 }
@@ -331,11 +363,55 @@ impl TuiTestScreen {
     }
 }
 
+/// A lost control connection must leave the microphone off, including at startup.
+#[cfg(unix)]
+pub(crate) fn track_view(app: &mut bevy_app::App, path: PathBuf) {
+    use super::WindowPresence;
+    use std::os::unix::net::UnixStream;
+    use std::time::Instant;
+
+    let (send, changes) = crossbeam_channel::unbounded();
+    app.add_systems(
+        bevy_app::Startup,
+        move |wake: Res<Wake>, mut commands: Commands| {
+            commands.trigger(WindowPresence::Closed);
+            let (wake, path, send) = (wake.clone(), path.clone(), send.clone());
+            std::thread::spawn(move || {
+                let listened = || -> io::Result<()> {
+                    let mut stream = UnixStream::connect(path)?;
+                    stream.write_all(b"V")?;
+                    loop {
+                        let mut byte = [0];
+                        stream.read_exact(&mut byte)?;
+                        let state = match byte {
+                            [b'+'] => WindowPresence::Shown(Instant::now()),
+                            [b'-'] => WindowPresence::Closed,
+                            _ => return Ok(()),
+                        };
+                        if send.send(state).is_err() {
+                            return Ok(());
+                        }
+                        wake.wake();
+                    }
+                };
+                let _ = listened();
+                let _ = send.send(WindowPresence::Closed);
+                wake.wake();
+            });
+        },
+    )
+    .add_systems(bevy_app::First, move |mut commands: Commands| {
+        for change in changes.try_iter() {
+            commands.trigger(change);
+        }
+    });
+}
+
 /// Whether the view has a screen to draw to: the terminal, a window, or a test's.
 pub(crate) fn has_screen(
     tui: Option<Res<Tui>>,
     test: Option<Res<TuiTestScreen>>,
-    #[cfg(feature = "window")] window: Query<(), With<super::window::WindowScreen>>,
+    #[cfg(feature = "window")] window: Query<(), With<super::window::RigWindow>>,
 ) -> bool {
     #[cfg(feature = "window")]
     if !window.is_empty() {

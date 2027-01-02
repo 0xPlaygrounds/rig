@@ -7,9 +7,9 @@ use bevy::image::Image;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::ui::widget::ImageNode;
 use bevy::ui::{AlignItems, FlexDirection, JustifyContent, Node, Val};
-use bevy::window::{PrimaryWindow, Window};
+use bevy::window::Window;
 use rig_harness::prelude::*;
-use rig_tui::WindowPlugin;
+use rig_tui::{RigWindow, WindowPlugin};
 
 use crate::desk::Place;
 use crate::screen::Picture;
@@ -50,7 +50,7 @@ pub fn add(app: &mut App) {
 
 fn toggle(
     In(args): In<CommandArgs>,
-    windows: Query<(), With<PrimaryWindow>>,
+    windows: Query<(), With<RigWindow>>,
     mut wanted: ResMut<Wanted>,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -97,7 +97,7 @@ fn image(picture: &Picture) -> Image {
 
 /// Keeps the split window in step with the desktop of the agent looked at.
 fn follow(
-    window: Option<Single<&Window, With<PrimaryWindow>>>,
+    window: Option<Single<&Window, With<RigWindow>>>,
     images: Option<ResMut<Assets<Image>>>,
     wanted: Res<Wanted>,
     looked_at: Option<Res<ShownAgent>>,

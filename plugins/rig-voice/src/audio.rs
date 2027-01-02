@@ -89,7 +89,7 @@ pub struct Device {
     /// Samples a second of the device.
     pub rate: u32,
     shared: Arc<Mutex<Shared>>,
-    _stream: Option<cpal::Stream>,
+    stream: Option<cpal::Stream>,
 }
 
 impl Device {
@@ -100,7 +100,7 @@ impl Device {
         Self {
             rate,
             shared,
-            _stream: None,
+            stream: None,
         }
     }
 
@@ -148,6 +148,21 @@ fn failing(shared: &Arc<Mutex<Shared>>) -> impl FnMut(cpal::Error) + Send + 'sta
 /// The default microphone, its first channel. It keeps the newest two
 /// seconds when nobody reads it.
 pub fn microphone() -> Result<Device, String> {
+    let device = prepare_microphone()?;
+    device.start()?;
+    Ok(device)
+}
+
+impl Device {
+    pub(crate) fn start(&self) -> Result<(), String> {
+        if let Some(stream) = &self.stream {
+            stream.play().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn prepare_microphone() -> Result<Device, String> {
     let device = cpal::default_host().default_input_device();
     let device = device.ok_or("no default microphone")?;
     let config = device.default_input_config().map_err(|e| e.to_string())?;
@@ -167,11 +182,10 @@ pub fn microphone() -> Result<Device, String> {
     let stream = device
         .build_input_stream(config.config(), take, failing(&shared), None)
         .map_err(|e| e.to_string())?;
-    stream.play().map_err(|e| e.to_string())?;
     Ok(Device {
         rate,
         shared,
-        _stream: Some(stream),
+        stream: Some(stream),
     })
 }
 
@@ -199,7 +213,7 @@ pub fn speaker() -> Result<Device, String> {
     Ok(Device {
         rate,
         shared,
-        _stream: Some(stream),
+        stream: Some(stream),
     })
 }
 

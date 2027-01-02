@@ -1,5 +1,5 @@
 """Start four real Rigs and keep four shell commands alive across router death."""
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
 import subprocess as sp
@@ -7,50 +7,8 @@ import sys
 import threading
 from playwright.sync_api import expect, sync_playwright
 from lab import Machine, pair, wait
-
-requests=[]
-class Model(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.respond({'models': [{'name': 'qwen3', 'model': 'qwen3'}]})
-
-    def respond(self, body, stream=False):
-        data = json.dumps(body)
-        if stream:
-            data = f'data: {data}\n\ndata: [DONE]\n\n'
-        self.send_response(200)
-        self.send_header('Content-Type', 'text/event-stream' if stream else 'application/json')
-        self.send_header('Content-Length', str(len(data)))
-        self.end_headers()
-        self.wfile.write(data.encode())
-
-    def do_POST(self):
-        req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        if self.path.startswith('/api/show'):
-            return self.respond({'capabilities': ['completion', 'tools'],
-                                 'model_info': {'general.context_length': 131072}})
-        messages = req['messages']
-        def text_of(content):
-            if isinstance(content, str):
-                return content
-            return ' '.join(item.get('text', '') for item in content)
-        turns = [text_of(m['content']) for m in messages if m['role'] == 'user']
-        print('model turns:', turns)
-        requests.append(turns)
-        finish = 'stop'
-        message = {'role': 'assistant', 'content': 'Answered ' + turns[-1]}
-        if 'PleaseRun' in turns[-1] and messages[-1]['role'] == 'user':
-            command = 'pwd >> began; while ! test -f release; do sleep .1; done; echo done >> effects; echo finished'
-            function = {'name': 'shell', 'arguments': json.dumps({'command': command})}
-            call = {'index': 0, 'id': 'one', 'type': 'function', 'function': function}
-            message = {'role': 'assistant', 'content': None, 'tool_calls': [call]}
-            finish = 'tool_calls'
-        stream = req.get('stream', False)
-        key = 'delta' if stream else 'message'
-        choice = {'index': 0, key: message, 'finish_reason': finish}
-        usage = {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}
-        self.respond({'id': 'c', 'object': 'chat.completion.chunk' if stream else 'chat.completion',
-                      'created': 0, 'model': 'qwen3', 'choices': [choice], 'usage': usage}, stream)
-
+from model import Model, requests
+from view import Terminal
 
 
 def cli(op, node, session='', agent=''):
@@ -74,6 +32,43 @@ def select(session):
     ui=page.frame_locator('iframe.shown')
     ui.locator('#agents button').filter(has_text=session['id']).first.click()
     return ui
+
+
+def scripts():
+    def run(node, *args):
+        command = [a.env['CROSS_RIG'], 'node', 'json', *node, *args]
+        return json.loads(sp.check_output(command, env=a.env, timeout=60))
+
+    def start(node):
+        token = run(node, 'start', 'automation')['start']
+        return wait(lambda: next((s['id'] for s in run(node, 'list') if s['start']==token), None))
+
+    def answer(node, receipt):
+        row = run(node, 'wait', receipt['session'], receipt['id'], receipt['agent'])
+        assert row['kind']=='agent' and not row.get('cut')
+        return row['text']
+
+    here, there = [], ['--node', 'bravo']
+    left, right = start(here), start(there)
+    literal = '/quit\nλ & $(false)'
+    first = run(there, 'send', right, literal)
+    text = answer(there, first)
+    assert text.endswith(literal) and 'rig node json' in text
+    print('PASS script sent multiline slash text as program input, not a command')
+    relay = run(here, 'send', left, text)
+    slow = run(there, 'send', right, 'PleaseRunAutomated')
+    work = b.work/'automation'
+    wait(lambda:(work/'began').exists())
+    assert answer(here, relay).endswith(text)
+    print('PASS remote answer fed to local session during independent remote shell')
+    (work/'release').touch()
+    assert answer(there, slow).endswith('PleaseRunAutomated')
+    assert answer(there, first)==text
+    assert (work/'effects').read_text().splitlines()==['done']
+    print('PASS late receipt lookup after a later tool turn, no replay')
+    for node, session in [(here,left),(there,right)]:
+        assert run(node, 'stop', session, '--yes')=={'stopping':session}
+        wait(lambda:not run(node, 'list'))
 
 
 def crossing():
@@ -112,12 +107,22 @@ def crossing():
             box.fill(label)
             box.press('Enter')
             continue
+        if target[0]==peer:
+            (b.home/'sessions'/s['id']/'name').write_text('project bravo')
+            stale={'Attached':dict(incarnation='not-current',op={'Submit':dict(id='stale',text='wrong',queue=False,**{'from':'person'})})}
+            assert cli(stale,*target)=={'Rejected':'Stale'}
+            remote_view=Terminal(a,a.work,'node','attach','--node','bravo','project bravo',target[2])
+            remote_view.displayed('Connected')
+            remote_view.send(label.encode()+b'\r')
+            remote_view.displayed('Saved')
+            continue
         else:
             answer=cli({'Submit':dict(id='turn',text=label,queue=False,**{'from':'person'})},*target)
         print(label,answer)
         assert 'Accepted' in answer
     wait(lambda:all((w/'began').exists() for *_,w in owners))
     print('PASS four shell calls in progress')
+    assert remote_view.close()
     b.proc.kill()
     assert b.proc.wait(5)==-9
     b.start()
@@ -151,6 +156,11 @@ def crossing():
         assert (work/'began').read_text().splitlines()==[str(work)]
         assert (work/'effects').read_text().splitlines()==['done']
         print('PASS same owner, one shell effect and one answer',label)
+        if target[0]=='local' and s['start']=='page':
+            view=Terminal(a,a.work,'node','attach',s['id'])
+            view.until(b'Answered')
+            assert view.close()
+            print('PASS terminal attached to browser start')
     b.proc.kill()
     assert b.proc.wait(5)==-9
     b.env['CROSS_PORT']='42103'
@@ -164,6 +174,10 @@ def crossing():
         rows=cli({'Read':{'after':None}},*target)['Snapshot']['rows']
         assert [r['text'] for r in rows if r['kind']=='agent']==['Answered '+label]
     print('PASS changed UDP port, same pairing and remote owners')
+    remote_view=Terminal(a,a.work,'node','attach','--node','bravo','project bravo')
+    remote_view.displayed('Answered PleaseRun-bravo-terminal')
+    assert remote_view.close()
+    print('PASS paired terminal sent by name, detached during shell, returned after restart and UDP change')
     initial=a.ask({'pick':True})
     assert initial['revision']==1 and initial['target']['node']=='local'
     remote=next(target for _,target,*_ in owners if target[0]==peer)
@@ -201,6 +215,7 @@ def crossing():
         wait(lambda:cli('Sessions',node)=={'Sessions':[]})
     assert a.ask({'pick':True})==dict(revision=2,target=chosen)
     print('PASS stopped all four, no fallback from a missing pick')
+    scripts()
     from wake import wake
     wake(a,b,lambda:cli('Sessions',peer)=={'Sessions':[]})
     sp.run([a.env['CROSS_RIG'],'node','shutdown'],env=a.env,check=True)
@@ -210,11 +225,8 @@ def crossing():
     for name in ('plain1','plain2'):
         work=a.work/name
         work.mkdir()
-        log=a.home/(name+'.log')
-        terminals.append(sp.Popen(['script','-qec',a.env['CROSS_RIG'],log],
-            env={**a.env,'TERM':'xterm-256color'},cwd=work,stdin=sp.PIPE,stdout=sp.DEVNULL))
+        terminals.append(Terminal(a,work))
     def autostarted():
-        assert all(p.poll() is None for p in terminals), 'plain rig exited'
         try:
             return a.ask({'status':True})['pid'] != a.proc.pid
         except (FileNotFoundError, ConnectionRefusedError):
@@ -227,10 +239,42 @@ def crossing():
     for s in plain:
         select(s)
     print('PASS two plain rig invocations visible on the page', [s['id'] for s in plain])
-    for s in plain:
-        sp.run([a.env['CROSS_RIG'],'node','stop',s['id'],'--yes'],env=a.env,check=True)
-    for p in terminals:
-        assert p.wait(15)==0
+    first,second=terminals
+    first.until(b'qwen3')
+    first.send(b'PleaseRunHangup\r')
+    work=a.work/'plain1'
+    wait(lambda:(work/'began').exists())
+    assert first.close()
+    (work/'release').touch()
+    wait(lambda:(work/'effects').exists())
+    def result_after_close():
+        for row in plain:
+            answer=cli({'Read':{'after':None}},'local',row['id'],row['agents'][0]['agent'])
+            rows=answer.get('Snapshot',{}).get('rows',[])
+            if any(r['text']=='Answered PleaseRunHangup' for r in rows):
+                return row
+    row=wait(result_after_close)
+    assert row['pid']==next(r['pid'] for r in roster('local') if r['id']==row['id'])
+    view=Terminal(a,a.work,'node','attach',row['id'])
+    view.until(b'Answered')
+    view.send(b'Draft')
+    view.until(b'Draft')
+    view.send(b'\x1b[20')
+    assert view.close()
+    view=Terminal(a,a.work,'node','attach',row['id'])
+    view.until(b'Draft')
+    view.send(b'Kept\r')
+    wait(lambda:any(turns[-1]=='DraftKept' for turns in requests))
+    assert (work/'effects').read_text().splitlines()==['done']
+    assert (work/'began').read_text().splitlines()==[str(work)]
+    print('PASS terminal hangup mid-tool, same owner, exactly once, draft retained across half key')
+    view.send(b'/quit\r')
+    wait(lambda:len(roster('local'))==1)
+    assert view.close()
+    assert second.close()
+    other,=roster('local')
+    assert other['id']!=row['id']
+    sp.run([a.env['CROSS_RIG'],'node','stop',other['id'],'--yes'],env=a.env,check=True)
 
     sp.run([a.env['CROSS_RIG'],'node','shutdown'],env=a.env,check=True)
 

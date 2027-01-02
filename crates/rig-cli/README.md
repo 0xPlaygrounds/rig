@@ -42,4 +42,5 @@ describes using it, from the
 On Linux and macOS, `rig node serve` hosts pairing, session routing and the
 browser page. `rig node open` starts it if needed. Enable
 `rig_node::RigNodePlugin` on each machine to register interactive sessions and
-start sessions from the page. See [Your other machines](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-node/README.md).
+start sessions from the page. Plain `rig` starts a new session that survives
+terminal loss. Return with `rig node attach [id or name]`. `/quit` ends it. See [Your other machines](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-node/README.md).

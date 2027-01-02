@@ -9,20 +9,19 @@ pub struct RigNodePlugin;
 impl Plugin for RigNodePlugin {
     fn build(&self, app: &mut App) {
         crate::systems(app);
-        app.add_front(
-            Front::new("node-owner").on_flag("node-owner", "Serve this session to the local node"),
-        );
+        app.add_flag(Flag::new(
+            "node-owner",
+            "Wait for tools when started by the node",
+        ));
     }
 
     fn finish(&self, app: &mut App) {
         if std::env::var_os(env::DESCRIBE).is_some() {
             return;
         }
-        if app.runs_front("node-owner")
-            || app.world().get_resource::<Invoked>().is_some_and(|run| {
-                run.interactive() && run.args.command.is_none() && !run.args.has_flag("json")
-            })
-        {
+        if app.world().get_resource::<Invoked>().is_some_and(|run| {
+            run.interactive() && run.args.command.is_none() && !run.args.has_flag("json")
+        }) {
             crate::owner::install(app);
         } else {
             let dir = RigHome::of(app.world()).node();

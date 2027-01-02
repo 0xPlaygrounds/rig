@@ -117,6 +117,9 @@ impl Running {
                 return;
             };
             let row = SessionRow {
+                first: None,
+                folder: None,
+                name: None,
                 id: session,
                 agents,
                 pid: 1,

@@ -1,0 +1,48 @@
+"""Loopback model with a shell call held until its working directory is released."""
+from http.server import BaseHTTPRequestHandler
+import json
+
+requests=[]
+offers={}
+class Model(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.respond({'models': [{'name': 'qwen3', 'model': 'qwen3'}]})
+
+    def respond(self, body, stream=False):
+        data = json.dumps(body)
+        if stream:
+            data = f'data: {data}\n\ndata: [DONE]\n\n'
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream' if stream else 'application/json')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data.encode())
+
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if self.path.startswith('/api/show'):
+            return self.respond({'capabilities': ['completion', 'tools'],
+                                 'model_info': {'general.context_length': 131072}})
+        messages = req['messages']
+        def text_of(content):
+            if isinstance(content, str):
+                return content
+            return ' '.join(item.get('text', '') for item in content)
+        turns = [text_of(m['content']) for m in messages if m['role'] == 'user']
+        print('model turns:', turns)
+        requests.append(turns)
+        offers[turns[-1]] = {t['function']['name'] for t in req.get('tools', [])}
+        finish = 'stop'
+        message = {'role': 'assistant', 'content': 'Answered ' + turns[-1]}
+        if 'PleaseRun' in turns[-1] and messages[-1]['role'] == 'user':
+            command = 'pwd >> began; while ! test -f release; do sleep .1; done; echo done >> effects; echo finished'
+            function = {'name': 'shell', 'arguments': json.dumps({'command': command})}
+            call = {'index': 0, 'id': 'one', 'type': 'function', 'function': function}
+            message = {'role': 'assistant', 'content': None, 'tool_calls': [call]}
+            finish = 'tool_calls'
+        stream = req.get('stream', False)
+        key = 'delta' if stream else 'message'
+        choice = {'index': 0, key: message, 'finish_reason': finish}
+        usage = {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}
+        self.respond({'id': 'c', 'object': 'chat.completion.chunk' if stream else 'chat.completion',
+                      'created': 0, 'model': 'qwen3', 'choices': [choice], 'usage': usage}, stream)

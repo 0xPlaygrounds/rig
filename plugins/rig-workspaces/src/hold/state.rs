@@ -46,10 +46,13 @@ mod unix {
 
     const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
     const STATUS: u8 = b'?';
+    const INPUT: u8 = b'i';
+    const WATCH: u8 = b'w';
     const STOP: u8 = b'!';
     const DONE: u8 = b'.';
 
     fn connect(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+        crate::hold::paths::check_socket(path)?;
         let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
         socket.connect_timeout(&SockAddr::unix(path)?, timeout)?;
         socket.set_read_timeout(Some(timeout))?;
@@ -152,21 +155,72 @@ mod unix {
 
     #[derive(Default)]
     pub(crate) struct Control {
+        pub(crate) input: bool,
         pending: Vec<UnixStream>,
         stopping: Vec<UnixStream>,
+        window: Option<UnixStream>,
+        view: Option<(UnixStream, bool)>,
+        closed: bool,
+        showing: Vec<UnixStream>,
     }
 
     impl Control {
+        pub(crate) fn presence(&mut self, attached: bool) {
+            if let Some((stream, was)) = &mut self.view
+                && attached != *was
+            {
+                if stream.write_all(if attached { b"+" } else { b"-" }).is_ok() {
+                    *was = attached;
+                } else {
+                    self.view = None;
+                }
+            }
+        }
+
         pub(crate) fn poll(&self, listener: &Binding<UnixListener>, fds: &mut Vec<libc::pollfd>) {
             let incoming = std::iter::once(listener.handle.as_raw_fd());
             fds.extend(
                 incoming
-                    .chain(self.pending.iter().map(|s| s.as_raw_fd()))
+                    .chain(
+                        self.pending
+                            .iter()
+                            .chain(&self.window)
+                            .map(|s| s.as_raw_fd()),
+                    )
                     .map(|fd| slot(Some(fd), true, false)),
             );
         }
 
-        pub(crate) fn serve(&mut self, listener: &Binding<UnixListener>, attached: bool) -> bool {
+        pub(crate) fn serve(
+            &mut self,
+            listener: &Binding<UnixListener>,
+            leader: u32,
+            stopping: bool,
+            attached: bool,
+            launcher: bool,
+            desktop: Option<&str>,
+        ) -> bool {
+            // The window agent reports visibility on its own control connection.
+            // Keep the last choice across a reload, even when no agent is connected.
+            if let Some(mut view) = self.window.take() {
+                loop {
+                    let mut reply = [0];
+                    match view.read(&mut reply) {
+                        Ok(1) if reply == *b"-" => self.closed = true,
+                        Ok(1) if reply == *b"+" => {
+                            self.closed = false;
+                            for mut client in self.showing.drain(..) {
+                                let _ = client.write_all(&[DONE]);
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            self.window = Some(view);
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
             if let Ok((stream, _)) = listener.handle.accept()
                 && stream.set_nonblocking(true).is_ok()
             {
@@ -179,6 +233,48 @@ mod unix {
                     Ok(1) if command == [STATUS] => {
                         let _ = stream.write_all(&std::process::id().to_le_bytes());
                         let _ = stream.write_all(&[u8::from(attached)]);
+                    }
+                    Ok(1) if command == [WATCH] => {
+                        let flags = u8::from(stopping)
+                            | (u8::from(desktop.is_some()) << 1)
+                            | (u8::from(self.input) << 2);
+                        let mut reply = leader.to_le_bytes().to_vec();
+                        reply.push(flags);
+                        if let Some(display) = desktop {
+                            let Ok(len) = u16::try_from(display.len()) else {
+                                continue;
+                            };
+                            reply.extend(len.to_le_bytes());
+                            reply.extend(display.as_bytes());
+                        }
+                        if stream.write_all(&reply).is_ok() {
+                            self.pending.push(stream);
+                        }
+                    }
+                    Ok(1) if launcher && desktop.is_none() && command == *b"V" => {
+                        self.view = Some((stream, !attached));
+                        self.presence(attached);
+                    }
+                    Ok(1) if desktop.is_some() && command == *b"W" => {
+                        let hidden = self.closed && self.showing.is_empty();
+                        if stream.write_all(&[u8::from(hidden)]).is_ok() {
+                            if !self.showing.is_empty() {
+                                let _ = stream.write_all(b"S");
+                            }
+                            self.window = Some(stream);
+                        }
+                    }
+                    Ok(1) if desktop.is_some() && !stopping && command == *b"S" => {
+                        if self.showing.is_empty()
+                            && let Some(view) = &mut self.window
+                        {
+                            let _ = view.write_all(b"S");
+                        }
+                        self.showing.push(stream);
+                    }
+                    Ok(1) if launcher && !stopping && command == [INPUT] => {
+                        self.input = true;
+                        let _ = stream.write_all(&[DONE]);
                     }
                     Ok(1) if command == [STOP] => self.stopping.push(stream),
                     Err(err)
@@ -199,6 +295,120 @@ mod unix {
             for mut stream in self.stopping {
                 let _ = stream.write_all(&[DONE]);
             }
+        }
+    }
+
+    /// A control connection to one holder, even if its name is reused.
+    pub struct Held {
+        stream: UnixStream,
+        /// The program on the PTY. For finding its run directory, not signaling it.
+        pub leader: u32,
+        /// Whether the holder was winding down when contacted.
+        pub stopping: bool,
+        /// Whether this holder already forwards terminal input, including across reloads.
+        pub input_enabled: bool,
+        /// Where the resident window runs, or `None` for a terminal.
+        pub desktop: Option<String>,
+    }
+
+    impl Held {
+        /// Contact the holder. `None` means its name is free.
+        ///
+        /// # Errors
+        /// Returns an error for an invalid name or an unresponsive holder.
+        pub fn contact(layout: &HoldLayout, name: &str) -> Result<Option<Self>, HoldError> {
+            let mut stream = match connect(&layout.control_path(name)?, PROBE_TIMEOUT) {
+                Ok(stream) => stream,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    if layout.lock_path(name)?.try_exists()? {
+                        Binding::acquire(layout, name)?;
+                    }
+                    return Ok(None);
+                }
+                Err(err) => return Err(err.into()),
+            };
+            stream.write_all(&[WATCH])?;
+            let mut leader = [0; 4];
+            let mut flags = [0];
+            stream.read_exact(&mut leader)?;
+            stream.read_exact(&mut flags)?;
+            let [flags] = flags;
+            let desktop = if flags & 2 != 0 {
+                let mut len = [0; 2];
+                stream.read_exact(&mut len)?;
+                let mut display = vec![0; usize::from(u16::from_le_bytes(len))];
+                stream.read_exact(&mut display)?;
+                Some(String::from_utf8_lossy(&display).into_owned())
+            } else {
+                None
+            };
+            Ok(Some(Self {
+                stream,
+                leader: u32::from_le_bytes(leader),
+                stopping: flags & 1 != 0,
+                input_enabled: flags & 4 != 0,
+                desktop,
+            }))
+        }
+
+        /// Ask this instance to show its primary window and wait for confirmation.
+        ///
+        /// # Errors
+        /// Fails if the holder disconnects or does not answer before the timeout.
+        pub fn show(mut self, timeout: Duration) -> Result<(), HoldError> {
+            self.stream.set_read_timeout(Some(timeout))?;
+            self.stream.write_all(b"S")?;
+            let mut answer = [0];
+            self.stream.read_exact(&mut answer)?;
+            if answer != [DONE] {
+                return Err(HoldError::Disconnected);
+            }
+            Ok(())
+        }
+
+        /// Give the window agent a wake channel across which it reports closing.
+        ///
+        /// # Errors
+        /// Refuses a different launcher or a holder that is stopping.
+        pub fn window(mut self) -> Result<UnixStream, HoldError> {
+            if self.leader != std::process::id() || self.stopping {
+                return Err(HoldError::Disconnected);
+            }
+            self.stream.write_all(b"W")?;
+            self.stream.set_read_timeout(None)?;
+            Ok(self.stream)
+        }
+
+        /// Enable input after the launcher or its starter observed readiness.
+        /// `leader` is the launcher PID from the start handshake.
+        ///
+        /// # Errors
+        /// Returns an error on a different launcher or a broken control connection.
+        pub fn enable_input(mut self, leader: u32) -> Result<(), HoldError> {
+            if self.leader != leader || self.stopping || self.desktop.is_some() {
+                return Err(HoldError::Disconnected);
+            }
+            self.stream.write_all(&[INPUT])?;
+            let mut answer = [0];
+            self.stream.read_exact(&mut answer)?;
+            if answer != [DONE] {
+                return Err(HoldError::Disconnected);
+            }
+            Ok(())
+        }
+
+        /// Ask only this holder to stop and wait for its name to be released.
+        ///
+        /// # Errors
+        /// Fails if it disconnected or did not acknowledge within `timeout`.
+        pub fn stop(self, timeout: Duration) -> Result<(), HoldError> {
+            self.stream.set_read_timeout(Some(timeout))?;
+            request_stop(self.stream)
         }
     }
 
@@ -252,7 +462,7 @@ mod unix {
         wait_timeout: Duration,
     ) -> Result<(), HoldError> {
         let control = layout.control_path(name)?;
-        let mut stream = match connect(&control, wait_timeout) {
+        let stream = match connect(&control, wait_timeout) {
             Ok(stream) => stream,
             Err(err)
                 if matches!(
@@ -275,6 +485,10 @@ mod unix {
             }
             Err(err) => return Err(err.into()),
         };
+        request_stop(stream)
+    }
+
+    fn request_stop(mut stream: UnixStream) -> Result<(), HoldError> {
         stream.write_all(&[STOP])?;
         let mut reply = [0];
         stream.read_exact(&mut reply)?;
@@ -288,7 +502,7 @@ mod unix {
 #[cfg(unix)]
 pub(crate) use unix::{Binding, Control};
 #[cfg(unix)]
-pub use unix::{list_sessions, stop_session};
+pub use unix::{Held, list_sessions, stop_session};
 
 /// List live held sessions in `layout`.
 ///

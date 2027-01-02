@@ -7,7 +7,7 @@ use rig_tui::{Editor, MainEditor};
 fn a_voice_burst_targets_the_screen_at_each_call() -> Result<(), String> {
     let (mut app, wakes) = app_on(&MemoryStore::default());
     let model = Model::from_stream_turns([reply("received")]);
-    let (handle, events, answers) = Handle::channels();
+    let (handle, events, answers, _) = Handle::channels();
     app.insert_resource(scripted_models([("test/model", &model)]))
         .insert_resource(Invoked::default())
         .add_plugins((
@@ -35,17 +35,23 @@ fn a_voice_burst_targets_the_screen_at_each_call() -> Result<(), String> {
             quits.0 += 1
         });
     let first = spawn_root(app.world_mut(), ModelChoice("test/model".into())).id();
-    let boss = (ORCHESTRATOR_ID.clone(), ModelChoice("test/model".into()));
+    let boss = (
+        AgentId("orchestrator".into()),
+        ModelChoice("test/model".into()),
+    );
     spawn_root(app.world_mut(), boss);
     app.finish();
     rig_tui::add_view(&mut app);
     app.update();
     multiplexer::select(app.world_mut(), 1);
     app.update();
-    let second = create(app.world_mut(), "other", 2)?;
+    if let Some(me) = orchestrator::find(app.world_mut()) {
+        give_controls(&mut app, me);
+    }
+    let second = create(app.world_mut(), "other", 3)?;
     for (id, name, args) in [
         (7, "type_text", json!({"text":"one", "submit":true})),
-        (8, "switch_agent", json!({"agent":2})),
+        (8, "switch_agent", json!({"agent":3})),
         (9, "press_keys", json!({"keys":["b"]})),
         (10, "look", json!({})),
         (11, "switch_agent", json!({"agent":99})),

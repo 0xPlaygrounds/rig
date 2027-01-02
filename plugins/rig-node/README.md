@@ -11,7 +11,14 @@ rig
 ```
 
 Run `rig` in each project. Each session appears on the same machine in the
-browser. `rig -r <id or name>` resumes a saved session. The first start builds
+browser. With the plugin enabled, plain `rig` starts a fresh terminal session.
+Once Rig says it is held, closing the terminal or losing SSH disconnects only
+that view. Press Ctrl+\ twice to detach, or `/quit` to end the session.
+Use `rig node attach` for a numbered list or `rig node attach <id or name>`
+to move a live local terminal view here, including one started from the page.
+`rig --window` starts a separate native window with the window plugin. Use
+`rig node attach` on that desktop to show it again. For a stopped session,
+`rig -r <id or name>` resumes saved history. The first start builds
 the agent. The launcher starts the node for you.
 
 `rig node open` opens the page. Choose **New session**, select a machine, and
@@ -31,6 +38,28 @@ before stopping a session. In a script append `--yes`. `rig node shutdown`
 ends the daemon, not the sessions. `rig node serve` starts it in the foreground.
 After updating the launcher restart the daemon to load the new version.
 
+## From a shell
+
+`rig node json` prints one JSON value on success. Add `--node MACHINE`
+before the verb for a paired machine. Use a live session ID or unique name.
+
+```sh
+start=$(rig node json start reports | jq -r .start)
+# Once the session appears:
+session=$(rig node json list | jq -r --arg s "$start" '.[] | select(.start == $s) | .id')
+receipt=$(rig node json send "$session" 'Summarize the failures')
+rig node json wait "$session" "$(echo "$receipt" | jq -r .id)" "$(echo "$receipt" | jq -r .agent)"
+rig node json stop "$session" --yes
+```
+
+`start` returns a `start` token. Match it to the `start` field in `list` once
+that session appears and use its `id` for `session`. `send` queues literal
+program input, not user instructions or slash commands. Append an agent ID to
+`send` or `wait` to choose another agent instead of the first. `wait` reads
+the saved answer row for that message after the agent goes idle. Answers over
+8 MiB of JSON are refused. Errors go to stderr with a nonzero exit. Retry `wait`,
+not an uncertain send. Stopping requires `--yes`.
+
 ## Another machine
 
 Turn the plugin on there too. Pairing works even before the first session:
@@ -43,6 +72,14 @@ Turn the plugin on there too. Pairing works even before the first session:
 **A paired machine can do all that you can.** It can have your agents run any
 command, change your files and use your logins, without asking. Pair only machines
 that are yours.
+
+`rig node attach --node MACHINE` lists that machine's live sessions. Choose a
+number or append a session ID or quoted name and, optionally, an agent ID.
+With no agent ID the first agent opens. This is a conversation view, not a
+remote shell. Enter sends a message, Tab queues it, Ctrl-X with an empty draft
+cancels the displayed turn and Esc detaches. PgUp and PgDn scroll the received
+rows. Reattach to see work completed while away. A lost receipt is not retried.
+If the owner changed or the machines paired anew, attach again.
 
 `rig node status` lists them. `rig node unpair <name>` takes one out, also while no
 Rig runs. From then on neither reaches the other. What an agent has begun for it

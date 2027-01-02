@@ -20,7 +20,6 @@ use rig_tui::{
 };
 
 use super::{Body, DARK, EDGE, LIGHT, Life, columns};
-use crate::fox::Look;
 use crate::toy::{Did, FoxWindow, Shown};
 
 /// Whose cells are [`CELL`](super::CELL) wide.
@@ -28,10 +27,8 @@ const TEXT: f32 = 15.0;
 /// How long the keys take at most to come back for a line that is opened right after
 /// another.
 const RETURN: Duration = Duration::from_millis(500);
-/// Who is written to. Another agent's name is above the line, which has no room for it.
-fn who(shown: &Look) -> &'static str {
-    if shown.other { "› " } else { "33 › " }
-}
+/// What the line begins with. An agent of another session is named above it.
+const WHO: &str = "› ";
 
 /// On the grid beside her.
 #[derive(Component, Default)]
@@ -161,7 +158,7 @@ pub fn write(
     let mut lines = text.written.3.clone();
     let mut cursor = None;
     if open {
-        let who = Span::styled(who(&shown.0), Style::new().fg(terminal_colour(EDGE)));
+        let who = Span::styled(WHO, Style::new().fg(terminal_colour(EDGE)));
         let wide = who.width() as u16;
         let (typed, column) = editor.row(room.saturating_sub(wide));
         let mut line = Line::from(who);

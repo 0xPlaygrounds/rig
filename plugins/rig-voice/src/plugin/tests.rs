@@ -10,7 +10,6 @@ use rig_basics::multiplexer::MultiplexerPlugin;
 use rig_basics::orchestrator::OrchestratorPlugin;
 use rig_harness::ask::AskPlugin;
 use rig_harness::rig_core::Model;
-use rig_harness::roster::ORCHESTRATOR_ID;
 use rig_harness_test_support::{MemoryStore, app_on, reply, run_until, scripted_models};
 use serde_json::json;
 use std::sync::mpsc::{Receiver, Sender};
@@ -34,7 +33,7 @@ fn notes(world: &World) -> Vec<String> {
 /// A call of 33, which not every session here has.
 fn call(world: &mut World, name: &str, arguments: &Value) -> String {
     let seated = orchestrator::find(world);
-    let me = seated.unwrap_or_else(|| world.spawn(ORCHESTRATOR_ID.clone()).id());
+    let me = seated.unwrap_or_else(|| world.spawn(AgentId("orchestrator".into())).id());
     let output = tools::call(world, me, name, arguments);
     if seated.is_none() {
         world.despawn(me);
@@ -44,6 +43,16 @@ fn call(world: &mut World, name: &str, arguments: &Value) -> String {
 
 fn session(store: &MemoryStore, fresh: bool) -> (App, Receiver<()>) {
     open(store, fresh, false)
+}
+
+/// Gives `agent` every set of tools, as its person does.
+fn give_controls(app: &mut App, agent: Entity) {
+    app.insert_resource(orchestrator::Screen);
+    for set in ["agents", "rig", "screen"] {
+        let line = format!("controls {set} on");
+        app.world_mut().trigger(RunCommand::new(agent, line));
+        app.update();
+    }
 }
 
 /// A session on a call, with agent 33 when `seated`.
@@ -66,6 +75,7 @@ fn open(store: &MemoryStore, fresh: bool, seated: bool) -> (App, Receiver<()>) {
         AskPlugin,
         AttachPlugin,
     ))
+    .register_type::<VoiceWanted>()
     .register_type::<Unwritten>();
     connect(&mut app);
     if seated {
@@ -85,13 +95,16 @@ fn open(store: &MemoryStore, fresh: bool, seated: bool) -> (App, Receiver<()>) {
         );
         if seated {
             let boss = ModelChoice("test/boss".into());
-            spawn_root(app.world_mut(), (ORCHESTRATOR_ID.clone(), boss));
+            spawn_root(app.world_mut(), (AgentId("orchestrator".into()), boss));
         }
     }
     app.finish();
     app.update();
+    if seated && let Some(me) = orchestrator::find(app.world_mut()) {
+        give_controls(&mut app, me);
+    }
     let current = roster::selected(app.world());
-    let (handle, ups, downs) = Handle::channels();
+    let (handle, ups, downs, _) = Handle::channels();
     app.insert_resource(Line(ups, Mutex::new(downs)));
     let mut live = app.world_mut().resource_mut::<Live>();
     live.session = Some((Provider::OpenAi, Mutex::new(handle)));
@@ -215,4 +228,25 @@ fn a_message_a_restart_brings_back_is_not_spoken() {
     let said = format!("{:?}", conversation.map(|it| it.messages()));
     assert_eq!(said.matches("BROUGHT_BACK").count(), 1, "{said}");
     assert!(app.world().get::<ActiveTurn>(me).is_none());
+}
+
+#[test]
+fn restored_voice_preferences_do_not_open_the_microphone() {
+    let store = MemoryStore::default();
+    let (mut app, _) = open(&store, true, true);
+    // Resource changes alone do not start a session log.
+    let me = orchestrator::find(app.world_mut()).expect("33");
+    let message = Incoming::new("save this session", DeliveryMode::Steer);
+    app.world_mut().spawn((message, ForAgent(me), Restored));
+    app.update();
+    app.insert_resource(VoiceWanted {
+        open: true,
+        provider: Some("gemini".into()),
+    });
+    app.update();
+    drop(app);
+    let (app, _) = open(&store, false, true);
+    let wanted = app.world().resource::<VoiceWanted>();
+    assert_eq!(wanted.provider.as_deref(), Some("gemini"));
+    assert!(!wanted.open);
 }

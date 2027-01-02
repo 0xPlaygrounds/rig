@@ -88,6 +88,15 @@ pub use rig_markdown::wrap;
 #[derive(Default)]
 pub struct WindowPlugin;
 
+/// Whether the running session has a window or attached terminal, and since when.
+#[derive(Event, Resource, Clone, Copy)]
+pub enum WindowPresence {
+    /// No view is attached.
+    Closed,
+    /// Ignore input from before the view reopened.
+    Shown(std::time::Instant),
+}
+
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::common_conditions::any_match_filter;
@@ -141,7 +150,7 @@ pub use view::{
     ScrollTo, ShowAgent, TextMark, TranscriptItem, TranscriptView,
 };
 #[cfg(feature = "window")]
-pub use window::{follow_winit, render_config, window_plugins};
+pub use window::{RigWindow, WindowFront, follow_winit, render_config, window_plugins};
 
 /// The terminal view's name as a front.
 pub const FRONT: &str = "tui";
@@ -288,8 +297,12 @@ impl Plugin for TuiViewPlugin {
         add_view(app);
         app.add_systems(PreStartup, history::load);
         #[cfg(feature = "window")]
-        if app.world().contains_resource::<window::Selected>() {
+        if app.world().contains_resource::<WindowFront>() {
             return;
+        }
+        #[cfg(unix)]
+        if let Some(path) = std::env::var_os(rig_harness::harness_protocol::env::VIEW_CONTROL) {
+            terminal::track_view(app, path.into());
         }
         app
             // A refused run exits after its first frame, its refusal on
@@ -439,6 +452,7 @@ pub fn add_view(app: &mut App) {
                     .chain()
                     .in_set(TuiSystems::Layout),
                 render::lay_out_fitted
+                    .run_if(terminal::has_screen)
                     .after(TuiSystems::Fit)
                     .before(TuiSystems::Draw),
                 (

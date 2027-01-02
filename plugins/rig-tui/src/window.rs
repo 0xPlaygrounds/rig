@@ -57,6 +57,8 @@ use crate::{CopyToClipboard, KeyInput, PendingInput, TuiSystems, WindowPlugin, i
 
 #[cfg(target_os = "macos")]
 mod quit;
+#[cfg(unix)]
+mod resident;
 
 impl WindowPlugin {
     /// Returns a marker bundle that hosts the graphical terminal surface inside
@@ -92,11 +94,27 @@ enum WindowSystems {
     Read,
 }
 
+/// The graphical front is installed, even while its window is closed.
 #[derive(Resource)]
-pub(crate) struct Selected;
+pub struct WindowFront;
+
+/// The native window displaying Rig's terminal view.
+#[derive(Component)]
+pub struct RigWindow;
+
+fn main_window(window: Window) -> impl Bundle {
+    (
+        window,
+        RigWindow,
+        PrimaryWindow,
+        bevy::window::RawHandleWrapperHolder(Default::default()),
+    )
+}
 
 impl Plugin for WindowPlugin {
     fn build(&self, app: &mut App) {
+        #[cfg(unix)]
+        app.insert_resource(rig_harness::describe::ResidentWindow);
         app.add_front(
             Front::new(crate::FRONT)
                 .on_flag(WINDOW_FLAG, "Show the terminal view in a window")
@@ -174,8 +192,21 @@ fn install(app: &mut App) {
         priority: WgpuSettingsPriority::WebGPU,
         ..Default::default()
     };
-    app.insert_resource(Selected)
-        .add_plugins(window_plugins(Some(window), render.into()))
+    #[cfg(unix)]
+    let primary = match resident::install(app, window) {
+        Ok(primary) => primary,
+        Err(e) => {
+            app.refuse_run(format!("window holder: {e}"));
+            return;
+        }
+    };
+    #[cfg(not(unix))]
+    let primary = Some(window);
+    if let Some(window) = primary {
+        app.world_mut().spawn(main_window(window));
+    }
+    app.insert_resource(WindowFront)
+        .add_plugins(window_plugins(None, render.into()))
         .add_systems(Startup, warm_up_highlight)
         .add_systems(Update, (compose, closed))
         .configure_sets(
@@ -188,7 +219,14 @@ fn install(app: &mut App) {
             ),
         )
         .add_systems(PreUpdate, read.in_set(WindowSystems::Read))
-        .configure_sets(PostUpdate, TuiSystems::Render.before(TerminalSystems::Sync))
+        .configure_sets(
+            PostUpdate,
+            (
+                TuiSystems::Layout.run_if(crate::terminal::has_screen),
+                TuiSystems::Fit.run_if(crate::terminal::has_screen),
+                TuiSystems::Render.before(TerminalSystems::Sync),
+            ),
+        )
         .add_systems(Last, copy.after(bevy_app::OnAppExitSystems));
     #[cfg(target_os = "linux")]
     app.add_systems(First, pace);
@@ -220,19 +258,27 @@ fn add_surface_systems(app: &mut App) {
 }
 
 /// Has input methods write to the window. Bevy takes that only from a window that is there already.
-fn compose(mut windows: Query<&mut Window, (With<PrimaryWindow>, Added<RawHandleWrapper>)>) {
+fn compose(mut windows: Query<&mut Window, (With<RigWindow>, Added<RawHandleWrapper>)>) {
     for mut window in &mut windows {
         window.ime_enabled = true;
     }
 }
 
-/// Closing Rig's window is `/quit`.
 fn closed(
     mut asked: MessageReader<WindowCloseRequested>,
-    own: Query<(), With<PrimaryWindow>>,
+    own: Query<Entity, With<RigWindow>>,
+    #[cfg(unix)] resident: Option<ResMut<resident::Resident>>,
     mut commands: Commands,
 ) {
-    if asked.read().any(|asked| own.contains(asked.window)) {
+    if let Some(close) = asked
+        .read()
+        .filter(|asked| own.contains(asked.window))
+        .last()
+    {
+        #[cfg(unix)]
+        if let Some(mut resident) = resident {
+            return resident.close(close.window, &mut commands);
+        }
         commands.trigger(Exit(ExitReason::Quit));
     }
 }
@@ -521,7 +567,7 @@ fn attach_surface(
 /// Syncs `bevy_terminal` raster scale with DPI / [`UiScale`] and resizes the
 /// [`RatatuiTerminal`] grid to fit the active [`TerminalSlot`] or viewport.
 fn fit(
-    window: Option<Single<&Window, With<PrimaryWindow>>>,
+    window: Option<Single<&Window, With<RigWindow>>>,
     ui_scale: Option<Res<UiScale>>,
     cameras: Query<(&Camera, &RenderTarget), With<Camera2d>>,
     slots: Query<(Entity, &ComputedNode), With<TerminalSlot>>,
@@ -565,7 +611,7 @@ fn fit(
 /// fitted to the active container or viewport, waking the loop if fitting is
 /// still pending.
 fn present(
-    window: Option<Single<&Window, With<PrimaryWindow>>>,
+    window: Option<Single<&Window, With<RigWindow>>>,
     ui_scale: Option<Res<UiScale>>,
     cameras: Query<(&Camera, &RenderTarget), With<Camera2d>>,
     slots: Query<(Entity, &ComputedNode), With<TerminalSlot>>,
@@ -646,7 +692,7 @@ fn present(
 /// terminal surface, and wakes the loop if a [`TerminalSlot`] resize left the
 /// grid needing a refit on the next frame.
 fn sync_ime(
-    window: Option<Single<&mut Window, With<PrimaryWindow>>>,
+    window: Option<Single<&mut Window, With<RigWindow>>>,
     ui_scale: Option<Res<UiScale>>,
     cameras: Query<(&Camera, &RenderTarget), With<Camera2d>>,
     slots: Query<(Entity, &ComputedNode), With<TerminalSlot>>,
@@ -694,7 +740,7 @@ fn sync_ime(
 /// frame that comes later than that is not held up.
 #[cfg(target_os = "linux")]
 fn pace(
-    window: Option<Single<&OnMonitor, With<PrimaryWindow>>>,
+    window: Option<Single<&OnMonitor, With<RigWindow>>>,
     monitors: Query<&Monitor>,
     mut last: Local<Option<Instant>>,
 ) {
@@ -1160,7 +1206,7 @@ fn read(
     mut device: Local<Device>,
     mut clipboard: ResMut<bevy::clipboard::Clipboard>,
     pending: Option<ResMut<PendingInput>>,
-    primary: Option<Single<(Entity, &Window), With<PrimaryWindow>>>,
+    primary: Option<Single<(Entity, &Window), With<RigWindow>>>,
     screen: Option<Single<(&RatatuiTerminal, &TerminalTexture, &WindowScreen)>>,
     view: Option<Single<TerminalViewLayout, With<TerminalView>>>,
     cameras: Query<(&Camera, &RenderTarget), With<Camera2d>>,

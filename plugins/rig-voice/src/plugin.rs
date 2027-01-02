@@ -15,7 +15,9 @@ use rig_harness::rig_core::conversation::unattached;
 use rig_harness::rig_ecs::prompt::system_prompt;
 use rig_harness::rig_ecs::session_log::ReflectSaved;
 use rig_harness::rig_ecs::stage::passed;
-use rig_tui::{AppStatus, AppStatusPartsExt, FRONT, Side, StatusItem, StatusSystems, Tone};
+use rig_tui::{
+    AppStatus, AppStatusPartsExt, FRONT, Side, StatusItem, StatusSystems, Tone, WindowPresence,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -72,8 +74,7 @@ pub struct VoiceSettings {
     pub tts: TtsSettings,
 }
 
-/// Whether the microphone is meant to be open to 33. Kept with the session, so
-/// `/reload` reopens it.
+/// The provider survives a restart. Opening the microphone requires a fresh request.
 #[derive(Resource, Reflect, Clone, Debug, Default)]
 #[reflect(Resource, Saved)]
 pub struct VoiceWanted {
@@ -226,6 +227,23 @@ struct Live {
 #[reflect(opaque, Resource, Saved, Default, Clone, Serialize, Deserialize)]
 struct Unwritten(Vec<Entry>);
 
+/// Whom the live model speaks as, from when a call opens. Saved, as what was said in it
+/// can be written down after a restart.
+#[derive(Resource, Reflect, Clone, Debug, Default)]
+#[reflect(Resource, Saved, Default)]
+struct CallOf(Option<String>);
+
+/// The agent of the call, or else whom the person talks to here.
+fn talks(world: &mut World) -> Option<Entity> {
+    let of = world.resource::<CallOf>().0.clone().map(AgentId);
+    let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
+    let of = of.and_then(|of| of.find_in(agents.iter(world)));
+    of.or_else(|| {
+        let picked = world.resource::<Pipeline>().picked.clone();
+        pipeline::near(world, &picked)
+    })
+}
+
 const ITEM: StatusItem = StatusItem::new("voice", Side::Left, 90, 9);
 
 impl Plugin for VoicePlugin {
@@ -234,6 +252,7 @@ impl Plugin for VoicePlugin {
             .register_type::<VoiceWanted>()
             .register_type::<VoiceTuning>()
             .register_type::<Unwritten>()
+            .register_type::<CallOf>()
             .init_resource::<Companion>();
         rig_harness::load::<OrchestratorPlugin>(app, "rig-basics", "");
     }
@@ -248,7 +267,7 @@ impl Plugin for VoicePlugin {
             .add_status_part(&ITEM, "Voice: the microphone")
             .add_command(
                 "voice",
-                "Talk to agent 33: alone as a tap of the talk key; on, off or a provider (openai, gemini, xai, pipeline)",
+                "Talk to the agent: alone as a tap of the talk key; on, off or a provider (openai, gemini, xai, pipeline)",
                 voice,
             )
             .add_command(
@@ -272,9 +291,28 @@ impl Plugin for VoicePlugin {
 /// What joins a running session to 33, in any front.
 fn connect(app: &mut App) {
     app.init_resource::<VoiceWanted>()
+        .add_systems(PostStartup, |mut wanted: ResMut<VoiceWanted>| {
+            wanted.open = false
+        })
         .init_resource::<CanTalk>()
         .init_resource::<Live>()
         .init_resource::<Unwritten>()
+        .init_resource::<CallOf>()
+        .add_observer(|event: On<WindowPresence>, mut commands: Commands| {
+            let presence = *event.event();
+            commands.queue(move |world: &mut World| {
+                world.insert_resource(presence);
+                world.resource_mut::<VoiceWanted>().open = false;
+                // A picked agent has its own wish, independent of VoiceWanted.
+                world.resource_mut::<Pipeline>().wanted = false;
+                if matches!(presence, WindowPresence::Shown(_)) {
+                    return;
+                }
+                world.resource_mut::<Pipeline>().finishing = false;
+                pipeline::close(world);
+                hang_up(world);
+            });
+        })
         .add_systems(
             Update,
             (
@@ -302,11 +340,19 @@ fn connect(app: &mut App) {
 /// Does what the talk key says. A call stays open when the key goes up.
 fn follow_key(
     mut keys: MessageReader<TalkKey>,
+    window: Option<Res<WindowPresence>>,
     settings: Res<VoiceSettings>,
     mut wanted: ResMut<VoiceWanted>,
     mut pipeline: ResMut<Pipeline>,
 ) {
     for &key in keys.read() {
+        let (TalkKey::Down(at) | TalkKey::Up(at)) = key;
+        if window.as_deref().is_some_and(|state| match state {
+            WindowPresence::Closed => true,
+            WindowPresence::Shown(since) => at < *since,
+        }) {
+            continue;
+        }
         if pipeline::chosen(&wanted, &settings, &pipeline.picked) {
             wanted.open |= pipeline.picked.is_33() && matches!(key, TalkKey::Down(_));
             pipeline.follow(key);
@@ -394,6 +440,14 @@ pub(crate) fn api_key(home: &std::path::Path, provider: Provider) -> Result<Stri
 
 /// Opens or closes the session as is [wanted](Pipeline::is_wanted).
 fn reconcile(world: &mut World) {
+    if matches!(
+        world.get_resource::<WindowPresence>(),
+        Some(WindowPresence::Closed)
+    ) {
+        world.resource_mut::<VoiceWanted>().open = false;
+        world.resource_mut::<Pipeline>().wanted = false;
+        return;
+    }
     let wanted = world.resource::<VoiceWanted>().clone();
     let pipeline = world.resource::<Pipeline>();
     let (picked, open) = (pipeline.picked.clone(), pipeline.is_wanted(&wanted));
@@ -420,7 +474,7 @@ fn reconcile(world: &mut World) {
     if running.is_some() && (!open || running != provider.as_ref().ok().copied()) {
         if !picked.is_33() {
             let agent = world.resource::<ShownAgent>().0;
-            let why = "Voice: the call with 33 is over. Words that you were just saying may not \
+            let why = "Voice: the call is over. Words that you were just saying may not \
                        have reached it.";
             world.write_message(Notice::warn(agent, why));
         }
@@ -433,8 +487,8 @@ fn reconcile(world: &mut World) {
     if let (Err(why), false) = (&provider, piped) {
         return refuse(world, why);
     }
-    let Some(me) = orchestrator::find(world) else {
-        return refuse(world, "agent 33, the orchestrator, is not running");
+    let Some(me) = pipeline::near(world, &picked) else {
+        return refuse(world, "there is no agent to talk to");
     };
     // Only the pipeline is none of the live providers here.
     let Ok(provider) = provider else {
@@ -507,6 +561,8 @@ fn reconcile(world: &mut World) {
     });
     match opened {
         Ok(handle) => {
+            let of = world.get::<AgentId>(me).map(|id| id.0.clone());
+            world.resource_mut::<CallOf>().0 = of;
             let selected = roster::selected(world);
             let mut live = world.resource_mut::<Live>();
             live.session = Some((provider, Mutex::new(handle)));
@@ -540,7 +596,7 @@ fn hang_up(world: &mut World) {
     if !std::mem::take(&mut live.owes) {
         return;
     }
-    if let Some(me) = orchestrator::find(world) {
+    if let Some(me) = talks(world) {
         let text =
             "The call ended before you answered what you were last told above. Answer it now.";
         let owed = Deliver::new(me, text, DeliveryMode::Steer);
@@ -586,7 +642,7 @@ fn write_down(world: &mut World) {
     if world.resource::<Unwritten>().0.is_empty() {
         return;
     }
-    let me = orchestrator::find(world);
+    let me = talks(world);
     let Some(me) = me.filter(|me| world.get::<ActiveTurn>(*me).is_none()) else {
         return;
     };
@@ -626,7 +682,7 @@ fn take_over(world: &mut World) {
     if world.resource::<Live>().phase != Phase::Listening {
         return;
     }
-    let me = orchestrator::find(world);
+    let me = talks(world);
     let Some(me) = me.filter(|me| world.get::<ActiveTurn>(*me).is_none()) else {
         return;
     };
@@ -747,9 +803,9 @@ fn pump(world: &mut World) {
                 tell_changes(world);
                 world.resource_mut::<Live>().owes = false;
                 let began = std::time::Instant::now();
-                let output = match orchestrator::find(world) {
+                let output = match talks(world) {
                     Some(me) => orchestrator::call(world, me, &name, &arguments),
-                    None => "Agent 33 is gone.".to_owned(),
+                    None => "The agent of this call is gone.".to_owned(),
                 };
                 // Results say what is selected.
                 let selected = roster::selected(world);
@@ -860,7 +916,7 @@ const MANNERS: &str = "You are on a call with the user: what you hear is them, a
     silently. Never read a missing-tool warning aloud; follow it. If it lists what the person said in \
     order, check the original speech for missed requests, and never repeat a completed action.\n\
     - What is said here is kept in your conversation, with what is typed to you. Its end is below; \
-    `read_conversation` with agent 33 has the rest.";
+    `read_conversation` with your own number has the rest.";
 
 /// What the live model is told: what 33's own model is, then how to speak,
 /// `more` from the settings and how things stand.

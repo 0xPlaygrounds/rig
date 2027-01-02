@@ -341,7 +341,6 @@ impl Mind {
             hears: self.computer.is_none(),
             number: None,
             line: self.line.is_some(),
-            other: true,
             said: Some(said).filter(|said| !said.is_empty()),
         }
     }

@@ -65,6 +65,17 @@ async fn write(w: &mut Wire, v: Value) -> Result<()> {
     w.get_mut().write_all(format!("{v}\n").as_bytes()).await?;
     Ok(())
 }
+/// What a session's listing says, as `rig_memory::SessionMeta` keeps it.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct Meta {
+    title: Option<String>,
+}
+fn meta(session: &rig_harness_protocol::SessionDir) -> Meta {
+    let file = session.path().join("files/meta.json");
+    let bytes = fs::read(file).unwrap_or_default();
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
 fn safe(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes()
@@ -133,24 +144,32 @@ impl Desk {
         ensure!(fs::symlink_metadata(&work)?.is_dir(), "not directory");
         let run = Uuid::new_v4().to_string();
         let mut cmd = self.launcher.build_child(Purpose::Node);
-        super::detach(&mut cmd);
         cmd.current_dir(work)
             .env("RIG_NODE_START", id)
-            .env("RIG_NODE_RUN", &run)
-            .arg("--node-owner");
+            .env_remove(rig_workspaces::hold::holder::DESKTOP);
+        let mut args = vec!["--node-owner".into()];
         if let Some(saved) = resume {
-            cmd.arg("-r").arg(saved);
+            args.extend(["-r".into(), saved.into()]);
         }
         let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
         writeln!(tmp, "{}", json!({"op":op,"run":run}))?;
         tmp.as_file().sync_all()?;
         tmp.persist_noclobber(key)?;
         fs::open(OpenOptions::new().read(true), &self.dir)?.sync_all()?;
-        let mut child = cmd.spawn()?;
+        let (mut child, _, _) = super::held::start(&self.launcher.home(), &run, cmd, false, args)?;
         std::thread::spawn(move || {
             eprintln!("launcher {} exit {:?}", child.id(), child.wait());
         });
         Ok(Reply::Starting)
+    }
+    /// `row` with what this home knows of the session by now.
+    fn known(&self, mut row: SessionRow) -> SessionRow {
+        if let Ok(id) = row.id.parse() {
+            let session = self.launcher.home().session(&id);
+            row.name = session.name().ok().flatten();
+            row.first = meta(&session).title;
+        }
+        row
     }
     /// Refresh live agent lists concurrently. A stalled session must not hide
     /// the others or make the page throw away its drafts.
@@ -186,12 +205,12 @@ impl Desk {
             {
                 row.agents = agents;
             }
-            row
+            self.known(row)
         }))
         .await
     }
 
-    async fn dispatch(&self, peer: String, req: Request) -> Result<Reply> {
+    async fn dispatch(&self, peer: String, mut req: Request) -> Result<Reply> {
         ensure!(req.target.node == self.node.id(), "wrong node");
         if matches!(req.op, Op::Start { .. } | Op::Sessions)
             && (!req.target.session.is_empty() || !req.target.agent.is_empty())
@@ -209,10 +228,26 @@ impl Desk {
             .lock()
             .await
             .get(&req.target.session)
-            .map(|o| o.queue.clone());
-        let Some(queue) = queue else {
+            .map(|o| (o.row.incarnation.clone(), o.queue.clone()));
+        let Some((current, queue)) = queue else {
             return Ok(Reply::Rejected(Reject::Missing));
         };
+        if let Op::Attached { incarnation, op } = req.op {
+            if incarnation != current {
+                return Ok(Reply::Rejected(Reject::Stale));
+            }
+            if !matches!(
+                *op,
+                Op::Read { .. }
+                    | Op::Older { .. }
+                    | Op::Whole { .. }
+                    | Op::Submit { .. }
+                    | Op::Cancel { .. }
+            ) {
+                return Ok(Reply::Rejected(Reject::Invalid));
+            }
+            req.op = *op;
+        }
         let (tx, rx) = oneshot::channel();
         if queue.try_send((peer, req, tx)).is_err() {
             return Ok(Reply::Rejected(Reject::Busy));
@@ -397,9 +432,7 @@ impl Desk {
     }
     pub(super) async fn owner(&self, w: &mut Wire, row: SessionRow) -> Result<()> {
         let id = row.id.clone();
-        let first = row.agents.iter().find(|it| it.agent != "orchestrator");
-        // The first ordinary agent, where nobody ever picked one.
-        if let Some(first) = first {
+        if let Some(first) = row.agents.first() {
             let target = Target {
                 node: "local".into(),
                 session: id.clone(),

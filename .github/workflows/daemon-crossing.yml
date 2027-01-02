@@ -17,7 +17,7 @@ jobs:
           export LAB=$(mktemp -d /tmp/c.XXXXXXXX)
           bash scripts/daemon/build.sh
           python3 -m venv "$LAB/python"
-          "$LAB/python/bin/pip" install -q playwright
+          "$LAB/python/bin/pip" install -q playwright pyte==0.8.2
           timeout 720 "$LAB/python/bin/python" -u scripts/daemon/crossing.py || {
             find "$LAB" -name "*.log" -exec tail -30 {} \;
             exit 1
@@ -40,6 +40,93 @@ jobs:
         run: node crates/rig-cli/web/run.js
       - if: ${{ !cancelled() }}
         run: cargo clippy --locked --no-deps --all-targets -p rig-cli -p rig-node -p rig-nodes -p rig-harness-protocol -- -D warnings
+  views:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          nextest: "true"
+          components: clippy
+          alsa: 'true'
+      - run: |
+          export RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
+          cargo nextest run --locked --no-fail-fast --retries 0 -p rig-workspaces -p rig-tui --lib
+          cargo nextest run --locked --no-fail-fast --retries 0 -p rig-basics -p rig-harness --lib -E 'test(/orchestrator::|multiplexer::|roster::|agent_picker::/)'
+      - if: ${{ !cancelled() }}
+        run: cargo test --manifest-path plugins/rig-voice/Cargo.toml --lib
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p rig-tui --features window --lib --no-deps -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked -p xtask holder_process_tests_run_on_macos_beside_the_normal_linux_suite
+  live-update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: d948c41a8d72d8ea1db8b96fed304304a8c72d88
+          path: before
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - name: Install the previous launcher and agent, then update while two sessions run
+        run: |
+          export LAB=$(mktemp -d /tmp/u.XXXXXXXX) RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
+          export RIG_SOURCE="$PWD/before" RIG_HOME="$LAB/home"
+          export CARGO_PROFILE_RELEASE_OPT_LEVEL=0 CARGO_PROFILE_RELEASE_LTO=false
+          export CARGO_TARGET_DIR="$LAB/install"
+          mkdir -p "$RIG_HOME" "$LAB/work"
+          printf '[model]\ndefault = "ollama/qwen3"\n[tools]\npatience_secs = 1200\n[plugins]\nenable = ["rig_node::RigNodePlugin", "rig_basics::orchestrator::OrchestratorPlugin"]\n' >"$RIG_HOME/settings.toml"
+          cargo install --locked --path before --root "$LAB"
+          "$LAB/bin/rig" build || { tail -50 "$RIG_HOME/build.log"; exit 1; }
+          timeout 1200 python3 -u scripts/daemon/update.py || {
+            find "$RIG_HOME" -name '*.log' -exec tail -16 {} \;
+            exit 1
+          }
+  native-window:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          alsa: 'true'
+      - run: |
+          sudo apt-get install -y sway mesa-vulkan-drivers
+          export LAB=$(mktemp -d /tmp/w.XXXXXXXX)
+          export RIG_HOME="$LAB/home" RIG_SOURCE="$PWD" RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
+          mkdir -p "$RIG_HOME" "$LAB/lookup"
+          cargo build --locked -p rig --no-default-features --features cli,rig-cli/isolated-node --bin rig
+          cp target/debug/rig "$LAB/"
+          printf '[model]\ndefault = "ollama/qwen3"\n[plugins]\nenable = ["rig_node::RigNodePlugin", "rig_tui::WindowPlugin"]\n' >"$RIG_HOME/settings.toml"
+          "$LAB/rig" build || { tail -70 "$RIG_HOME/build.log"; exit 1; }
+          export XDG_RUNTIME_DIR=$(mktemp -d)
+          export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman
+          export CROSS_NAME=window CROSS_PORT=42091 CROSS_LOOKUP="$LAB/lookup"
+          unset DISPLAY WAYLAND_DISPLAY
+          echo 'xwayland disable' >"$LAB/sway.conf"
+          sway -c "$LAB/sway.conf" &
+          compositor=$!
+          trap 'kill "$compositor" || true' EXIT
+          until compgen -G "$XDG_RUNTIME_DIR/sway-ipc.*.sock" >/dev/null &&
+                find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' | grep -q .; do
+            kill -0 "$compositor"
+            sleep 0.1
+          done
+          export SWAYSOCK=$(echo "$XDG_RUNTIME_DIR"/sway-ipc.*.sock)
+          export WAYLAND_DISPLAY=$(basename "$(find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' -print -quit)")
+          timeout 300 python3 -u scripts/daemon/window.py || {
+            find "$RIG_HOME" -name '*.log' -exec tail -18 {} \;
+            exit 1
+          }
   rejection:
     strategy:
       fail-fast: false

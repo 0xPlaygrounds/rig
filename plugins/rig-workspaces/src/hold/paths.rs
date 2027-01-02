@@ -80,6 +80,7 @@ pub fn resolve_rig_home() -> Result<PathBuf, HoldError> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HoldLayout {
     rig_home: PathBuf,
+    directory: &'static str,
 }
 
 impl HoldLayout {
@@ -87,7 +88,18 @@ impl HoldLayout {
     pub fn new(rig_home: impl Into<PathBuf>) -> Self {
         Self {
             rig_home: rig_home.into(),
+            directory: "hold",
         }
+    }
+
+    /// Keep the launcher's held terminal separate from user-named workspaces.
+    pub fn launcher(mut self) -> Self {
+        self.directory = "held";
+        self
+    }
+
+    pub(crate) fn is_launcher(&self) -> bool {
+        self.directory == "held"
     }
 
     /// Construct a layout from the process environment (`RIG_HOME` or `~/.rig`).
@@ -104,12 +116,12 @@ impl HoldLayout {
         &self.rig_home
     }
 
-    /// `$RIG_HOME/hold` for sockets and locks (mode `0700`).
+    /// The private directory for sockets and locks (`hold` or `held`, mode `0700`).
     pub fn hold_dir(&self) -> PathBuf {
-        self.rig_home.join("hold")
+        self.rig_home.join(self.directory)
     }
 
-    /// `$RIG_HOME/hold/term-<name>.sock`.
+    /// `term-<name>.sock` in the private directory.
     ///
     /// # Errors
     ///
@@ -121,7 +133,7 @@ impl HoldLayout {
             .join(format!("{SOCKET_PREFIX}{name}{SOCKET_SUFFIX}")))
     }
 
-    /// `$RIG_HOME/hold/<name>.lock`.
+    /// `<name>.lock` in the private directory.
     ///
     /// # Errors
     ///
@@ -131,7 +143,7 @@ impl HoldLayout {
         Ok(self.hold_dir().join(format!("{name}.lock")))
     }
 
-    /// Control socket `$RIG_HOME/hold/<name>.ctl`.
+    /// Control socket `<name>.ctl` in the private directory.
     ///
     /// # Errors
     ///
@@ -141,7 +153,7 @@ impl HoldLayout {
         Ok(self.hold_dir().join(format!("{name}.ctl")))
     }
 
-    /// Create `$RIG_HOME` if needed and enforce mode `0700` on its `hold/` directory.
+    /// Create `$RIG_HOME` if needed and enforce mode `0700` on the socket directory.
     ///
     /// # Errors
     ///
@@ -151,28 +163,47 @@ impl HoldLayout {
         let dir = self.hold_dir();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+            use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
             fs::DirBuilder::new()
                 .mode(0o700)
                 .recursive(true)
                 .create(&dir)?;
-            let meta = fs::symlink_metadata(&dir)?;
-            if !meta.is_dir() || meta.uid() != rustix::process::geteuid().as_raw() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "{} must be a directory owned by the current user",
-                        dir.display()
-                    ),
-                )
-                .into());
-            }
+            check_directory(&dir)?;
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         }
         #[cfg(not(unix))]
         fs::create_dir_all(dir)?;
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn check_directory(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.uid() != rustix::process::geteuid().as_raw() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} must be a directory owned by the current user",
+                dir.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Check both path components before contacting a holder in another process.
+#[cfg(unix)]
+pub(crate) fn check_socket(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    check_directory(dir)?;
+    let socket = fs::symlink_metadata(path)?;
+    if !socket.file_type().is_socket() || socket.uid() != rustix::process::geteuid().as_raw() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

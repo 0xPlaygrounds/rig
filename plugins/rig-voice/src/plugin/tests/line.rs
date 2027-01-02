@@ -259,13 +259,13 @@ fn what_waits_for_a_turn_survives_a_restart() -> Result<(), String> {
 #[test]
 fn a_switch_by_voice_is_not_told_again() -> Result<(), String> {
     let (mut app, _, _) = on_call(true, &MemoryStore::default())?;
-    create(app.world_mut(), "api", 2)?;
+    create(app.world_mut(), "api", 3)?;
     multiplexer::select(app.world_mut(), 1);
     app.update();
     notes(app.world());
-    live(&mut app, calls("switch_agent", json!({"agent": 2})))?;
+    live(&mut app, calls("switch_agent", json!({"agent": 3})))?;
     app.update();
-    assert_eq!(roster::selection(app.world()), "Selected: agent 2 (api).");
+    assert_eq!(roster::selection(app.world()), "Selected: agent 3 (api).");
     assert_eq!(notes(app.world()), Vec::<String>::new());
     Ok(())
 }
@@ -285,7 +285,6 @@ fn the_live_model_is_told_what_33_is_then_how_to_speak() -> Result<(), String> {
     let text = instructions(world, me, Some("Call me Sam."));
     let places: Vec<_> = [
         "Own words.",
-        "You are 33, the orchestrator",
         "<rules>\nNever push.",
         "You are on a call",
         "Call me Sam.",
@@ -300,4 +299,35 @@ fn the_live_model_is_told_what_33_is_then_how_to_speak() -> Result<(), String> {
     );
     assert!(!text.contains("You are a tester."), "{text}");
     Ok(())
+}
+
+#[test]
+fn putting_away_the_window_interrupts_a_stalled_call() {
+    check_interrupted(false);
+}
+
+#[test]
+fn voice_off_then_closing_interrupts_a_stalled_call() {
+    check_interrupted(true);
+}
+
+fn check_interrupted(off_first: bool) {
+    let (mut app, _) = session(&MemoryStore::default(), true);
+    let world = app.world_mut();
+    world.resource_mut::<VoiceWanted>().open = true;
+    let (_, handle) = world.resource::<Live>().session.as_ref().expect("call");
+    let stop = handle.lock().expect("call").interrupt.clone();
+    if off_first {
+        world.resource_mut::<VoiceWanted>().open = false;
+        world.init_resource::<VoiceSettings>();
+        world.init_resource::<VoiceTuning>();
+        reconcile(world);
+        assert!(world.resource::<Live>().session.is_none());
+        assert!(stop.lock().expect("interrupt").is_aborted());
+    }
+    world.trigger(rig_tui::WindowPresence::Closed);
+    world.flush();
+    assert!(!world.resource::<VoiceWanted>().open);
+    assert!(world.resource::<Live>().session.is_none());
+    assert!(stop.lock().expect("interrupt").is_aborted());
 }
