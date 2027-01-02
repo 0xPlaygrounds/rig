@@ -59,12 +59,16 @@ impl Plugin for DefaultsPlugin {
 /// prompt-cache setting. Read as a setting at start-up, so a table that does
 /// not read, such as an `effort` or `cache` no setting is named, refuses the
 /// run; [`ModelTable::read`] reads the file again later, unvalidated.
-#[derive(Resource, Deserialize, Default)]
+#[derive(rig_harness::rig_core::schemars::JsonSchema, Resource, Deserialize, Default)]
+#[schemars(crate = "rig_harness::rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default, deny_unknown_fields)]
 struct ModelTable {
+    /// The default model as `vendor/model`.
     default: Option<String>,
+    /// Reasoning level or token budget, where supported.
     #[serde(deserialize_with = "effort_word")]
     effort: Option<String>,
+    /// How long the provider should keep the prompt cache.
     #[serde(deserialize_with = "cache_word")]
     cache: Option<String>,
 }

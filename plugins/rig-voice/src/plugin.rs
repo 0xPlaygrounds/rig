@@ -32,16 +32,23 @@ use rig_basics::orchestrator::{self, CanTalk, Listening, OrchestratorPlugin, Tal
 pub struct VoicePlugin;
 
 /// `[voice]` of `RIG_HOME/settings.toml`.
-#[derive(Resource, Deserialize, Clone, Debug, Default)]
+#[derive(
+    rig_harness::rig_core::schemars::JsonSchema, Resource, Deserialize, Clone, Debug, Default,
+)]
+#[schemars(crate = "rig_harness::rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default, deny_unknown_fields)]
 pub struct VoiceSettings {
     /// `openai`, `gemini`, `xai` or `pipeline`; `/voice <provider>` changes it for the session.
+    #[schemars(extend("enum" = (Provider::ALL.into_iter().map(Provider::name).chain([pipeline::NAME]).collect::<Vec<_>>())))]
     pub provider: Option<String>,
     /// Each provider's live model, in place of its default.
     pub openai_model: Option<String>,
     /// OpenAI audio.input.turn_detection, default semantic VAD.
+    #[schemars(extend("x-rig-secret" = true))]
     pub turn_detection: Option<serde_json::Map<String, Value>>,
+    /// Live model to use with Gemini.
     pub gemini_model: Option<String>,
+    /// Live model to use with xAI.
     pub xai_model: Option<String>,
     /// The provider's voice, by name, in place of its default, which is a
     /// female voice on each provider (marin, Kore, Ara).
@@ -56,6 +63,7 @@ pub struct VoiceSettings {
     /// How loud the microphone must be to send anything (RMS, 0 to 32767).
     pub gate: Option<u32>,
     /// More instructions for the live model.
+    #[schemars(extend("x-rig-secret" = true))]
     pub instructions: Option<String>,
     /// Do not play the replies.
     pub mute: bool,

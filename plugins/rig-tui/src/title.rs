@@ -68,7 +68,8 @@ const PUSH_TITLE: &[u8] = b"\x1b[22;0t";
 const POP_TITLE: &[u8] = b"\x1b[23;0t";
 
 /// `[title]` in `settings.toml`.
-#[derive(Resource, Deserialize, Default)]
+#[derive(rig_harness::rig_core::schemars::JsonSchema, Resource, Deserialize, Default)]
+#[schemars(crate = "rig_harness::rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default, deny_unknown_fields)]
 struct TitleSettings {
     /// The environment variable holding the nonce each mark carries, if

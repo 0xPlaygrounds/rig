@@ -77,7 +77,17 @@ pub const REMOTE_ENV: &str = "RIG_DEVLOG_REMOTE";
 
 /// Settings loaded from `[devlog]` in `settings.toml`. A resource inserted
 /// before [`DevlogPlugin`] overrides them.
-#[derive(Resource, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(
+    rig_harness::rig_core::schemars::JsonSchema,
+    Resource,
+    Deserialize,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+)]
+#[schemars(crate = "rig_harness::rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default, deny_unknown_fields)]
 pub struct DevlogSettings {
     /// Explicit enable/disable override (`None` activates when an issue, ref, or

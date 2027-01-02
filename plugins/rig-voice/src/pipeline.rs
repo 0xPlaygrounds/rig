@@ -35,18 +35,20 @@ use crate::sentences::sentences;
 use rig_basics::orchestrator::{Spoken, TalkKey};
 
 /// Its name among the providers.
-const NAME: &str = "pipeline";
+pub(crate) const NAME: &str = "pipeline";
 /// OpenAI's model that hears, unless another is named.
 const TRANSCRIBER: &str = "gpt-4o-transcribe";
 /// The sentences said of a reply that is not spoken: more than it has.
 const SILENT: usize = usize::MAX;
 
 /// `[voice.stt]`: the speech-to-text service.
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(rig_harness::rig_core::schemars::JsonSchema, Deserialize, Clone, Debug, Default)]
+#[schemars(crate = "rig_harness::rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default, deny_unknown_fields)]
 pub struct SttSettings {
     /// Where its OpenAI audio endpoints are, such as
     /// `http://localhost:8000/v1`. OpenAI when left out.
+    #[schemars(extend("x-rig-secret" = true))]
     pub base_url: Option<String>,
     /// Default `gpt-4o-transcribe`; needed with another server.
     pub model: Option<String>,
@@ -56,10 +58,12 @@ pub struct SttSettings {
 }
 
 /// `[voice.tts]`: the text-to-speech service.
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(rig_harness::rig_core::schemars::JsonSchema, Deserialize, Clone, Debug, Default)]
+#[schemars(crate = "rig_harness::rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default, deny_unknown_fields)]
 pub struct TtsSettings {
     /// As [`SttSettings::base_url`].
+    #[schemars(extend("x-rig-secret" = true))]
     pub base_url: Option<String>,
     /// Default `gpt-4o-mini-tts`; needed with another server.
     pub model: Option<String>,

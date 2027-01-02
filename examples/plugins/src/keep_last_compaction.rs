@@ -39,7 +39,8 @@ impl Plugin for KeepLastCompactionPlugin {
 
 /// `[compaction]` of `settings.toml`, read as the default compaction reads
 /// it, so its reserve keeps meaning the same.
-#[derive(Resource, Default)]
+#[derive(rig_harness::rig_core::schemars::JsonSchema, Resource, Default)]
+#[schemars(crate = "rig_harness::rig_core::schemars")]
 struct Policy(CompactionSettings);
 
 impl<'de> Deserialize<'de> for Policy {

@@ -469,3 +469,27 @@ fn keyboard_cycles_live_seats_without_reassigning_closed_numbers() -> Result<(),
     assert!(multiplexer::resolve(world, 0).is_none());
     Ok(())
 }
+
+#[test]
+fn the_settings_form_knows_the_actual_bindings_even_when_a_key_is_disabled() {
+    let mut app = App::new();
+    app.insert_resource(Settings::from_toml("[multiplexer]\nnext=''"))
+        .add_setting::<Keys>("multiplexer");
+    let settings = app.world().resource::<Settings>();
+    let fields: Vec<_> = settings
+        .sections(settings)
+        .into_iter()
+        .flat_map(|s| s.fields)
+        .collect();
+    assert_eq!(fields.len(), 9);
+    assert!(fields.iter().all(|f| !f.description.is_empty()));
+    assert!(fields.iter().any(|f| f.path == ["multiplexer", "next"]
+        && f.value == Some(json!(""))
+        && f.default == "f7"));
+    assert!(
+        fields
+            .iter()
+            .any(|f| f.path == ["multiplexer", "notify"] && f.default == true && f.value.is_none())
+    );
+    assert_eq!(app.world().resource::<Keys>().next, "");
+}

@@ -48,7 +48,8 @@ impl Plugin for Help {
 }
 
 /// `[limits]` in `settings.toml`, which [`Limited`] reads.
-#[derive(Resource, serde::Deserialize, Default)]
+#[derive(rig_core::schemars::JsonSchema, Resource, serde::Deserialize, Default)]
+#[schemars(crate = "rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default, deny_unknown_fields)]
 struct Limits {
     #[allow(dead_code, reason = "read from settings only")]
