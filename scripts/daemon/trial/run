@@ -79,8 +79,8 @@ if __name__ == '__main__':
     if args == ['stop-all']:
         stop_all()
         sys.exit()
-    if not (not args or args[:1] == ['-r'] or args in (['node','status'], ['node','open'])):
-        raise SystemExit('Use: run | run -r ID | run node status | run node open | run stop-all')
+    if not (not args or (args[:2] == ['node','attach'] and len(args) <= 3) or args in (['node','status'], ['node','open'])):
+        raise SystemExit('Use: run | run node attach [ID or name] | run node status | run node open | run stop-all')
     if args != ['node','status']:
         with (home / 'start.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)

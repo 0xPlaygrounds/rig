@@ -2,6 +2,7 @@
 import fcntl
 import os
 import pty
+import re
 import select
 import struct
 import signal
@@ -11,7 +12,7 @@ import time
 
 
 class Terminal:
-    def __init__(self, package, *args):
+    def __init__(self, package, *args, choose=None, measure=False):
         started = time.monotonic()
         self.pid, self.fd = pty.fork()
         if not self.pid:
@@ -20,7 +21,14 @@ class Terminal:
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 32, 120, 0, 0))
             os.execve(package / 'run', ['run', *args], {'TERM':'xterm-256color', 'LANG':'C.UTF-8'})
         os.set_inheritable(self.fd,False)
+        if choose is not None:
+            choices=self.until(b'Session number:')
+            choice=re.search(rb'(?m)^([0-9]+): '+re.escape(choose.encode())+rb' ',choices)
+            assert choice, choices
+            os.write(self.fd,choice.group(1)+b'\r')
         self.until(b'qwen3')
+        if not measure:
+            return
         self.frame = time.monotonic()-started
         os.write(self.fd,b'Z')
         self.until(b'Z')
@@ -37,7 +45,7 @@ class Terminal:
                 except OSError:
                     break
                 if marker in data:
-                    return
+                    return data
         raise RuntimeError((marker, data[:480], data[-680:]))
 
     def close(self):
