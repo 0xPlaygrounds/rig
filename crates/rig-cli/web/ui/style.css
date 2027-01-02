@@ -210,10 +210,10 @@ pre, code, .tool { font-variant-ligatures: none; }
 #kin [data-state=Waiting] .mark, #kin [data-state=Failed] .mark { color: var(--warm); font-weight: 700; }
 
 /* line.js: the files after @. */
-#files { max-height: calc(8 * var(--row)); }
-#files > div { padding: 0 1ch 0 3ch; line-height: var(--row); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--grey); cursor: pointer; }
-#files > [aria-selected=true] { background: var(--band); color: var(--text); }
-@media (any-pointer: coarse) { #files > div { line-height: calc(1.6 * var(--row)); } #kin button { height: calc(1.4 * var(--row)); } }
+#paths { max-height: calc(8 * var(--row)); }
+#paths > div { padding: 0 1ch 0 3ch; line-height: var(--row); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--grey); cursor: pointer; }
+#paths > [aria-selected=true] { background: var(--band); color: var(--text); }
+@media (any-pointer: coarse) { #paths > div { line-height: calc(1.6 * var(--row)); } #kin button { height: calc(1.4 * var(--row)); } }
 /* Running work */
 .tool .progress, .tool .ended { color: var(--text); }
 .tool .printing { max-height: calc(6 * var(--row)); overflow: auto; white-space: pre-wrap; display: flex; flex-direction: column-reverse; }
