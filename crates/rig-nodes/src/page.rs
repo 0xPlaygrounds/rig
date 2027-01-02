@@ -364,7 +364,7 @@ impl View {
             }
             (AgentState::Working, Some(tool)) => ("Working", format!("runs {tool}")),
             (AgentState::Working, None) => ("Working", "working".to_owned()),
-            (AgentState::Asking, _) => ("Waiting", "asks you, at the machine".to_owned()),
+            (AgentState::Asking, _) => ("Waiting", "asks you".to_owned()),
             (AgentState::Done, _) => ("Done", "done".to_owned()),
             (AgentState::Stopped, _) => ("Stopped", "stopped".to_owned()),
             (AgentState::Failed, _) => ("Failed", "failed".to_owned()),

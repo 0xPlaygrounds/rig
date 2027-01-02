@@ -53,7 +53,16 @@ pub struct Cursor {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionCommand {
     Commands,
-    Run { line: String },
+    Run {
+        line: String,
+    },
+    Question,
+    Answer {
+        question: String,
+        #[serde(default)]
+        choices: Vec<String>,
+        text: Option<String>,
+    },
 }
 
 impl SessionCommand {
@@ -61,11 +70,12 @@ impl SessionCommand {
     pub fn capability(&self) -> u64 {
         match self {
             Self::Commands | Self::Run { .. } => 1,
+            Self::Question | Self::Answer { .. } => 8,
         }
     }
 
     pub fn reads(&self) -> bool {
-        matches!(self, Self::Commands)
+        matches!(self, Self::Commands | Self::Question)
     }
 }
 

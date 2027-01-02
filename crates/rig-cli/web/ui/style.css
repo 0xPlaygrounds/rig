@@ -149,3 +149,9 @@ pre { margin: var(--row) 0; padding: 0 1ch; background: var(--bar); border-left:
 .session-command { display: grid; grid-template-columns: 1fr auto auto; gap: 1ch; padding: 1ch var(--edge); }
 .session-command input { min-width: 0; color: var(--warm); }
 .session-command .reply { grid-column: 1 / -1; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.session-question { padding: 1ch var(--edge); overflow-wrap: anywhere; }
+.session-question .title, .session-question button { color: var(--warm); font-weight: bold; }
+.session-question .body { color: var(--grey); white-space: pre-wrap; }
+.session-question label { display: block; cursor: pointer; }
+.session-question input:not([type]), .session-question textarea { display: block; width: 100%; background: var(--band); }

@@ -1,4 +1,5 @@
 //! Session commands run on the owning app's thread, against its current plugins.
+mod questions;
 use super::*;
 use bevy_ecs::message::Messages;
 use rig_harness::rig_ecs::agent::NoticeLevel;
@@ -48,6 +49,7 @@ impl Actions {
 }
 
 pub(super) fn install(app: &mut App) -> Actions {
+    questions::install(app);
     let (send, jobs) = mpsc::channel::<Job>();
     let jobs = Mutex::new(jobs);
     let mut recent = VecDeque::new();
@@ -126,6 +128,12 @@ fn invalid(text: &str) -> Reply {
 
 fn execute(world: &mut World, entity: Entity, command: &SessionCommand) -> Reply {
     match command {
+        SessionCommand::Question => questions::show(world, entity),
+        SessionCommand::Answer {
+            question,
+            choices,
+            text,
+        } => questions::answer(world, entity, question, choices, text.as_deref()),
         SessionCommand::Commands => {
             let mut commands: Vec<_> = world
                 .query::<(&Name, &SlashCommand)>()

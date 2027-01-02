@@ -132,3 +132,22 @@ printf '%s\n' '{"op":"run","line":"/help"}' | rig node json --node "$machine" ca
 Each command has `name` (including the slash), `help`, and `args` (whether
 it accepts text). `notices` contains immediate replies, not the eventual
 result of background work. A lost reply may leave the result uncertain.
+
+## Questions
+
+`await rig.call(target, {op:'question'})` returns `question`, null or the oldest
+open question, with `id`, `title`, `text`, `choices` (id and label), `free`,
+`multiple`, `inline`, `multiline`, `initial` and `allowed`. Send the question ID
+and the chosen IDs, not their labels. An expired question is never answered.
+
+```js
+await rig.call(target, {op:'answer', question:id, choices:['yes'], text:'Once'})
+```
+
+```sh
+printf '%s\n' '{"op":"question"}' | rig node json call "$session" "$agent"
+```
+
+A question holding a call can only be answered at the terminal unless you
+write `tool_approvals = true` under `[page]` by hand in the session machine's
+`settings.toml`. This lets every installed page and paired script answer it.

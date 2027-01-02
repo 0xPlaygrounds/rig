@@ -3,7 +3,9 @@
 // of both. To add one, write the file and name it here.
 
 import { sessionCommands } from './commands.js'
+import { questions } from './questions.js'
 
 export const parts = [
   sessionCommands,
+  questions,
 ]
