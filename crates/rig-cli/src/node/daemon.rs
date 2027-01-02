@@ -270,15 +270,6 @@ impl Desk {
         });
         Ok(Reply::Starting)
     }
-    /// `row` with what this home knows of the session by now.
-    fn known(&self, mut row: SessionRow) -> SessionRow {
-        if let Ok(id) = row.id.parse() {
-            let session = self.launcher.home().session(&id);
-            row.name = session.name().ok().flatten();
-            row.first = meta(&session).title;
-        }
-        row
-    }
     /// Refresh live agent lists concurrently. A stalled session must not hide
     /// the others or make the page throw away its drafts.
     async fn sessions(&self, peer: &str) -> Vec<SessionRow> {
