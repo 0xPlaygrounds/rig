@@ -168,6 +168,10 @@ fn execute(world: &mut World, entity: Entity, command: &SessionCommand) -> Reply
             Reply::Command(json!({"ok":line::complete(world, entity, text)}))
         }
         SessionCommand::Writing => Reply::Command(json!({"ok":line::writing(world)})),
+        SessionCommand::Keep { text } => match line::keep(world, text) {
+            Ok(()) => Reply::Command(json!({"ok":{}})),
+            Err(_) => Reply::Rejected(Reject::Unsaved),
+        },
         SessionCommand::Unsent { newest } => {
             Reply::Command(json!({"ok":line::unsent(world, entity, *newest)}))
         }

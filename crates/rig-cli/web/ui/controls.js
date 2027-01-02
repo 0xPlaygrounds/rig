@@ -164,7 +164,6 @@ export function controls(page, commands, hear, prefix) {
     ['a', 'next that needs you', () => show(needs()), () => !needs() && 'Nobody needs you now.'],
     ['Backspace', 'last shown', () => show(previous()), () => !previous() && 'There was none before.'],
     ['n', 'new session', () => { start(); choices() }],
-    ['t', 'new agent in this session', () => act('fresh'), absent],
     ['x', 'close this agent', () => act('close'), absent],
     ['E', 'end the whole session', () => act('end'), absent],
     ['f', 'foxes', hear.foxes, null, 'Foxes'],
@@ -208,10 +207,7 @@ export function controls(page, commands, hear, prefix) {
     if (!menu.hidden && !menu.contains(event.target)) shut()
     if (menu.hidden) field = launch.contains(event.target) ? folder : null
   }, true)
-  const all = () => {
-    const extra = commands()
-    return [...extra.some(one => one.key === 't') ? own.filter(one => one.key !== 't') : own, ...extra]
-  }
+  const all = () => [...own, ...commands()]
   function draw() {
     const groups = Map.groupBy(all(), one => one.group ?? 'This page')
     rows = []
@@ -272,5 +268,5 @@ export function controls(page, commands, hear, prefix) {
     event.stopImmediatePropagation()
   }, true)
   $('menu').onclick = () => open()
-  return { send, arrivals, comes, leads, menu: open, commands: all, end: () => command('E'), commandsChanged() { if (!menu.hidden) draw() } }
+  return { send, arrivals, comes, leads, menu: open, commands: all, end: () => command('E'), fresh: () => act('fresh'), commandsChanged() { if (!menu.hidden) draw() } }
 }

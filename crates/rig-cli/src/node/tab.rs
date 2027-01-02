@@ -776,6 +776,10 @@ async fn call(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, Stat
         target,
         request,
     } = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    // Words that no model got are their agent's draft before the page knows, as it can be
+    // gone by then, or with another agent.
+    let takes_back = request.get("op").and_then(Value::as_str) == Some("unsent");
+    let back = target.clone().filter(|_| takes_back);
     let (router, target) = {
         let inner = tab.lock();
         if !allowed(&inner, headers) {
@@ -813,7 +817,29 @@ async fn call(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, Stat
         };
         (inner.choice.clone(), target)
     };
-    let answer = router.invoke(target, id, page, request).await;
+    let answer = match back {
+        None => router.invoke(target, id, page, request).await,
+        Some(key) => {
+            let mut tries = 0..4;
+            loop {
+                let (target, id, page) = (target.clone(), id.clone(), page.clone());
+                let answer = router.invoke(target, id, page, request.clone()).await;
+                // The owner has no more of them, and says again what the same call gave.
+                let why = answer.as_ref().ok().and_then(|it| it.pointer("/error/why"));
+                if why.and_then(Value::as_str) == Some("uncertain") && tries.next().is_some() {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+                let texts = answer.as_ref().ok().and_then(|it| it.pointer("/ok/texts"));
+                let texts = texts.and_then(Value::as_array).into_iter().flatten();
+                let texts: Vec<_> = texts.filter_map(Value::as_str).collect();
+                let mut inner = tab.lock();
+                inner.page.takes_back(&key, &texts);
+                inner.keep();
+                break answer;
+            }
+        }
+    };
     tab.stirred.notify_one();
     match answer {
         Ok(answer) => Ok(answer),

@@ -109,6 +109,10 @@ pub enum SessionCommand {
     /// What the line to write in goes by: the person's own keys, and what they
     /// wrote before in this project, the newest last.
     Writing,
+    /// Puts a draft that the person threw away in the history of the project.
+    Keep {
+        text: String,
+    },
     /// Gives back words of a person that no model got, and that none gets then: all that
     /// wait for the agent or that a stopped turn left over, or the `newest` alone.
     Unsent {
@@ -164,6 +168,7 @@ impl SessionCommand {
             | Self::TerminalSize { .. } => 32,
             Self::Tree | Self::Complete { .. } | Self::Writing => 2,
             Self::Unsent { .. } => 2048,
+            Self::Keep { .. } => 32768,
             Self::Work => 64,
             Self::Picker | Self::Choose { .. } | Self::Cancel { .. } => 4,
             Self::Status => 1024,

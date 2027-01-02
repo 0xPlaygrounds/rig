@@ -158,7 +158,7 @@ export const mine = page => ({
 
 `page` has `target` (the key of the agent in sight), `agent`, `agents`, `rows`, `line` (the
 box to write in), `write(text, from, to)`, `send(message)`, `show(agent)`, `notice(text)`,
-`row(className, text)`, `call(target, request)` (asks the node, and is a Promise that fails with
+`put(target, text)` (before what is in the line of an agent that need not be in sight), `row(className, text)`, `call(target, request)` (asks the node, and is a Promise that fails with
 `{ text, why }`), `commandsChanged()` after a part has other commands, `$` (an element by its id) and `over(node)`, which puts something
 over the line, such as a list to choose from, and gives the function that takes it away.
 Ask it each time, as all of it changes. Its looks go into `style.css` under a name of its own.
@@ -171,10 +171,11 @@ only sent by what the person did. The names of Rig's own commands and keys stay 
 What begins with `/` stays in the line, and a list over it shows the commands
 that match by name or help. Enter and Tab complete the marked name. Enter runs
 a command whose whole name is there, or one chosen with the arrows or a click.
-Escape closes the list and keeps the words. Without a match, as for
-`/home/me`, there is no list and Enter sends the words as written. Pasting opens
-no list. Escape closes a command's reply. Commands run as the person, on the
-selected agent's own machine.
+Escape closes the list and keeps the words. Words such as `/hepl` that only look
+like a command are refused and stay in the line, and the next Enter sends them.
+A first word with another `/`, as `/home/me`, is a path and is sent at once.
+Pasting opens no list. Escape closes a command's reply. Commands run as the
+person, on the selected agent's own machine.
 
 ```js
 const { commands } = await rig.call(target, { op: 'commands' })

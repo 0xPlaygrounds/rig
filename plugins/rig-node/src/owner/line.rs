@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use bevy_ecs::prelude::*;
 use rig_harness::prelude::*;
+use rig_harness::rig_core::redact;
 use rig_harness::rig_ecs::inbox::Recalled;
 use rig_harness::rig_ecs::turn::BackgroundWork;
 use rig_harness::services::{ProjectRoot, WorkDir};
@@ -21,8 +22,8 @@ use serde_json::{Value, json};
 const FILES: usize = 20;
 const BEFORE: usize = 200;
 /// The most of one such text, and of all.
-const LONG: usize = 4 * 1024;
-const ALL: usize = 32 * 1024;
+const LONG: usize = 64 * 1024;
+const ALL: usize = 128 * 1024;
 /// How old a list of files can be before the folder is looked through again.
 const OLD: Duration = Duration::from_secs(5);
 /// Where the terminal keeps what was written in a project.
@@ -152,6 +153,21 @@ pub(super) fn writing(world: &mut World) -> Value {
     }
     before.reverse();
     json!({ "keys": keys.unwrap_or_default(), "before": before })
+}
+
+/// Puts `text` in the history of the project, as the terminal does with a draft that was thrown away.
+/// A plugin that keeps secrets out of that history has its say there. Without a terminal view
+/// secrets that [`redact`] knows by their look are masked here.
+pub(super) fn keep(world: &mut World, text: &str) -> std::io::Result<()> {
+    if world.contains_resource::<Messages<rig_tui::Sent>>() {
+        world.write_message(rig_tui::Sent(text.to_owned()));
+        return Ok(());
+    }
+    let Some(data) = world.get_resource::<PluginData>() else {
+        return Ok(());
+    };
+    let line = format!("{}\n", json!(redact::text(text.trim())));
+    data.project.append_file(HISTORY, line.as_bytes())
 }
 
 /// What a turn that was stopped left over of the person's words, by agent.

@@ -17,9 +17,11 @@ globalThis.rig = { send: message => sent.push(structuredClone(message)), listen:
   if (request.op === 'complete') {
     if (request.text.endsWith('@slow')) { globalThis.slow = (globalThis.slow ?? 0) + 1; if (slow < 3) return { items: [], more: true, start: request.text.length - 5 } }
     const all = [['src/', '@src/', true], ['src/ink.rs', '@src/ink.rs', false], ['two words.md', '@"two words.md"', false]]
+    if (request.text.endsWith('@many')) return { more: false, start: request.text.length - 5, items: [...Array(18).keys()].map(n => ({ path: `many/${n}`, text: `@many/${n}`, folder: false })) }
     const word = /@"?([^@]*)$/.exec(request.text)[1]
     return { more: false, start: request.text.lastIndexOf('@'), items: all.filter(([path]) => path.includes(word === 'slow' ? '' : word)).map(([path, text, folder]) => ({ path, text, folder })) }
   }
+  if (globalThis.old && ['commands', 'keep', 'create_agent', 'rename', 'writing'].includes(request.op)) throw { why: 'refused', text: 'This session runs an older Rig.' }
   if (request.op === 'commands' && globalThis.slowly) await new Promise(resolve => setTimeout(resolve, slowly))
   if (request.op === 'commands') return { commands: [['/help', 'Shows what there is', false], ['/model', 'Another model', true], ['/models', 'All of them', false], ['/cd', 'Goes to another home', true]].map(([name, help, args]) => ({ name, help, args })) }
   if (request.op === 'session' && request.action === 'end') return request.sure ? {} : { asks: { agents: 1, work: 0 } }
@@ -70,14 +72,26 @@ def commands(page, line):
     key('Enter')
     check('one that was gone to runs', (value(), runs()[1:]) == ('', ['/models']), (value(), runs()))
     was = prompts()
-    for words in ('/home/gsc', '/hepl', '/help me', '/model/x'):
+    for words in ('/home/gsc', '/model/x', '/tmp/plan: here?'):
         line.press_sequentially(words)
         check(f'{words}: no list, and all of it in the line', (rows.count(), value()) == (0, words), (rows.all_inner_texts(), value()))
         key('Enter')
         was.append(words)
         check(f'{words} is said as written', (value(), prompts()) == ('', was), (value(), prompts()))
+    for words, why in (('/hepl', 'Unknown command /hepl.'), ('/hepl me', 'Unknown command /hepl.'), ('/help me', '/help takes no text after it: “me”.')):
+        for again in (False, True):
+            line.press_sequentially(words)
+            key('Enter')
+            said = page.locator('#notices').inner_text()
+            check(f'{words} is refused, and stays in the line{", also when it is typed anew" if again else ""}', (value(), prompts()) == (words, was) and f'{why} Enter sends it to the model as it is.' in said, (value(), prompts(), said))
+            if not again:
+                key('Control+c')
+        key('Enter')
+        was.append(words)
+        check(f'{words} is said by the next Enter', (value(), prompts()) == ('', was), (value(), prompts()))
     line.press_sequentially('/home')
     check('one that is only told of with the word is there and not marked', '/cd' in rows.first.inner_text() and marked.count() == 0, rows.all_inner_texts())
+    key('Enter')
     key('Enter')
     was.append('/home')
     check('so Enter says the word, and the list goes', (prompts(), rows.count()) == (was, 0), prompts())
@@ -85,6 +99,7 @@ def commands(page, line):
     key('Escape')
     page.keyboard.type('d')
     check('Esc closes the list for good and keeps the words', (value(), rows.count()) == ('/mod', 0), value())
+    key('Enter')
     key('Enter')
     was.append('/mod')
     check('and then Enter says them', prompts() == was, prompts())
@@ -105,6 +120,120 @@ def commands(page, line):
     key('Escape')
     line.click()
     key('Control+c')
+
+
+
+def words(page, line):
+    """Nothing that somebody wrote is lost by a quick hand."""
+    key, value = page.keyboard.press, line.input_value
+    names = page.locator('#agents button:visible')
+    said = [{'kind': 'user', 'id': '1', 'text': 'sent'}, {'kind': 'waiting', 'id': '2', 'text': 'for later'}]
+    chat = lambda rows: page.evaluate('message => hear([message])', {'t': 'chat', 'target': 'a', 'rows': rows, 'first': 0, 'place': '', 'pending': []})
+    names.first.click()
+    line.click()
+    chat(said)
+    key('Control+c')
+    page.evaluate("globalThis.waiting = ['for later']; globalThis.lag = 300")
+    key('ArrowUp')
+    key('F7')
+    page.keyboard.type('of the second')
+    page.wait_for_timeout(600)
+    check('what was taken back is not written to another agent', value() == 'of the second', value())
+    kept = page.evaluate("sent.findLast(it => it.t === 'draft' && it.target === 'a')?.text")
+    check('but is the draft of its own', kept == 'for later', kept)
+    key('Control+c')
+    names.first.click()
+    check('and in its line', value() == 'for later', value())
+    page.evaluate('globalThis.lag = 0')
+    chat(said[:1])
+    key('Control+c')
+    line.press_sequentially('a long thought')
+    key('Control+j')
+    line.press_sequentially('of two lines')
+    key('Control+c')
+    key('Control+p')
+    thought = 'a long thought\nof two lines'
+    check('Ctrl+C keeps a draft where Ctrl+P finds it', value() == thought, value())
+    check('and it is kept in the project', page.evaluate("asked.findLast(([, it]) => it.op === 'keep' && it.text.startsWith('a long'))") == ['a', {'op': 'keep', 'text': thought}])
+    key('Control+n')
+    line.press_sequentially('half')
+    key('Control+p')
+    line.press_sequentially(', changed')
+    key('Control+c')
+    found = []
+    for _ in range(3):
+        key('Control+p')
+        found.append(value())
+    check('so is one that stood behind another, and that one as it was changed', found[:2] == [thought + ', changed', 'half'], found)
+    for _ in range(3):
+        key('Control+n')
+    check('and the line is empty again', value() == '', value())
+
+
+
+ALONE = [{'t': 'world', 'nodes': [], 'agents': [agent('a', 'main', 1)], 'companion': None}, {'t': 'chat', 'target': 'a', 'rows': [], 'first': 0, 'place': '', 'pending': []}]
+
+
+def touches(browser, url):
+    """A finger takes what it is lifted from, and one that moves only scrolls."""
+    context = browser.new_context(viewport={'width': 1000, 'height': 560}, has_touch=True)
+    page = context.new_page()
+    page.add_init_script(RIG)
+    page.goto(url)
+    page.wait_for_function('() => !!globalThis.hear')
+    page.evaluate('messages => hear(messages)', ALONE)
+    line, rows = page.locator('#line textarea:visible'), page.locator('#paths > div')
+    for words, taken in (('see @many', 'see @many/3 '), ('/', None)):
+        line.press_sequentially(words)
+        page.wait_for_selector('#paths > div')
+        before = rows.count()
+        # Only Chromium lets a trial move a finger.
+        if browser.browser_type.name == 'chromium':
+            cdp = context.new_cdp_session(page)
+            box = rows.nth(3).bounding_box()
+            at = lambda dy: [{'x': box['x'] + 50, 'y': box['y'] + 8 - dy}]
+            cdp.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': at(0)})
+            for dy in (10, 25, 40, 55, 70, 85):
+                page.wait_for_timeout(30)
+                cdp.send('Input.dispatchTouchEvent', {'type': 'touchMove', 'touchPoints': at(dy)})
+            cdp.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+            page.wait_for_timeout(300)
+            scrolled = page.evaluate("document.querySelector('#paths')?.scrollTop")
+            check(f'a finger scrolls the list after {words}, and takes nothing', line.input_value() == words and rows.count() == before and scrolled, (line.input_value(), rows.count(), scrolled))
+        if taken:
+            rows.nth(3).tap()
+            check('a tap takes what it is on, and the line has the keys', (line.input_value(), page.evaluate('document.activeElement.tagName')) == (taken, 'TEXTAREA'), line.input_value())
+            page.keyboard.press('Control+c')
+    context.close()
+
+
+def oldest(browser, url):
+    """A session of an older Rig: what somebody types for a form that it has not is for no model."""
+    page = browser.new_page()
+    page.add_init_script(RIG + 'globalThis.old = true')
+    page.goto(url)
+    page.wait_for_function('() => !!globalThis.hear')
+    page.evaluate('messages => hear(messages)', ALONE)
+    page.wait_for_timeout(200)
+    line, key = page.locator('#line textarea:visible'), page.keyboard.press
+    said = lambda: page.evaluate("sent.filter(it => it.t === 'prompt').map(it => it.text)")
+    line.press_sequentially('hold my draft: ')
+    for command in 'rmTt':
+        key('Control+b')
+        key(command)
+        page.keyboard.type('SprintReview')
+        key('Enter')
+        if command != 'T':
+            over = page.locator('.over')
+            check(f'{command} says that the session is too old', 'older Rig' in over.inner_text(), over.inner_text())
+            check(f'{command} keeps what was typed on', over.locator('input').first.input_value() == 'SprintReview')
+        key('Escape')
+        check(f'after {command} the draft is as it was, and nothing was said', (line.input_value(), said()) == ('hold my draft: ', []), (line.input_value(), said()))
+    key('Control+c')
+    line.press_sequentially('/model')
+    key('Enter')
+    check('/model is not said to it, and stays', (line.input_value(), said()) == ('/model', []) and 'older Rig' in page.locator('#notices').inner_text(), (line.input_value(), said()))
+    page.close()
 
 
 def ends(page):
@@ -200,15 +329,15 @@ with sync_playwright() as play:
         page.keyboard.press('Enter')
         page.wait_for_function("document.querySelectorAll('#paths > div').length > 0")
         check('a folder is gone into', value() == '@src/', value())
-        page.keyboard.press('Escape'); page.keyboard.press('Control+c')
+        page.keyboard.press('Escape'); line.fill('')
         line.press_sequentially('me@home.org')
         page.wait_for_timeout(200)
         check('an address is no file', page.locator('#paths').count() == 0)
-        page.keyboard.press('Control+c')
+        line.fill('')
         line.press_sequentially('@slow')
         page.wait_for_selector('#paths > div')
         check('a folder that takes long is asked again', page.evaluate('slow') >= 3)
-        page.keyboard.press('Escape'); page.keyboard.press('Control+c')
+        page.keyboard.press('Escape'); line.fill('')
 
         line.press_sequentially('one')
         page.keyboard.press('Control+j')
@@ -216,19 +345,19 @@ with sync_playwright() as play:
         check('Ctrl+J begins a new line', value() == 'one\ntwo', value())
         page.keyboard.press('Control+p')
         check('in the last line Ctrl+P is not yet what was before', value() == 'one\ntwo', value())
-        page.keyboard.press('Control+c')
+        line.fill('')
         line.press_sequentially('mine')
         seen = []
         for _ in range(4):
             page.keyboard.press('Control+p'); seen.append(value())
-        check('Ctrl+P goes back: this conversation, then the project, each once', seen[:3] == ['oldest', 'said here', 'older\nof two lines'] , seen)
+        check('Ctrl+P goes back: this conversation, then the project, each once', seen[0].startswith('see @src') and seen[1:] == ['oldest', 'said here', 'older\nof two lines'], seen)
         for _ in range(4):
             page.keyboard.press('Control+n')
         check('and Ctrl+N comes back to what was being written', value() == 'mine', value())
-        page.keyboard.press('Control+c')
+        line.fill('')
         page.keyboard.press('ArrowUp')
-        check('Up does the same in an empty line', value() == 'oldest', value())
-        page.keyboard.press('Control+c')
+        check('Up does the same in an empty line', value() == seen[0], value())
+        line.fill('')
         chat = lambda *rows: page.evaluate('message => hear([message])', {'t': 'chat', 'target': 'a', 'rows': [{'kind': kind, 'id': str(i), 'text': text} for i, (kind, text) in enumerate(rows)], 'first': 0, 'place': '', 'pending': []})
         world(page, agent('a', 'main', 1, state='Working', turn='t1'), agent('b', 'second', 2))
         for key in ('s', 'Shift+KeyT', 'Shift+KeyA', 'r', 't', 'send'):
@@ -255,7 +384,7 @@ with sync_playwright() as play:
         page.keyboard.press('Escape')
         page.wait_for_function("() => sent.some(it => it.t === 'stop')")
         check('Esc gives the others back, before what is there, and then stops that turn', value() == 'first\n\nsecond' and page.evaluate("sent.findLast(it => it.t === 'stop').turn") == 't1', value())
-        page.keyboard.press('Control+c'); page.evaluate("sent.length = 0; globalThis.waiting = ['late']; globalThis.lag = 1500")
+        line.fill(''); page.evaluate("sent.length = 0; globalThis.waiting = ['late']; globalThis.lag = 1500")
         chat(('user', 'go'), ('waiting', 'late'))
         page.keyboard.press('Escape')
         page.wait_for_function("() => sent.some(it => it.t === 'stop')", timeout=1300)
@@ -264,7 +393,7 @@ with sync_playwright() as play:
         check('and its words come back all the same', value() == 'late', value())
         page.evaluate('globalThis.lag = 0')
         chat(('user', 'go'))
-        page.keyboard.press('Control+c'); page.evaluate('sent.length = 0')
+        line.fill(''); page.evaluate('sent.length = 0')
         page.keyboard.press('Escape')
         check('with nothing that waits Esc stops at once', page.evaluate("sent.some(it => it.t === 'stop')"))
         world(page, agent('a', 'main', 1), agent('b', 'second', 2))
@@ -272,7 +401,7 @@ with sync_playwright() as play:
         page.keyboard.press('ArrowLeft'); page.keyboard.press('ArrowLeft')
         told = page.evaluate("sent.findLast(it => it.t === 'draft')")
         check('Rig is told where the caret is', told['at'] == 5 and told['text'] == 'a draft', told)
-        page.keyboard.press('Control+c')
+        line.fill('')
         again = open_.new_page()
         again.add_init_script(RIG)
         again.goto(page.url)
@@ -309,10 +438,11 @@ with sync_playwright() as play:
             check('files come as soon as they are', True)
         except Exception as error:
             check('files come as soon as they are', False, str(error)[:120])
-        early.keyboard.press('Escape'); early.keyboard.press('Control+c'); early.keyboard.press('ArrowUp')
+        early.keyboard.press('Escape'); box.fill(''); early.keyboard.press('ArrowUp')
         early.wait_for_timeout(300)
         check('and so does what was written before', box.input_value() == 'older\nof two lines', box.input_value())
         early.close()
+        words(page, line)
         commands(page, line)
         ends(page)
         many = open_.new_page(viewport={'width': 1000, 'height': 560}, has_touch=True)
@@ -357,6 +487,8 @@ with sync_playwright() as play:
         check('not who comes back to the window', not waits(lambda: tells("dispatchEvent(new FocusEvent('blur')), dispatchEvent(new FocusEvent('focus'))")))
         check('and no focus within the page counts', waits(lambda: tells("document.querySelector('#menu').focus()")))
         many.close()
+        touches(open_, page.url)
+        oldest(open_, page.url)
         quick = open_.new_page()
         quick.add_init_script(RIG + 'globalThis.slowly = 700')
         quick.goto(page.url)

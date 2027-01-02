@@ -19,8 +19,15 @@ export function create(page) {
     const cancel = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Cancel', onclick: close })
     const error = page.row('error', '')
     panel.append(`New agent on ${page.agent.node}`, name, folder, submit, cancel, error)
+    const plain = 'This session runs an older Rig, where a new agent gets no name or directory.'
+    if (page.older.has(target)) error.textContent = `${plain} Enter starts one.`
     submit.onclick = async () => {
       if (active !== opened || target !== page.target || submit.disabled) return
+      if (page.older.has(target)) {
+        if (name.value.trim() || folder.value.trim()) { error.textContent = `${plain} Leave both empty.`; return }
+        close()
+        return page.fresh()
+      }
       submit.disabled = true
       const still = asked()
       try {
@@ -40,7 +47,5 @@ export function create(page) {
   function mark() {
     if (active && active.target !== page.target) active.close()
   }
-  const commands = [{ key: 't', name: 'new agent in this session', group: 'Sessions', does: open }]
-  // An older session takes no name or folder. There the window's own command makes a plain one.
-  return { get commands() { return page.older.has(page.target) ? [] : commands }, mark }
+  return { commands: [{ key: 't', name: 'new agent in this session', group: 'Sessions', does: open }], mark }
 }

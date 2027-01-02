@@ -706,6 +706,24 @@ impl Page {
         })
     }
 
+    /// Puts `texts`, which the agent with this key no longer has, before what is
+    /// typed for it. Done twice it is there once.
+    pub fn takes_back(&mut self, key: &str, texts: &[&str]) {
+        let letters = self.desk.all.entry(key.to_owned()).or_default();
+        let words = texts.join("\n\n");
+        if words.trim().is_empty() || letters.draft.starts_with(&words) {
+            return;
+        }
+        letters.caret = None;
+        letters.draft = match letters.draft.trim() {
+            "" => words,
+            _ => format!("{words}\n\n{}", letters.draft),
+        };
+        if let Some(view) = self.views.iter().find(|view| view.key == key) {
+            letters.name = view.row.title.clone();
+        }
+    }
+
     /// Asks everything anew, as about once a second.
     pub fn round(&mut self) {
         for session in &mut self.sessions {
