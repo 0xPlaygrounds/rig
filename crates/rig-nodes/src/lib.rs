@@ -522,6 +522,10 @@ pub struct SessionRow {
     pub incarnation: String,
     pub pid: u32,
     pub agents: Vec<AgentRow>,
+    /// The owner's [`SessionCommand::capability`] bits. Zero means none, `None` means
+    /// the listing node did not report them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commands: Option<u64>,
     /// What the person named it.
     #[serde(default)]
     pub name: Option<String>,

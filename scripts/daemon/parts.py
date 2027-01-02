@@ -240,8 +240,11 @@ def oldest(browser, url):
     page.goto(url)
     page.wait_for_function('() => !!globalThis.hear')
     page.evaluate('messages => hear(messages)', ALONE)
-    page.evaluate('message => hear([message])', {'t': 'world', 'nodes': [], 'agents': [agent('a', 'main', 1), agent('b', 'second', 2)], 'companion': None})
+    knows = lambda commands: page.evaluate('message => hear([message])', {'t': 'world', 'nodes': [], 'agents': [agent('a', 'main', 1, **commands), agent('b', 'second', 2, commands=0)], 'companion': None})
+    page.evaluate('asked.length = 0')
+    knows({'commands': 0})
     page.wait_for_timeout(200)
+    check('a session that has no commands is not asked for them', not page.evaluate("asked.some(([, it]) => it.op === 'commands')"))
     line, key = page.locator('#line textarea:visible'), page.keyboard.press
     said = lambda: page.evaluate("sent.filter(it => it.t === 'prompt').map(it => it.text)")
     line.press_sequentially('hold my draft: ')
@@ -278,6 +281,20 @@ def oldest(browser, url):
     page.locator('#agents button:visible').first.click()
     key('Control+p')
     check('but at its own', line.input_value() == 'OnlyHere', line.input_value())
+    # It refuses once all the same, or nobody tells what it knows.
+    for what, commands in (('all', {'commands': 65535}), ('what nobody tells', {})):
+        line.fill('')
+        knows(commands)
+        page.wait_for_timeout(100)
+        key('Control+b')
+        key('r')
+        check(f'one that knows {what} and refuses its commands still has its form', page.locator('.agent-profile').count() == 1 and page.locator('.too-old').count() == 0)
+        key('Escape')
+        line.click()
+        line.press_sequentially('/model')
+        key('Enter')
+        page.wait_for_timeout(100)
+        check('and /model is kept there', (line.input_value(), said()) == ('/model', []) and 'not known' in page.locator('#notices').inner_text(), (line.input_value(), said(), page.locator('#notices').inner_text()))
     page.close()
 
 

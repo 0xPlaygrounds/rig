@@ -4,10 +4,15 @@ import { form } from './list.js'
 
 export const older = page => {
   let close
-  /** Whether the agent in sight is in such a session. Then that is said, and what is typed next goes nowhere. */
-  page.tooOld = () => {
+  /** Whether the session of `target` says that it knows nothing of what has the bit `of`, such as 1 for its commands. What its node does not tell is asked, and one refusal says nothing about the rest. */
+  page.lacks = (target, of = 1) => {
+    const knows = page.agents.find(agent => agent.target === target)?.commands
+    return knows !== undefined && !(knows & of)
+  }
+  /** Whether that is so of the agent in sight. Then that is said, and what is typed next goes nowhere. */
+  page.tooOld = of => {
     const { target } = page
-    if (!page.older.has(target)) return false
+    if (!page.lacks(target, of)) return false
     close?.()
     const panel = page.row('too-old', '')
     const field = Object.assign(document.createElement('input'), { ariaLabel: 'Not sent', placeholder: 'What you type here is not sent' })

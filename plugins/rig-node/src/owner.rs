@@ -203,6 +203,7 @@ pub(super) fn install(app: &mut App) {
                     return Ok(());
                 }
                 let row = SessionRow {
+                    commands: None,
                     id: session.clone(),
                     start: start.clone(),
                     incarnation: incarnation.clone(),

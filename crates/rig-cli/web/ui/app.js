@@ -542,8 +542,6 @@ const page = {
   notice: text => hear.notice({ text }),
   /** Sends what is in the line, as Enter does. */
   submit: () => submit(target),
-  /** The agents whose sessions run a Rig from before `call`, as their first answer shows. */
-  older: new Set(),
   /** Puts `node` over the line to write in, until the function that it gives is called. */
   over(node) {
     node.classList.add('over')

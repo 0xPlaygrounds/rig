@@ -175,6 +175,11 @@ only sent by what the person did. The names of Rig's own commands and keys stay 
 
 ## Session commands
 
+An agent in `world` has `commands`, the bits of what its session understands
+(`SessionCommand::capability` in `rig-nodes`), if its node tells them.
+`page.lacks(target, bit)` says whether one is missing. A refused call says
+nothing about the others.
+
 What begins with `/` stays in the line, and a list over it shows the commands
 that match by name or help. Enter and Tab complete the marked name. Enter runs
 a command whose whole name is there, or one chosen with the arrows or a click.

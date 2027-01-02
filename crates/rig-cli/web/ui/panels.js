@@ -31,7 +31,7 @@ export function panels(page) {
   let active
   function open(name) {
     active?.close()
-    if (page.tooOld()) return
+    if (page.tooOld(name === 'plugins' ? 16384 : 1)) return
     const target = page.target
     if (name === 'plugins' && !target) return page.notice('Choose a running agent to change plugins.')
     let timer

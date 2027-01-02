@@ -12,7 +12,6 @@ globalThis.rig = {
   send: message => sent.push(structuredClone(message)),
   call: async (target, request) => {
     asked.push([target, JSON.parse(JSON.stringify(request))])
-    if (request.op === 'commands' && globalThis.simulateOlderOwner) throw { why: 'refused' }
     if (request.op === 'writing') return { keys: {}, before: [] }
     if (request.op === 'model_options') return { effort: 'low', efforts: ['low', 'high'] }
     if (request.op === 'commands') return { commands: [{ name: '/echo', args: true, help: 'What to repeat' }] }
@@ -236,13 +235,11 @@ def main():
             page = browser.new_page(reduced_motion='reduce')
             page.set_default_timeout(5000)
             page.on('pageerror', lambda error: errors.append(str(error)))
-            if trial == fresh:
-                page.add_init_script('globalThis.simulateOlderOwner = true')
             page.add_init_script(RIG)
             page.goto(f'http://127.0.0.1:{server.server_port}/index.html')
             page.wait_for_function('() => !!globalThis.hear')
             page.evaluate('messages => hear(messages)', [
-                dict(t='world', nodes=[dict(name='here', why=None)], agents=[agent(i) for i in range(1, 12)], companion=None),
+                dict(t='world', nodes=[dict(name='here', why=None)], agents=[{**agent(i), **(dict(commands=0) if trial == fresh else {})} for i in range(1, 12)], companion=None),
                 dict(t='chat', target='a1', rows=[], first=0, place='', pending=[]),
             ])
             trial(page)

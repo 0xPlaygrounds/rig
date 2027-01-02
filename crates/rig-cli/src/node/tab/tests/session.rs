@@ -122,6 +122,7 @@ impl Running {
                 return;
             };
             let row = SessionRow {
+                commands: None,
                 first: None,
                 folder: None,
                 fox: None,
@@ -190,6 +191,7 @@ impl Running {
         let Ok(Ok(Reply::Sessions(rows))) = self.runtime.block_on(asked) else {
             return Vec::new();
         };
+        assert!(rows.iter().all(|row| row.commands == Some(0)));
         let agents = rows.into_iter().flat_map(|row| row.agents);
         agents.map(|agent| agent.about.is_some()).collect()
     }

@@ -9,22 +9,24 @@ export function sessionCommands(page) {
   const menus = pickers(page)
   page.checkPicker = menus.check
   const commands = []
-  let current, close, request, known
-  /** Nothing once the commands of the agent in sight are known, and until then what settles as they are. An older session has none. */
+  let current, close, request, known, lacks
+  /** Nothing once the commands of the agent in sight are known, and until then what settles as they are. A session that says it has none is not asked. */
   page.commandsCome = () => known ? null : request ?? load(page.target)
   function mark() {
     if (!page.call) return
     menus.mark()
     const target = page.target
-    if (current === target) return
+    const now = page.lacks(target)
+    if (current === target && lacks === now) return
     current = target
+    lacks = now
     close?.()
     commands.length = 0
     request = null
-    known = false
+    known = lacks
     page.commandsChanged()
     // Nobody asked for the list but the page itself.
-    if (target) load(target).catch(() => {})
+    if (target && !lacks) load(target).catch(() => {})
   }
   function load(target) {
     const loading = request = patient(page, { op: 'commands' }, target).then(result => {
@@ -34,13 +36,7 @@ export function sessionCommands(page) {
       }
       known = true
       page.commandsChanged()
-      page.older.delete(target)
     }, error => {
-      if (error.why === 'refused') {
-        if (request === loading) known = true
-        page.older.add(target)
-        return page.commandsChanged()
-      }
       if (request === loading) request = null
       throw error
     })
