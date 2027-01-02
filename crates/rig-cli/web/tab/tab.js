@@ -480,7 +480,7 @@ function commands(named) {
   ;[finds, chosen, find.value, find.hidden] = [named, 0, '', !named]
   menu.hidden = false
   menu.tabIndex = -1
-  // No page can take the keys from the list, and a click beside it closes it.
+  // A click beside the list is then the tab's, and closes it.
   if (live) live.frame.inert = true
   draw()
   ;(named ? find : menu).focus()
@@ -497,6 +497,8 @@ function run(one) {
   shut()
   one[2]()
 }
+// A page can take the focus at any time, in Firefox and Chromium even while it is inert. The list takes it back.
+menu.addEventListener('focusout', ({ relatedTarget }) => { if (!menu.contains(relatedTarget)) setTimeout(() => { if (!menu.hidden) (finds ? find : menu).focus() }) })
 find.oninput = () => { chosen = 0; draw() }
 menu.onkeydown = event => { if (!event.isComposing && pressed(event)) event.preventDefault() }
 /** Does what `key` means while the list is open. Whether it means anything. */
