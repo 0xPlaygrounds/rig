@@ -35,6 +35,8 @@ class Model(BaseHTTPRequestHandler):
         requests.append(turns)
         last = next((t for t in reversed(turns) if t.strip()), '')
         finish, message = 'stop', {'role': 'assistant', 'content': 'Answered ' + last}
+        if 'build on the server' in last:
+            message['content'] = 'Yes. All **214 tests** passed, and it took 3 min 12 s. Shall I publish it?'
         if 'Slow' in last:
             release.wait(120)
         if 'UseComputer' in last:
@@ -152,6 +154,39 @@ def everywhere(text):
     return [times(t, text) for t in targets]
 
 
+def shot(name):
+    time.sleep(.6)
+    sp.run(['grim', str(LAB / f'{name}-whole.png')], check=True)
+    sp.run(['grim', '-s', '2', '-g', '620,440 660x280', str(LAB / f'{name}-close.png')], check=True)
+
+
+def shots():
+    """What she looks like, as the desktop shows it."""
+    global fox
+    fox = Fox(a)
+    fox.until('her first look', lambda s: s['pick'], 60)
+    time.sleep(2)
+    shot('1-at-rest')
+    far = targets[2]
+    pick(far)
+    fox.until('the pick', lambda s: s['pick'] == far)
+    time.sleep(.5)
+    at = len(fox.seen())
+    fox.does('click 1244 684')
+    assert fox.until('the line', lambda s: s['line'], 8, at)
+    time.sleep(.7)
+    fox.does('text Is the build on the server done?')
+    shot('2-typed-line')
+    fox.does('key Return')
+    assert fox.until('the answer', lambda s: '214' in (s['said'] or ''), 40, at)
+    shot('3-answer')
+    a.ask({'unpair': 'bravo'})
+    at = fox.write('Then publish it, please.')
+    assert fox.until('not sent', lambda s: 'not sent' in (s['said'] or ''), 30, at)
+    shot('4-not-reachable')
+    print([s for s in fox.seen() if s.get('said')][-1])
+
+
 def scenario():
     global targets, fox
     pair(a, b)
@@ -168,6 +203,8 @@ def scenario():
             targets.append(dict(node=node, session=s['id'], agent=s['agents'][0]['agent']))
             starts.append(s)
     print('targets', targets)
+    if os.environ.get('SHOTS'):
+        return shots()
     # 1. Nobody picked: the first agent of the first session that came. No page, no window.
     first = a.ask({'pick': True})
     check('a first pick without a companion', first['target'] in targets[:2], first)
