@@ -43,7 +43,7 @@ const genomes = [GENES.map(name => two(INK[name])).join("")];
 while (genomes.length < 300) genomes.push(GENES.map(() => two(random())).join(""));
 const lines = genomes.map(genes => [genes, ...POSES.map(pose => hash(genes, pose))].join(" ")).join("\n") + "\n";
 if (process.argv.includes("--check")) {
-  const same = readFileSync(new URL("../../../rig-ink/cases.txt", import.meta.url), "utf8") === lines;
+  const same = readFileSync(new URL("../../rig-ink/cases.txt", import.meta.url), "utf8") === lines;
   console.log(same ? "ink.js draws every case as before" : "ink.js draws some cases differently");
   process.exitCode = same ? 0 : 1;
 } else process.stdout.write(lines);

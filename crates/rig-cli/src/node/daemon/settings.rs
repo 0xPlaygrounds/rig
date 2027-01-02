@@ -12,7 +12,8 @@ enum Call {
         name: String,
         folder: String,
     },
-    #[serde(untagged)]
+    /// A form of its own, which is asked first.
+    #[serde(skip)]
     Edit(rig_nodes::SettingsEdit),
 }
 
@@ -71,7 +72,8 @@ impl Desk {
                 _ => refused("refused", "This session cannot take that command."),
             };
         }
-        let Ok(call) = serde_json::from_value::<Call>(request) else {
+        let edit = serde_json::from_value(request.clone()).map(Call::Edit);
+        let Ok(call) = edit.or_else(|_| serde_json::from_value::<Call>(request)) else {
             return refused(
                 "invalid",
                 "This version of Rig does not recognize that call.",
@@ -168,9 +170,7 @@ pub(in crate::node) fn is_answered(op: &str) -> bool {
         let Err(why) = serde_json::from_value::<T>(json!({"op": op})) else {
             return true;
         };
-        // What the last, untagged variant says of a name that it does not know either.
-        let why = why.to_string();
-        !why.contains("unknown variant") && !why.contains("did not match any variant")
+        !why.to_string().contains("unknown variant")
     }
     knows::<Call>(op)
         || knows::<rig_nodes::SettingsEdit>(op)
