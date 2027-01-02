@@ -243,6 +243,10 @@ pub fn windowed(plugins: impl PluginGroup) -> PluginGroupBuilder {
     plugins
 }
 
+/// Built-ins a prebuilt agent can register at startup, including those now off.
+#[derive(bevy_ecs::prelude::Resource)]
+pub struct PackagedPlugins(pub &'static [&'static str]);
+
 /// `plugins` with `P` disabled, if it has `P`.
 fn without<P: Plugin>(plugins: PluginGroupBuilder) -> PluginGroupBuilder {
     if plugins.contains::<P>() {

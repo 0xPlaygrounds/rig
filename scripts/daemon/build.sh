@@ -3,6 +3,11 @@ set -euo pipefail
 : "${LAB:?}" "${GITHUB_WORKSPACE:?}" "${GITHUB_ACTIONS:?}"
 export RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
 plugins='"rig_node::RigNodePlugin"'
+features=cli,rig-cli/isolated-node
+if [ -n "${PACKED:-}" ]; then
+    features=$features,rig-cli/prebuilt-agent
+    plugins="$plugins, \"rig_basics::fast::FastPlugin\""
+fi
 if [ -n "${HELPERS:-}" ]; then
     plugins="$plugins, \"rig_basics::subagents::SubagentsPlugin\""
 fi
@@ -16,7 +21,7 @@ if [ -n "${COMPANION:-}" ]; then
     --manifest-path plugins/rig-voice/companion/Cargo.toml --features trial --target-dir target/fast
   cp target/fast/debug/rig-companion "$LAB/"
 fi
-cargo build --locked -p rig --no-default-features --features cli,rig-cli/isolated-node --bin rig
+cargo build --locked -p rig --no-default-features --features "$features" --bin rig
 cp target/debug/rig "$LAB/"
 mkdir -p "$LAB/cargo" "$LAB/lookup" "$LAB/seed/rig" "$LAB/seed/work"
 ln -s "${CARGO_HOME:-$HOME/.cargo}/registry" "$LAB/cargo/registry"

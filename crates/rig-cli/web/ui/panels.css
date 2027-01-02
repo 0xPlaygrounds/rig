@@ -64,12 +64,14 @@
 .plugins .waits .says, .plugins .waits .box { color: #f08a4b; }
 .plugins .needs { color: #ffffff !important; }
 .plugins pre.why { margin: .3rem 0; padding: 0 1ch; font: inherit; border-left: 1px solid #ff9a86; white-space: pre-wrap; overflow-wrap: anywhere; }
-.plugins .state { flex: none; display: flex; align-items: center; gap: 2ch; padding: .4rem 2ch; border-bottom: 1px solid #2c2e35; white-space: nowrap; }
-.plugins .state .much { flex: 1; color: #a3a7b1; overflow: hidden; text-overflow: ellipsis; }
+.plugins .availability { padding: .4rem 2ch; color: #ff9a86; }
+.plugins .state { flex: none; display: flex; align-items: center; gap: 2ch; padding: .4rem 2ch; border-bottom: 1px solid #2c2e35; }
+.plugins .state .much { flex: 1; color: #a3a7b1; }
 .plugins .state button { border: 1px solid #7d818c; padding: 0 1ch; }
 .plugins footer > :first-child { overflow: hidden; text-overflow: ellipsis; }
 .plugins button:disabled { cursor: default; opacity: .6; }
-.plugins .apply { flex: none; color: #000000; background: #f08a4b; padding: 0 2ch; font-weight: 700; }
+.plugins .apply { flex: none; padding: 0 2ch; color: #ffffff; }
+.plugins .apply.pending { color: #000000; background: #f08a4b; font-weight: 700; }
 
 /* --- the picker, over the line to write in */
 .picker { left: 0; right: 0; bottom: 0; max-height: 80vh; border-top: 1px solid #7d818c; }

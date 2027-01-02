@@ -72,6 +72,10 @@ impl Plugin for RebuildPlugin {
     }
 }
 
+/// A diagnosis safe to show on other machines, without paths or compiler output.
+#[derive(Resource)]
+pub struct ReloadFailure(pub &'static str);
+
 /// Where `/reload` is, for views.
 #[derive(Resource, Reflect, Clone, Debug, Default, PartialEq, Eq)]
 #[reflect(Resource, Clone, Debug, Default, PartialEq)]

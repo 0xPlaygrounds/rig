@@ -48,6 +48,7 @@ def scenario():
         assert 'SECRET_CANARY' not in json.dumps(bad)
         assert call('build', revision=bad['revision'])['ok']['build']
         wait(lambda: (call('plugins')['ok']['build'] or {}).get('failed'), 60)
+        assert 'extra plugin' in call('plugins')['ok']['build']['now']
         assert run('list')[0]['pid'] == live['pid']
         assert any(it['name'] == '/fast' for it in call('commands')['ok']['commands'])
         print('PASS', machine.name, 'failure leaves the running agent and its plugin intact')

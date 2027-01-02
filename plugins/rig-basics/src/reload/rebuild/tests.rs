@@ -12,6 +12,26 @@ use rig_harness_test_support::{MemoryStore, app_on, first_agent, run_until, scri
 use super::*;
 use crate::reload::{Channel, ReloadPlugin};
 
+#[test]
+fn remote_diagnoses_do_not_forward_the_compiler_output() {
+    for (line, reason) in [
+        ("RIG_SOURCE=/SECRET is not a rig checkout", "checkout"),
+        (
+            "/SECRET/settings.toml [[plugins.extra]] `SECRET`",
+            "extra plugin",
+        ),
+        ("error: linking with SECRET failed", "linker"),
+        ("error[E0001]: SECRET", "Rust"),
+        ("SECRET", "working agent"),
+    ] {
+        let shown = diagnosis(&[line.to_owned()]);
+        assert!(
+            shown.contains(reason) && !shown.contains("SECRET"),
+            "{shown}"
+        );
+    }
+}
+
 fn write_launcher(name: &str, body: &str) -> (PathBuf, PathBuf) {
     let dir = scratch(name);
     std::fs::create_dir_all(&dir).ok();

@@ -100,18 +100,28 @@ setting, and `needs` listing what provided it. A `branch` can turn off a
 whole group without changing its members' individual settings. Check `why`
 before disabling an essential plugin. A `turn` writes the whole batch or
 nothing. A `build` queues the session's normal rebuild and reload once idle.
+`blocked` gives the owner's reason when it cannot rebuild. In that case a
+`packaged` agent still accepts `turn` for included built-ins at the next start.
+Disable switches marked `unavailable`. A plugin another plugin provides
+can still run with its own switch off.
 
 ```js
 const before = await rig.call(target, {op: 'plugins'})
 const changes = [{id: 'rig_basics::fast::FastPlugin', on: true}]
 const saved = await rig.call(target, {op: 'turn', revision: before.revision, changes})
-await rig.call(target, {op: 'build', revision: saved.revision})
+if (!saved.blocked) await rig.call(target, {op: 'build', revision: saved.revision})
 ```
 
 Poll `plugins` for `build` (`null` when idle, otherwise `{now, failed}`).
 Cancel with `{op: 'run', line: '/reload cancel'}`. A failed build leaves
-the previous agent running. Build diagnostics stay on its machine. Building
-requires Cargo and the plugin sources there, even for a prebuilt agent.
+the previous agent running. `now` gives a safe diagnosis. Raw diagnostics
+stay on its machine. Building requires Cargo and the plugin sources there,
+even for a prebuilt agent.
+
+For `rig-cli/prebuilt-agent`, generate the agent with `rig plugin check --build`
+using every built-in the package should offer. Ship the same launcher and
+agent with only the desired start-up choices in `settings.toml`. Build-only
+extras stay registered even when omitted from the shipped file.
 
 ```sh
 printf '%s\n' '{"op":"plugins"}' | rig node json --node "$machine" call "$session" "$agent"
