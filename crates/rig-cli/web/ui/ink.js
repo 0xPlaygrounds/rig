@@ -23,7 +23,7 @@ class Pix {
 const pickOf = (list, v) => list[Math.min(list.length - 1, Math.floor(v * list.length))], lerp = (a, b, v) => a + (b - a) * v;
 const GENES = ["headW", "headH", "chin", "ruff", "earH", "earW", "earGap", "earLean", "cheek", "eye", "eyeGap", "eyeY", "mouth", "pose", "bodyW", "bodyH", "tailLen", "tailR", "tailCurl", "tails", "tip", "tone", "mark", "open", "bounce", "wag", "sleep"];
 const INK = { headW: .52, headH: .5, chin: .4, ruff: .45, earH: .6, earW: .5, earGap: .6, earLean: .5, cheek: .1, eye: .05, eyeGap: .5, eyeY: .5, mouth: .1, pose: .1, bodyW: .4, bodyH: .5, tailLen: .5, tailR: .5, tailCurl: .5, tails: .1, tip: .1, tone: .1, mark: .05, open: .1, bounce: .5, wag: .5, sleep: .5 };
-const EYES = ["block", "tall", "anime", "dot", "sleepy", "ring", "spark"], POSES = ["sit", "loaf", "stretch", "float"], MARKS = ["none", "none", "star", "scarf", "whiskers", "bell"], TIPS = ["hollow", "solid", "dots"], MOUTHS = ["dash", "w", "smile", "none"];
+const EYES = ["block", "tall", "anime", "dot", "sleepy", "ring", "spark"], POSES = ["sit", "loaf", "stretch", "float"], MARKS = ["none", "none", "diamond", "scarf", "whiskers", "bell"], TIPS = ["hollow", "solid", "dots"], MOUTHS = ["dash", "w", "smile", "none"];
 const read = g => ({ hw: lerp(7.4, 12, g.headW), hh: lerp(5.6, 8.4, g.headH), chin: lerp(.12, .42, g.chin), ruff: lerp(-.05, .5, g.ruff), eh: Math.round(lerp(7, 14, g.earH)), ew: lerp(2.9, 4.9, g.earW), eg: lerp(.5, .74, g.earGap), el: lerp(-1, 3.6, g.earLean), cheek: Math.floor(g.cheek * 2.99), eye: pickOf(EYES, g.eye), gap: lerp(.3, .58, g.eyeGap), ey: lerp(-1.6, 2, g.eyeY), mouth: pickOf(MOUTHS, g.mouth), pose: pickOf(POSES, g.pose), bw: lerp(4, 8, g.bodyW), bh: lerp(4.4, 7.4, g.bodyH), tl: Math.round(lerp(14, 26, g.tailLen)), tr: lerp(2.8, 5.4, g.tailR), tc: lerp(-.04, -.21, g.tailCurl), tn: 1 + Math.floor(g.tails ** 2 * 3.2), tip: pickOf(TIPS, g.tip), tone: Math.min(4, Math.floor(g.tone * 5)), mark: pickOf(MARKS, g.mark), open: g.open > .62, temper: { bounce: lerp(.5, 1.7, g.bounce), wag: lerp(.4, 1.8, g.wag), sleep: lerp(8, 45, g.sleep) } });
 const BOX = [58, 44], clamp11 = v => Math.max(-1, Math.min(1, v));
 
@@ -67,14 +67,14 @@ function drawInk(out, b, G) {
         else if (G.eye === "dot") { put(ex, gy, on); if (wide) { put(ex, gy - 1, on); } }
         else if (G.eye === "sleepy") { ln(-1, 0, 3); put(ex, gy + 1, on); if (wide) ln(-1, -1, 3); }
         else if (G.eye === "ring") { ln(0, -2, 2); ln(0, 1, 2); for (let j = -1; j < 1; j++) { put(ex - 1, gy + j, on); put(ex + 2, gy + j, on); } put(ex + (hx > 0 ? 1 : 0), gy - (b.look[1] > 0 ? 0 : 1), sub); }
-        else { for (const [i, j] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) put(ex + i, gy + j, on); if (wide) ln(-1, 0, 3); }
+        else { put(ex, gy - 1, on); for (const j of [0, 1]) { ln(-1, j, 3); if (!wide) put(ex, gy + j, sub); } put(ex, gy + 2, on); }
       }
       if (b.blush > .2) out.row(ex + s * 3 - (s < 0 ? 1 : 0), gy + 3, 2, b.tones[0][1]);
     }
     const nx = Math.round(x + (k ? hx * 1.6 : 0)), ny = gy + 3;
     if (b.s.hot > .5 && k) out.row(nx - 1, ny + 2 + Math.round(Math.sin(b.t * 14) * .5), 2, b.tones[0][1]);
     if (G.mouth === "dash") out.row(nx - 1, ny, 2, on); else if (G.mouth === "w") { put(nx - 2, ny, on); put(nx - 1, ny + 1, on); put(nx, ny, on); put(nx + 1, ny + 1, on); put(nx + 2, ny, on); } else if (G.mouth === "smile") { put(nx - 2, ny, on); out.row(nx - 1, ny + 1, 3, on); put(nx + 2, ny, on); }
-    if (G.mark === "star") { const at = y - G.hh + 2; for (let j = 0; j < 3; j++) out.row(nx - 2 + j, at + j, 5 - 2 * j, sub); }
+    if (G.mark === "diamond") for (let i = -2; i < 3; i++) for (const j of [Math.abs(i) - 2, 2 - Math.abs(i)]) put(nx + i, y - G.hh + 3 + j, sub);
     if (G.mark === "whiskers") for (const s of [-1, 1]) for (const j of [0, 2]) out.row(nx + s * Math.round(G.hw * .78) - (s < 0 ? 2 : 0), ny + j - 1, 3, sub);
   };
   if (asleep) {
@@ -127,7 +127,7 @@ function breed(parents, n, wild, random) {
 function traits(g) {
   const G = read(g), t = [];
   t.push(G.eh > 12 ? "tall ears" : G.eh < 9 ? "small ears" : ""); t.push({ block: "", tall: "tall eyes", anime: "anime eyes", dot: "dot eyes", sleepy: "sleepy eyes", ring: "round eyes", spark: "sparkly eyes" }[G.eye]); t.push({ sit: "", loaf: "loaf", stretch: "slim", float: "floats" }[G.pose]);
-  t.push(G.tn > 1 ? G.tn + " tails" : G.tr > 4.6 ? "fluffy tail" : ""); t.push({ star: "blaze", scarf: "scarf", whiskers: "whiskers", bell: "bell" }[G.mark] || ""); t.push(G.temper.sleep < 16 ? "naps a lot" : G.temper.bounce > 1.35 ? "bouncy" : G.temper.wag > 1.45 ? "waggy" : "");
+  t.push(G.tn > 1 ? G.tn + " tails" : G.tr > 4.6 ? "fluffy tail" : ""); t.push({ diamond: "diamond", scarf: "scarf", whiskers: "whiskers", bell: "bell" }[G.mark] || ""); t.push(G.temper.sleep < 16 ? "naps a lot" : G.temper.bounce > 1.35 ? "bouncy" : G.temper.wag > 1.45 ? "waggy" : "");
   return t.filter(Boolean).slice(0, 4).join(", ") || "classic Ink";
 }
 
