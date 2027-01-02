@@ -1,9 +1,9 @@
 //! The family of foxes of this home: each session has one of its own, which is bred when the session
 //! is first seen and kept for good.
 
+use std::io;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
-use std::{fs as files, io};
 
 use anyhow::{Context, Result, ensure};
 use rig_harness_protocol::fs;
@@ -23,9 +23,9 @@ impl Foxes {
     /// Those of `file`. One that cannot be read is put aside, for no fox is worth a node that does
     /// not start.
     pub(super) fn open(file: PathBuf) -> Self {
-        let line = match files::read(&file) {
+        let line = match fs::read(&file) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-                let _ = files::rename(&file, file.with_extension("unread"));
+                let _ = fs::rename(&file, file.with_extension("unread"));
                 Line::default()
             }),
             Err(_) => Line::default(),
@@ -81,7 +81,8 @@ impl Foxes {
                 ensure!(self.change(|line| line.like(&session, by))?, "no such fox");
                 Ok(json!(true))
             })()
-        } else if let Some(set) = asked.get("set_fox") {
+        } else {
+            let set = asked.get("set_fox")?;
             (|| {
                 let (session, fox) = (session(set)?, serde_json::from_value::<Fox>(set.clone())?);
                 let name = fox.name.trim();
@@ -98,8 +99,6 @@ impl Foxes {
                 self.change(|line| line.give(&session, fox))?;
                 Ok(json!(true))
             })()
-        } else {
-            return None;
         })
     }
 }

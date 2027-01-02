@@ -2,7 +2,7 @@ use super::*;
 
 fn scratch() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("rig-foxes-{}", uuid::Uuid::new_v4()));
-    assert!(files::create_dir_all(&dir).is_ok());
+    assert!(fs::create_dir_all(&dir).is_ok());
     dir
 }
 
@@ -23,10 +23,10 @@ fn a_session_has_its_fox_again_after_a_restart() {
     assert_eq!(all.pointer("/0/name"), Some(&json!("Ink")));
     assert_eq!(all.pointer("/1/fond"), Some(&json!(3)));
 
-    assert!(files::write(dir.join("foxes"), "{half").is_ok());
+    assert!(fs::write(dir.join("foxes"), "{half").is_ok());
     assert!(Foxes::open(dir.join("foxes")).of("one").is_some());
     assert!(dir.join("foxes.unread").exists());
-    files::remove_dir_all(dir).ok();
+    fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -58,5 +58,5 @@ fn who_steers_gets_kits_and_gives_one_to_a_session() {
         );
     }
     assert!(foxes.answer(&json!({"status":true})).is_none());
-    files::remove_dir_all(dir).ok();
+    fs::remove_dir_all(dir).ok();
 }
