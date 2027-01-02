@@ -156,6 +156,24 @@ fn the_person_picks_whom_they_talk_to_and_the_page_shows_it() {
 }
 
 #[test]
+fn the_offer_after_a_session_ends_is_not_a_change_of_partner() {
+    let mut page = page();
+    let shown = page.in_sight();
+    assert!(shown.is_some());
+    let chosen = Target {
+        session: "gone".into(),
+        ..target("b")
+    };
+    page.companion(Some(chosen.clone()));
+    page.ended(Some("Cedar".into()), shown.clone());
+    let told = page.tells();
+    let suggestion = shown.map(|(target, _)| key(&target));
+    assert!(told.iter().any(|line|matches!(line,Tell::World{companion:Some(it),ended:Some(ended),next:Some(next),..}
+        if *it==key(&chosen) && ended.get("name").and_then(serde_json::Value::as_str)==Some("Cedar") && next.get("target").and_then(serde_json::Value::as_str)==suggestion.as_deref())));
+    assert!(page.picked().is_none());
+}
+
+#[test]
 fn a_change_is_counted_from_the_first_row_the_page_has() {
     let change = |reply| {
         let mut page = page();

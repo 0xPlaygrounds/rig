@@ -512,6 +512,23 @@ impl Tab {
                 let _ = axum::serve(listener, router).await;
             }
         });
+        let watch = tab.clone();
+        let router = reach.clone();
+        runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(ROUND).await;
+                let visible = {
+                    let inner = watch.lock();
+                    inner
+                        .news
+                        .as_ref()
+                        .filter(|n| !n.is_closed())
+                        .and_then(|_| inner.page.in_sight())
+                };
+                router.settle(visible).await;
+                watch.stirred.notify_one();
+            }
+        });
         runtime.spawn(tab.clone().run(reach));
         Ok(tab)
     }
@@ -567,7 +584,6 @@ impl Tab {
         loop {
             tokio::select! {
                 _ = round.tick() => {
-                    reach.settle().await;
                     self.round();
                 }
                 () = self.stirred.notified() => {}
@@ -589,11 +605,10 @@ impl Tab {
                     }
                     goes
                 });
-                if let Some((target, _)) = inner.page.picked() {
-                    inner.choice.pick(target);
+                if let Some((target, name)) = inner.page.picked() {
+                    inner.choice.pick(target, name);
                 }
-                let now = inner.choice.now();
-                inner.page.companion(now);
+                reach.tell_page(&mut inner.page);
                 let tells = inner.page.tells();
                 notifications.tell(&self, &inner, &tells);
                 if !tells.is_empty() {
