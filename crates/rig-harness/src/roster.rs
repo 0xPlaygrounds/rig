@@ -12,13 +12,6 @@
 use crate::host::session::{MarkSaved, ResumeWithoutMessages};
 use crate::prelude::*;
 use std::collections::HashMap;
-use std::sync::LazyLock;
-
-#[doc(hidden)]
-pub const ORCHESTRATOR_SEAT: usize = 33;
-
-#[doc(hidden)]
-pub static ORCHESTRATOR_ID: LazyLock<AgentId> = LazyLock::new(|| AgentId("orchestrator".into()));
 
 /// The first live root in saved seat order, independent of the view.
 pub fn first_ordinary(world: &mut World) -> Option<Entity> {
