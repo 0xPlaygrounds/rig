@@ -24,8 +24,8 @@ jobs:
           sudo systemctl start "user@$(id -u).service"
           systemctl --user show-environment >/dev/null
           export RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
-          cargo build --manifest-path before/Cargo.toml --locked -p rig --no-default-features --features cli,rig-cli/isolated-node --bin rig --target-dir "$PWD/target"
-          cp target/debug/rig "$LAB/before"
+          cargo build --manifest-path before/Cargo.toml --locked -p rig --no-default-features --features cli,rig-cli/isolated-node --bin rig --target-dir "$LAB/before-target"
+          cp "$LAB/before-target/debug/rig" "$LAB/before"
           bash scripts/daemon/build.sh
           python3 -u scripts/daemon/scope.py || {
             journalctl --user -u 'rig-terminal-*' --no-pager -n 30
