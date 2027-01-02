@@ -1,7 +1,6 @@
 //! Local clients of the per-user node. Only `serve` owns the links.
 mod daemon;
 mod held;
-mod paint;
 mod remote;
 mod script;
 pub(crate) use held::{UNATTENDED, channel, enable_input, launch, view_control};
