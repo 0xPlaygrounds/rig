@@ -2,7 +2,7 @@ use crate::{MAX_REQUEST, Op, Reject, Reply, Request, Target};
 use anyhow::{Context, Result, ensure};
 use iroh::{
     Endpoint,
-    endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream},
+    endpoint::{Connection, RecvStream, SendStream},
 };
 #[cfg(any(test, feature = "test-utils"))]
 use iroh::{
@@ -36,8 +36,9 @@ const MAX_CONNECTIONS: usize = 20;
 const MAX_STREAMS: usize = 8;
 const MAX_REPLY: usize = 512 * 1024;
 
-fn transport() -> QuicTransportConfig {
-    QuicTransportConfig::builder()
+#[cfg(any(test, feature = "test-utils", all(unix, feature = "pairing")))]
+fn transport() -> iroh::endpoint::QuicTransportConfig {
+    iroh::endpoint::QuicTransportConfig::builder()
         .max_concurrent_uni_streams(0u32.into())
         .max_concurrent_bidi_streams((MAX_STREAMS as u32).into())
         .stream_receive_window((MAX_REPLY as u32).into())
@@ -175,6 +176,7 @@ pub struct Node {
 }
 
 impl Node {
+    #[cfg(any(test, feature = "test-utils", all(unix, feature = "pairing")))]
     fn new(endpoint: Endpoint) -> Self {
         Self {
             endpoint,
