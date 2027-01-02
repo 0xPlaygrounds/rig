@@ -516,13 +516,6 @@ const page = {
   get agents() { return agents },
   /** The rows of the conversation in sight, as Rig told them. */
   get rows() { return view?.seen.map(told => JSON.parse(told)) ?? [] },
-  unsent(agent, session) {
-    return agents.find(({ target, group }) => {
-      if (session ? group !== agent.group : target !== agent.target) return false
-      const line = box.of(target)
-      return line.value.trim() || line.uploads?.length || line.answer
-    })
-  },
   /** The line to write in, and a way to write there as the person would. */
   get line() { return target === null ? null : box.of(target) },
   write(text, from = this.line.selectionStart, to = this.line.selectionEnd) { const { line } = this; line.focus(); line.setRangeText(text, from, to, 'end'); line.dispatchEvent(new InputEvent('input', { bubbles: true })) },

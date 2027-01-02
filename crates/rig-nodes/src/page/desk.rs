@@ -31,6 +31,9 @@ pub(super) struct Letters {
     /// The name of the agent, for when it is gone.
     pub name: String,
     pub draft: String,
+    /// The file tray lives only in the current page.
+    #[serde(skip)]
+    pub files: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer: Option<super::AnswerDraft>,
     /// Where the caret is in it, if it is not at the end.
@@ -70,6 +73,9 @@ impl Desk {
     /// Whether `number` of the page `stream` is new. It counts as taken then.
     pub(super) fn takes(&mut self, stream: &str, number: u64) -> bool {
         if self.stream != stream {
+            for letters in self.all.values_mut() {
+                letters.files = 0;
+            }
             (self.stream, self.last) = (stream.to_owned(), 0);
         }
         let is_new = number > self.last;

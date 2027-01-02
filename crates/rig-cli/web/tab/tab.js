@@ -190,8 +190,10 @@ async function calls({ n, target, request }, page) {
   const body = { id: crypto.randomUUID(), page: page.digest ?? '', target, request }
   const end = Date.now() + 15_000
   let answer = null
-  if (request?.op === 'session' && ['close', 'end'].includes(request.action) && !await delivered()) {
-    answer = { error: { why: 'refused', text: 'Rig has not saved your drafts. Try again.' } }
+  if (request?.op === 'session' && ['close', 'end'].includes(request.action)) {
+    // A fresh tab can ask before its first action. It has none of the last tab's file trays.
+    if (stream.first === 1 && !stream.held.length) asked({ t: 'files', target, count: 0 })
+    if (!await delivered()) answer = { error: { why: 'refused', text: 'Rig has not saved your drafts. Try again.' } }
   }
   for (let wait = 200; answer === null && page.frame.isConnected; wait = Math.min(2 * wait, 2000)) {
     const from = token && await ask('call', body, { 'x-rig-token': token }).catch(() => null)

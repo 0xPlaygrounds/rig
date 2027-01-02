@@ -51,13 +51,14 @@ export function files(page) {
     const { line, target } = page
     if (!line) return
     const list = line.uploads ??= []
-    line.sentFiles = () => { list.length = 0; mark() }
+    const changed = () => { page.send({ t: 'files', target, count: list.length }); mark() }
+    line.sentFiles = () => { list.length = 0; changed() }
     for (const file of files) {
       if (list.length >= 8 || file.size > LIMIT) { page.notice('Attach at most eight files, each up to 8 MiB.'); continue }
       const button = element('button', { type: 'button', title: `Remove ${file.name}`, textContent: `${file.name} …` })
       const entry = { button }
       list.push(entry)
-      button.onclick = () => { entry.removed = true; list.splice(list.indexOf(entry), 1); mark(); line.focus() }
+      button.onclick = () => { entry.removed = true; list.splice(list.indexOf(entry), 1); changed(); line.focus() }
       upload(page, target, file, entry).then(() => {
         button.className = 'ready'
         button.textContent = `${file.name} ×`
@@ -66,7 +67,7 @@ export function files(page) {
         button.textContent = `${file.name}: ${error.text ?? error.message} ×`
       })
     }
-    mark()
+    changed()
   }
   for (const name of ['paste', 'drop', 'dragover']) document.addEventListener(name, event => {
     const data = event.clipboardData ?? event.dataTransfer

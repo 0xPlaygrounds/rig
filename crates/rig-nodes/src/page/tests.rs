@@ -1284,14 +1284,42 @@ fn an_answer_belongs_to_its_question_and_guards_the_whole_session() {
     };
     assert!(page.act(edit(Some(reply.clone())), String::new()));
     show(&mut page, "b");
-    assert!(page.has_draft(&a, false));
-    assert!(!page.has_draft(&b, false));
-    assert!(page.has_draft(&b, true));
+    assert!(!page.unsent(&a, false).is_empty());
+    assert!(page.unsent(&b, false).is_empty());
+    assert!(!page.unsent(&b, true).is_empty());
     let answers = page.all().into_iter().find_map(|tell| match tell {
         Tell::Drafts { answers, .. } => Some(answers),
         _ => None,
     });
     assert_eq!(answers.as_ref().and_then(|all| all.get(&a)), Some(&reply));
     assert!(page.act(edit(None), String::new()));
-    assert!(!page.has_draft(&b, true));
+    assert!(page.unsent(&b, true).is_empty());
+}
+
+#[test]
+fn a_new_page_has_no_file_trays_and_gone_agents_do_not_block_an_end() {
+    let mut page = page();
+    let a = key(&target("a"));
+    let b = key(&target("b"));
+    let files = Action::Files {
+        target: b.clone(),
+        count: 2,
+    };
+    assert!(page.did("one", 1, Some(files)));
+    assert_eq!(page.unsent(&a, true).first().map(|it| it.files), Some(2));
+    assert!(page.did("two", 1, Some(Action::Show { target: a.clone() })));
+    assert!(page.unsent(&a, true).is_empty());
+    let draft = |text: &str| Action::Draft {
+        target: b.clone(),
+        text: text.into(),
+        at: None,
+    };
+    assert!(page.act(draft("first"), String::new()));
+    let before = page.unsent(&a, true);
+    assert!(page.act(draft("later"), String::new()));
+    page.ended(&before);
+    assert_eq!(drafts(&mut page), ["later"]);
+    page.listed("n", Ok(listed(&["a"])));
+    assert_eq!(drafts(&mut page), ["later"]);
+    assert!(page.unsent(&a, true).is_empty());
 }

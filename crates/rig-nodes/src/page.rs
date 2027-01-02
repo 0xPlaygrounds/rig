@@ -49,6 +49,16 @@ pub struct AnswerDraft {
     pub choices: Vec<String>,
 }
 
+/// What ending a session would discard for one listed agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Unsent {
+    pub key: String,
+    pub name: String,
+    pub draft: String,
+    pub answer: Option<AnswerDraft>,
+    pub files: usize,
+}
+
 /// What a page can ask. `target` is a key that it was told. `Companion` has the
 /// fox and the voice talk to that agent.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -85,6 +95,10 @@ pub enum Action {
         text: String,
         #[serde(default)]
         at: Option<usize>,
+    },
+    Files {
+        target: String,
+        count: usize,
     },
     AnswerDraft {
         target: String,
@@ -688,22 +702,50 @@ impl Page {
             .or_else(|| self.sessions.iter().find(|s| view.is_in(s))?.why.as_deref())
     }
 
-    /// Whether closing this agent or its whole session would leave a draft behind.
-    pub fn has_draft(&self, key: &str, session: bool) -> bool {
+    /// Unsent work for this agent or its session. Gone agents can still have letters but no view.
+    pub fn unsent(&self, key: &str, session: bool) -> Vec<Unsent> {
         let Some((target, _)) = self.listing(key) else {
-            return false;
+            return Vec::new();
         };
-        self.views.iter().any(|view| {
-            (view.key == key
-                || session
-                    && view.target.node == target.node
-                    && view.target.session == target.session)
-                && self
-                    .desk
-                    .all
-                    .get(&view.key)
-                    .is_some_and(|its| its.answer.is_some() || !its.draft.trim().is_empty())
-        })
+        self.views
+            .iter()
+            .filter(|view| {
+                view.key == key
+                    || session
+                        && view.target.node == target.node
+                        && view.target.session == target.session
+            })
+            .filter_map(|view| {
+                let it = self.desk.all.get(&view.key)?;
+                (it.answer.is_some() || !it.draft.trim().is_empty() || it.files > 0).then(|| {
+                    Unsent {
+                        key: view.key.clone(),
+                        name: view.row.title.clone(),
+                        draft: it.draft.clone(),
+                        answer: it.answer.clone(),
+                        files: it.files,
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// Removes only the drafts that were kept before a successful stop.
+    pub fn ended(&mut self, drafts: &[Unsent]) {
+        for draft in drafts {
+            let Some(it) = self.desk.all.get_mut(&draft.key) else {
+                continue;
+            };
+            if it.draft == draft.draft {
+                it.draft.clear();
+                it.caret = None;
+            }
+            if it.answer == draft.answer {
+                it.answer = None;
+            }
+            it.files = 0;
+        }
+        self.tidy();
     }
 
     /// Puts `texts`, which the agent with this key no longer has, before what is
@@ -961,6 +1003,7 @@ impl Page {
         | Action::Again { target, .. }
         | Action::Dismiss { target, .. }
         | Action::Draft { target, .. }
+        | Action::Files { target, .. }
         | Action::AnswerDraft { target, .. }
         | Action::Show { target }
         | Action::Stop { target, .. }
@@ -986,6 +1029,9 @@ impl Page {
             Action::Show { .. } => {
                 self.show(key);
                 self.tidy();
+            }
+            Action::Files { count, .. } => {
+                self.desk.all.entry(key).or_default().files = count;
             }
             Action::AnswerDraft { answer, .. } => {
                 self.desk.all.entry(key).or_default().answer = answer;

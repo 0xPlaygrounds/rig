@@ -37,10 +37,17 @@ The page owns the menu, session form and confirmations. It uses `rig.call` with
 `{ op: 'session', action, ...fields }`. Use a null target for `choices`, `start`
 and `started` with a machine `node`. A start takes `folder`, optional `model`
 and a fresh `id`. Ask `started` with the same `id` to learn what became of it.
-`close`, `fresh` and `end` name an agent by its target. `end` with `sure: false` returns the
-counts for the confirmation. Only `sure: true` ends the session. `fresh` asks
-for confirmation if the agent is busy. The built-in page always asks before
-ending a session. Only install pages you trust to make these calls.
+`close`, `fresh` and `end` name an agent by its target. `fresh` asks for
+confirmation if the agent is busy. Only install pages you trust to make these calls.
+
+Before `close` or `end`, the tab waits for the node to take the numbered
+stream, including `draft`, `answer_draft` and `files` (the count in a tray).
+`close` refuses unsent work. `end` with `sure: false` returns `asks` with the
+session counts. If a listed agent has unsent work, `asks.unsent` describes it
+by agent, kind and amount. Pass `asks.revision` back as `revision` with
+`sure: true` to end anyway. Changed drafts ask again. The node first saves
+unsent words through `keep`, as for Ctrl+C. If that fails, it does not stop
+the session. File contents and selected choices do not enter history.
 
 The outer tab can read the visible agent's virtual desktop with `POST /desktop`
 and the same `x-rig-token` as `/call`. Send `{"target":"opaque key","after":null}`
