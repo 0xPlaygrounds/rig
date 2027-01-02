@@ -1,6 +1,6 @@
 # The agent multiplexer
 
-`rig_basics::multiplexer::MultiplexerPlugin`, on by default, provides the terminal controls. `rig plugin enable rig_basics::orchestrator::OrchestratorPlugin` adds agent 33, the orchestrator, to them. The fox and voice add both. On a call you speak to agent 33, whichever agent is on screen; the keyboard goes to the one on screen. Both control the same agents in one ECS world.
+`rig_basics::multiplexer::MultiplexerPlugin`, on by default, provides the terminal controls. `rig plugin enable rig_basics::orchestrator::OrchestratorPlugin` adds `/controls` for each agent, not another agent. The fox and voice load both plugins. The keyboard goes to the agent on screen. Watching another agent does not redirect the microphone.
 
 The levels are a terminal multiplexer's. A **tab** is a top-level agent: one you talk to, with its own number, name and directory. A **pane** is a sub-agent of the agent on screen. A **workspace** is a whole rig, held on this machine by `rig-hold` and shown in this one by `rig-workspaces`; `{` and `}` move between them, `w` lists them and `W` returns to this rig.
 
@@ -50,40 +50,31 @@ question's answer is not a draft. Creating a second agent makes a logged
 session resumable even before sending the first prompt. Without the multiplexer the default
 terminal keeps its existing shared editor.
 
-## 33, the orchestrator
+## Give an agent controls
 
-`OrchestratorPlugin` adds agent 33: a normal agent you type to, first in the bar
-and on screen when a new session starts. It cannot be closed, and no other agent
-gets its number.
+Run `/controls` on the agent to see its settings. In a new session all three sets start off. Replace `on` with `off` to revoke one. Grant them only to trusted agents.
 
-33 has every tool the other agents have, plugins' included, and the tools below
-that see and direct every agent and sub-agent, run any slash command, and read
-and work the screen. No other agent is offered those. Nothing asks for approval.
+- `/controls agents on` lets the agent read conversations, direct work, start, rename and close agents and answer questions. The sender hears about questions, failures and results. Stopping a turn does not wake its sender.
+- `/controls rig on` allows slash commands, including settings changes and reload. The requesting agent can continue after a rebuild or hear why it failed.
+- `/controls screen on` allows reading, typing into and switching the terminal view when present.
 
-- It is told when work it gave an agent ends, fails or asks a question. A turn
-  you stop yourself does not wake it.
-- It can edit `settings.toml` and your plugins and run `/reload`. It wakes on the
-  new build and carries on, and is told when the build fails or is rolled back.
-  A reload still waits until no agent works. `rig --safe` starts without it.
-- The interrupt key stops the agent on screen: show 33 to stop 33.
-- Each session has its own 33. It starts with the first agent's model:
+## Open a session that had agent 33
 
-```toml
-[orchestrator]
-model = "vendor/model"
-```
+Keep the plugin enabled. The saved agent with ID `orchestrator` keeps its conversation and model. On first restore it gets all three sets once. Later changes, including turning them all off, are saved. It may now be closed like other agents. It no longer speaks for the user. Check `/agent` before using a number from an old conversation. A fresh session has no reserved number or special agent.
+
+The old `[orchestrator] model` entry no longer selects a model. It remains in `settings.toml` and Rig can report the unread table. You can remove it. Use `/model` on the agent to change its model.
 
 ## Rename an agent
 
 - Run `/agent rename NAME` to rename the agent on screen. A sub-agent on screen is renamed itself, not the agent it belongs to.
-- Run `/agent rename 2 NAME` to rename agent 2 from anywhere. A leading number is an address only when a name follows it. Say **“Rename agent two to billing.”** and 33 calls `rename_agent` with the explicit number.
+- Run `/agent rename 2 NAME` to rename agent 2 from anywhere. A leading number is an address only when a name follows it. The `rename_agent` tool also takes an explicit number.
 - The name is a label. The number, the agent id, running work, drafts and history do not change, and messages between agents keep using ids. The new name is saved with the session and shown in the bar, `/agent`, the list of agents to choose from and `/agents`.
 - A name is one line of at most 40 characters with a letter in it, so it cannot be mistaken for an agent number. A refusal changes nothing.
 
 ## Close an agent
 
-- Press **Ctrl+B x** or **F9**, or run `/agent close`, to close the agent on screen. Nothing asks first. The orchestrator, agent 33, stays open. Use `/agent close 2` to address an agent directly, even in the background.
-- Say **“Close agent two.”** 33 calls `close_agent` with the explicit number. This is not `stop_turn`, `/quit` or deletion of the session.
+- Press **Ctrl+B x** or **F9**, or run `/agent close`, to close the agent on screen. Nothing asks first. Use `/agent close 2` to address an agent directly, even in the background.
+- The `close_agent` tool takes an explicit number. This is not `stop_turn`, `/quit` or deletion of the session.
 - A number identifies a top-level agent. Closing it retires the whole idle tree, including finished workers. If you are viewing a sub-agent, the agent it belongs to is the one closed, not just that sub-agent. `/agents --all` lists retained agents, not retired ones.
 - A refusal leaves the tree and focus intact. Resolve outstanding questions, send or clear drafts, and wait for pending work or explicitly stop it before retrying. Closing never implies permission to stop work. The last agent stays open.
 - Closing a background agent leaves the exact shown agent alone. If the shown agent belongs to the closed tree, focus goes to the next higher live number, or the previous lower one at the end. Numbers are not compacted or recycled. The voice session stays connected.
@@ -100,7 +91,7 @@ Rig session                         Zellij session
       agent owns effects                  program runs in a PTY
       agent has a conversation            pane has terminal state and scrollback
   view shows an agent                 client focuses a tab and pane
-  33 addresses an agent               action can name a tab or pane ID
+  a sender addresses an agent         action can name a tab or pane ID
 ```
 
 | Concept | Zellij source and meaning | Rig equivalent or deliberate difference |

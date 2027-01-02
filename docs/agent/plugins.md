@@ -305,7 +305,7 @@ the details.
 | [`rig-db-sessions`](../../plugins/rig-db-sessions) | `rig_db_sessions::DbSessionsPlugin` | Sessions kept in a SQLite file or a Postgres database, named with `--session-db` or `[db_sessions]` in `settings.toml`. A password is taken only from a secret, `PGPASSWORD` or `~/.pgpass`. Nothing changes until a database is named. |
 | [`rig-computer-use`](../../plugins/rig-computer-use) | `rig_computer_use::VirtualDesktopPlugin` | The `virtual_desktop` tool and `/virtual-desktop` (Linux). Each agent opens and uses GUI programs and browsers on a desktop of its own, shown live beside the terminal in `rig --window`. |
 | [`rig-computer-use`](../../plugins/rig-computer-use) | `rig_computer_use::ComputerPlugin` | The `computer` tool (Linux and macOS). An agent sees your own screen and uses your mouse, keyboard, windows and sign-ins, one at a time and only until you touch the mouse or keyboard. |
-| [`rig-computer-use`](../../plugins/rig-computer-use) | `rig_computer_use::FoxPlugin` | A small fox on your desktop (Linux and macOS), in a window of her own beside Rig's window or terminal. Click her, or press her key, in any application to write one line to agent 33, the orchestrator; its answer shows beside her. Adds agent 33. |
+| [`rig-computer-use`](../../plugins/rig-computer-use) | `rig_computer_use::FoxPlugin` | A small fox on your desktop (Linux and macOS), in a window of her own beside Rig's window or terminal. Click her, or press her key, in any application to write one line to the companion’s agent. Its answer shows beside her. |
 | [`rig-node`](../../plugins/rig-node) | `rig_node::RigNodePlugin` | Your other machines (Linux and macOS). Pair them with `rig node invite` and `rig node pair`, and read, write to and stop the agents of this one from any of them. Plain `rig` shares each session with the node. `rig node open` shows them in your browser. |
 | [`rig-plugins/inspect`](../../plugins/rig-plugins/inspect.md) | `rig_plugins::inspect::InspectPlugin` | The `inspect` tool, with which the agent reads its own Bevy world, read-only. |
 | [`rig-linear/linear`](../../plugins/rig-linear/linear.md) | `rig_linear::linear::LinearPlugin` | Shows a run on a Linear issue as an agent session: its plan, notes, tool calls and result. The people watching can write to the agent or stop it from the session, through the Linear webhooks a port of the run takes, and `--linear-claim` delegates the issue to the app and starts it. It sends nothing without a token and `--linear-issue` or `--linear-session`. Its guide lists the secrets, settings, plan file and the webhooks it takes. |
@@ -324,6 +324,6 @@ default, and the others are off:
 | Redaction | `rig_basics::redact::RedactPlugin` | [Redaction](sessions.md#redaction) |
 | Budget | `rig_basics::budget::BudgetPlugin` | [Budget](terminal.md#budget) |
 | Agent bar | `rig_basics::multiplexer::MultiplexerPlugin` | [The agent multiplexer](multiplexer.md) |
-| Agent 33 | `rig_basics::orchestrator::OrchestratorPlugin` | [The agent multiplexer](multiplexer.md) |
+| Agent controls | `rig_basics::orchestrator::OrchestratorPlugin` | [The agent multiplexer](multiplexer.md) |
 | Fast mode | `rig_basics::fast::FastPlugin` | [Fast mode](models.md#fast-mode) |
 | Effect log | `rig_basics::telemetry::effect_log::EffectLogPlugin` | [Files](files.md#sign-in-and-sessions) |
