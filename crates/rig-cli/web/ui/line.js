@@ -319,10 +319,12 @@ export const line = page => {
       if (alt && !ctrl && !meta && !shift && (key === 'ArrowUp' || key === 'ArrowDown')) return done(() => step(key === 'ArrowUp'))
       if (selected?.nodes.some(node => node.isConnected) && plain) {
         if (key === 'Escape') return done(() => select(null))
-        if (key === 'Enter') {
+        // Nobody looks at the line then, so that nothing of it is sent.
+        if (key === 'Enter' || key === 'Tab' && page.agent?.busy) {
           const enabled = known.get(page.target)?.rewind
-          if (enabled === undefined) return done(() => page.notice('Rewind is not known for this session. Press Esc to return to the input.'))
-          if (enabled) return done(rewind)
+          if (key === 'Enter' && enabled) return done(rewind)
+          const why = enabled === undefined ? 'It is not known whether this session can branch.' : enabled ? 'A message is selected.' : 'To branch from here, this session needs the plugin “Forks and rewind”, which is off.'
+          return done(() => page.notice(`${why} Nothing was sent. Esc goes back to the line.`))
         }
       }
       const only = ctrl && !alt && !meta && !shift ? key.toLowerCase() : ''

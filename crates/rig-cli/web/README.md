@@ -326,7 +326,8 @@ under `[multiplexer]` on the session machine to disable this. Linux needs
 Alt+Up selects the newest item in the conversation and steps back. Alt+Down
 steps forward. Escape clears the selection. With Forks and rewind enabled,
 Enter branches at a selected message. A person's message becomes the draft
-on a branch just before it. Without that plugin, Enter still sends the draft.
+on a branch just before it. Without that plugin, Enter says so
+and sends nothing while a message is selected.
 Plain Up walks the input history. Alt+PageUp and Alt+PageDown switch agents,
 including helpers.
 

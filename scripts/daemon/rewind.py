@@ -55,6 +55,13 @@ def trial(machine, browser, forks):
             expect(line).to_have_value('x')
             expect(chat).to_contain_text('Answered second question')
         else:
+            expect(frame.locator('#notices')).to_contain_text('Nothing was sent')
+            page.wait_for_timeout(1000)
+            assert requests[-1] == ['first question', 'second question'], requests[-1]
+            expect(line).to_have_value('x')
+            expect(selected).to_have_text('second question')
+            line.press('Escape')
+            line.press('Enter')
             expect(chat).to_contain_text('Answered x', timeout=15000)
             assert requests[-1] == ['first question', 'second question', 'x'], requests[-1]
             expect(names).to_have_count(1)
