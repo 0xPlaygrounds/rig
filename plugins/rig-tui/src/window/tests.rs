@@ -779,6 +779,53 @@ fn typed_with(held: &[(PhysicalKey, Key)], logical: Key, text: &str) -> Vec<KeyE
     sent
 }
 
+#[test]
+fn all_function_keys_keep_their_number() {
+    let keys = [
+        Key::F1,
+        Key::F2,
+        Key::F3,
+        Key::F4,
+        Key::F5,
+        Key::F6,
+        Key::F7,
+        Key::F8,
+        Key::F9,
+        Key::F10,
+        Key::F11,
+        Key::F12,
+        Key::F13,
+        Key::F14,
+        Key::F15,
+        Key::F16,
+        Key::F17,
+        Key::F18,
+        Key::F19,
+        Key::F20,
+        Key::F21,
+        Key::F22,
+        Key::F23,
+        Key::F24,
+        Key::F25,
+        Key::F26,
+        Key::F27,
+        Key::F28,
+        Key::F29,
+        Key::F30,
+        Key::F31,
+        Key::F32,
+        Key::F33,
+        Key::F34,
+        Key::F35,
+    ];
+    for (number, key) in (1..=35).zip(keys) {
+        assert_eq!(
+            typed_with(&[], key, ""),
+            [KeyEvent::from(KeyCode::F(number))]
+        );
+    }
+}
+
 /// On a Mac Option types, unless Control or Cmd is held too, and never where a key types nothing.
 #[test]
 fn option_types_characters_on_a_mac_and_is_alt_elsewhere() {
