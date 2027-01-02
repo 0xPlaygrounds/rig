@@ -1,0 +1,20 @@
+# The computer with several screens, where box2 can't show it. Goes before the PR.
+name: Two screens
+on:
+  push:
+    branches: [nodes/two-screens]
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: clippy
+      - run: cargo clippy --locked --no-deps --all-targets -p rig-computer-use -- -D warnings
+      - run: cargo test --locked --no-fail-fast -p rig-computer-use --lib
