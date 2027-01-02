@@ -175,16 +175,6 @@ def small(what, does, *given):
         box().fill('')
 
 
-def known(what, does):
-    """A fault that is known and named. It does not make the run red, and says so once it is gone."""
-    try:
-        does()
-    except Exception as why:
-        print('KNOWN', what, '|', ' '.join(str(why).split())[:300], flush=True)
-    else:
-        print('REPAIRED', what, '| make it a step like the others', flush=True)
-
-
 def commands_of_the_session():
     page.keyboard.press('/')
     page.keyboard.type('help')
@@ -233,14 +223,15 @@ def renames():
 
 
 def rename_without_a_pause():
-    """What is typed at once after a command that opens a field belongs to the field. Known to miss until
-    the keys live in one document: it lands in the message box, and Enter sends it."""
+    """What is typed at once after a command that opens a field is for the field, and never a message."""
+    asked = len(requests)
     command('r')
     page.keyboard.type('thatcher')
     page.keyboard.press('Enter')
     expect(tabs().filter(has_text='thatcher').first).to_be_visible(timeout=6000)
     expect(frame().locator('.over')).to_have_count(0, timeout=6000)
     assert any(row.get('name') == 'thatcher' for row in roster()), roster()
+    assert len(requests) == asked and box().input_value() == '', (requests[asked:], box().input_value())
     print('PASS a name typed without a pause is the name')
 
 
@@ -336,6 +327,7 @@ def person():
     small('a command of the session', commands_of_the_session)
     small('a command typed fast', fast)
     small('a rename', renames)
+    small('a name typed without a pause after Ctrl+B r', rename_without_a_pause)
     no_name()
     small('refusals', refusals)
     small('/quit', quits)
@@ -545,8 +537,6 @@ try:
         page.on('pageerror', lambda why: print('browser error', why))
         try:
             person()
-            # Last, as a miss sends what was typed to an agent.
-            known('a name typed without a pause after Ctrl+B r', rename_without_a_pause)
             # It opens the page anew, which takes the place of this one.
             small('touch', on_touch, browser)
         except BaseException:
