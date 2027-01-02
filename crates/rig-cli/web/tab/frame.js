@@ -136,26 +136,7 @@
   /** What had the keys last in the page. It forgets that itself when the tab takes them. */
   let had = null
   addEventListener('focusin', ({ target }) => { had = target }, true)
-  /** Gives them back, and with them what was typed meanwhile. */
-  const keys = (held = []) => {
-    handing = -1e9
-    // A page without the keys can have chosen who gets them, and no event says so. Else it is who had them last.
-    const [chosen, seen] = [document.activeElement, it => it?.isConnected && it.getClientRects().length]
-    const to = chosen !== document.body && seen(chosen) ? chosen : seen(had) ? had : typed()
-    to?.blur()
-    to?.focus()
-    for (const key of held) {
-      const at = document.activeElement
-      // In the message box, which is a <textarea>, it would send what was not meant for it.
-      if (key === 'Enter' || key === 'Escape') { if (at.localName === 'input') at.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })) }
-      else if ('setRangeText' in at && (key.length === 1 || key === 'Backspace')) {
-        const { selectionStart: from, selectionEnd: until } = at
-        at.setRangeText(key === 'Backspace' ? '' : key, key === 'Backspace' && from === until ? Math.max(0, from - 1) : from, until, 'end')
-        at.dispatchEvent(new InputEvent('input', { bubbles: true }))
-      }
-    }
-    return !!to
-  }
+  const keys = () => { const to = had?.isConnected && had.getClientRects().length ? had : typed(); to?.focus(); return !!to }
   /** Calls that wait for an answer, by number. */
   const calls = new Map()
   let called = 0

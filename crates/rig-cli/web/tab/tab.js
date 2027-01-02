@@ -256,16 +256,13 @@ let live = null
 let pages = []
 let trying = Promise.resolve()
 /** What the page in use can do here. One that is not yet, or no more, can do nothing. */
-const inUse = { calls: (call, page) => calls(call, page), touched: page => { if (page === live) { aside = true; keys() } }, asked: (action, page) => { if (action.t === 'paint') return paints(action, page); if (action.t === 'commands') page.commands = action.list; if (page === live) asked(action) }, command: (key, page) => { if (page === live) command(key) }, then: (key, page) => { if (page !== live) return; if (held) held.push(key); else if (!menu.hidden) pressed({ key }) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
+const inUse = { calls: (call, page) => calls(call, page), touched: page => { if (page === live) { aside = true; keys() } }, asked: (action, page) => { if (action.t === 'paint') return paints(action, page); if (action.t === 'commands') page.commands = action.list; if (page === live) asked(action) }, command: (key, page) => { if (page === live) command(key) }, then: (key, page) => { if (page === live && !menu.hidden) pressed({ key }) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
 
 // Who has the keys: the list of commands while it is open, else the form, else the page.
 // This is the only place that gives them. Whatever opens, closes or takes them calls `keys`.
 /** Whether the person went from the open form into the page, and writes there. */
 let aside = false
-/** What is typed while a command of the page opens its field, until the field has it. */
-let held = null
 function keys() {
-  if (held) return
   const has = document.activeElement
   const over = !menu.hidden ? menu : !launch.hidden && !aside ? launch : null
   // What Rig says has buttons, and one that was reached with Tab keeps them.
@@ -537,7 +534,7 @@ let all = own
 let theirs = []
 function offers(list) {
   if (!Array.isArray(list)) return
-  theirs = list.slice(0, 200).filter(one => typeof one?.name === 'string' && one.name.length < 80).map(({ key, name, group }) => ({ group: typeof group === 'string' ? group.slice(0, 40) : 'This page', one: [typeof key === 'string' && (LENT.includes(key) || !own.some(([its]) => its === key)) ? key.slice(0, 12) : '', name, () => hands(name), null, true] }))
+  theirs = list.slice(0, 200).filter(one => typeof one?.name === 'string' && one.name.length < 80).map(({ key, name, group }) => ({ group: typeof group === 'string' ? group.slice(0, 40) : 'This page', one: [typeof key === 'string' && (LENT.includes(key) || !own.some(([its]) => its === key)) ? key.slice(0, 12) : '', name, () => tell([{ t: 'command', name }])] }))
   const taken = theirs.map(({ one: [key] }) => key).filter(key => LENT.includes(key))
   all = [...own.filter(([key]) => !taken.includes(key)), ...theirs.map(({ one }) => one)]
   if (!menu.hidden) draw()
@@ -582,33 +579,9 @@ function shut() {
   menu.hidden = true
   keys()
 }
-/** What is typed while a command of the page opens its field, for that field. */
-async function hands(name) {
-  const page = live
-  if (!page) return
-  const mine = held = []
-  // Nobody takes the focus meanwhile, or the page would forget to which field it gave it.
-  menu.hidden = true
-  await page.tell([{ t: 'command', name }]).catch(() => {})
-  // Somebody opened the list again meanwhile.
-  if (held !== mine) return
-  page.frame.focus()
-  do await page.ask('keys', mine.splice(0)).catch(() => {}); while (held === mine && mine.length)
-  if (held !== mine) return
-  held = null
-  keys()
-}
-addEventListener('keydown', event => {
-  if (!held || event.isComposing || ['Control', 'Shift', 'Alt', 'Meta'].includes(event.key)) return
-  if (event.ctrlKey || event.altKey || event.metaKey) { held = null; return }
-  event.preventDefault()
-  event.stopImmediatePropagation()
-  held.push(event.key)
-}, true)
 function run(one) {
   const why = one[3]?.()
   if (why) { chosen = found().indexOf(one); draw(); return }
-  if (one[4]) return one[2]()
   shut()
   one[2]()
 }
@@ -629,7 +602,6 @@ function pressed({ key, ctrlKey = false, altKey = false, metaKey = false }) {
 addEventListener('pointerdown', event => { if (!menu.hidden && !menu.contains(event.target)) shut() })
 /** A key that the window keeps for Rig, pressed in the page or here. */
 function command(key) {
-  held = null
   if (key === 'b') return menu.hidden ? commands(false) : shut()
   if (key === 'F9') return closes(inSight())
   if (/^[1-9]$/.test(key)) return go(listed().find(({ number }) => number === Number(key)))
