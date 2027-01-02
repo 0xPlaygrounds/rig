@@ -75,7 +75,7 @@ impl Ended {
 
 /// What is known of the calls of `reply`, whose id is `id` and whose results
 /// the entry with `facts` has: what each published, if anything.
-fn published<'a>(
+pub(crate) fn published<'a>(
     id: MessageId,
     reply: &Message,
     facts: &'a ResultFacts,

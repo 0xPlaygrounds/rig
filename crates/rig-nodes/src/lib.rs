@@ -53,6 +53,7 @@ pub struct Cursor {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionCommand {
     Commands,
+    Work,
     Run { line: String },
 }
 
@@ -61,11 +62,12 @@ impl SessionCommand {
     pub fn capability(&self) -> u64 {
         match self {
             Self::Commands | Self::Run { .. } => 1,
+            Self::Work => 64,
         }
     }
 
     pub fn reads(&self) -> bool {
-        matches!(self, Self::Commands)
+        matches!(self, Self::Commands | Self::Work)
     }
 }
 

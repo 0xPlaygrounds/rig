@@ -126,6 +126,7 @@ fn invalid(text: &str) -> Reply {
 
 fn execute(world: &mut World, entity: Entity, command: &SessionCommand) -> Reply {
     match command {
+        SessionCommand::Work => Reply::Command(json!({"ok": super::work::read(world, entity)})),
         SessionCommand::Commands => {
             let mut commands: Vec<_> = world
                 .query::<(&Name, &SlashCommand)>()

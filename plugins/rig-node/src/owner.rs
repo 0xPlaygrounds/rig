@@ -1,6 +1,7 @@
 //! One outgoing connection from the session. Losing it never ends the app.
 mod commands;
 mod settings;
+mod work;
 use super::*;
 use rig_nodes::{PairedNode, SessionRow};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -193,7 +194,7 @@ pub(super) fn install(app: &mut App) {
                 writeln!(
                     reader.get_mut(),
                     "{}",
-                    serde_json::json!({"owner":row,"about":true,"continues":true,"settings":true,"commands":1,"protocol":1})
+                    serde_json::json!({"owner":row,"about":true,"continues":true,"settings":true,"commands":1 | 64,"protocol":1})
                 )?;
                 loop {
                     let mut line = String::new();
