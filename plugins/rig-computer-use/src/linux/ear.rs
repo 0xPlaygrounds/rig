@@ -5,11 +5,11 @@
 //! says which key it was.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
 use std::thread;
 
-use wayland_client::protocol::wl_seat::WlSeat;
+use wayland_client::protocol::{wl_callback::WlCallback, wl_seat::WlSeat};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols::ext::idle_notify::v1::client::{
     ext_idle_notification_v1::{Event, ExtIdleNotificationV1},
@@ -49,8 +49,12 @@ impl Ear {
                 .upgrade()
                 .ok_or("the compositor went away")?,
         );
-        let (line, theirs) = (connection.clone(), Arc::downgrade(&person));
-        person.ask_by(move || ask(&line, Arc::new(Answers(theirs.clone()))));
+        // By the queue that its news comes in, so that the answer is never read before those.
+        let (line, asks) = (connection.clone(), handle.clone());
+        person.ask_by(move || {
+            line.display().sync(&asks, ());
+            let _ = line.flush();
+        });
         let over = Arc::new(AtomicBool::new(false));
         let ended = over.clone();
         let mut listener = Listener(person);
@@ -70,21 +74,20 @@ impl Drop for Ear {
     fn drop(&mut self) {
         self.over.store(true, Ordering::Relaxed);
         // An answer to this wakes the thread.
-        ask(&self.connection, Arc::new(Answers(Weak::new())));
+        let request = wayland_client::protocol::wl_display::Request::Sync {};
+        let _ = self.connection.send_request(
+            &self.connection.display(),
+            request,
+            Some(Arc::new(Nothing)),
+        );
+        let _ = self.connection.flush();
     }
 }
 
-/// Has the compositor answer `to` once it did all it had to until then.
-fn ask(connection: &Connection, to: Arc<Answers>) {
-    let request = wayland_client::protocol::wl_display::Request::Sync {};
-    let _ = connection.send_request(&connection.display(), request, Some(to));
-    let _ = connection.flush();
-}
+/// Takes the answer to [`Ear`]'s last request.
+struct Nothing;
 
-/// Tells of the compositor's answer, if that person is still there.
-struct Answers(Weak<Person>);
-
-impl wayland_client::backend::ObjectData for Answers {
+impl wayland_client::backend::ObjectData for Nothing {
     fn event(
         self: Arc<Self>,
         _: &wayland_client::backend::Backend,
@@ -93,9 +96,6 @@ impl wayland_client::backend::ObjectData for Answers {
             std::os::fd::OwnedFd,
         >,
     ) -> Option<Arc<dyn wayland_client::backend::ObjectData>> {
-        if let Some(person) = self.0.upgrade() {
-            person.answer();
-        }
         None
     }
 
@@ -119,6 +119,19 @@ impl Dispatch<ExtIdleNotificationV1, ()> for Listener {
             _ => return,
         };
         listener.0.hear(quiet);
+    }
+}
+
+impl Dispatch<WlCallback, ()> for Listener {
+    fn event(
+        listener: &mut Self,
+        _: &WlCallback,
+        _: <WlCallback as Proxy>::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        listener.0.answer();
     }
 }
 
