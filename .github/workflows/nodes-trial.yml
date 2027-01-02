@@ -4,6 +4,7 @@ on:
     branches: [nodes/laptop-trial]
 permissions:
   contents: read
+  actions: read
 env:
   RUSTFLAGS: -Copt-level=0 -Cdebuginfo=0
   CARGO_PROFILE_DEV_DEBUG: '0'
@@ -16,25 +17,12 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ env.NODE_SHA }}
-          path: product
-          persist-credentials: false
-      - uses: ./.github/actions/rust-setup
-      - name: Build both executables from the verified daemon SHA
-        run: |
-          test "$(uname -m)" = aarch64
-          bash scripts/daemon/trial/build.sh "$PWD/product" "$RUNNER_TEMP/nodes" nodes
-          test "$(cat "$RUNNER_TEMP/nodes/commit")" = "$NODE_SHA"
-          tar czf nodes-aarch64.tar.gz -C "$RUNNER_TEMP/nodes" .
-          sha256sum nodes-aarch64.tar.gz | tee SHA256SUMS
-      - uses: actions/upload-artifact@v6
+      - uses: actions/download-artifact@v7
         with:
           name: nodes-aarch64
-          path: |
-            nodes-aarch64.tar.gz
-            SHA256SUMS
+          run-id: 53229968137
+          github-token: ${{ github.token }}
+      - run: echo '8b17f3930eb7aabceca9fcf535d99338aa641b350aa342dcffa1355490dfaa8f  nodes-aarch64.tar.gz' | sha256sum -c -
       - name: Test the archive in a fresh directory with two TTYs and a browser
         run: |
           trial=$(mktemp -d /tmp/trial.XXXXXXXX)
@@ -58,14 +46,16 @@ jobs:
           ref: 87a395f24c7ddb57ae6628c5c71a4222e54b74c1
           path: original
           persist-credentials: false
-      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
         with:
-          ref: ${{ env.NODE_SHA }}
-          path: product
-          persist-credentials: false
+          name: nodes-aarch64
+          run-id: 53229968137
+          github-token: ${{ github.token }}
+      - run: echo '8b17f3930eb7aabceca9fcf535d99338aa641b350aa342dcffa1355490dfaa8f  nodes-aarch64.tar.gz' | sha256sum -c -
       - uses: ./.github/actions/rust-setup
       - name: Measure first key and idle resource use on one runner
         run: |
           bash scripts/daemon/trial/build.sh "$PWD/original" "$RUNNER_TEMP/plain" plain
-          bash scripts/daemon/trial/build.sh "$PWD/product" "$RUNNER_TEMP/nodes" nodes
+          mkdir "$RUNNER_TEMP/nodes"
+          tar xzf nodes-aarch64.tar.gz -C "$RUNNER_TEMP/nodes"
           python3 -u scripts/daemon/trial/cost.py "$RUNNER_TEMP"

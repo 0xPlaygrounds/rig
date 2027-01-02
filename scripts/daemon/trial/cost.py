@@ -57,8 +57,11 @@ def measure(source,nodes):
         finally:
             if nodes:
                 sp.run([pkg/'run','stop-all'],timeout=40,check=True)
-            a.close()
-            b.close()
+            if not nodes:
+                for child in (a,b):
+                    os.kill(child.pid,15)
+            assert b.close()
+            assert a.close()
             (pkg/'home/scripted-url').unlink(missing_ok=True)
 
 

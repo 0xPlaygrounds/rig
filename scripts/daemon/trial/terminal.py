@@ -4,6 +4,8 @@ import os
 import pty
 import select
 import struct
+import signal
+import subprocess as sp
 import termios
 import time
 
@@ -13,8 +15,11 @@ class Terminal:
         started = time.monotonic()
         self.pid, self.fd = pty.fork()
         if not self.pid:
+            signal.signal(signal.SIGHUP,signal.SIG_DFL)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK,[signal.SIGHUP])
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 32, 120, 0, 0))
             os.execve(package / 'run', ['run', *args], {'TERM':'xterm-256color', 'LANG':'C.UTF-8'})
+        os.set_inheritable(self.fd,False)
         self.until(b'qwen3')
         self.frame = time.monotonic()-started
         os.write(self.fd,b'Z')
@@ -36,10 +41,13 @@ class Terminal:
         raise RuntimeError((marker, data[:480], data[-680:]))
 
     def close(self):
-        os.close(self.fd)
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd=None
         end=time.monotonic()+12
         while time.monotonic()<end:
             if os.waitpid(self.pid,os.WNOHANG)[0]:
-                return
+                return True
             time.sleep(.05)
-        raise TimeoutError('launcher after PTY hangup')
+        sp.run(['ps','-eo','pid,ppid,pgid,sid,tpgid,tty,stat,pcpu,wchan,comm'])
+        return False
