@@ -125,6 +125,7 @@ impl Running {
                 first: None,
                 folder: None,
                 fox: None,
+                why: None,
                 tree: Default::default(),
                 name: None,
                 id: session,

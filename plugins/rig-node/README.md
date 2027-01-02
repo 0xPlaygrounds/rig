@@ -11,7 +11,8 @@ rig
 ```
 
 Run `rig` in each project. Each session appears on the same machine in the
-browser. With the plugin enabled, plain `rig` starts a fresh terminal session.
+browser. With the plugin enabled, interactive starts such as `rig --model ollama/qwen3 --terminal`
+are held like plain `rig`. Print mode, JSON streams and one-shot commands are not sessions.
 Once Rig says it is held, closing the terminal or losing SSH disconnects only
 that view. Press Ctrl+\ twice to detach, or `/quit` to end the session.
 Use `rig node attach` for a numbered list or `rig node attach <id or name>`
@@ -54,6 +55,7 @@ to load the new version.
 
 `rig node json` prints one JSON value on success. Add `--node MACHINE`
 before the verb for a paired machine. Use a live session ID or unique name.
+`rig node json start reports --model ollama/qwen3` overrides the default for that session.
 
 ```sh
 start=$(rig node json start reports | jq -r .start)

@@ -94,27 +94,39 @@ pub(super) fn start(
     Ok((holder, link, home.run(u32::from_le_bytes(leader))))
 }
 
-pub(crate) fn launch(
-    launch: &Launch,
-    window: bool,
-    resume: Option<&str>,
-) -> Result<ExitCode, Box<dyn Error>> {
+pub(crate) fn launch(launch: Launch, args: &[&str]) -> Result<ExitCode, Box<dyn Error>> {
     let home = launch.home();
+    let report = crate::run::before_hold(&launch)?;
+    let mut invocation = match report.invocation(args) {
+        Ok(invocation) => invocation,
+        Err(why) => return Ok(crate::run::refused(why)),
+    };
+    let window = invocation.has_flag("window");
+    if invocation.is_headless()
+        || invocation.has_flag("json")
+        || invocation.command.is_some()
+        || (!launch.terminal && !window)
+        || (window && report.keeps_terminal(args))
+    {
+        return crate::run::run(launch, args, false);
+    }
     let _caller = Caller;
-    let mut extra = Vec::new();
-    if let Some(saved) = resume {
+    // The holder adds the front. Canonical option values cannot become launcher switches.
+    invocation.flags.retain(|(name, _)| name != "window");
+    let mut extra = invocation.to_args();
+    if let Some(saved) = report.resume(args) {
         extra.push("--resume".into());
-        extra.push(home.find(saved)?.to_string().into());
+        extra.push(home.find(&saved)?.to_string().into());
     }
     let mut command = launch.reexec();
     command.env_remove(DESKTOP).env_remove("RIG_NODE_START");
     if window {
-        command.env(DESKTOP, desktop(launch)?);
+        command.env(DESKTOP, desktop(&launch)?);
     }
-    if !crate::run::before_hold(launch, &mut command, window)? {
+    if !crate::run::held_secrets(&launch, &mut command, &report)? {
         return Ok(ExitCode::FAILURE);
     }
-    super::ensure(launch)?;
+    super::ensure(&launch)?;
     let key = uuid::Uuid::new_v4().to_string();
     let (mut holder, link, run) = start(&home, &key, command, window, extra)?;
     eprintln!("Rig is now held in the background.");

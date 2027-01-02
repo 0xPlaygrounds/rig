@@ -417,6 +417,9 @@ pub struct SessionRow {
     /// passes over it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tree: BTreeMap<String, String>,
+    /// Why the last complete roster is shown instead of a fresh one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// What a fox is called, and its genes as `rig_ink::Genome` reads them.
@@ -486,7 +489,7 @@ pub enum Reply {
     Choices {
         /// The usual one, if the machine has one.
         model: Option<String>,
-        /// Others that were used there, without the usual one.
+        /// Recent models followed by available ones on that machine, without the usual one.
         models: Vec<String>,
         /// Where a folder that is no whole path begins.
         folder: String,

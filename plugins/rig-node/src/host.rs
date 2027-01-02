@@ -19,9 +19,11 @@ impl Plugin for RigNodePlugin {
         if std::env::var_os(env::DESCRIBE).is_some() {
             return;
         }
-        if app.world().get_resource::<Invoked>().is_some_and(|run| {
-            run.interactive() && run.args.command.is_none() && !run.args.has_flag("json")
-        }) {
+        if std::env::var_os("RIG_NODE_RUN").is_some()
+            && app.world().get_resource::<Invoked>().is_some_and(|run| {
+                run.interactive() && run.args.command.is_none() && !run.args.has_flag("json")
+            })
+        {
             crate::owner::install(app);
         } else {
             let dir = RigHome::of(app.world()).node();

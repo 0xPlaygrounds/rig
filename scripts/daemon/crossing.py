@@ -5,8 +5,9 @@ import subprocess as sp
 import sys
 from playwright.sync_api import expect, sync_playwright
 from lab import Machine, pair, wait
-from model import requests, serve
+from model import models, requests, serve
 from view import Terminal
+from stale import stale
 
 
 def cli(op, node, session='', agent=''):
@@ -46,7 +47,8 @@ def scripts():
         return json.loads(sp.check_output(command, env=a.env, timeout=60))
 
     def start(node):
-        token = run(node, 'start', 'automation')['start']
+        flags = ['--model','ollama/qwen3-coder'] if node else []
+        token = run(node, 'start', 'automation', *flags)['start']
         return wait(lambda: next((s['id'] for s in run(node, 'list') if s['start']==token), None))
 
     def answer(node, receipt):
@@ -59,6 +61,7 @@ def scripts():
     literal = '/quit\nλ & $(false)'
     first = run(there, 'send', right, literal)
     text = answer(there, first)
+    assert models[-1]=='qwen3-coder',models
     assert text.endswith(literal) and 'rig node json from alpha' in text
     peer=a.ask({'status':True})['peers'][0][0]
     rows=cli({'Read':{'after':None}},peer,right,first['agent'])['Snapshot']['rows']
@@ -235,12 +238,13 @@ def crossing():
     wake(a,b,lambda:cli('Sessions',peer)=={'Sessions':[]})
     sp.run([a.env['CROSS_RIG'],'node','shutdown'],env=a.env,check=True)
     assert a.proc.wait(15)==0
-    # Give each plain invocation a real terminal, no front flags or node command.
+    # Compare a model-selected launch against a bare one in a second real terminal.
     terminals=[]
     for name in ('plain1','plain2'):
         work=a.work/name
         work.mkdir()
-        terminals.append(Terminal(a,work))
+        flags=['--model','ollama/qwen3-coder','--terminal'] if not terminals else []
+        terminals.append(Terminal(a,work,*flags))
     def autostarted():
         try:
             return a.ask({'status':True})['pid'] != a.proc.pid
@@ -253,12 +257,13 @@ def crossing():
     assert len({s['id'] for s in plain})==2
     for s in plain:
         select(s)
-    print('PASS two plain rig invocations visible on the page', [s['id'] for s in plain])
+    print('PASS model-selected and bare rig invocations visible on the page', [s['id'] for s in plain])
     first,second=terminals
     first.until(b'qwen3')
     first.send(b'PleaseRunHangup\r')
     work=a.work/'plain1'
     wait(lambda:(work/'began').exists())
+    assert models[-1]=='qwen3-coder',models
     assert first.close()
     (work/'release').touch()
     wait(lambda:(work/'effects').exists())
@@ -301,6 +306,7 @@ def crossing():
     sp.run([a.env['CROSS_RIG'],'node','stop',other['id'],'--yes'],env=a.env,check=True)
 
     sp.run([a.env['CROSS_RIG'],'node','shutdown'],env=a.env,check=True)
+    stale(b.home)
 
 
 serve()

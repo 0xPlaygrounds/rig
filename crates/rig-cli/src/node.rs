@@ -29,7 +29,8 @@ pub(crate) const USAGE: &str =
   serve     Run this user's node in the foreground. Sessions reconnect on restart.
   attach    Return to a local session by id, name or numbered list.
   attach --node MACHINE [SESSION [AGENT]]  Open a paired conversation here.
-  json [--node MACHINE] list | start FOLDER | send SESSION TEXT [AGENT]
+  json [--node MACHINE] list | start FOLDER [--model VENDOR/MODEL]
+                        | send SESSION TEXT [AGENT]
                         | wait SESSION MESSAGE_ID [AGENT] | stop SESSION --yes
                         | call SESSION [AGENT] (JSON request on stdin)
   status    Show the node, sessions and pairings.
@@ -222,7 +223,12 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
                 }
                 let rows = sessions(&home)?;
                 for (row, name) in rows.iter().zip(SessionRow::names(&rows)) {
-                    println!("{name}: {} agents", row.agents.len());
+                    let why = row
+                        .why
+                        .as_ref()
+                        .map(|why| format!(", {why}"))
+                        .unwrap_or_default();
+                    println!("{name}: {} agents{why}", row.agents.len());
                 }
             }
             Err(e) if absent(&e) => println!(
