@@ -243,6 +243,25 @@ await check('the corner leads back from a page that leaves nothing to click on',
   await sleep(4000)
   is('the bar, as it is not offered again', await tab.bar(), '')
 })
+await check('keys and the outer strip still work when the page replaces port methods', async () => {
+  const now = await shown()
+  const edit = `if (!location.search) {
+    MessagePort.prototype.postMessage = () => {}
+    addEventListener('keydown', event => event.stopImmediatePropagation(), true)
+  }`
+  await tried(more(edit)(color('rgb(40, 10, 30)')(shipped)))
+  await offered()
+  await change('rgb(40, 10, 30)')
+  await press('Control+B')
+  await press('b')
+  await until('the keys offer a way back', async () => (await tab.bar()).includes('the one before'))
+  await tab.click('#bar button:last-child', tab.outer)
+  await until('the menu closes', async () => await tab.bar() === '')
+  is('the page stays', await shown(), 'rgb(40, 10, 30)')
+  await tab.click('#back', tab.outer)
+  await until('the strip offers a way back', async () => (await tab.bar()).includes('the one before'))
+  await change(now)
+})
 await check('the corner leads back from a page that breaks each message to Rig', async () => {
   const now = await shown()
   await tried(more(`if (!location.search) {

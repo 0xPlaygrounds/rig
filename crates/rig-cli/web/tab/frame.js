@@ -1,28 +1,41 @@
-// Goes before the scripts of each version of the page. It is the page's one way
-// out, here the port that its tab gives it, and it answers the tab's questions
-// about what can be seen. The page's policy lets it connect to nothing at all.
+// Runs before the page's scripts and takes the port the tab gives it. Browser
+// policies limit connections but do not isolate a frame from the network.
 (() => {
-  // The policy lets a page connect to nothing, but does not cover this everywhere.
+  // This covers this window, not any child frames.
   for (const name of Object.getOwnPropertyNames(window).filter(name => /RTC/.test(name))) Object.defineProperty(window, name, { value: undefined, writable: false, configurable: false })
-  let port = null
-  const early = []
-  let hear = null
-  /** More than this in a second is no person and no work of a page. It is counted here, as a tab that gets it all falls behind and never sees how much it is. */
+  // Keep the port, the clock and the way back independent of changes to the page's prototypes.
+  const method = fn => Function.prototype.call.bind(fn)
+  const accessor = (type, name, kind = 'get') => method(Object.getOwnPropertyDescriptor(type.prototype, name)[kind])
+  const key = accessor(KeyboardEvent, 'key'), ctrl = accessor(KeyboardEvent, 'ctrlKey'), composing = accessor(KeyboardEvent, 'isComposing')
+  const source = accessor(MessageEvent, 'source'), data = accessor(MessageEvent, 'data'), ports = accessor(MessageEvent, 'ports')
+  const stop = method(Event.prototype.stopImmediatePropagation)
+  const receive = accessor(MessagePort, 'onmessage', 'set'), write = method(MessagePort.prototype.postMessage)
+  const now = performance.now.bind(performance), tab = parent
+  const { parse, stringify } = JSON
+  const copy = value => parse(stringify(value))
+  const Reply = Promise, text = String, slice = method(String.prototype.slice)
+  const brief = value => slice(text(value), 0, 2000)
+  const early = Object.create(null)
+  let pending = 0, port = null, hear = null
+  // Stop here too: a tab already behind may not notice the rate at which the page sends.
   const FLOOD = 500
-  let [since, said] = [0, 0]
+  let since = now(), said = 0
   const post = message => {
     if (said > FLOOD) return
-    if (performance.now() - since > 1000) [since, said] = [performance.now(), 0]
+    const time = now()
+    if (time - since > 1000) { since = time; said = 0 }
     if (++said > FLOOD) message = { flood: true }
-    if (port) port.postMessage(message); else early.push(message)
+    if (port) write(port, message); else early[pending++] = message
   }
 
   // Listen before the page, even one that takes every key for itself.
   let prefix = false
   addEventListener('keydown', event => {
-    if (!event.isTrusted || event.isComposing || ['Control', 'Shift', 'Alt', 'Meta'].includes(event.key)) return
-    if (prefix && event.key === 'b' && !event.ctrlKey) post({ action: { t: 'back' } })
-    prefix = event.ctrlKey && event.key === 'b' && !prefix
+    if (!event.isTrusted || composing(event)) return
+    const name = key(event)
+    if (name === 'Control' || name === 'Shift' || name === 'Alt' || name === 'Meta') return
+    if (prefix && name === 'b' && !ctrl(event)) post({ action: { t: 'back' } })
+    prefix = ctrl(event) && name === 'b' && !prefix
   }, true)
   addEventListener('blur', () => { prefix = false })
 
@@ -121,14 +134,14 @@
   const cursor = () => { const at = typed(); return at && { from: at.selectionStart, to: at.selectionEnd, has: document.activeElement === at } }
   const point = ({ from, to, has }) => { const at = typed(); if (has) at?.focus(); at?.setSelectionRange(from, to) }
   /** Calls that wait for an answer, by number. */
-  const calls = new Map()
+  const calls = Object.create(null)
   let called = 0
-  const call = (target, request) => new Promise((resolve, reject) => {
+  const call = (target, request) => new Reply((resolve, reject) => {
     if (trial) return reject({ why: 'refused', text: 'Nothing is asked on trial.' })
-    calls.set(++called, { resolve, reject })
-    post({ call: { n: called, target: target ?? null, request: JSON.parse(JSON.stringify(request)) } })
+    calls[++called] = { resolve, reject }
+    post({ call: { n: called, target: target ?? null, request: copy(request) } })
   })
-  const answered = ({ n, answer }) => { const it = calls.get(n); calls.delete(n); if (answer && 'ok' in answer) it?.resolve(answer.ok); else it?.reject(answer?.error ?? { why: 'uncertain', text: 'There was no answer.' }) }
+  const answered = ({ n, answer }) => { const it = calls[n]; delete calls[n]; if (answer && 'ok' in answer) it?.resolve(answer.ok); else it?.reject(answer?.error ?? { why: 'uncertain', text: 'There was no answer.' }) }
   const asks = { answered, count, control, textBox, drawn, cursor, point, alive: () => true, size: now => { document.documentElement.style.fontSize = `${now}px` }, ...trial ? act : {} }
 
   const take = {
@@ -136,17 +149,18 @@
     ask: ({ what, value }) => asks[what](value),
   }
   addEventListener('message', event => {
-    if (event.source !== parent || port || event.data !== 'rig') return
-    event.stopImmediatePropagation()
-    port = event.ports[0]
-    port.onmessage = async ({ data }) => {
-      try { post({ n: data.n, value: await take[data.t](data) ?? null }) } catch (error) { post({ n: data.n, error: String(error?.message ?? error).slice(0, 2000) }) }
-    }
-    for (const message of early.splice(0)) port.postMessage(message)
+    if (port || !event.isTrusted || source(event) !== tab || data(event) !== 'rig') return
+    stop(event)
+    port = ports(event)[0]
+    receive(port, async event => {
+      const request = data(event)
+      try { post({ n: request.n, value: await take[request.t](request) ?? null }) } catch (error) { post({ n: request.n, error: brief(error?.message ?? error) }) }
+    })
+    for (let i = 0; i < pending; i++) { write(port, early[i]); delete early[i] }
   })
   // A copy, as JSON would make.
-  const send = message => post({ action: JSON.parse(JSON.stringify(message)) })
-  const report = why => post({ fault: String(why).slice(0, 2000) })
+  const send = message => post({ action: copy(message) })
+  const report = why => post({ fault: brief(why) })
   // A page runs nothing but files of its own. What another file did is an extension's of the browser, and no fault of the page. Without a file it is what its HTML asks for.
   const foreign = file => !!file && !file.startsWith(`${location.origin}/`)
   const extra = node => /^[a-z-]+-extension:/.test(node?.src || node?.href || '')

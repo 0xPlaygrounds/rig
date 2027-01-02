@@ -1,9 +1,9 @@
-// A version of the interface in a frame of its own, which reaches neither the
-// tab nor the network. frame.js is on the other side.
+// One version of the interface in a sandboxed frame. The tab keeps the node
+// credentials and passes messages to frame.js over a private port.
 import { sleep, within } from './play.js'
 import { title } from './title.js'
 
-const [START, ANSWER] = [5000, 3000]
+const [START, ANSWER, FLOOD] = [5000, 3000, 500]
 
 /** Opens a version. Without `use`, which hears what it asks for and how it fails, it is on trial: nobody sees it, and its keys are made up. */
 export async function open(src, use) {
@@ -33,14 +33,20 @@ export async function open(src, use) {
   const greeted = ({ source, data }) => {
     if (source !== frame.contentWindow || port || data !== 'rig') return
     const { port1, port2 } = new MessageChannel()
+    let since = performance.now(), received = 0
     port = port1
-    port.onmessage = ({ data: { n, value, error, action, call, fault, flood, ready: listens } }) => {
-      if (flood) { // and it says no more
+    port.onmessage = ({ data }) => {
+      const now = performance.now()
+      if (now - since > 1000) { since = now; received = 0 }
+      if (data?.flood || ++received > FLOOD) {
+        // Closing the port alone can leave messages already queued in Firefox.
+        port.onmessage = null
         port.close()
         faults.push('It says too much')
         use?.floods(page)
         return
       }
+      let { n, value, error, action, call, fault, ready: listens } = data ?? {}
       if (listens) ready = true
       else if (call) use?.calls(call, page)
       else if (fault) { faults.push(fault); use?.fails(new Error(fault), page) }
