@@ -16,7 +16,7 @@ use std::fs::DirBuilder;
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, to_bytes};
@@ -74,6 +74,26 @@ const OURS: [(&str, &str, &str); 7] = [
     ("/page.js", "text/javascript", web!("tab/page.js")),
     ("/trial.js", "text/javascript", web!("traces/trial.js")),
 ];
+/// Shiki and its languages, as web/shiki/pack.sh packs them: a line of JSON with the name
+/// and the length of each file, and then the files, each compressed with gzip.
+static SHIKI: &[u8] = include_bytes!("../../web/shiki.pack");
+
+/// A file of [`SHIKI`], compressed.
+fn packed(name: &str) -> Option<&'static [u8]> {
+    static FILES: LazyLock<BTreeMap<String, &'static [u8]>> = LazyLock::new(|| {
+        let end = SHIKI.iter().position(|it| *it == b'\n').unwrap_or_default();
+        let (list, rest) = SHIKI.split_at(end);
+        let list: Vec<(String, usize)> = serde_json::from_slice(list).unwrap_or_default();
+        let mut rest = rest.get(1..).unwrap_or_default();
+        let files = list.into_iter().map_while(|(name, length)| {
+            let (file, after) = rest.split_at_checked(length)?;
+            rest = after;
+            Some((name, file))
+        });
+        files.collect()
+    });
+    FILES.get(name).copied()
+}
 /// The letters of the tab and of every version of the page.
 const FONTS: [(&str, &[u8]); 2] = [
     (
@@ -667,6 +687,17 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
              frame-ancestors 'none'"
         );
         return alone(reply(kind, &policy, *text));
+    }
+    let file = path.strip_prefix('/').and_then(packed);
+    if let (&Method::GET, Some(file)) = (&head.method, file) {
+        // A worker has the policy that it comes with.
+        let policy = "default-src 'none'; script-src 'self'";
+        let mut response = reply("text/javascript", policy, file);
+        let zipped = header::HeaderValue::from_static("gzip");
+        response
+            .headers_mut()
+            .insert(header::CONTENT_ENCODING, zipped);
+        return alone(response);
     }
     let font = FONTS
         .iter()

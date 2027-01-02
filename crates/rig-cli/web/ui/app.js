@@ -3,12 +3,14 @@
 // that the person did is told to Rig at once, and a replacement is told everything
 // again. ../README.md lists the messages.
 import { boxes } from './boxes.js'
+import * as code from './code.js'
 import { cutName, embroider } from './cloth.js'
 import { foxes } from './foxes.js'
 import { INK, fox as foxOn, head, genesOf } from './ink.js'
 import { called, changes, lined, render } from './markdown.js'
 import { parts } from './parts.js'
 
+code.start(rig.send)
 const $ = id => document.getElementById(id)
 const log = $('log')
 const long = (className, text) => { const node = row(className, ''); node.append(...lined(text)); return node }
@@ -44,9 +46,19 @@ const draw = {
     for (const [attribute, value] of Object.entries({ role: 'button', tabindex: 0, 'aria-expanded': false })) head.setAttribute(attribute, value)
     head.onclick = () => { if (getSelection().isCollapsed) toggle() }
     head.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle() } }
+    let given = null
+    try { given = JSON.parse(args) } catch { /* shortened */ }
+    const command = given?.command
+    if (typeof command === 'string' && head.textContent.includes(command)) code.paint(head, 'bash', command, [[head.firstChild, -head.textContent.indexOf(command)]])
+    node.append(head)
     const edits = changes(args)
-    if (edits.length) node.append(head, Object.assign(row('output edits', ''), {}), long('output', text)), node.children[1].append(...edits.map(([sign, line]) => row(sign === '+' ? 'new' : 'old', `${sign} ${line}`)))
-    else node.append(head, long('output', text))
+    if (edits.length) { const box = row('output edits', ''); code.change(box, edits, given.path); node.append(box) }
+    const diff = code.unified(text)
+    if (diff) { const box = row('output edits', ''); code.change(box, diff); node.append(box); return node }
+    const output = long('output', text)
+    const [named, length] = code.outputOf(tool, given, text) ?? []
+    if (named) code.all(output, named, length)
+    node.append(output)
     return node
   },
 }
@@ -411,6 +423,7 @@ const hear = {
     if (told) node.replaceWith(rowOf({ ...told, cut: false }))
     else Object.assign(node.querySelector('.whole') ?? {}, { textContent: `Shortened. ${why} Show all of it` })
   },
+  painted: code.painted,
   pending({ target: whose = target, pending }) { if (whose === target) $('pending').replaceChildren(...pending.map(waits)) },
   notice({ text }) {
     const note = row('', text)

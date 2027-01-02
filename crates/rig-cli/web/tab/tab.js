@@ -188,6 +188,29 @@ function asked(action) {
   deliver(action.t === 'draft' || action.t === 'place' ? 250 : 0)
 }
 
+/** What is what in code that the page shows, also while it is opened. It is found in a worker, so that nobody waits who types. */
+const painting = new Map()
+let painter = null
+let painted = 0
+function paints({ id, named, text }, page) {
+  const tells = pieces => page.tell([{ t: 'painted', id, pieces }]).catch(() => {})
+  if (typeof named !== 'string' || typeof text !== 'string') return tells(null)
+  if (!painter) {
+    painter = new Worker('painter.js', { type: 'module' })
+    painter.onmessage = ({ data }) => { const it = painting.get(data.id); painting.delete(data.id); clearTimeout(it?.late); it?.tells(data.pieces) }
+    painter.onerror = givesUp
+  }
+  painting.set(++painted, { tells, late: setTimeout(givesUp, 8000) })
+  painter.postMessage({ id: painted, named, text })
+}
+/** A text can hold anything, also what a grammar never ends with. Then those that wait stay plain, and the next one gets a new worker. */
+function givesUp() {
+  painter?.terminate()
+  painter = null
+  for (const { tells, late } of painting.values()) { clearTimeout(late); tells(null) }
+  painting.clear()
+}
+
 /** Says what becomes of what the person does now. */
 function away() {
   note(stream.held.length ? 'Rig is away. What you wrote since is not saved yet.' : 'Rig is restarting. You can go on writing.')
@@ -218,7 +241,7 @@ let live = null
 let pages = []
 let trying = Promise.resolve()
 /** What the page in use can do here. One that is not yet, or no more, can do nothing. */
-const inUse = { touched: page => { if (page === live) { aside = true; keys() } }, asked: (action, page) => { if (action.t === 'commands') page.commands = action.list; if (page === live) asked(action) }, command: (key, page) => { if (page === live) command(key) }, then: (key, page) => { if (page === live && !menu.hidden) pressed({ key }) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
+const inUse = { touched: page => { if (page === live) { aside = true; keys() } }, asked: (action, page) => { if (action.t === 'paint') return paints(action, page); if (action.t === 'commands') page.commands = action.list; if (page === live) asked(action) }, command: (key, page) => { if (page === live) command(key) }, then: (key, page) => { if (page === live && !menu.hidden) pressed({ key }) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
 
 // Who has the keys: the list of commands while it is open, else the form, else the page.
 // This is the only place that gives them. Whatever opens, closes or takes them calls `keys`.

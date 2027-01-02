@@ -13,7 +13,7 @@
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-html, body { height: 100%; margin: 0; }
+html, body { height: 100%; margin: 0; overflow: clip; }
 body { display: flex; flex-direction: column; background: var(--back); color: var(--text); }
 button, textarea, input { font: inherit; color: inherit; background: none; border: 0; border-radius: 0; padding: 0; margin: 0; }
 button { cursor: pointer; }
@@ -66,7 +66,39 @@ pre { margin: var(--row) 0; padding: 0 1ch; background: var(--bar); border-left:
 .tool .head:hover { background: var(--band); }
 .tool .output { max-height: calc(5 * var(--row)); overflow: hidden; padding-left: 1ch; border-left: 1px solid var(--line); }
 .tool .output:empty { display: none; }
-.edits .new { color: var(--text); }
+/* Code. Its colors are its own, and the warm one is not among them: that means the person. */
+pre, .edits, .tool .output { --code: #e6e8ee; }
+pre code { color: var(--code); }
+/* Code as it was typed: no sign is made of two. */
+pre, code, .tool { font-variant-ligatures: none; }
+::highlight(comment) { color: #939dae; }
+::highlight(string) { color: #8fcc73; }
+::highlight(escape) { color: #e6d28a; }
+::highlight(number) { color: #f2adee; }
+::highlight(constant) { color: #f2adee; }
+::highlight(keyword) { color: #699ff1; }
+::highlight(operator) { color: #b4bac8; }
+::highlight(type) { color: #7ce2cb; }
+::highlight(function) { color: #f8ecba; }
+::highlight(macro) { color: #c5a3f5; }
+::highlight(attribute) { color: #a9a4d6; }
+::highlight(property) { color: #b5d5f0; }
+::highlight(parameter) { color: #d9dde6; }
+::highlight(tag) { color: #699ff1; }
+/* A change: what was on dark red, what is on dark green, and the changed words on more of it. */
+.edits { color: var(--code); }
+/* As large as its change, to say when that is in sight. */
+.edits > div { position: relative; }
+.edits > div > span { position: absolute; inset: 0; visibility: hidden; }
+.edits .old { background: #2b1417; }
+.edits .new { background: #10261a; }
+.edits :is(.old, .new, .same)::before { content: " "; display: inline-block; width: 2ch; color: var(--grey); }
+.edits .old::before { content: "-"; color: var(--red); }
+.edits .new::before { content: "+"; color: #8fd3a0; }
+.edits .between { color: var(--grey); }
+.edits .file { color: var(--text); font-weight: 700; }
+::highlight(was) { background: #471b21; }
+::highlight(now) { background: #133c27; }
 .tool.open .head { white-space: pre-wrap; }
 .tool.open .output { max-height: none; }
 .thought, #nodes, #pending, #notices, .by { color: var(--grey); }
