@@ -54,6 +54,20 @@ pub struct Cursor {
 pub enum SessionCommand {
     Commands,
     Work,
+    Terminal,
+    TerminalKey {
+        id: String,
+        key: String,
+    },
+    TerminalPaste {
+        id: String,
+        text: String,
+    },
+    TerminalSize {
+        id: String,
+        cols: u16,
+        rows: u16,
+    },
     Run {
         line: String,
     },
@@ -93,6 +107,10 @@ impl SessionCommand {
     pub fn capability(&self) -> u64 {
         match self {
             Self::Commands | Self::Run { .. } => 1,
+            Self::Terminal
+            | Self::TerminalKey { .. }
+            | Self::TerminalPaste { .. }
+            | Self::TerminalSize { .. } => 32,
             Self::Work => 64,
             Self::Picker | Self::Choose { .. } | Self::Cancel { .. } => 4,
             Self::Question | Self::Answer { .. } => 8,
@@ -103,7 +121,12 @@ impl SessionCommand {
     pub fn reads(&self) -> bool {
         matches!(
             self,
-            Self::Commands | Self::Work | Self::Question | Self::ModelOptions | Self::Picker
+            Self::Commands
+                | Self::Work
+                | Self::Terminal
+                | Self::Question
+                | Self::ModelOptions
+                | Self::Picker
         )
     }
 }

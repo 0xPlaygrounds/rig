@@ -17,6 +17,7 @@
 //! assert!(!is_workspace_shown(app.world()));
 //! ```
 
+mod held;
 pub mod keys;
 pub mod protocol;
 pub mod screen;
@@ -103,6 +104,8 @@ pub struct ActiveWorkspace {
 }
 
 struct Workspace {
+    id: String,
+    window_size: Option<(u16, u16)>,
     target: WorkspaceTarget,
     terminal: TerminalEmulator,
     connection: Connection,
@@ -184,7 +187,15 @@ impl ActiveWorkspace {
 
     /// Switches the active view to `target`, closing any prior connection.
     pub fn show(&mut self, target: WorkspaceTarget) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         self.pane = Some(Workspace {
+            id: format!(
+                "{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ),
+            window_size: None,
             connection: Connection::Opening {
                 status: format!("Connecting to {target}..."),
                 take_focus: true,
@@ -231,6 +242,7 @@ impl Plugin for WorkspacesPlugin {
         app.ensure_plugin(rig_harness::pick::PickPlugin)
             .add_setting::<WorkspaceSettings>("workspaces")
             .init_resource::<ActiveWorkspace>()
+            .insert_resource(held::viewer())
             .init_resource::<WorkspacePrefix>()
             .init_resource::<PendingInput>()
             .init_resource::<InputContext>()
@@ -755,16 +767,18 @@ fn draw_workspace_panel(
     }
 
     if let Connection::Opening { status, .. } = &mut pane.connection {
-        pane.terminal = TerminalEmulator::new(area.width, area.height);
+        let (cols, rows) = pane.window_size.unwrap_or((area.width, area.height));
+        pane.terminal = TerminalEmulator::new(cols, rows);
         let session = WorkspaceSession::connect(
             rig_home_root(home.as_deref()),
             pane.target.clone(),
-            area.width,
-            area.height,
+            cols,
+            rows,
             wake.map(|w| w.clone()).unwrap_or_default(),
         );
         pane.connection = Connection::Stream(session, Some(std::mem::take(status)));
-    } else if pane.terminal.resize(area.width, area.height)
+    } else if pane.window_size.is_none()
+        && pane.terminal.resize(area.width, area.height)
         && let Some(session) = pane.session()
     {
         session.send_resize(area.width, area.height);

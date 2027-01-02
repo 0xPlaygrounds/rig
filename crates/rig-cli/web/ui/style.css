@@ -230,3 +230,7 @@ pre, code, .tool { font-variant-ligatures: none; }
 .agent-switch button { display: block; width: 100%; text-align: left; white-space: pre-wrap; }
 .agent-switch button:hover { background: var(--band); }
 .agent-switch [aria-selected=true] { color: var(--warm); font-weight: bold; }
+
+.held-terminal.over { position: fixed; inset: 0 0 calc(3 * var(--row)); max-height: none; z-index: 2; display: flex; flex-direction: column; }
+.held-terminal .title { color: var(--warm); }
+.held-terminal .output { flex: 1; min-height: 0; white-space: pre; overflow: auto; }

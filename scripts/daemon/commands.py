@@ -6,7 +6,7 @@ from pathlib import Path
 from model import offers, requests, serve
 
 
-def notifications(machine, run, session, new):
+def window(machine, run, session, new):
     from playwright.sync_api import sync_playwright, expect
     log = LAB/'notified'
     log.write_text('')
@@ -37,6 +37,12 @@ def notifications(machine, run, session, new):
         (folder/'release').unlink()
         run('send', session, 'PleaseRun a second time', new)
         expect(background).to_have_attribute('data-state', 'Working', timeout=15000)
+        wait(lambda: len((folder/'began').read_text().splitlines()) == 2, 15)
+        queued = run('call', session, body=dict(op='run', line='/update'))
+        assert 'rig updates and restarts once' in str(queued), queued
+        cancelled = run('call', session, body=dict(op='run', line='/update cancel'))
+        assert 'Queued update cancelled.' in str(cancelled), cancelled
+        print('PASS', machine.name, 'queued and cancelled /update during held work', flush=True)
         (folder/'release').touch()
         expect(background).to_have_attribute('data-state', 'Done', timeout=15000)
         page.wait_for_timeout(1500)
@@ -120,6 +126,28 @@ def notifications(machine, run, session, new):
         expect(menu).not_to_be_visible()
         wait(lambda: run('call', session, body=dict(op='model_options'))['ok']['model'] == 'ollama/qwen3', 10)
         print('PASS', machine.name, 'cancel then choose a model from a live slash picker', flush=True)
+        line.fill('keep this text')
+        key('w')
+        menu = frame.locator('.session-picker')
+        expect(menu).to_be_visible()
+        menu.get_by_role('option').filter(has_text='bakery').first.click()
+        terminal = frame.locator('.held-terminal')
+        expect(terminal).to_be_visible()
+        terminal.press('h')
+        terminal.press('i')
+        terminal.press('Enter')
+        expect(terminal).to_contain_text('hi')
+        attachment = run('call', session, body=dict(op='terminal'))['ok']['terminal']
+        assert attachment['name'] == 'bakery'
+        assert 'error' in run('call', session, body=dict(op='terminal_key', id='expired', key='z'))
+        terminal.press('Control+b')
+        expect(page.locator('#commands')).to_be_visible()
+        page.keyboard.press('W')
+        expect(terminal).not_to_be_visible()
+        assert 'error' in run('call', session, body=dict(op='terminal_paste', id=attachment['id'], text='late'))
+        expect(line).to_have_value('keep this text')
+        line.fill('')
+        print('PASS', machine.name, 'held terminal input and return to draft', flush=True)
         key('r')
         name = frame.get_by_label('Rename agent', exact=True)
         name.fill('Flour Office')
@@ -138,11 +166,16 @@ def notifications(machine, run, session, new):
         folder.press('Enter')
         expect(frame.locator('#agents [aria-current=true]')).to_contain_text('Window baker', timeout=15000)
         print('PASS', machine.name, 'Chromium /help, question, answer, rename, model, named agent', flush=True)
+        previous = run('list')[0]
+        key('R')
+        wait(lambda: any(s['id'] == session and s['pid'] != previous['pid'] for s in run('list')), 90)
+        print('PASS', machine.name, 'Ctrl+B R reloads in the same session', flush=True)
         browser.close()
         print('PASS', machine.name, 'one notification for an unseen question and a completed turn, none when disabled', flush=True)
 
 
 def scenario():
+    sp.run(['cargo', 'build', '--locked', '-p', 'rig-workspaces', '--no-default-features', '--bin', 'rig-hold'], check=True)
     fixture = LAB/'questions'
     fixture.mkdir()
     harness = Path.cwd()/'crates/rig-harness'
@@ -162,6 +195,8 @@ rig-harness = {{ path = "{harness}" }}
         settings.write_text(settings.read_text().replace('enable = [', 'enable = ["rig_basics::orchestrator::OrchestratorPlugin", '))
         with (owner.home/'settings.toml').open('a') as settings:
             settings.write(f'\n[[plugins.extra]]\ncrate = "questions"\npath = "{fixture}"\nplugin = "questions::Questions"\n')
+            settings.write(f'\n[[plugins.extra]]\ncrate = "rig-workspaces"\npath = "{Path.cwd()}/plugins/rig-workspaces"\nplugin = "rig_workspaces::WorkspacesPlugin"\n')
+        sp.run([Path.cwd()/'target/debug/rig-hold', 'start', 'bakery', '--', '/bin/cat'], cwd=owner.work, env=owner.env, check=True)
         sp.run([owner.env['CROSS_RIG'], 'build'], cwd=owner.work, env=owner.env, check=True)
     pair(a, b)
     peer = a.ask({'status': True})['peers'][0][0]
@@ -266,7 +301,7 @@ rig-harness = {{ path = "{harness}" }}
             assert 'error' in call('create_agent', name='bad', folder='missing')
             assert len(run('list')[0]['agents']) == 2
             print('PASS', machine.name, 'named agent, own working directory', flush=True)
-            notifications(machine, run, row['id'], new['agent'])
+            window(machine, run, row['id'], new['agent'])
         except (AssertionError, sp.CalledProcessError) as error:
             failed.append((machine.name, str(error)))
         finally:

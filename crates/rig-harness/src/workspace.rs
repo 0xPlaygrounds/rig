@@ -46,3 +46,26 @@ impl Default for ProjectWorkspace {
         Self(Arc::new(Local))
     }
 }
+
+/// Access to the active held terminal, installed only by the workspace viewer.
+#[derive(Resource)]
+pub struct HeldTerminal {
+    /// Returns the current view or `None` when detached.
+    pub view: fn(&World) -> Option<TerminalView>,
+    /// Applies input to the matching attachment only. False means it was not accepted.
+    pub input: fn(&mut World, &str, TerminalInput) -> bool,
+}
+
+/// Visible text and connection identity, never the terminal's control sequences.
+pub struct TerminalView {
+    pub id: String,
+    pub name: String,
+    pub text: String,
+}
+
+/// Input from a frontend that is showing a held terminal.
+pub enum TerminalInput {
+    Key(String),
+    Paste(String),
+    Resize { cols: u16, rows: u16 },
+}

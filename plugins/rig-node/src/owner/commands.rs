@@ -6,6 +6,7 @@ use super::*;
 use bevy_ecs::message::Messages;
 use rig_harness::rig_ecs::agent::NoticeLevel;
 use rig_harness::rig_ecs::commands::{Args, SlashCommand, run_chosen};
+use rig_harness::workspace::{HeldTerminal, TerminalInput};
 use rig_nodes::SessionCommand;
 use serde_json::json;
 use std::sync::mpsc;
@@ -130,6 +131,28 @@ fn invalid(text: &str) -> Reply {
 
 fn execute(world: &mut World, entity: Entity, command: &SessionCommand) -> Reply {
     match command {
+        SessionCommand::Terminal => {
+            let Some(viewer) = world.get_resource::<HeldTerminal>() else {
+                return Reply::Rejected(Reject::Denied);
+            };
+            let terminal = (viewer.view)(world)
+                .map(|view| json!({"id":view.id,"name":view.name,"text":view.text}));
+            Reply::Command(json!({"ok":{"terminal":terminal}}))
+        }
+        SessionCommand::TerminalKey { id, key } => {
+            terminal(world, id, TerminalInput::Key(key.clone()))
+        }
+        SessionCommand::TerminalPaste { id, text } => {
+            terminal(world, id, TerminalInput::Paste(text.clone()))
+        }
+        SessionCommand::TerminalSize { id, cols, rows } => terminal(
+            world,
+            id,
+            TerminalInput::Resize {
+                cols: *cols,
+                rows: *rows,
+            },
+        ),
         SessionCommand::Work => Reply::Command(json!({"ok": super::work::read(world, entity)})),
         SessionCommand::Rename { name, session } => profile::rename(world, entity, name, *session),
         SessionCommand::Picker => pick::show(world, entity),
@@ -160,6 +183,18 @@ fn execute(world: &mut World, entity: Entity, command: &SessionCommand) -> Reply
             Reply::Command(json!({"ok":{"commands":commands}}))
         }
         SessionCommand::Run { line } => run(world, entity, line),
+    }
+}
+
+fn terminal(world: &mut World, id: &str, input: TerminalInput) -> Reply {
+    let Some(viewer) = world.get_resource::<HeldTerminal>() else {
+        return Reply::Rejected(Reject::Denied);
+    };
+    let apply = viewer.input;
+    if apply(world, id, input) {
+        Reply::Command(json!({"ok":{}}))
+    } else {
+        invalid("The held terminal did not take that input.")
     }
 }
 
