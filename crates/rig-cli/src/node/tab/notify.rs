@@ -61,8 +61,9 @@ impl Notifications {
                 else {
                     return;
                 };
-                let enabled = data["sections"]
-                    .as_array()
+                let enabled = data
+                    .get("sections")
+                    .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
                     .flat_map(|section| section["fields"].as_array().into_iter().flatten())
