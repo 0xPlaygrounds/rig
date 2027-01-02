@@ -66,6 +66,8 @@ pre { margin: var(--row) 0; padding: 0 1ch; background: var(--bar); border-left:
 .tool .head:hover { background: var(--band); }
 .tool .output { max-height: calc(5 * var(--row)); overflow: hidden; padding-left: 1ch; border-left: 1px solid var(--line); }
 .tool .output:empty { display: none; }
+.edits .new { color: var(--text); }
+.edits .old { text-decoration: line-through; text-decoration-color: var(--rim); }
 .tool.open .head { white-space: pre-wrap; }
 .tool.open .output { max-height: none; }
 .thought, #nodes, #pending, #notices, .by { color: var(--grey); }
@@ -87,7 +89,7 @@ pre { margin: var(--row) 0; padding: 0 1ch; background: var(--bar); border-left:
 #status b { color: var(--text); }
 #status > * { flex: none; }
 #status :empty:not(#rest) { display: none; }
-#doing.asks { color: var(--warm); font-weight: 700; }
+#doing.asks, #status #asking { color: var(--warm); font-weight: 700; }
 #rest { flex: 1; }
 #status button { color: var(--grey); text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: .25em; }
 #status button:hover { color: var(--warm); }

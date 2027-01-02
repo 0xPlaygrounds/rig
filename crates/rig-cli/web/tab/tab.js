@@ -177,7 +177,7 @@ function withHeld(messages) {
 /** What a page asks for. */
 function asked(action) {
   // It opens the commands, and does none of them.
-  if (action.t === 'menu') return commands(!!action.find)
+  if (action.t === 'menu') { if (menu.hidden) commands(!!action.find); if (finds && action.text) { find.value += action.text; draw() } return }
   if (action.t === 'dismiss' && stream.takesBack(action.id)) return tellPending()
   stream.did(action, Date.now())
   if (['show', 'prompt', 'draft'].includes(action.t)) acts++
@@ -217,7 +217,7 @@ let live = null
 let pages = []
 let trying = Promise.resolve()
 /** What the page in use can do here. One that is not yet, or no more, can do nothing. */
-const inUse = { asked: (action, page) => { if (page === live) asked(action) }, command: (key, page) => { if (page === live) command(key) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
+const inUse = { asked: (action, page) => { if (page === live) asked(action) }, command: (key, page) => { if (page === live) command(key) }, then: (key, page) => { if (page === live && !menu.hidden) pressed({ key }) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
 
 /** Opens what was in use last, or the next one that works. */
 async function first(messages) {
@@ -487,18 +487,18 @@ function run(one) {
   one[2]()
 }
 find.oninput = () => { chosen = 0; draw() }
-menu.onkeydown = event => {
-  if (event.isComposing) return
-  const { key } = event
+menu.onkeydown = event => { if (!event.isComposing && pressed(event)) event.preventDefault() }
+/** Does what `key` means while the list is open. Whether it means anything. */
+function pressed({ key, ctrlKey = false, altKey = false, metaKey = false }) {
   const moves = { ArrowUp: -1, ArrowDown: 1, PageUp: -8, PageDown: 8 }[key]
   if (key === 'Escape') shut()
   else if (key === 'Enter') { const one = found()[chosen]; if (one) run(one) }
   else if (moves) { chosen += moves; draw() }
-  else if (event.ctrlKey && key === 'b') shut()
-  else if (finds || event.ctrlKey || event.altKey || event.metaKey) return
+  else if (ctrlKey && key === 'b') shut()
+  else if (finds || ctrlKey || altKey || metaKey) return false
   else if (/^[1-9]$/.test(key)) { shut(); go(listed().find(({ number }) => number === Number(key))) }
-  else { const one = all.find(one => one[0] === (key === '=' ? '+' : key)); if (one) run(one); else return }
-  event.preventDefault()
+  else { const one = all.find(one => one[0] === (key === '=' ? '+' : key)); if (one) run(one); else return false }
+  return true
 }
 addEventListener('pointerdown', event => { if (!menu.hidden && !menu.contains(event.target)) shut() })
 /** A key that the window keeps for Rig, pressed in the page or here. */
