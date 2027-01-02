@@ -172,7 +172,7 @@ struct Inner {
     peers: Option<Vec<(String, String)>>,
     page: Page,
     /// The last things asked of sessions, by the id of the call.
-    asks: VecDeque<(String, Asked)>,
+    asks: VecDeque<Asked>,
     choice: Arc<Router>,
     /// What the person is told of this start, each time a page is loaded.
     notice: Option<String>,
@@ -770,7 +770,10 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
 }
 
 /// What comes of a call, for each who waits for it.
-type Asked = Shared<BoxFuture<'static, Result<Value, StatusCode>>>;
+struct Asked {
+    id: String,
+    answer: Shared<BoxFuture<'static, Result<Value, StatusCode>>>,
+}
 
 /// What a page asks the node for: `request` for the agent `target`, or for this machine.
 /// The same `id` is the same call, and `page` is the version that asks.
@@ -834,15 +837,17 @@ async fn call(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, Stat
         if !allowed(&inner, headers) {
             return Err(StatusCode::FORBIDDEN);
         }
-        let before = inner.asks.iter().find(|(asked, _)| *asked == id);
-        if let Some((_, before)) = before {
-            before.clone()
+        if let Some(before) = inner.asks.iter().find(|asked| asked.id == id) {
+            before.answer.clone()
         } else {
             let (tab, headers) = (tab.clone(), headers.clone());
             let done = tokio::spawn(async move { once(&tab, &headers, called).await });
             let done = done.map(|it| it.unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR)));
             let done = done.boxed().shared();
-            inner.asks.push_back((id.clone(), done.clone()));
+            inner.asks.push_back(Asked {
+                id: id.clone(),
+                answer: done.clone(),
+            });
             if inner.asks.len() > ASKS {
                 inner.asks.pop_front();
             }
@@ -852,7 +857,7 @@ async fn call(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, Stat
     let said = asked.await;
     if said.is_err() {
         // Nothing was done, and the tab tries it again.
-        tab.lock().asks.retain(|(asked, _)| *asked != id);
+        tab.lock().asks.retain(|asked| asked.id != id);
     }
     said
 }

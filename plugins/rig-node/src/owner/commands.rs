@@ -11,7 +11,8 @@ use rig_harness::workspace::{HeldTerminal, TerminalInput};
 use rig_nodes::SessionCommand;
 use serde_json::json;
 
-type Job = (String, Request, mpsc::Sender<Answer>);
+struct Job(String, Request, mpsc::Sender<Answer>);
+
 pub(super) struct Actions(mpsc::Sender<Job>);
 
 impl Actions {
@@ -23,7 +24,7 @@ impl Actions {
             Reject::Denied
         };
         let (tell, answer) = mpsc::channel();
-        if self.0.send((peer, request, tell)).is_err() {
+        if self.0.send(Job(peer, request, tell)).is_err() {
             return Answer::Said(Reply::Rejected(missing));
         }
         wake.wake();
@@ -45,7 +46,7 @@ pub(super) fn install(app: &mut App) -> Actions {
     let mut recent = VecDeque::new();
     app.add_systems(First, move |world: &mut World| {
         let Ok(jobs) = jobs.lock() else { return };
-        while let Ok((peer, Request { target, op }, tell)) = jobs.try_recv() {
+        while let Ok(Job(peer, Request { target, op }, tell)) = jobs.try_recv() {
             let dir = RigHome::of(world).node();
             let allowed = PairedNode::known(&dir)
                 .ok()
