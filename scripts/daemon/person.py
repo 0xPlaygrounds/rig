@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import subprocess as sp
+import time
 from playwright.sync_api import expect, sync_playwright
 from lab import Machine, wait
 from model import COMMAND, models, requests, serve
@@ -182,7 +183,18 @@ def fast():
 
 
 def renames():
+    took = []
+    for _ in range(10):
+        command('r')
+        began = time.monotonic()
+        # As somebody does who looks. What is typed before is for the message: page-owner.md.
+        expect(frame().locator('.over input').first).to_be_focused()
+        took.append(round((time.monotonic() - began)*1000))
+        page.keyboard.press('Escape')
+        expect(frame().locator('.over')).to_have_count(0)
+    print('a field opened by a command has the keys after', sorted(took), 'ms', flush=True)
     command('r')
+    expect(frame().locator('.over input').first).to_be_focused()
     page.keyboard.type('roofer')
     page.keyboard.press('Enter')
     expect(tabs().first).to_contain_text('roofer', timeout=15000)
