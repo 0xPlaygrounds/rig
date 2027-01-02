@@ -20,6 +20,12 @@ use crate::reload::{LauncherFile, Rebuild, ReloadStatus};
 const MESSAGE_LINES: usize = 40;
 
 pub(crate) fn add(app: &mut App) {
+    if let Ok(failure) = std::env::var(harness_protocol::env::BUILD_FAILURE)
+        && !failure.is_empty()
+    {
+        app.insert_resource(ReloadStatus::Failed)
+            .insert_resource(super::ReloadFailure(diagnosis(&[failure])));
+    }
     app.add_systems(
         Update,
         (start_queued_reload, drain_reload, finish_reload)
@@ -156,6 +162,27 @@ impl Drop for ReloadBuild {
     }
 }
 
+fn diagnosis(lines: &[String]) -> &'static str {
+    let mentions = |needle: &str| lines.iter().any(|line| line.contains(needle));
+    if mentions("RIG_SOURCE") {
+        "Set RIG_SOURCE to a matching Rig checkout on this machine."
+    } else if mentions("[[plugins.extra]]") {
+        "Check the extra plugin’s crate and path in settings.toml."
+    } else if mentions("No space left") {
+        "The build ran out of disk space."
+    } else if mentions("failed to download") || mentions("failed to get") {
+        "Cargo could not fetch a dependency."
+    } else if mentions("linking with") {
+        "The linker could not produce the agent executable."
+    } else if mentions("error[E") || mentions("could not compile") {
+        "Rust could not compile the selected plugins and their dependencies."
+    } else if mentions("settings.toml") {
+        "The launcher could not use settings.toml."
+    } else {
+        "The launcher could not produce a working agent from these plugins."
+    }
+}
+
 /// The explanation on `line`, when it is as `rig build` closes with one.
 fn explanation(line: &str) -> Option<&str> {
     line.strip_prefix("error: ")?.strip_prefix(BUILD_SAYS)
@@ -202,7 +229,13 @@ fn start_queued_reload(
                     .to_owned(),
             }
         }
-        Err(failure) => format!("Could not start the rebuild: {failure}"),
+        Err(failure) => {
+            *status = ReloadStatus::Failed;
+            commands.insert_resource(super::ReloadFailure(
+                "The launcher could not start the rebuild.",
+            ));
+            format!("Could not start the rebuild: {failure}")
+        }
     };
     notices.write(Notice::info(None, notice));
 }
@@ -253,7 +286,10 @@ fn drain_reload(
                 format!("The rebuild failed: {failure}"),
             ));
             commands.remove_resource::<ReloadBuild>();
-            *status = ReloadStatus::Idle;
+            *status = ReloadStatus::Failed;
+            commands.insert_resource(super::ReloadFailure(
+                "The launcher could not read the build result.",
+            ));
             return;
         }
     };
@@ -290,6 +326,7 @@ fn drain_reload(
     *status = ReloadStatus::Failed;
     let ran_build = build.rebuild == Rebuild::Build || build.installed.replaced();
     let (first, errors) = build.errors(ran_build);
+    commands.insert_resource(super::ReloadFailure(diagnosis(&build.output)));
     let command = build.rebuild.command();
     let prefix = if ran_build {
         ""

@@ -36,6 +36,10 @@ fn home_with(text: &str) -> std::result::Result<Plugins, rig_harness_protocol::c
     rig_harness_protocol::config::plugins(&file)
 }
 
+fn main_rs(home: &Home, plugins: &Plugins, source: &RigSource) -> String {
+    program(home, plugins, source, false)
+}
+
 /// How the generated program adds `plugin`.
 fn added(plugin: &str) -> String {
     format!(".add(rig_harness::Loaded::<{plugin}>::new(")

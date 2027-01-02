@@ -1,7 +1,9 @@
 """Enable and disable a plugin through the shipped window on both owners."""
+import os
+import shutil
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
-from lab import Machine, pair, wait
+from lab import LAB, Machine, pair, wait
 from model import serve
 
 
@@ -31,6 +33,34 @@ def exercise(machine, node, pw):
     wait(lambda: ask('Sessions') == {'Sessions': []})
     assert ask({'Start': dict(id=folder, folder=folder, resume=None)}) == 'Starting'
     row, = wait(lambda: ask('Sessions').get('Sessions'), 450)
+    if packed:
+        with pw.chromium.launch() as browser:
+            page, form, fast = panel(browser, folder)
+            expect(form.locator('.availability')).to_contain_text('RIG_SOURCE')
+            expect(fast).to_have_attribute('aria-checked', 'true')
+            search = form.get_by_role('searchbox')
+            search.fill('Forks and rewind')
+            expect(form.get_by_role('switch', name='Forks and rewind', exact=True)).to_be_disabled()
+            search.fill('rig_basics::fast::FastPlugin')
+            for on, suffix in [(False, '-off'), (True, '-on')]:
+                fast.click()
+                form.locator('.apply').click()
+                expect(form.locator('.says')).to_contain_text('next start')
+                expect(form.locator('.apply')).to_be_disabled()
+                assert ask('Sessions')['Sessions'][0]['pid'] == row['pid']
+                page.close()
+                stop = {'Stop': dict(id=folder+'-stop', incarnation=row['incarnation'])}
+                assert a.ask({'call': dict(node=node, session=row['id'], agent='', op=stop)}) == 'Stopping'
+                wait(lambda: ask('Sessions') == {'Sessions': []})
+                folder = machine.name + suffix
+                (machine.work/folder).mkdir()
+                assert ask({'Start': dict(id=folder, folder=folder, resume=None)}) == 'Starting'
+                row, = wait(lambda: ask('Sessions').get('Sessions'))
+                page, form, fast = panel(browser, folder)
+                expect(fast).to_have_attribute('aria-checked', str(on).lower())
+                expect(form.locator('.row .details')).to_contain_text('Running' if on else 'Not running')
+                print('PASS', machine.name, 'packaged Fast mode', on, 'without compiling', flush=True)
+        return
     for engine, on in [(pw.chromium, True), (pw.firefox, False)]:
         with engine.launch() as browser:
             page, form, fast = panel(browser, folder)
@@ -55,6 +85,17 @@ def exercise(machine, node, pw):
 
 serve()
 a, b = Machine('alpha'), Machine('bravo')
+packed = bool(os.environ.get('PACKED'))
+if packed:
+    for machine in (a, b):
+        if machine is a:
+            machine.env['RIG_SOURCE'] = '/missing/SECRET_CANARY'
+        else:
+            # A checkout in Cargo's cache is unusable, like a missing checkout.
+            machine.env.pop('RIG_SOURCE')
+            machine.env['CARGO_HOME'] = os.environ['GITHUB_WORKSPACE']
+        binary = 'target/debug/rig-harness-agent'
+        shutil.copy2(LAB/'seed/rig'/binary, machine.home/binary)
 a.start()
 b.start()
 try:
