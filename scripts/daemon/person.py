@@ -54,6 +54,20 @@ def command(key):
     page.keyboard.press(key)
 
 
+def keeps_the_keys():
+    """The list of commands has the keys though the page takes the focus."""
+    page.keyboard.press('Control+b')
+    expect(page.locator('#commands')).to_be_visible()
+    box().evaluate('it => it.focus()')
+    page.wait_for_timeout(100)
+    page.keyboard.press('n')
+    expect(page.locator('#launch')).to_be_visible()
+    page.locator('#folder').press('Escape')
+    expect(page.locator('#launch')).to_be_hidden()
+    assert box().input_value() == ''
+    print('PASS the list of commands keeps the keys though the page takes them')
+
+
 def uncovered(what):
     """The row of names is the last line, and the last agent can be pressed."""
     below = page.locator('iframe.shown').bounding_box()
@@ -110,6 +124,7 @@ def person():
     expect(box()).to_be_focused()
     no_numbers()
     print('PASS the form closes and the new session is in sight')
+    keeps_the_keys()
 
     first, = roster()
     says('PleaseRun the roof')
