@@ -186,6 +186,8 @@ export function controls(page, commands, hear, prefix) {
     result.value = ''
     field = folder
     form(launch, folder, () => button.click(), leave)
+    // What is typed takes the place of the last one. End keeps it.
+    folder.select()
   }
   function leave() {
     launch.hidden = true
