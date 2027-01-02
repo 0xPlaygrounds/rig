@@ -3,7 +3,7 @@ import json
 import subprocess as sp
 from lab import LAB, Machine, pair, wait
 from pathlib import Path
-from model import serve
+from model import offers, serve
 
 
 def notifications(machine, run, session, new):
@@ -84,6 +84,8 @@ rig-harness = {{ path = "{harness}" }}
 ''')
     (fixture/'questions.rs').write_bytes(Path(__file__).with_name('questions.rs').read_bytes())
     for owner in (a, b):
+        settings = owner.home/'settings.toml'
+        settings.write_text(settings.read_text().replace('enable = [', 'enable = ["rig_basics::orchestrator::OrchestratorPlugin", '))
         with (owner.home/'settings.toml').open('a') as settings:
             settings.write(f'\n[[plugins.extra]]\ncrate = "questions"\npath = "{fixture}"\nplugin = "questions::Questions"\n')
         sp.run([owner.env['CROSS_RIG'], 'build'], cwd=owner.work, env=owner.env, check=True)
@@ -108,6 +110,15 @@ rig-harness = {{ path = "{harness}" }}
             return run('call', row['id'], body=dict(op=op, **fields))
 
         try:
+            controls = call('run', line='/controls screen on')
+            assert 'unavailable' in str(controls), controls
+            assert 'unavailable' in str(call('run', line='/controls'))
+            probe = f'Inspect screen grants on {machine.name}'
+            run('send', row['id'], probe)
+            tools = wait(lambda: next((v for k, v in offers.items() if probe in k), None), 15)
+            assert not tools.intersection({'look', 'type_text', 'press_keys', 'switch_agent'}), tools
+            assert 'this screen: off' in str(call('run', line='/controls screen off'))
+            print('PASS', machine.name, 'screen grant reports unavailable in a held terminal', flush=True)
             listing = call('commands')
             assert any(c['name'] == '/help' and c['help'] for c in listing.get('ok', {}).get('commands', [])), listing
             answer = call('run', line='/help')

@@ -24,7 +24,12 @@ impl Plugin for OrchestratorPlugin {
     }
 
     fn finish(&self, app: &mut App) {
-        if app.runs_front(rig_tui::FRONT) {
+        // The owner's held terminal can be out of sight or attached by a different client.
+        let held = app
+            .world()
+            .get_resource::<Invoked>()
+            .is_some_and(|run| run.args.has_flag("node-owner"));
+        if !held && app.runs_front(rig_tui::FRONT) {
             app.insert_resource(Screen);
         }
     }
@@ -110,7 +115,11 @@ fn controls(In(args): In<CommandArgs>, world: &mut World) {
         "Agents: {}, this Rig: {}, this screen: {}.",
         state(sets.agents),
         state(sets.rig),
-        state(sets.screen)
+        if sets.screen && !world.contains_resource::<Screen>() {
+            "granted but unavailable here"
+        } else {
+            state(sets.screen)
+        }
     );
     world.write_message(Notice::info(agent, text));
 }
