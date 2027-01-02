@@ -27,7 +27,9 @@ def changes(page):
         ['+ ' + line for line in lines], ['- ' + line for line in lines] + ['+ last'],
     ]):
         tool.locator('.head').click()
-        assert tool.locator('.edits > div').all_text_contents() == expected
+        drawn = tool.locator('.edits > div > div').evaluate_all("""lines => lines.map(line =>
+            JSON.parse(getComputedStyle(line, '::before').content) + ' ' + line.textContent.replace(/\\n$/, ''))""")
+        assert drawn == expected
         assert 'proposed' in tool.inner_text()
         assert tool.locator('.edits').evaluate('n => n.scrollHeight <= n.clientHeight')
     assert 'replace_all' in page.locator('.failed').inner_text()
