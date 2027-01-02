@@ -191,6 +191,8 @@ def types(machine, run, session, agent):
     """The line to write in, in the window itself: files, words that wait, and the caret."""
     from playwright.sync_api import sync_playwright, expect
     demo = machine.work/'demo'
+    # What came before this can have renamed it.
+    name = next(it['title'] for it in run('list')[0]['agents'] if it['agent'] == agent)
     with sync_playwright() as pw:
         for browser in (pw.chromium.launch(args=['--no-sandbox']), pw.firefox.launch()):
             (demo/'release').unlink(missing_ok=True)
@@ -200,7 +202,7 @@ def types(machine, run, session, agent):
             page.goto(Path(a.ask({'open': 'current'})).as_uri(), wait_until='commit')
             frame = page.frame_locator('iframe.shown')
             # One of the other machine that ended can still be there, and has the same name.
-            tab = frame.locator(f'#agents button[title^="{machine.name} /"]').filter(has_text='billing api')
+            tab = frame.locator(f'#agents button[title^="{machine.name} /"]').filter(has_text=name)
             tab.click(timeout=20000)
             line = frame.locator('#line textarea:visible')
             files = frame.locator('#paths > div')

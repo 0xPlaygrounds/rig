@@ -22,7 +22,15 @@ const USUAL = { next: 'f7', prev: 'f6', sub_next: 'shift+f7', sub_prev: 'shift+f
 export const back = (all, at, by) => Math.max(0, Math.min(all.length, at + by))
 
 export const line = page => {
-  const ask = (request, whose = page.target) => (page.call ?? rig.call)(whose, request)
+  /** Right after the window opened Rig does not know its agents yet, and says of each that it is gone. */
+  async function ask(request, whose = page.target) {
+    for (let again = 10; ; again--) {
+      try { return await (page.call ?? rig.call)(whose, request) } catch (error) {
+        if (error?.why !== 'gone' || !again || page.target !== whose) throw error
+        await new Promise(resolve => setTimeout(resolve, 250))
+      }
+    }
+  }
 
   // --- files after @
   const list = Object.assign(document.createElement('div'), { id: 'paths' })

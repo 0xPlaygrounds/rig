@@ -9,6 +9,7 @@ RIG = '''
 globalThis.sent = []; globalThis.asked = []
 globalThis.rig = { send: message => sent.push(structuredClone(message)), listen: hear => { globalThis.hear = hear }, call: async (target, request) => {
   asked.push([target, request])
+  if (globalThis.unknown > performance.now()) throw { why: 'gone', text: 'That agent is not there any more.' }
   if (request.op === 'writing' && globalThis.late) await new Promise(resolve => setTimeout(resolve, late))
   if (request.op === 'writing') return { keys: { next: 'f7', sub_next: 'f8' }, before: target === 'a' ? ['oldest', 'older\\nof two lines'] : [] }
   if (request.op === 'unsent' && globalThis.lag) await new Promise(resolve => setTimeout(resolve, lag))
@@ -186,6 +187,23 @@ with sync_playwright() as play:
         shown = fresh.evaluate("sent.filter(it => it.t === 'show').map(it => it.target)")
         check('his own keys are there at once with the next agent', shown == ['b', 'a'], shown)
         fresh.close()
+        early = open_.new_page()
+        early.add_init_script(RIG + 'globalThis.unknown = performance.now() + 1500')
+        early.goto(page.url)
+        early.wait_for_function('() => !!globalThis.hear')
+        early.evaluate('messages => hear(messages)', [{'t': 'world', 'nodes': [], 'agents': [agent('a', 'main', 1)], 'companion': None}, {'t': 'chat', 'target': 'a', 'rows': [], 'first': 0, 'place': '', 'pending': []}])
+        box = early.locator('#line textarea:visible')
+        box.press_sequentially('@ink')
+        check('the window is opened, and its agents are not known yet', early.evaluate('unknown > performance.now()') and early.locator('#paths').count() == 0)
+        try:
+            early.wait_for_selector('#paths > div', timeout=4000)
+            check('files come as soon as they are', True)
+        except Exception as error:
+            check('files come as soon as they are', False, str(error)[:120])
+        early.keyboard.press('Escape'); early.keyboard.press('Control+c'); early.keyboard.press('ArrowUp')
+        early.wait_for_timeout(300)
+        check('and so does what was written before', box.input_value() == 'older\nof two lines', box.input_value())
+        early.close()
         if out := os.environ.get('SHOTS'):
             line.press_sequentially('look at @')
             page.wait_for_selector('#paths > div')
