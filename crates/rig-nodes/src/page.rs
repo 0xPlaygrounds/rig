@@ -247,7 +247,7 @@ fn list(node: &str) -> Request {
         session: String::new(),
         agent: String::new(),
     };
-    let op = Op::List;
+    let op = Op::ListAbout;
     Request { target, op }
 }
 
@@ -1002,7 +1002,7 @@ impl Page {
         if reply.is_err() {
             session.why = Some("not reachable, reconnecting".to_owned());
         }
-        if asked.op == Op::List {
+        if asked.op == Op::ListAbout {
             session.list = false;
             let node = session.node.clone();
             return self.listed(&node, reply);

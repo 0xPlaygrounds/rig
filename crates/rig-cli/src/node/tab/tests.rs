@@ -50,6 +50,25 @@ fn seat() -> Seat {
     }
 }
 
+/// A build from before refuses a row with more than it knows, and hangs up on a question
+/// that it does not know. Then its sessions would be in no list.
+#[test]
+fn what_a_build_does_not_know_is_neither_told_nor_asked() {
+    for knows in [true, false] {
+        let dir = need(tempfile::tempdir().ok(), "no directory");
+        let home = dir.path().join("node");
+        let (mut running, node) = Running::start(&MemoryStore::default(), &calling(), &home);
+        let desk = running.route_as(&node, &home, knows);
+        let began = std::time::Instant::now();
+        while running.listed(&desk, Op::Sessions).is_empty() {
+            assert!(began.elapsed() < Duration::from_secs(10), "no session");
+        }
+        assert_eq!(running.listed(&desk, Op::ListAbout), [knows]);
+        assert_eq!(running.listed(&desk, Op::Sessions), [false]);
+        assert_eq!(running.listed(&desk, Op::ListAbout), [knows]);
+    }
+}
+
 impl Seat {
     fn host(&self) -> String {
         self.tab.lock().host.clone()

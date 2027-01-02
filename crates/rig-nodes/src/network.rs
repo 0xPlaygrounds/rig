@@ -114,7 +114,7 @@ impl Grants {
         let peers = self.peers();
         let targets = peers.get(&peer)?;
         let (asked, mut rights) = (&request.target, HashMap::new());
-        if request.op == Op::List {
+        if matches!(request.op, Op::List | Op::ListAbout) {
             let listed = targets.iter().filter(|(it, _)| it.node == asked.node);
             rights.extend(
                 listed.map(|(it, access)| ((it.session.clone(), it.agent.clone()), &access.read)),

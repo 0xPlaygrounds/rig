@@ -681,7 +681,7 @@ fn answer(
             }
         };
         senders.let_in(&peer);
-        if target.node == node.node && op == Op::List {
+        if target.node == node.node && matches!(op, Op::List | Op::ListAbout) {
             let sources = coming.names();
             let rows = agents.agents.iter();
             let rows = rows.map(|(agent, id, conversation, _, _, _, names, activity)| {
@@ -693,7 +693,9 @@ fn answer(
                     activity,
                     (conversation, waits),
                     sources.as_deref(),
-                    lines.of(agent, activity),
+                    (op == Op::ListAbout)
+                        .then(|| lines.of(agent, activity))
+                        .flatten(),
                 )
             });
             let mut rows: Vec<_> = rows.collect();
