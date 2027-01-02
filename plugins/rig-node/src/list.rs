@@ -83,10 +83,11 @@ pub(crate) fn listed(
     let tool = tools.find(|tool| !tool.waiting && tool.held_by.is_empty());
     AgentRow {
         agent: id.0.clone(),
-        title: match title.or(name.map(Name::as_str)) {
+        title: match title {
             Some(title) => short(title),
+            // Its name is that of every other one.
             None if id.0.starts_with(FRESH) => asked(conversation),
-            None => short(&id.0),
+            None => short(name.map_or(&id.0, Name::as_str)),
         },
         kept: state != AgentState::Working && (waits || keeps(conversation)),
         state,
