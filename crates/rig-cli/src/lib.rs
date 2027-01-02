@@ -148,10 +148,7 @@ pub fn main() -> ExitCode {
         .is_some_and(|word| word == rig_workspaces::hold::holder::READY_FLAG)
     {
         #[cfg(target_os = "linux")]
-        if let Err(why) = node::scope(&launch, "session") {
-            eprintln!("cannot start session scope: {why}");
-            return ExitCode::FAILURE;
-        }
+        node::scope(&launch, "session");
         return rig_workspaces::hold::cli::launcher();
     }
     let words = std::mem::take(&mut launch.args);

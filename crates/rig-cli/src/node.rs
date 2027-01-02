@@ -51,12 +51,52 @@ pub(super) fn enabled(home: &Home) -> Result<bool, Box<dyn Error>> {
 
 /// Move a detached child out of the terminal's systemd unit before it starts work.
 #[cfg(target_os = "linux")]
-pub(crate) fn scope(launch: &Launch, kind: &str) -> io::Result<()> {
+pub(crate) fn scope(launch: &Launch, kind: &str) {
+    if let Err(why) = enter_scope(launch, kind) {
+        eprintln!("warning: running the {kind} without a separate systemd scope: {why}");
+    }
+}
+
+/// Linux reports PID zero when the peer belongs to an outer PID namespace.
+/// Never pass an inner PID to that manager: it could name an unrelated process.
+#[cfg(target_os = "linux")]
+fn visible_peer(bus: &UnixStream) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut size = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: both outputs are valid for the lengths supplied, and bus owns the fd.
+    let result = unsafe {
+        libc::getsockopt(
+            bus.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &raw mut size,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(cred.pid > 0)
+}
+
+#[cfg(target_os = "linux")]
+fn enter_scope(launch: &Launch, kind: &str) -> io::Result<()> {
     let uid = rustix::process::geteuid().as_raw();
     let group = || fs::read_to_string("/proc/self/cgroup");
     let manager = format!("/user@{uid}.service/");
     if !group().is_ok_and(|path| path.contains(&manager)) {
         return Ok(());
+    }
+    let bus = format!("/run/user/{uid}/bus");
+    if !visible_peer(&UnixStream::connect(&bus)?)? {
+        return Err(io::Error::other(
+            "the user bus is outside this PID namespace",
+        ));
     }
     let unit = format!("rig-{kind}-{}.scope", uuid::Uuid::new_v4());
     // Keep the original PID, environment and holder handshake descriptors. Only
@@ -65,7 +105,7 @@ pub(crate) fn scope(launch: &Launch, kind: &str) -> io::Result<()> {
         .build_child(Purpose::Busctl)
         .env_clear()
         .args([
-            &format!("--address=unix:path=/run/user/{uid}/bus"),
+            &format!("--address=unix:path={bus}"),
             "--timeout=4s",
             "call",
             "org.freedesktop.systemd1",
@@ -103,9 +143,7 @@ pub(crate) fn scope(launch: &Launch, kind: &str) -> io::Result<()> {
 }
 
 fn detach(cmd: &mut Command) {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.stdin(Stdio::null()).stdout(Stdio::null());
     // SAFETY: setsid is async-signal-safe and this closure takes no locks.
     unsafe {
         cmd.pre_exec(|| {
@@ -155,22 +193,52 @@ fn compatible(message: &Value) -> bool {
 
 pub(super) fn ensure(launch: &Launch) -> io::Result<()> {
     let home = &launch.home();
-    let mut child = None;
+    let mut child: Option<(std::process::Child, std::fs::File)> = None;
     let began = Instant::now();
     loop {
         match request(home, json!({"status":true})) {
-            Ok((_, v)) if compatible(&v) => return Ok(()),
+            Ok((_, v)) if compatible(&v) => {
+                if let Some((_, file)) = &child {
+                    let warning = diagnostic(file);
+                    if warning.starts_with("warning:") {
+                        eprintln!("{warning}");
+                    }
+                }
+                return Ok(());
+            }
             Ok(_) => return Err(io::Error::other("incompatible node protocol")),
             Err(e) if absent(&e) && began.elapsed() < Duration::from_secs(10) => {}
             Err(e) => return Err(e),
         }
-        if child.is_none() {
+        if let Some((process, file)) = &mut child {
+            // A concurrent launch can lose the lock just before the winner binds.
+            if let Some(status) = process.try_wait()?
+                && began.elapsed() >= Duration::from_millis(500)
+            {
+                return Err(io::Error::other(format!(
+                    "node exited ({status}): {}",
+                    diagnostic(file)
+                )));
+            }
+        } else {
             let mut cmd = launch.build_child(Purpose::Node);
             detach(&mut cmd);
-            child = Some(cmd.args(["node", "--detached"]).spawn()?);
+            // Do not keep the caller's terminal open or leave the daemon writing to a dead pipe.
+            let file = tempfile::tempfile()?;
+            cmd.stderr(file.try_clone()?);
+            child = Some((cmd.args(["node", "--detached"]).spawn()?, file));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn diagnostic(file: &std::fs::File) -> String {
+    use std::os::unix::fs::FileExt;
+    let mut text = [0; 4096];
+    let n = file.read_at(&mut text, 0).unwrap_or_default();
+    String::from_utf8_lossy(text.get(..n).unwrap_or_default())
+        .trim()
+        .to_owned()
 }
 
 fn version_notice(machine: &str, here: &str, there: Option<&str>) -> Option<String> {
@@ -196,7 +264,7 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
         ["serve" | "--detached"] => {
             #[cfg(target_os = "linux")]
             if words == ["--detached"] {
-                scope(launch, "node")?;
+                scope(launch, "node");
             }
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
