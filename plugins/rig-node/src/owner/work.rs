@@ -3,7 +3,7 @@ use super::*;
 use rig_harness::rig_core::tool::{ExitStatus, FilesRead};
 use serde_json::{Value, json};
 
-fn tail(text: &str, bytes: usize) -> String {
+pub(super) fn tail(text: &str, bytes: usize) -> String {
     let start = text.ceil_char_boundary(text.len().saturating_sub(bytes));
     if start == 0 {
         return text.to_owned();
@@ -80,5 +80,5 @@ pub(super) fn read(world: &mut World, agent: Entity) -> Value {
             "output":tail(&output,kept)}));
     }
     let finished = world.get::<Conversation>(agent).map(finished);
-    json!({"calls":calls,"omitted":omitted,"finished":finished})
+    json!({"calls":calls,"omitted":omitted,"finished":finished,"background":background::read(world,agent)})
 }

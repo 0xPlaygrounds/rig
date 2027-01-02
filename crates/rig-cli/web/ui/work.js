@@ -1,7 +1,18 @@
 // Sample only the agent in sight. One request at a time, irrespective of how fast a tool prints.
 export function work(page) {
   let reading = false
-  const paint = ({ calls, finished, omitted }) => {
+  const panel = page.row('background', '')
+  page.$('pending').before(panel)
+  let shown
+  const paint = ({ calls, finished, omitted, background }) => {
+    const lines = (background?.rows ?? []).map(({ label, elapsed, age, line, failing }) => {
+      const clock = elapsed == null ? 'not started' : `${elapsed}s`
+      const heard = age == null ? 'no output yet' : `${failing ? `failing for ${age}s` : `${age}s ago`}: ${line}`
+      return `${label} · ${clock} · ${heard}`
+    })
+    if (background?.omitted) lines.push(`${background.omitted} more in the background`)
+    const text = lines.join('\n')
+    if (panel.textContent !== text) panel.textContent = text
     const chat = page.$('log').querySelector('.chat:not([hidden])')
     if (!chat) return
     const tool = id => chat.querySelector(`.tool[data-id="${CSS.escape(id)}"]`)
@@ -43,5 +54,8 @@ export function work(page) {
     } finally { reading = false }
   }
   setInterval(sample, 1000)
-  return {}
+  return { mark() {
+    if (shown !== page.target || page.agent?.state === 'Unknown') panel.textContent = ''
+    shown = page.target
+  } }
 }

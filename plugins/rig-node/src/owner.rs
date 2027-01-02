@@ -1,4 +1,5 @@
 //! One outgoing connection from the session. Losing it never ends the app.
+mod background;
 mod commands;
 mod settings;
 mod work;
@@ -134,6 +135,7 @@ pub(super) fn install(app: &mut App) {
             commands.trigger(Exit(ExitReason::Quit));
         }
     });
+    background::install(app);
     let actions = commands::install(app);
     let (wish, wishes) = std::sync::mpsc::channel::<Wish>();
     let wishes = Mutex::new(wishes);

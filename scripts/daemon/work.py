@@ -3,8 +3,21 @@ import json
 import subprocess as sp
 from lab import Machine, pair, wait
 import model
+import time
 
 COMMAND = model.COMMAND
+
+
+class Model(model.Model):
+    def respond(self, body, stream=False):
+        for choice in body.get('choices', []):
+            message = choice['delta' if stream else 'message']
+            if 'tool_calls' in message and 'background-now' in model.COMMAND:
+                watch = {'label': 'deployment', 'check': 'echo building',
+                         'until': ['done'], 'while': ['building']}
+                message['tool_calls'].append(dict(index=1, id='two', type='function',
+                    function=dict(name='watch', arguments=json.dumps({'add': [watch]}))))
+        super().respond(body, stream)
 
 
 def scenario():
@@ -45,6 +58,25 @@ def scenario():
             done = read()
             assert not done['calls'] and any(c['exit']=={'exited':7} for c in done['finished']), done
             print('PASS', machine.name, 'bounded live output and exit', flush=True)
+            (work/'release').unlink()
+            model.COMMAND = 'echo background-now; ' + COMMAND
+            receipt = run('send', row['id'], 'PleaseRunAgain')
+            run('wait', row['id'], receipt['id'], receipt['agent'])
+            def background():
+                reply = read()
+                assert 'background' in reply, reply
+                return reply['background']['rows']
+            tasks = background()
+            assert len(tasks) == 2, tasks
+            watch, = [t for t in tasks if t['label'] == 'deployment']
+            assert watch['line'] == 'building' and watch['age'] >= 0, tasks
+            task, = [t for t in tasks if t != watch]
+            assert task['line'] == 'background-now' and task['elapsed'] >= 1, task
+            time.sleep(1.1)
+            assert next(t for t in background() if t['label'] == task['label'])['age'] > task['age']
+            (work/'release').touch()
+            wait(lambda: len(background()) == 1)
+            print('PASS', machine.name, 'detached command clock, output and age', flush=True)
         except (AssertionError, sp.CalledProcessError, TimeoutError) as error:
             failed.append((machine.name, str(error)))
         finally:
@@ -54,8 +86,12 @@ def scenario():
     assert not failed, failed
 
 
+model.Model = Model
 model.serve()
 a, b = Machine('alpha'), Machine('bravo')
+for machine in (a, b):
+    with (machine.home/'settings.toml').open('a') as settings:
+        settings.write('\n[tools]\npatience_secs = 4\n')
 a.start()
 b.start()
 try:
