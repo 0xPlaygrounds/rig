@@ -262,7 +262,10 @@ const inUse = { calls: (call, page) => calls(call, page), touched: page => { if 
 // This is the only place that gives them. Whatever opens, closes or takes them calls `keys`.
 /** Whether the person went from the open form into the page, and writes there. */
 let aside = false
+/** What is typed while a command of the page opens its field, until the field has it. */
+let held = null
 function keys() {
+  if (held) return
   const has = document.activeElement
   const over = !menu.hidden ? menu : !launch.hidden && !aside ? launch : null
   // What Rig says has buttons, and one that was reached with Tab keeps them.
@@ -579,17 +582,16 @@ function shut() {
   menu.hidden = true
   keys()
 }
-/** What is typed while a command of the page opens its field. It goes into that field. */
-let held = null
+/** What is typed while a command of the page opens its field, for that field. */
 async function hands(name) {
   const page = live
   if (!page) return
   const mine = held = []
-  // The list has the keys until the page did it, so that none of them comes into the message box.
+  // Nobody takes the focus meanwhile, or the page would forget to which field it gave it.
+  menu.hidden = true
   await page.tell([{ t: 'command', name }]).catch(() => {})
   // Somebody opened the list again meanwhile.
   if (held !== mine) return
-  menu.hidden = true
   page.frame.focus()
   do await page.ask('keys', mine.splice(0)).catch(() => {}); while (held === mine && mine.length)
   if (held !== mine) return
