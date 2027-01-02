@@ -70,9 +70,5 @@ export function sessionCommands(page) {
     form(panel, args ? line : null, send, dismiss)
     if (!args) send()
   }
-  return { commands, mark, key(event) {
-    if (event.key !== 'Escape' || !close) return false
-    close()
-    return true
-  } }
+  return { commands, mark }
 }

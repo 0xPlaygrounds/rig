@@ -1,4 +1,6 @@
 // Pick a destination in the window, not in a terminal on another machine.
+import { form } from './list.js'
+
 export function navigation(page) {
   let open
   function mark() {
@@ -31,18 +33,13 @@ export function navigation(page) {
       const send = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Send' })
       const cancel = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Cancel', onclick: close })
       panel.replaceChildren(`Send to ${node} / ${name}`, message, send, cancel)
-      message.focus()
       send.onclick = () => {
         if (open !== here || !message.value.trim()) return
         if (!page.agents.some(agent => agent.target === target && !agent.old)) return page.notice('That agent is not available.')
         page.send({ t: 'prompt', target, text: message.value })
         close()
       }
-      panel.onkeydown = event => {
-        if (event.isComposing) return
-        if (event.key === 'Escape') close()
-        else if (event.key === 'Enter' && event.target === message && !event.shiftKey) { event.preventDefault(); send.click() }
-      }
+      form(panel, message, () => send.click(), close)
     }
     function draw() {
       const query = input.value.toLowerCase().trim()
@@ -64,17 +61,13 @@ export function navigation(page) {
       active.scrollIntoView({ block: 'nearest' })
     }
     input.oninput = () => { index = 0; draw() }
-    panel.onkeydown = event => {
-      if (event.isComposing) return
+    panel.addEventListener('keydown', event => {
+      if (event.isComposing || !input.isConnected) return
       const move = { ArrowUp: -1, ArrowDown: 1, PageUp: -8, PageDown: 8 }[event.key]
-      if (move) { index += move; draw() }
-      else if (event.key === 'Escape') close()
-      else if (event.key === 'Enter' && event.target === input) list.children[index]?.click()
-      else return
-      event.preventDefault()
-    }
+      if (move) { event.preventDefault(); index += move; draw() }
+    })
     draw()
-    input.focus()
+    form(panel, input, () => list.children[index]?.click(), close)
   }
   async function reload() {
     const target = page.target
