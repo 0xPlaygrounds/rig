@@ -46,7 +46,9 @@ it is no good, `rig node open --built-in` brings back the one that Rig came with
 `rig node status` shows the running local sessions. `rig node stop <id or name>` asks
 before stopping a session. In a script append `--yes`. `rig node shutdown`
 ends the daemon, not the sessions. `rig node serve` starts it in the foreground.
-After updating the launcher restart the daemon to load the new version.
+`rig node status` also reports a connected node running a different build or one
+that cannot report its version. After updating the launcher restart the daemon
+to load the new version.
 
 ## From a shell
 
@@ -64,7 +66,8 @@ rig node json stop "$session" --yes
 
 `start` takes a folder that is there and returns a `start` token. Match it to the `start` field in `list` once
 that session appears and use its `id` for `session`. `send` queues literal
-program input, not user instructions or slash commands. Append an agent ID to
+program input, not user instructions or slash commands. The receiver labels
+it with the sending machine’s name. Append an agent ID to
 `send` or `wait` to choose another agent instead of the first. `wait` reads
 the saved answer row for that message after the agent goes idle. Answers over
 8 MiB of JSON are refused. Errors go to stderr with a nonzero exit. Retry `wait`,
@@ -79,9 +82,7 @@ Turn the plugin on there too. Pairing works even before the first session:
 2. On the other, run `rig node pair` and enter the code.
 3. Both show a name and two words. If they are the same, say yes on the first.
 
-**A paired machine can do all that you can.** It can have your agents run any
-command, change your files and use your logins, without asking. Pair only machines
-that are yours.
+A paired machine can have your agents run commands, change your files and use your logins without asking.
 
 `rig node attach --node MACHINE` lists that machine's live sessions. Choose a
 number or append a session ID or quoted name and, optionally, an agent ID.

@@ -58,6 +58,17 @@ class Terminal:
                 stream.feed(chunk)
         raise RuntimeError((text,screen.display))
 
+    def quit(self):
+        # The first frame can precede the holder's input-ready signal.
+        for count in range(1,101):
+            self.send(b'Z')
+            if select.select([self.fd],[],[],.1)[0] and b'Z' in os.read(self.fd,65536):
+                self.send(b'\x7f'*count)
+                break
+        else:
+            raise RuntimeError('terminal did not accept a key')
+        self.send(b'/quit\r')
+
     def close(self):
         if self.fd is not None:
             os.close(self.fd)

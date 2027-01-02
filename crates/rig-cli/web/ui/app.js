@@ -362,6 +362,8 @@ $('composer').onsubmit = event => {
   box.of(target).focus()
 }
 $('talk').onclick = () => rig.send({ t: 'companion', target })
+/** Chromium lets no frame take the keys before the window gave them to it. Then they are for the message box, unless something else has them. */
+addEventListener('focus', () => { if (target !== null && document.activeElement === document.body) box.of(target).focus() })
 /** The turn that ran as the button went down. By the time it is up another can have begun. */
 let pressed = null
 $('stop').onpointerdown = () => { pressed = { target, turn: runs } }
