@@ -142,6 +142,7 @@ pub(crate) fn status(failed: bool, facts: Option<&ToolResultContext>) -> CallSta
 }
 
 /// What a conversation says of its calls beside their results.
+#[derive(Default)]
 struct Ends {
     /// Those that a stop cut off.
     cut: BTreeSet<CallRef>,
@@ -435,22 +436,28 @@ impl Rows<'_> {
     }
 }
 
-/// The rows of `conversation`, with what its summaries `replaced` above each.
-/// A long one is cut, unless its id is `whole`.
+impl<'a> Rows<'a> {
+    fn new(live: &'a Live, whole: Option<&'a str>, ends: Ends) -> Self {
+        Self {
+            rows: Vec::new(),
+            live,
+            ends,
+            notices: live.notices.iter().peekable(),
+            kept: false,
+            whole,
+        }
+    }
+}
+
+/// The rows and the index where the streamed reply and waiting messages begin.
+/// A long row is cut unless its id is `whole`.
 pub(crate) fn rows(
     conversation: &Conversation,
     replaced: &BTreeMap<MessageId, Vec<Entry>>,
     live: &Live,
     whole: Option<&str>,
-) -> Vec<Row> {
-    let mut all = Rows {
-        rows: Vec::new(),
-        live,
-        ends: Ends::of(conversation),
-        notices: live.notices.iter().peekable(),
-        kept: false,
-        whole,
-    };
+) -> (Vec<Row>, usize) {
+    let mut all = Rows::new(live, whole, Ends::of(conversation));
     // A turn that ended without an answer says so below its last entry, which
     // is where the next one begins.
     // So does what it was asked from elsewhere, which is out of the conversation.
@@ -518,6 +525,16 @@ pub(crate) fn rows(
         all.sent(author);
     }
     all.notices(|_| true);
+    let at = all.rows.len();
+    (append_tail(all), at)
+}
+
+pub(crate) fn tail(live: &Live) -> Vec<Row> {
+    append_tail(Rows::new(live, None, Ends::default()))
+}
+
+fn append_tail(mut all: Rows<'_>) -> Vec<Row> {
+    let live = all.live;
     all.push(
         "thinking".to_owned(),
         RowKind::Notice,

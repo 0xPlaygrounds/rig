@@ -4,6 +4,7 @@ mod commands;
 mod line;
 #[cfg(test)]
 pub(crate) use line::unsent;
+mod presentation;
 mod settings;
 mod status;
 mod work;
@@ -203,6 +204,7 @@ pub(super) fn install(app: &mut App) {
     });
     background::install(app);
     crate::notices::install(app);
+    presentation::install(app);
     let actions = commands::install(app);
     let (wish, wishes) = std::sync::mpsc::channel::<Wish>();
     let wishes = Mutex::new(wishes);
@@ -270,7 +272,7 @@ pub(super) fn install(app: &mut App) {
                 writeln!(
                     reader.get_mut(),
                     "{}",
-                    serde_json::json!({"owner":row,"about":true,"continues":true,"closes":true,"settings":true,"commands":1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 512 | 1024 | 2048 | rig_nodes::SETTINGS_EDIT | 16384,"protocol":1})
+                    serde_json::json!({"owner":row,"about":true,"continues":true,"closes":true,"settings":true,"commands":1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 512 | 1024 | 2048 | 4096 | rig_nodes::SETTINGS_EDIT | 16384,"protocol":1})
                 )?;
                 loop {
                     let mut line = String::new();

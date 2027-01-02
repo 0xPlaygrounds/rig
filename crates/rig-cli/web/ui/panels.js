@@ -1,5 +1,6 @@
 // A form belongs to the owner that described it, even if the selection changes while it is open.
 import { element } from './list.js'
+import { plugins } from './plugins.js'
 import { settings } from './settings.js'
 
 const title = path => path.join(' · ').replaceAll('_', ' ').replace(/^./, c => c.toUpperCase())
@@ -28,12 +29,14 @@ function parse(item, value) {
 
 export function panels(page) {
   let active
-  function open() {
+  function open(name) {
     active?.close()
     if (page.tooOld()) return
     const target = page.target
+    if (name === 'plugins' && !target) return page.notice('Choose a running agent to change plugins.')
+    let timer
     const machine = page.agent?.node ?? 'this machine'
-    const root = element('dialog', { textContent: 'Reading settings…' })
+    const root = element('dialog', { textContent: `Reading ${name}…` })
     document.body.append(root)
     root.showModal()
     const close = () => {
@@ -106,11 +109,12 @@ export function panels(page) {
         }
       } finally { saving = false }
     }
-    const timer = setInterval(read, 1500)
-    read()
+    const refresh = name === 'plugins' ? plugins(root, { machine, call, current, close, problem }) : read
+    timer = setInterval(refresh, 1500)
+    refresh()
   }
   return {
-    commands: [{ name: 'settings', group: 'Rig', does: open }],
+    commands: ['settings', 'plugins'].map(name => ({ name, group: 'Rig', does: () => open(name) })),
     mark() { if (active && active.target !== page.target) active.close() },
   }
 }

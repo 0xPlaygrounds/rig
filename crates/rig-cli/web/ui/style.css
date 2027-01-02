@@ -293,3 +293,11 @@ pre, code, .tool { font-variant-ligatures: none; }
 #list [aria-disabled=true][aria-selected=true] { background: #2c2e35; }
 #why { padding: 0 1ch; }
 @media (any-pointer: coarse) { #list div { padding-block: 7px; } #corner button, #corner select, #launch input { min-height: 40px; } }
+
+/* Display preferences apply to status, not the buttons sitting beside it. */
+#status.no-status > :not(button), #status.no-status #details, #hints.not-shown { display: none !important; }
+@keyframes working { 50% { opacity: .65; } }
+#status:not(.still) #doing.active { animation: working 1.6s ease-in-out infinite; }
+.plugin-transcript { width: 95vw; border: 1px solid var(--rim); color: var(--grey); background: var(--back); }
+.plugin-transcript button { color: var(--text); }
+.plugin-transcript pre { font: inherit; white-space: pre; max-height: 78vh; overflow: auto; }

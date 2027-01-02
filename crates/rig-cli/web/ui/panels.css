@@ -62,21 +62,14 @@
 .plugins .row:not(.on) > .what > b { color: #a3a7b1; }
 .plugins .says { flex: none; width: 14ch; text-align: right; color: #a3a7b1; }
 .plugins .waits .says, .plugins .waits .box { color: #f08a4b; }
-.plugins .failed .says { color: #ff9a86; }
-.plugins .building .says { color: #ffffff; }
 .plugins .needs { color: #ffffff !important; }
 .plugins pre.why { margin: .3rem 0; padding: 0 1ch; font: inherit; border-left: 1px solid #ff9a86; white-space: pre-wrap; overflow-wrap: anywhere; }
-.plugins .its { display: grid; gap: 2px; margin-top: .4rem; }
-.plugins .its label { display: grid; grid-template-columns: 24ch 26ch 1fr; gap: 1ch; align-items: center; }
-.plugins .its .switch { justify-self: start; }
 .plugins .state { flex: none; display: flex; align-items: center; gap: 2ch; padding: .4rem 2ch; border-bottom: 1px solid #2c2e35; white-space: nowrap; }
 .plugins .state .much { flex: 1; color: #a3a7b1; overflow: hidden; text-overflow: ellipsis; }
 .plugins .state button { border: 1px solid #7d818c; padding: 0 1ch; }
-.plugins progress { width: 30ch; height: .7rem; appearance: none; border: 1px solid #7d818c; background: #000000; }
-.plugins progress::-webkit-progress-bar { background: #000000; }
-.plugins progress::-webkit-progress-value { background: #ffffff; }
-.plugins progress::-moz-progress-bar { background: #ffffff; }
-.plugins .apply { color: #000000; background: #f08a4b; padding: 0 2ch; font-weight: 700; }
+.plugins footer > :first-child { overflow: hidden; text-overflow: ellipsis; }
+.plugins button:disabled { cursor: default; opacity: .6; }
+.plugins .apply { flex: none; color: #000000; background: #f08a4b; padding: 0 2ch; font-weight: 700; }
 
 /* --- the picker, over the line to write in */
 .picker { left: 0; right: 0; bottom: 0; max-height: 80vh; border-top: 1px solid #7d818c; }
@@ -107,7 +100,7 @@
   .picker .row { padding-block: 9px; }
   .plugins .box { min-width: 44px; min-height: 44px; margin: -8px 0; }
 }
-@media (max-width: 1100px) { .settings nav { width: 24ch; } .settings nav .changed::after { content: " *"; } .settings .how { width: 34ch; } .settings footer > :first-child { overflow: hidden; text-overflow: ellipsis; } .settings footer .path { flex: none; } .settings .field:is(.text, .list) input { width: 30ch; } .settings .how select { width: 20ch; } .picker .more { width: 40ch; } .plugins .its label { grid-template-columns: 20ch 22ch 1fr; } }
+@media (max-width: 1100px) { .settings nav { width: 24ch; } .settings nav .changed::after { content: " *"; } .settings .how { width: 34ch; } .settings footer > :first-child { overflow: hidden; text-overflow: ellipsis; } .settings footer .path { flex: none; } .settings .field:is(.text, .list) input { width: 30ch; } .settings .how select { width: 20ch; } .picker .more { width: 40ch; } }
 @media (max-width: 700px) { .settings nav { display: none; } .settings .row { flex-direction: column; } .settings .how { align-items: flex-start; } .picker .more { display: none; } }
 .picker .more, .picker > p { white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
 .picker > p { padding: 0 1ch; }
