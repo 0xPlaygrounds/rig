@@ -165,7 +165,6 @@ def another():
     expect(frame().locator('.new-agent')).to_be_visible()
     page.wait_for_timeout(300)
     page.keyboard.press('Enter')
-    page.keyboard.press('Enter')
     expect(frame().locator('.new-agent')).to_have_count(0, timeout=15000)
 
 
@@ -363,6 +362,38 @@ def news():
             box().fill('')
             if kind == 'has ended':
                 expect(tabs()).to_have_count(1, timeout=20000)
+    # The form that started one is used for the next before that is ready, opened anew or as it is.
+    (a.work/'my-second-folder').mkdir(exist_ok=True)
+    for anew in (True, False):
+        said, rows = len(requests), tabs().count()
+        box().fill('half a tho')
+        begins('house')
+        if anew:
+            press('Escape')
+            command('n')
+        control('Folder').fill('')
+        type_('my-second-')
+        expect(tabs()).to_have_count(rows + 1, timeout=90000)
+        page.wait_for_timeout(1200)
+        type_('folder')
+        how = 'opened anew' if anew else 'as it is'
+        got = (control('New session').is_visible(), control('Folder').input_value(), home.get_attribute('aria-current'), box().input_value())
+        if got != (True, 'my-second-folder', 'true', 'half a tho'):
+            wrong.append(f'the form of the next session, {how}: {got}')
+            print('WRONG', wrong[-1], flush=True)
+        press('Enter')
+        expect(tabs()).to_have_count(rows + 2, timeout=90000)
+        # This one he waits for.
+        expect(shown()).to_contain_text('my-second-folder', timeout=15000)
+        assert len(requests) == said, requests[said:]
+        home.click()
+        box().fill('')
+        for row in roster():
+            if row['id'] != first['id']:
+                sp.run([a.env['CROSS_RIG'], 'node', 'stop', row['id'], '--yes'], env=a.env, check=True, stdout=sp.DEVNULL)
+        expect(tabs()).to_have_count(1, timeout=20000)
+        if control('Confirmation').is_visible():
+            press('Escape')
     name.unlink()
     assert not wrong, wrong
     print('PASS news that comes by itself leaves a list, a form and a question as they are')

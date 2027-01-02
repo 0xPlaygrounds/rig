@@ -25,7 +25,7 @@ def settings(page):
         form.revision+='x'
         return structuredClone(form)
       }
-      const plugin = panels({tooOld:()=>false,target:'paired',agent:{node:'bravo'},call})
+      const plugin = panels({tooOld:()=>false,target:'paired',agent:{node:'bravo'},call,rest:node=>node?.focus()})
       plugin.commands.find(it=>it.name==='settings').does()
     }''')
     panel = page.locator('.panel.settings')
@@ -83,7 +83,7 @@ def plugins(page):
         } else if (request.op === 'build') owner.build={now:'Compiling',failed:false}
         return structuredClone(owner)
       }
-      window.host = {tooOld:()=>false,target:'paired',agent:{node:'bravo'},call}
+      window.host = {tooOld:()=>false,target:'paired',agent:{node:'bravo'},call,rest:node=>node?.focus()}
       window.part = panels(host)
       part.commands.find(it=>it.name==='plugins').does()
     }''')

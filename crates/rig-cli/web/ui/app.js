@@ -320,8 +320,11 @@ let told = false
 
 /** Says which agent is shown, and offers to stop it while it works. */
 let [busy, runs] = [false, null]
+/** Which button was brought into sight last, and among how many. */
+let inRow
 function mark() {
   for (const [key, button] of buttons) { button.setAttribute('aria-current', key === target); const its = agents.find(agent => agent.target === key); if (its) kit(button, its) }
+  if (inRow !== (inRow = `${buttons.size} ${target}`)) buttons.get(target)?.scrollIntoView({ block: 'nearest' })
   const agent = agents.find(agent => agent.target === target) ?? {}
   ;[busy, runs] = [agent.busy, agent.turn ?? null]
   $('talk').hidden = target === null || target === fox || agent.state === 'Unknown'
@@ -397,7 +400,7 @@ const hear = {
     // Else it is of one that was in sight before.
     if (!box.isOf(chat.target)) return
     // The box is out of sight while there is no agent, and then takes no focus.
-    if (target === null) { turn(); dress(); box.of(target).focus() }
+    if (target === null) { turn(); dress(); page.rest() }
     turnTo(chat)
     if (opening) place = chat.place
     opening = false
@@ -534,7 +537,12 @@ const page = {
   over(node) {
     node.classList.add('over')
     $('composer').prepend(node)
-    return () => { node.remove(); page.line?.focus() }
+    return () => { node.remove(); page.rest() }
+  },
+  /** Gives the keys to the line, or to `node`, if nothing in sight has them. */
+  rest(node = page.line) {
+    const has = document.activeElement
+    if (!has || has === document.body || has.disabled || !has.getClientRects().length) node?.focus()
   },
 }
 const commands = () => hooks.flatMap(part => part.commands ?? [])
