@@ -95,7 +95,7 @@ class Agent:
 class Session(threading.Thread):
     def __init__(self, id, name, folder, first, agents):
         super().__init__(daemon=True)
-        self.id, self.folder, self.agents, self.model = id, folder, agents, 'demo'
+        self.id, self.folder, self.agents, self.model, self.answered = id, folder, agents, 'demo', None
         kept = HOME/'sessions'/id
         (kept/'files').mkdir(parents=True, exist_ok=True)
         (kept/'files/meta.json').write_text(json.dumps({'title': first, 'model': 'demo/model', 'updated': 1}))
@@ -111,6 +111,14 @@ class Session(threading.Thread):
         if op in ('List', 'ListAbout'):
             return {'Agents': {'session': self.id, 'agents': self.list(op == 'ListAbout')}}
         kind, args = next(iter(op.items()))
+        if kind == 'Command':
+            # Of all commands it knows those of questions alone.
+            asks = request['target']['agent'] == 'a5' and not self.answered
+            if 'answer' in json.dumps(args['command']).lower().split('question')[0]:
+                self.answered = args['command']
+                return {'Command': {'ok': {}}}
+            return {'Command': {'ok': {'question': {'id': 'q1', 'title': 'Which photos?', 'text': 'Name the year of those that can go.', 'choices': [], 'multiple': False,
+                                             'free': True, 'multiline': False, 'initial': None, 'allowed': True} if asks else None}}}
         if kind == 'NewAgent':
             new = Agent(f'fresh-{args["id"]}', 'new agent', [], 'idle')
             self.agents.append(new)
@@ -140,7 +148,7 @@ class Session(threading.Thread):
         with connect() as it:
             wire = it.makefile('rb')
             row = {'id': self.id, 'start': self.id, 'incarnation': f'demo-{self.id}', 'pid': os.getpid(), 'agents': self.list(), 'folder': self.folder}
-            it.sendall(json.dumps({'owner': row, 'about': True, 'protocol': 1}).encode() + b'\n')
+            it.sendall(json.dumps({'owner': row, 'about': True, 'commands': 8, 'protocol': 1}).encode() + b'\n')
             for line in wire:
                 _, request = json.loads(line)
                 reply = self.reply(request)
