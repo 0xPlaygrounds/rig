@@ -5,8 +5,8 @@
 //! says which key it was.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::thread;
 
 use wayland_client::protocol::wl_seat::WlSeat;
@@ -49,6 +49,8 @@ impl Ear {
                 .upgrade()
                 .ok_or("the compositor went away")?,
         );
+        let (line, theirs) = (connection.clone(), Arc::downgrade(&person));
+        person.ask_by(move || ask(&line, Arc::new(Answers(theirs.clone()))));
         let over = Arc::new(AtomicBool::new(false));
         let ended = over.clone();
         let mut listener = Listener(person);
@@ -68,20 +70,21 @@ impl Drop for Ear {
     fn drop(&mut self) {
         self.over.store(true, Ordering::Relaxed);
         // An answer to this wakes the thread.
-        let request = wayland_client::protocol::wl_display::Request::Sync {};
-        let _ = self.connection.send_request(
-            &self.connection.display(),
-            request,
-            Some(Arc::new(Nothing)),
-        );
-        let _ = self.connection.flush();
+        ask(&self.connection, Arc::new(Answers(Weak::new())));
     }
 }
 
-/// Takes the answer to [`Ear`]'s last request.
-struct Nothing;
+/// Has the compositor answer `to` once it did all it had to until then.
+fn ask(connection: &Connection, to: Arc<Answers>) {
+    let request = wayland_client::protocol::wl_display::Request::Sync {};
+    let _ = connection.send_request(&connection.display(), request, Some(to));
+    let _ = connection.flush();
+}
 
-impl wayland_client::backend::ObjectData for Nothing {
+/// Tells of the compositor's answer, if that person is still there.
+struct Answers(Weak<Person>);
+
+impl wayland_client::backend::ObjectData for Answers {
     fn event(
         self: Arc<Self>,
         _: &wayland_client::backend::Backend,
@@ -90,6 +93,9 @@ impl wayland_client::backend::ObjectData for Nothing {
             std::os::fd::OwnedFd,
         >,
     ) -> Option<Arc<dyn wayland_client::backend::ObjectData>> {
+        if let Some(person) = self.0.upgrade() {
+            person.answer();
+        }
         None
     }
 
