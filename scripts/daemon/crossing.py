@@ -307,7 +307,8 @@ a,b=Machine('alpha'),Machine('bravo')
 a.start(); b.start()
 try:
     with sync_playwright() as pw:
-        browser=pw.chromium.launch(channel='chrome', headless=True)
+        channel='chrome' if Path('/opt/google/chrome/chrome').exists() else None
+        browser=pw.chromium.launch(channel=channel, headless=True)
         page=browser.new_page()
         page.on('pageerror',lambda why: print('browser error',why))
         crossing()
