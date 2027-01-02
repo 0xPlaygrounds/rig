@@ -178,7 +178,7 @@ export const line = page => {
   }
   /** One who changes a text that came back goes on with that. What they had written before is kept. */
   function leaves(whose = page.target) {
-    if (walk) keep(walk.own, whose)
+    if (walk?.at) keep(walk.own, whose)
     walk = null
   }
   function go(by) {
@@ -306,7 +306,7 @@ export const line = page => {
       if (only === 'j') return done(() => page.write('\n'))
       // With something selected it copies, as anywhere in a browser.
       if (only === 'c' && box.value && box.selectionStart === box.selectionEnd && getSelection().isCollapsed) return done(empty)
-      if (way && edge(box, way) && (only || box.value === '' || walk?.shows === box.value)) return done(() => go(way))
+      if (way && (walk?.shows === box.value || edge(box, way) && (only || box.value === ''))) return done(() => go(way))
       return false
     },
   }
