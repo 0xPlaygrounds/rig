@@ -26,7 +26,9 @@ use axum::response::{IntoResponse, Response};
 use futures::stream;
 use hmac::{Hmac, KeyInit, Mac};
 use rig_harness_protocol::fs::{self, replace};
-use rig_nodes::{Action, Desk, Lost, Op, Page, PairedNode, Reject, Reply, Target, Tell};
+use rig_nodes::{
+    Action, AgentState, Desk, Lost, Op, Page, PairedNode, Reject, Reply, Target, Tell,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -713,22 +715,48 @@ enum Wanted {
         node: String,
         id: String,
     },
-    /// The session of the agent `target` is to end.
+    /// The session of the agent `target` is to end. Unless the person is `sure`, not
+    /// while something in it works.
     End {
         target: String,
         id: String,
+        sure: bool,
     },
-    /// An agent like `target`, without its conversation.
+    /// An agent like `target`, without its conversation. Unless the person is `sure`,
+    /// not while that one works.
     Fresh {
         target: String,
         id: String,
+        sure: bool,
     },
 }
 
-/// Does it, and says what came of it: `failed` with a reason, `unknown`, or what was
+/// Whether something works in the session of `target`, or the agent of it, if it names
+/// one. The session itself is asked, as what the page knows is a second old. One that
+/// does not say may work.
+async fn works(router: &Router, target: &Target) -> bool {
+    let mut target = target.clone();
+    let agent = std::mem::take(&mut target.agent);
+    let op = Op::List;
+    let listed = router.ask(rig_nodes::Request { target, op }).await;
+    let Ok(Reply::Agents { agents, .. }) = listed else {
+        return true;
+    };
+    let mut agents = agents.iter();
+    agents.any(|row| {
+        let works = matches!(row.state, AgentState::Working | AgentState::Asking);
+        works && (agent.is_empty() || row.agent == agent)
+    })
+}
+
+/// Does it, and says what came of it: `failed` with a reason, `busy`, `unknown`, or what was
 /// asked for. An agent that is new is told by its key.
 async fn session(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, StatusCode> {
     let wanted = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let sure = match &wanted {
+        Wanted::End { sure, .. } | Wanted::Fresh { sure, .. } => *sure,
+        _ => true,
+    };
     let (router, request) = {
         let inner = tab.lock();
         if !allowed(&inner, headers) {
@@ -766,7 +794,7 @@ async fn session(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, S
                 };
                 on(node, op)
             }
-            Wanted::End { target, id } => {
+            Wanted::End { target, id, .. } => {
                 let listing = inner.page.listing(&target);
                 listing.map(|(mut target, incarnation)| {
                     target.agent.clear();
@@ -774,7 +802,7 @@ async fn session(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, S
                     rig_nodes::Request { target, op }
                 })
             }
-            Wanted::Fresh { target, id } => {
+            Wanted::Fresh { target, id, .. } => {
                 let listing = inner.page.listing(&target);
                 let op = Op::NewAgent { id };
                 listing.map(|(target, _)| rig_nodes::Request { target, op })
@@ -785,6 +813,9 @@ async fn session(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, S
     let Some(request) = request else {
         return Ok(json!({"failed": "It is not there any more."}));
     };
+    if !sure && works(&router, &request.target).await {
+        return Ok(json!({"busy": true}));
+    }
     let mut target = request.target.clone();
     let again = matches!(request.op, Op::Started { .. });
     let reply = router.ask(request).await;

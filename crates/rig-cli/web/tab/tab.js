@@ -304,7 +304,6 @@ async function wants(what) {
   return await post('session', what, { 'x-rig-token': token }).catch(() => null) ?? { unknown: true }
 }
 const inSight = () => agents.find(agent => agent.target === target && agent.group)
-const works = agent => agent.busy || agent.state === 'Waiting'
 function strip() {
   const agent = inSight()
   here.textContent = here.title = agent ? `${agent.node} / ${agent.session}` : ''
@@ -375,30 +374,28 @@ launch.onsubmit = async event => {
 
 /** Says something that needs no answer, for a while. */
 function brief(text) { note(text); setTimeout(() => { if (bar.textContent === text) note('') }, 6000) }
-/** Does `act` at once, or first asks if `busy`. */
-const sure = (busy, text, yes, act) => busy ? note(text, [yes, () => { note(''); act() }], ['Leave it', () => note('')]) : act()
-end.onclick = () => {
-  const { target, group, session: name } = inSight() ?? {}
-  if (!group) return
-  sure(agents.some(agent => agent.group === group && works(agent)), `${name} is still working. Ending it stops that.`, 'End it', async () => {
-    const since = acts
-    const answer = await wants({ end: { target, id: crypto.randomUUID() } })
-    if (answer.failed) return note(`${name} was not ended. ${answer.failed}`)
-    note(answer.unknown ? `It is not known whether ${name} ends. If it does, it goes from the list.` : `${name} is ending.`)
-    ending = { group, name, since }
-    tell(arrivals())
-  })
-}
-fresh.onclick = () => {
-  const agent = inSight()
+end.onclick = () => ends(inSight(), false)
+/** Unless the person is `sure`, Rig does nothing while something works, and says so. */
+async function ends(agent, sure) {
   if (!agent) return
-  sure(works(agent), `${agent.name} is still working. It goes on beside the new agent.`, 'Start a new agent', async () => {
-    const since = acts
-    const answer = await wants({ fresh: { target: agent.target, id: crypto.randomUUID() } })
-    if (!answer.made) return note(answer.failed ? `No new agent. ${answer.failed}` : 'It is not known whether there is a new agent. If there is, it comes into the list.')
-    made = { target: answer.made, since }
-    tell(arrivals())
-  })
+  const { target, group, session: name } = agent
+  const since = acts
+  const answer = await wants({ end: { target, id: crypto.randomUUID(), sure } })
+  if (answer.busy) return note(`${name} is still working. Ending it stops that.`, ['End it', () => { note(''); ends(agent, true) }], ['Leave it', () => note('')])
+  if (answer.failed) return note(`${name} was not ended. ${answer.failed}`)
+  note(answer.unknown ? `It is not known whether ${name} ends. If it does, it goes from the list.` : `${name} is ending.`)
+  ending = { group, name, since }
+  tell(arrivals())
+}
+fresh.onclick = () => begins(inSight(), false)
+async function begins(agent, sure) {
+  if (!agent) return
+  const since = acts
+  const answer = await wants({ fresh: { target: agent.target, id: crypto.randomUUID(), sure } })
+  if (answer.busy) return note(`${agent.name} is still working. It goes on beside the new agent.`, ['Start a new agent', () => { note(''); begins(agent, true) }], ['Leave it', () => note('')])
+  if (!answer.made) return note(answer.failed ? `No new agent. ${answer.failed}` : 'It is not known whether there is a new agent. If there is, it comes into the list.')
+  made = { target: answer.made, since }
+  tell(arrivals())
 }
 
 // --- from the start to the end of the tab
