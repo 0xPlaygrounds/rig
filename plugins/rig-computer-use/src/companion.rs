@@ -12,8 +12,9 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
@@ -76,6 +77,22 @@ struct Words {
     text: String,
     /// Its number if they spoke, and then the answer is spoken too.
     spoken: Option<u64>,
+    /// What they said before and go on with now, as they only paused.
+    before: Option<Sentence>,
+    id: String,
+    /// Told once it arrived, or may have.
+    arrived: Sender<()>,
+    /// They went on, so what comes of it is told with what they said then.
+    goes_on: Arc<AtomicBool>,
+}
+
+/// What was said last, as long as its answer is not over.
+struct Sentence {
+    to: Option<Target>,
+    number: u64,
+    id: String,
+    arrived: Mutex<Receiver<()>>,
+    goes_on: Arc<AtomicBool>,
 }
 
 enum News {
@@ -88,6 +105,8 @@ enum News {
     Answer(u64, String),
     /// What there is of the answer to spoken words, and whether that is all.
     Saying(u64, String, bool),
+    /// Nothing more comes of what was said with this number.
+    Over(u64),
     Heard(Heard),
     /// `rig-companion talk`.
     Pressed,
@@ -239,7 +258,15 @@ fn answer(rows: &[Row], id: &str) -> Option<String> {
 /// Sends `words` once, and follows what becomes of them. Words without a receipt are
 /// looked for, and never sent again.
 fn say(node: &Node, words: &Words, tell: &impl Fn(News)) {
-    let Words { to, text, spoken } = words;
+    let Words {
+        to,
+        text,
+        spoken,
+        before,
+        id,
+        arrived,
+        goes_on,
+    } = words;
     let Some(target) = &to.target else { return };
     let told = |what: &str| tell(News::Told(format!("{}: {what}.\n\n> {text}", to.name)));
     let unsent = |why: &str| {
@@ -249,9 +276,17 @@ fn say(node: &Node, words: &Words, tell: &impl Fn(News)) {
         kept.and_then(|mut file| writeln!(file, "{text}")).ok();
         told(&format!("not sent, as {why}"));
     };
-    let id = uuid::Uuid::new_v4().to_string();
+    // One after the other, and the first may still be on its way.
+    let has_arrived = |before: &&Sentence| {
+        let arrived = before.arrived.lock();
+        arrived.is_ok_and(|arrived| arrived.recv_timeout(PATIENCE).is_ok())
+    };
+    let before = before.as_ref().filter(has_arrived);
+    if let Some(before) = before {
+        before.goes_on.store(true, Ordering::Relaxed);
+    }
     let op = Op::Submit {
-        continues: None,
+        continues: before.map(|before| before.id.clone()),
         id: id.clone(),
         text: text.clone(),
         from: Origin::Person,
@@ -269,15 +304,19 @@ fn say(node: &Node, words: &Words, tell: &impl Fn(News)) {
         Ok(_) => false,
         Err(Lost::Unsent(why)) => return unsent(&why),
     };
+    arrived.send(()).ok();
     let (mut reader, mut found, mut without) = (Reader::new(target.clone()), known, 0);
     let (begun, mut so_far) = (Instant::now(), String::new());
     while begun.elapsed() < PATIENCE {
+        if goes_on.load(Ordering::Relaxed) {
+            return;
+        }
         let asked = reader.next();
         if let Ok(reply) = node.call(&asked) {
             let read = !matches!(reply, Reply::Rejected(_));
             if reader.take(&asked, reply).is_none() {
                 reader = Reader::new(target.clone());
-            } else if let Some(said) = answer(reader.rows(), &id) {
+            } else if let Some(said) = answer(reader.rows(), id) {
                 found = true;
                 let done = reader.turn().is_none() && !said.is_empty();
                 if let Some(number) = spoken
@@ -353,6 +392,7 @@ struct Mind {
     calls: BTreeMap<u64, Pick>,
     /// The call whose microphone is open, or about to be.
     call: Option<u64>,
+    sentence: Option<Sentence>,
     listens: bool,
     /// Since when the talk key is down, if that opened it.
     since: Option<Instant>,
@@ -427,8 +467,29 @@ impl Mind {
         if to.revision == self.pick.revision {
             self.aloud = spoken;
         }
-        let words = Words { to, text, spoken };
-        self.starts(wake, move |node, tell| say(node, &words, &tell));
+        let (arrived, arrives) = channel();
+        let words = Words {
+            before: (self.sentence.take()).filter(|before| is_spoken && before.to == to.target),
+            id: uuid::Uuid::new_v4().to_string(),
+            goes_on: Arc::default(),
+            arrived,
+            to,
+            text,
+            spoken,
+        };
+        self.sentence = spoken.map(|number| Sentence {
+            to: words.to.target.clone(),
+            number,
+            id: words.id.clone(),
+            arrived: Mutex::new(arrives),
+            goes_on: words.goes_on.clone(),
+        });
+        self.starts(wake, move |node, tell| {
+            say(node, &words, &tell);
+            if let Some(number) = words.spoken {
+                tell(News::Over(number));
+            }
+        });
     }
 
     fn hears(&mut self, wake: &Wake, heard: Heard) {
@@ -525,6 +586,9 @@ fn see(
                 if let Some(voice) = mind.mouth(number) {
                     voice.say(number, text, done);
                 }
+            }
+            News::Over(number) => {
+                mind.sentence.take_if(|last| last.number == number);
             }
             News::Heard(heard) => mind.hears(&wake, heard),
             News::Pressed => mind.press(there, None),
@@ -656,6 +720,7 @@ impl Plugin for CompanionPlugin {
             voice,
             calls: BTreeMap::new(),
             call: None,
+            sentence: None,
             listens: false,
             since: None,
             count: 0,

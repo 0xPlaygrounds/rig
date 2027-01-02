@@ -51,6 +51,12 @@ failed = []
 
 
 class Model(scripted.Model):
+    asked = []
+
+    def do_POST(self):
+        Model.asked.append(time.time() * 1000)
+        super().do_POST()
+
     def respond(self, body, stream=False):
         for choice in body.get('choices', []) if isinstance(body, dict) else []:
             said = choice.get('delta', choice.get('message', {}))
@@ -151,6 +157,9 @@ def sentence(path):
     # A sentence that ended first has its transcript only as it is told.
     there = ([e['at'] for e in now if e['what'] == 'transcript' and e['at'] >= look] or [told['at']])[-1]
     first = next(e['at'] for e in now if e['what'] == 'sentence')
+    if first - told['at'] > 400:
+        print('SLOW', first - told['at'], 'ms, the model was asked after',
+              [round(t - told['at']) for t in Model.asked if told['at'] - 50 < t < first], 'load', os.getloadavg()[0], flush=True)
     return dict(text=said_by(told)[1], said=sum(e['what'] == 'told' and is_said(e) for e in now),
                 end=end - last, stt=told['at'] - end, agent=first - told['at'], sound=sounds['at'] - first,
                 all=sounds['at'] - last, stt_alone=there - look,
@@ -232,6 +241,25 @@ def goes_on():
     time.sleep(12)
     spoken = [e['more'] for e in log()[at:] if e['what'] == 'sentence']
     check('then the second answer alone', len(spoken) == 3, spoken)
+
+    # He goes on while the agent still thinks about the first part.
+    mine, (first, second) = seen()[-1]['pick'], (SENTENCES[2][1], SENTENCES[3][1])
+    hold = scripted.pauses[first] = threading.Event()
+    before, asked = len(persons(mine)), len(scripted.requests)
+    Near.hears, at = first, play(clips[2])
+    until('told', at, is_said)
+    wait(lambda: any(turns[-1] == first for turns in scripted.requests[asked:]), 20)
+    Near.hears, at = second, play(clips[3])
+    until('told', at, is_said)
+    time.sleep(12)
+    hold.set(); del scripted.pauses[first]
+    last = scripted.requests[-1]
+    check('the agent reads both parts together', ' '.join(last).endswith(f'{first} {second}'), last[-3:])
+    check('each part is there once', persons(mine)[before:] == [first, second], persons(mine)[before:])
+    spoken = [e['more'] for e in log()[at:] if e['what'] == 'sentence']
+    check('one answer is spoken to both', len(spoken) == 3, spoken)
+    shown = [s['said'] for s in seen()[-12:] if s['said'] and ('no answer yet' in s['said'] or 'not known' in s['said'])]
+    check('and she does not wait for the first', not shown, shown)
     does('key f9')
     time.sleep(1)
 
@@ -262,6 +290,7 @@ def brisk():
         elif got:
             times.append(got)
     parts('SPEED 1.35', times)
+    check('each of the five is answered', len(times) == 5)
     check('no silence inside an answer at 1.35', times and not any(t['gap'] for t in times), [t['gap'] for t in times])
     does('key f9')
     time.sleep(1)
@@ -269,7 +298,8 @@ def brisk():
 
 def scenario():
     for name in ('one', 'two'):
-        op = {'Start': dict(id=name, folder=name, resume=None)}
+        a.work.joinpath(name).mkdir()
+        op = {'Start': dict(id=name, folder=name, resume=None, model=None)}
         assert a.ask({'call': dict(node='local', session='', agent='', op=op)}) == 'Starting'
     sessions = lambda: a.ask({'call': dict(node='local', session='', agent='', op='Sessions')}).get('Sessions', [])
     wait(lambda: len(sessions()) == 2, 600)
