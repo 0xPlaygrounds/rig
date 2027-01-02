@@ -35,6 +35,7 @@ type Wire = BufReader<UnixStream>;
 type Work = (String, Request, oneshot::Sender<Reply>);
 struct Owner {
     row: SessionRow,
+    continues: bool,
     queue: mpsc::Sender<Work>,
 }
 /// Whom the companion of this desktop is for. Written by this process alone.
@@ -357,8 +358,8 @@ impl Desk {
             .lock()
             .await
             .get(&req.target.session)
-            .map(|o| (o.row.incarnation.clone(), o.queue.clone()));
-        let Some((current, queue)) = queue else {
+            .map(|o| (o.row.incarnation.clone(), o.queue.clone(), o.continues));
+        let Some((current, queue, continues)) = queue else {
             return Ok(Reply::Rejected(Reject::Missing));
         };
         if let Op::Attached { incarnation, op } = req.op {
@@ -376,6 +377,19 @@ impl Desk {
                 return Ok(Reply::Rejected(Reject::Invalid));
             }
             req.op = *op;
+        }
+        // An old session cannot parse the extra field. Never turn a continuation
+        // silently into an ordinary send, which would also change its receipt.
+        if !continues
+            && matches!(
+                &req.op,
+                Op::Submit {
+                    continues: Some(_),
+                    ..
+                }
+            )
+        {
+            return Ok(Reply::Rejected(Reject::Invalid));
         }
         // Attribute scripted input at the receiver using the authenticated pairing.
         if let Op::Submit {
@@ -638,7 +652,7 @@ impl Desk {
         self.news.send_modify(|at| *at += 1);
         result
     }
-    pub(super) async fn owner(&self, w: &mut Wire, row: SessionRow) -> Result<()> {
+    pub(super) async fn owner(&self, w: &mut Wire, row: SessionRow, continues: bool) -> Result<()> {
         let id = row.id.clone();
         if let Some(first) = row.agents.first() {
             let target = Target {
@@ -654,10 +668,14 @@ impl Desk {
         }
         let (queue, mut rx) = mpsc::channel(8);
         let handle = queue.clone();
-        self.owners
-            .lock()
-            .await
-            .insert(id.clone(), Owner { row, queue });
+        self.owners.lock().await.insert(
+            id.clone(),
+            Owner {
+                row,
+                queue,
+                continues,
+            },
+        );
         let result = async {
             loop {
                 tokio::select! {
@@ -741,7 +759,10 @@ impl Desk {
         let v = read(w).await?;
         let response = if let Some(row) = v.get("owner") {
             ensure!(super::compatible(&v), "incompatible owner protocol");
-            return self.owner(w, serde_json::from_value(row.clone())?).await;
+            let continues = v.get("continues") == Some(&Value::Bool(true));
+            return self
+                .owner(w, serde_json::from_value(row.clone())?, continues)
+                .await;
         } else if v.get("companion").is_some() {
             return self.companion(w).await;
         } else if v.get("computer").is_some() {
