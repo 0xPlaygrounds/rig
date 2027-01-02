@@ -567,6 +567,57 @@ fn a_written_reply_logs_what_its_fold_reported_when_its_items_leave() {
     );
 }
 
+#[test]
+fn tool_effect_id_belongs_to_one_dispatch() {
+    use crate::tool::{DynamicTool, PublishedContext, ToolContext, ToolOutput};
+
+    let seen = Arc::new(Mutex::new(ToolContext::new()));
+    let captured = seen.clone();
+    let tool = DynamicTool::new_with_context(
+        crate::message::ToolName::new_unchecked("probe"),
+        "Capture the call context",
+        serde_json::json!({}),
+        move |ctx, _| {
+            *lock(&captured) = ctx.clone();
+            Box::pin(async { Ok(ToolOutput::text("ok")) })
+        },
+    );
+    let handler = ErasedHandler::new(tool.clone());
+    let call = || EffectKind::ToolCall {
+        name: "probe".into(),
+        args: "{}".into(),
+    };
+    let run =
+        |dispatch| block_on(async { handler.handle(call(), dispatch).await.into_outcome().await });
+    let published = PublishedContext::new();
+    let id = EffectId::from_raw(7);
+    let dispatch = Dispatch::new(id, false).with_scope(published.clone());
+    assert!(run(dispatch).is_ok());
+    let mut parent = lock(&seen).clone();
+    assert_eq!(parent.effect_id(), Some(id));
+    assert_eq!(parent.for_dispatch().effect_id(), None);
+    assert_eq!(
+        serde_json::to_value(&parent).ok(),
+        Some(serde_json::json!({}))
+    );
+    assert!(
+        published
+            .take()
+            .is_some_and(|ctx| ctx.effect_id().is_none())
+    );
+
+    // A driver may issue zero as a real id. Only the inline path has no id.
+    let child = EffectId::from_raw(0);
+    let dispatch = Dispatch::new(child, false).with_scope(Arc::new(parent.clone()));
+    assert!(run(dispatch).is_ok());
+    assert_eq!(lock(&seen).effect_id(), Some(child));
+    assert!(block_on(tool.run_with(&mut parent, serde_json::json!({}))).is_ok());
+    assert_eq!(lock(&seen).effect_id(), None);
+    assert_eq!(parent.effect_id(), Some(id));
+    assert!(block_on(serve_inline(&handler, call())).is_ok());
+    assert_eq!(lock(&seen).effect_id(), None);
+}
+
 /// A dynamic tool runs only the call that names it, as a typed tool does:
 /// a call for another tool sent to its handler is refused, not run.
 #[test]

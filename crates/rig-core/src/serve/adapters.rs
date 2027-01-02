@@ -334,6 +334,7 @@ where
         .map(|inbound| inbound.for_dispatch())
         .unwrap_or_default()
         .with_scopes(dispatch.scopes());
+    context.effect_id = dispatch.tool_effect_id();
     let result = run_in(&args, &mut context, call)
         .await
         .map_or_else(ToolResult::failed, ToolResult::success);

@@ -23,7 +23,7 @@ use rig_agent::{
 use rig_core::Model;
 use rig_core::{
     completion::Message,
-    effect::{EffectFamily, EffectKind, HandlerKey},
+    effect::{EffectFamily, EffectId, EffectKind, HandlerKey},
     error::ErrorKind,
     test_utils::{MockRuntime, MockScript, MockTurn},
     wasm_compat::WasmBoxedStream,
@@ -47,7 +47,7 @@ struct SlowArgs {
 /// Records the order tool calls *complete* in, after a per-call delay.
 #[derive(Clone, Default)]
 struct Slow {
-    completed: Arc<Mutex<Vec<String>>>,
+    completed: Arc<Mutex<Vec<(String, Option<EffectId>)>>>,
 }
 
 impl Tool for Slow {
@@ -64,13 +64,12 @@ impl Tool for Slow {
         json!({"type": "object", "properties": {"delay_ms": {"type": "integer"}, "tag": {"type": "string"}}})
     }
 
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        args: SlowArgs,
-    ) -> Result<String, Self::Error> {
+    async fn call(&self, context: &mut ToolContext, args: SlowArgs) -> Result<String, Self::Error> {
         tokio::time::sleep(Duration::from_millis(args.delay_ms)).await;
-        self.completed.lock().expect("lock").push(args.tag.clone());
+        self.completed
+            .lock()
+            .expect("lock")
+            .push((args.tag.clone(), context.effect_id()));
         Ok(args.tag)
     }
 }
@@ -108,10 +107,11 @@ async fn concurrent_tool_calls_finish_by_delay() {
         .await
         .expect("run");
     assert_eq!(response.output(), "done");
-    assert_eq!(
-        *concurrent.completed.lock().expect("lock"),
-        vec!["second".to_string(), "first".to_string()],
-        "concurrent serving finishes by delay"
+    let completed = concurrent.completed.lock().expect("lock");
+    assert!(
+        matches!(completed.as_slice(), [(second, Some(b)), (first, Some(a))]
+            if second == "second" && first == "first" && a != b),
+        "concurrent calls finish by delay with distinct ids: {completed:?}"
     );
 }
 
@@ -164,12 +164,13 @@ async fn dispatch_boundary_hooks_see_ids_and_patch_effects() {
         .await
         .expect("run");
     assert_eq!(response.output(), "done");
-    assert_eq!(
-        *tool.completed.lock().expect("lock"),
-        vec!["patched".to_string()],
-        "the patched arguments reached the tool"
-    );
     let seen = boundary.seen.lock().expect("lock").clone();
+    let completed = tool.completed.lock().expect("lock");
+    assert!(
+        matches!(completed.as_slice(), [(tag, Some(id))]
+            if tag == "patched" && seen.contains(&(id.as_u64(), EffectFamily::Tool))),
+        "the tool sees the patched arguments and the hook's dispatch id: {completed:?}"
+    );
     assert_eq!(
         seen.iter().map(|(_, family)| *family).collect::<Vec<_>>(),
         vec![

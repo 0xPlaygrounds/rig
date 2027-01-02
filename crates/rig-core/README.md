@@ -15,6 +15,7 @@ More information about this crate can be found in the [crate documentation](http
 
 ## Features
 - Portable contracts for agent runtimes, including completions, messages, conversations, and tools
+- `ToolContext::effect_id()` lets a tool match its own logs to the effect that dispatched it. Direct and inline calls return `None`.
 - `tool::DynamicTool::typed` takes a runtime name, description and async callback. Its input type determines the parameter schema and decoder. `tool::RegisteredTool` binds a tool to its handler and dispatch key.
 - `tool::Review`: accept one local decision before a deadline on the session clock. Cancellation and expiry are checked when someone answers, even if the waiter has not run.
 - `conversation`: one conversation type with stable message ids, authors, asides, branches and a change log a store replays; `rig-memory` saves it
