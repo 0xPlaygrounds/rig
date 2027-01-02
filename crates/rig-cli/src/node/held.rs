@@ -162,22 +162,30 @@ fn show(
     initial: Option<(UnixStream, RunDir)>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     eprintln!("Ctrl+\\ twice closes this view. The agents go on.");
-    match initial.map_or_else(
-        || attach(layout, key),
-        |(link, run)| attach::initial(link, || run.heard_ready()),
-    ) {
-        Ok(AttachOutcome::Moved) => {
-            eprintln!("moved to another window; your agents go on");
-            Ok(ExitCode::SUCCESS)
+    let mut initial = initial;
+    loop {
+        let outcome = initial.take().map_or_else(
+            || attach(layout, key),
+            |(link, run)| attach::initial(link, || run.heard_ready()),
+        )?;
+        match outcome {
+            AttachOutcome::Moved => {
+                eprintln!(
+                    "Shown in another terminal. Press Enter to take it back, or Ctrl+D to leave."
+                );
+                let mut line = String::new();
+                if std::io::stdin().read_line(&mut line)? == 0 || !line.trim().is_empty() {
+                    return Ok(ExitCode::SUCCESS);
+                }
+            }
+            AttachOutcome::Detached => {
+                eprintln!("The agents go on. `rig node attach` shows them again.");
+                return Ok(ExitCode::SUCCESS);
+            }
+            AttachOutcome::Exited(code) => {
+                return Ok(u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from));
+            }
         }
-        Ok(AttachOutcome::Detached) => {
-            eprintln!("The agents go on. `rig node attach` shows them again.");
-            Ok(ExitCode::SUCCESS)
-        }
-        Ok(AttachOutcome::Exited(code)) => {
-            Ok(u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from))
-        }
-        Err(why) => Err(why.into()),
     }
 }
 

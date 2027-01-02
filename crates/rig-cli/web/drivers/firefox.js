@@ -120,6 +120,8 @@ export async function firefox(address) {
       if (url) await bidi('browsingContext.navigate', { context, url, wait: 'none' })
       return tabOf(context)
     },
+    /** Adds the extension in the folder or the file `path`, until it closes. */
+    install: path => bidi('webExtension.install', { extensionData: path.endsWith('.xpi') ? { type: 'archivePath', path } : { type: 'path', path } }),
     press: (...chords) => screen('keys', ...chords.map(named)),
     /** With some time between the letters, as by hand. */
     async type(text, ms = 30) { for (const letter of text) { await screen('keys', named(letter)); await sleep(ms) } },

@@ -3,6 +3,7 @@
 // that the person did is told to Rig at once, and a replacement is told everything
 // again. ../README.md lists the messages.
 import { boxes } from './boxes.js'
+import { cutName, drawFox, embroider } from './cloth.js'
 import { called, lined, render } from './markdown.js'
 
 const $ = id => document.getElementById(id)
@@ -202,7 +203,7 @@ const box = boxes(whose => {
   const node = Object.assign(document.createElement('textarea'), { rows: 2, ariaLabel: 'Message', hidden: true })
   node.oninput = () => box.typed(whose)
   node.onkeydown = event => press(event, whose)
-  $('composer').insertBefore(node, $('talk'))
+  $('composer').insertBefore(node, $('acts'))
   return node
 }, rig.send)
 /** Has the conversation and the box of the agent in sight take the place of the others. */
@@ -223,11 +224,26 @@ function show(next) {
   opening = true
   hear.pending({ target, pending: [] })
   mark()
+  dress()
   go()
   box.of(target).focus()
 }
 /** Until Rig told where the person read in the conversation in sight. */
 let opening = true
+
+/** The border is of the session in sight. One without a word yet has the message box in the middle. */
+const sew = embroider($('trim'))
+let sewn = null
+function dress() {
+  const { group } = agents.find(agent => agent.target === target) ?? {}
+  if (group && group !== sewn || sewn === null) sew(sewn = group || 'rig')
+  const empty = agents.length ? target !== null && !opening && !view.first && !view.seen.length && !$('pending').firstChild : told
+  document.body.classList.toggle('home', empty)
+  $('none').hidden = agents.length > 0
+  $('composer').hidden = !agents.length
+}
+/** Whether Rig said which agents there are. */
+let told = false
 
 /** Says which agent is shown, and offers to stop it while it works. */
 let [busy, runs] = [false, null]
@@ -237,7 +253,8 @@ function mark() {
   ;[busy, runs] = [agent.busy, agent.turn ?? null]
   $('talk').hidden = target === null || target === fox || state === 'Unknown'
   $('stop').hidden = runs === null
-  if (target !== null) box.of(target).placeholder = busy ? 'Enter: say it now. Tab: after this turn.' : ''
+  $('send').hidden = target === null
+  if (target !== null) box.of(target).placeholder = busy ? 'Enter: say it now. Tab: after this turn.' : 'Write to this agent'
 }
 
 /** By agent. A button is of one agent for good, so that a list that changes under a finger picks nobody else. */
@@ -246,6 +263,7 @@ const buttons = new Map()
 const hear = {
   world({ nodes, agents: now, companion }) {
     agents = now
+    told = true
     fox = companion
     // Nothing that was read of an agent that is gone stays.
     for (const [key, { node }] of views) {
@@ -271,6 +289,7 @@ const hear = {
       for (const [j, text] of words.entries()) if (button.children[j].textContent !== text) button.children[j].textContent = text
       button.title = `${full}, ${agent.status}`
       button.dataset.state = agent.state
+      button.classList.toggle('old', !!agent.old)
       button.onclick = () => show(agent)
     }
     $('nodes').replaceChildren(...nodes.filter(node => node.why).map(node => row('', `${node.name}: ${node.why}`)))
@@ -328,6 +347,12 @@ function press(event, whose) {
   keep()
   go()
 }
+$('composer').onsubmit = event => {
+  event.preventDefault()
+  if (target === null) return
+  if (box.enter(target, {})) { place = ''; keep(); go() }
+  box.of(target).focus()
+}
 $('talk').onclick = () => rig.send({ t: 'companion', target })
 /** The turn that ran as the button went down. By the time it is up another can have begun. */
 let pressed = null
@@ -344,8 +369,11 @@ addEventListener('keydown', event => {
   show(agents[digit ? digit - 1 : (at + step + agents.length) % agents.length])
 })
 
+cutName($('name'))
+drawFox($('fox'))
 rig.listen(messages => {
   look() // or go() would undo a scroll that was not told of yet
   for (const message of messages) hear[message.t]?.(message)
+  dress()
   go()
 })

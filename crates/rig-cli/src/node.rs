@@ -46,6 +46,58 @@ pub(super) fn enabled(home: &Home) -> Result<bool, Box<dyn Error>> {
         .any(|name| name == "rig_node::RigNodePlugin"))
 }
 
+/// Move a detached child out of the terminal's systemd unit before it starts work.
+#[cfg(target_os = "linux")]
+pub(crate) fn scope(kind: &str) -> io::Result<()> {
+    let uid = rustix::process::geteuid().as_raw();
+    let group = || fs::read_to_string("/proc/self/cgroup");
+    let manager = format!("/user@{uid}.service/");
+    if !group().is_ok_and(|path| path.contains(&manager)) {
+        return Ok(());
+    }
+    let unit = format!("rig-{kind}-{}.scope", uuid::Uuid::new_v4());
+    // Keep the original PID, environment and holder handshake descriptors. Only
+    // the PID goes to the user manager, not the launcher's environment.
+    let result = Command::new("/usr/bin/busctl")
+        .env_clear()
+        .args([
+            &format!("--address=unix:path=/run/user/{uid}/bus"),
+            "--timeout=4s",
+            "call",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "StartTransientUnit",
+            "ssa(sv)a(sa(sv))",
+            &unit,
+            "fail",
+            "1",
+            "PIDs",
+            "au",
+            "1",
+            &std::process::id().to_string(),
+            "0",
+        ])
+        .stdin(Stdio::null())
+        .output()?;
+    if !result.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&result.stderr).into_owned(),
+        ));
+    }
+    // StartTransientUnit returns a job path, not confirmation of the move.
+    let began = Instant::now();
+    while !group()?.contains(&unit) {
+        if began.elapsed() >= Duration::from_secs(4) {
+            return Err(io::Error::other(
+                "systemd did not move Rig into its own scope",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
 fn detach(cmd: &mut Command) {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -111,7 +163,7 @@ pub(super) fn ensure(launch: &Launch) -> io::Result<()> {
         if child.is_none() {
             let mut cmd = launch.build_child(Purpose::Node);
             detach(&mut cmd);
-            child = Some(cmd.args(["node", "serve"]).spawn()?);
+            child = Some(cmd.args(["node", "--detached"]).spawn()?);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -125,7 +177,11 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
             return remote::attach(launch, machine, rest);
         }
         ["attach"] | ["attach", _] => return held::choose(launch, words.get(1).copied()),
-        ["serve"] => {
+        ["serve" | "--detached"] => {
+            #[cfg(target_os = "linux")]
+            if words == ["--detached"] {
+                scope("node")?;
+            }
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()

@@ -16,6 +16,11 @@ Once Rig says it is held, closing the terminal or losing SSH disconnects only
 that view. Press Ctrl+\ twice to detach, or `/quit` to end the session.
 Use `rig node attach` for a numbered list or `rig node attach <id or name>`
 to move a live local terminal view here, including one started from the page.
+The previous terminal stays open. Press Enter there to take the session back,
+or Ctrl+D to leave it here. Only one local terminal controls a session at a time.
+When started inside a Linux systemd user unit, the automatic node and each
+session use separate transient scopes via `/usr/bin/busctl`. Closing the terminal
+service does not stop them. This does not guarantee survival across logout.
 `rig --window` starts a separate native window with the window plugin. Use
 `rig node attach` on that desktop to show it again. For a stopped session,
 `rig -r <id or name>` resumes saved history. The first start builds

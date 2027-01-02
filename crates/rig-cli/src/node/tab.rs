@@ -73,13 +73,25 @@ const OURS: [(&str, &str, &str); 7] = [
     ("/page.js", "text/javascript", web!("tab/page.js")),
     ("/trial.js", "text/javascript", web!("traces/trial.js")),
 ];
+/// The letters of the tab and of every version of the page.
+const FONTS: [(&str, &[u8]); 2] = [
+    (
+        "JetBrainsMono-Regular.woff2",
+        include_bytes!("../../web/fonts/JetBrainsMono-Regular.woff2"),
+    ),
+    (
+        "JetBrainsMono-Bold.woff2",
+        include_bytes!("../../web/fonts/JetBrainsMono-Bold.woff2"),
+    ),
+];
 /// What goes into each version of the page.
 const FRAME: &str = web!("tab/frame.js");
-const PAGE: [(&str, &str); 5] = [
+const PAGE: [(&str, &str); 6] = [
     ("index.html", web!("ui/index.html")),
     ("style.css", web!("ui/style.css")),
     ("app.js", web!("ui/app.js")),
     ("boxes.js", web!("ui/boxes.js")),
+    ("cloth.js", web!("ui/cloth.js")),
     ("markdown.js", web!("ui/markdown.js")),
 ];
 
@@ -537,7 +549,10 @@ impl Tab {
         round.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                _ = round.tick() => self.round(),
+                _ = round.tick() => {
+                    reach.settle().await;
+                    self.round();
+                }
                 () = self.stirred.notified() => {}
             }
             let asks = {
@@ -652,11 +667,17 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
     if let (&Method::GET, Some((_, kind, text))) = (&head.method, ours) {
         let port = own.rsplit(':').next().unwrap_or_default();
         let policy = format!(
-            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+            "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; \
              frame-src http://*.localhost:{port}; base-uri 'none'; form-action 'none'; \
              frame-ancestors 'none'"
         );
         return alone(reply(kind, &policy, *text));
+    }
+    let font = FONTS
+        .iter()
+        .find(|(it, _)| path.strip_prefix('/') == Some(*it));
+    if let (&Method::GET, Some((_, bytes))) = (&head.method, font) {
+        return alone(reply("font/woff2", "default-src 'none'", *bytes));
     }
     if !from_ours(&head.headers, &own) {
         return no(StatusCode::FORBIDDEN, "Not from there");
@@ -894,16 +915,20 @@ fn frame(
         Some("js") => "text/javascript",
         Some("css") => "text/css",
         Some("svg") => "image/svg+xml",
+        Some("woff2") => "font/woff2",
         _ => "application/octet-stream",
     };
-    let body = match (method, name, files.get(name)) {
+    let font = FONTS.iter().find(|(it, _)| *it == name);
+    // A version can have letters of its own by the same name.
+    let own_file = (files.get(name).cloned()).or_else(|| font.map(|(_, bytes)| bytes.to_vec()));
+    let body = match (method, name, own_file) {
         (&Method::GET, "frame.js", _) => FRAME.as_bytes().to_vec(),
         (&Method::GET, "index.html", Some(page)) => [
             b"<!doctype html><script src=\"frame.js\"></script>",
             page.as_slice(),
         ]
         .concat(),
-        (&Method::GET, _, Some(body)) => body.clone(),
+        (&Method::GET, _, Some(body)) => body,
         _ => return no(StatusCode::NOT_FOUND, "There is no such file"),
     };
     // No 'self', as in a sandbox that is nobody.

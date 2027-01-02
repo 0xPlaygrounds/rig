@@ -188,6 +188,7 @@ def crossing():
     print('PASS paired terminal sent by name, detached during shell, returned after restart and UDP change')
     initial=a.ask({'pick':True})
     assert initial['revision']==1 and initial['target']['node']=='local'
+    assert initial['automatic']
     remote=next(target for _,target,*_ in owners if target[0]==peer)
     chosen=dict(zip(('node','session','agent'),remote))
     change={'set_pick':dict(revision=initial['revision'],target=chosen)}
@@ -267,6 +268,15 @@ def crossing():
     view.until(b'Answered')
     view.send(b'Draft')
     view.until(b'Draft')
+    other_view=Terminal(a,a.work,'node','attach',row['id'])
+    other_view.until(b'Draft')
+    view.until(b'Press Enter to take it back')
+    view.send(b'\r')
+    view.until(b'Draft')
+    other_view.until(b'Press Enter to take it back')
+    other_view.send(b'\x04')
+    assert other_view.close()
+    print('PASS displaced terminal stayed open and reclaimed the same draft')
     view.send(b'\x1b[20')
     assert view.close()
     view=Terminal(a,a.work,'node','attach',row['id'])
