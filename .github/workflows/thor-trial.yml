@@ -1,0 +1,47 @@
+name: Ink on ARM64
+on:
+  push:
+    branches: [nodes/thor-trial]
+permissions:
+  contents: read
+jobs:
+  paired-ink:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: e0572084fde1d1aafbef37204a6ace3b9f123132
+          path: product
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: cf2aded7da4a6551b64dc0b14b910e44e153027a
+          path: before
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          alsa: 'true'
+      - name: Two old paired homes, two copies of one archive, one desktop fox
+        run: |
+          test "$(uname -m)" = aarch64
+          sudo apt-get update
+          sudo apt-get install -y sway swaybg foot dbus-daemon mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
+          export LAB=$(mktemp -d /tmp/i.XXXXXXXX) PRODUCT="$PWD/product" BEFORE="$PWD/before"
+          python3 -m venv "$LAB/py"
+          "$LAB/py/bin/pip" install -q playwright
+          "$LAB/py/bin/playwright" install --with-deps chromium --only-shell
+          PATH="$LAB/py/bin:$PATH" bash scripts/daemon/trial/thor.sh
+          cp "$LAB/ink.tar.gz" rig-ink-aarch64.tar.gz
+          tar xOf rig-ink-aarch64.tar.gz ./commit | tee COMMIT
+          sha256sum rig-ink-aarch64.tar.gz | tee SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rig-ink-aarch64
+          path: |
+            rig-ink-aarch64.tar.gz
+            COMMIT
+            SHA256SUMS

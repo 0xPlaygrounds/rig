@@ -1,0 +1,45 @@
+#!/usr/bin/python3 -I
+"""Import only the stopped trial's pairing on this machine. Never replace an identity."""
+import fcntl
+import os
+from pathlib import Path
+import shutil
+import stat
+import tempfile
+
+os.umask(0o077)
+new = Path(__file__).resolve().parent
+old = new.parent/'rig-nodes-trial'
+if new == old or old.is_symlink() or (old/'commit').read_text().strip()!='cf2aded7da4a6551b64dc0b14b910e44e153027a':
+    raise SystemExit('Expected the original cf2aded7d trial beside this new folder.')
+source = old/'home/node'
+dest = new/'home/node'
+if not source.is_dir() or source.is_symlink() or dest.exists():
+    raise SystemExit('Use a fresh unpacked folder beside the previous paired trial.')
+# The node holds the directory lock for its lifetime. Never move or unlink a live lock.
+lock = os.open(source,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+try:
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+except BlockingIOError:
+    raise SystemExit('The old trial node is running. Stop that trial first.')
+for entry in Path('/proc').glob('[0-9]*'):
+    try:
+        if entry.stat().st_uid==os.getuid() and entry.name!=str(os.getpid()):
+            if (entry/'exe').resolve().is_relative_to(old) or bytes(old/'run') in (entry/'cmdline').read_bytes().split(b'\0'):
+                raise SystemExit('An old trial process is still running. Finish it first.')
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        continue
+if (source/'self').is_symlink():
+    raise SystemExit('Expected a private identity directory.')
+with tempfile.TemporaryDirectory(dir=new/'home') as tmp:
+    identity=Path(tmp)/'self'
+    identity.mkdir(mode=0o700)
+    for name in ('key','identity','peers'):
+        path=source/'self'/name
+        info=path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode & 0o077:
+            raise SystemExit('Refusing a non-private identity file.')
+        shutil.copyfile(path,identity/name)
+    dest.mkdir(mode=0o700)
+    identity.rename(dest/'self')
+print('Paired identity copied. Keep the old folder stopped. No model logins or conversations imported.')

@@ -47,7 +47,16 @@ class Trial(BaseHTTPRequestHandler):
         offers = {tool['function']['name'] for tool in req.get('tools',[])}
         answer = f'Turn {len(turns)}: {turns[-1]}'
         tool = None
-        if prompt == 'stamp':
+        if (ROOT/'role').read_text().strip()=='ink':
+            said=turns[-1].strip()
+            answer='I heard: '+said
+            if said.casefold().startswith('take a note ') and 'write' in offers:
+                if messages[-1]['role']=='user':
+                    path=ROOT/'work/notes'/f'{uuid.uuid4().hex}.txt'
+                    tool=('write',{'path':str(path),'content':said[len('take a note '):]+'\n'})
+                else:
+                    answer='Check the trial notes folder. '+answer
+        elif prompt == 'stamp':
             if 'shell' not in offers:
                 answer = 'No shell on this machine.'
             elif messages[-1]['role']=='user':

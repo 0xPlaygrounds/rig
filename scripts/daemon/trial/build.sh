@@ -10,12 +10,23 @@ cd "$source_dir"
 export RIG_SOURCE=$PWD RIG_HOME="$RUNNER_TEMP/build-$3"
 mkdir -p "$RIG_HOME"
 features=cli
-if [[ $3 == laptop || $3 == host ]]; then
+if [[ $3 == laptop || $3 == host || $3 == ink ]]; then
     features=cli,rig-cli/isolated-node
     echo "$3" >"$trial/role"
 fi
 cargo build --locked -p rig --no-default-features --features "$features" --bin rig
 cp target/debug/rig "$trial/"
+if test "$3" = ink; then
+    cp Cargo.lock plugins/rig-voice/Cargo.lock
+    RUSTFLAGS='-Cdebuginfo=0' cargo build --release --manifest-path plugins/rig-voice/companion/Cargo.toml --target-dir target/ink
+    cp target/ink/release/rig-companion "$trial/"
+    # Keep the input driver and recording hooks out of the distributed companion.
+    RUSTFLAGS='-Cdebuginfo=0' cargo build --release --locked --manifest-path plugins/rig-voice/companion/Cargo.toml --features trial --target-dir target/ink
+    cp target/ink/release/rig-companion "$LAB/rig-companion"
+    strip "$trial/rig-companion"
+    install -m 700 "$tools/adopt" "$trial/adopt"
+    mkdir -m 700 "$trial/work/notes" "$trial/work/laptop" "$trial/work/thor"
+fi
 printf '[model]\ndefault = "ollama/qwen3"\n' >"$RIG_HOME/settings.toml"
 if test -f "$trial/role"; then
     # The 30-second stamp should finish in the turn that requested it.
@@ -30,6 +41,20 @@ if test -f "$trial/role"; then
     if test "$3" = laptop; then
         printf 'disable = ["rig_basics::coding_tools::ShellTool"]\n' >>"$RIG_HOME/settings.toml"
     fi
+fi
+if test "$3" = ink; then
+    cat >>"$RIG_HOME/settings.toml" <<'SPEECH'
+[voice]
+provider = "pipeline"
+[voice.stt]
+base_url = "http://127.0.0.1:8000/v1"
+model = "Systran/faster-distil-whisper-small.en"
+[voice.tts]
+base_url = "http://127.0.0.1:8000/v1"
+model = "speaches-ai/Kokoro-82M-v1.0-ONNX"
+voice = "af_bella"
+speed = 1.35
+SPEECH
 fi
 "$trial/rig" build
 cp "$RIG_HOME/settings.toml" "$trial/home/"

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import select
 import socket
 import subprocess as sp
 import sys
@@ -30,7 +31,44 @@ if paired and os.environ.get('GITHUB_ACTIONS') == 'true' and 'CROSS_LOOKUP' in o
         env[key] = os.environ[key]
 
 
+def ink():
+    runtime = os.environ.get('XDG_RUNTIME_DIR')
+    if not runtime or not env.get('WAYLAND_DISPLAY'):
+        raise SystemExit('Open a terminal on the Wayland desktop and run ./run ink there.')
+    # The lock belongs to the real desktop, not to the isolated model home.
+    path = Path(runtime)/'rig-fox.lock'
+    try:
+        with path.open('rb') as existing:
+            fcntl.flock(existing,fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        pass
+    except BlockingIOError:
+        raise SystemExit('Another Rig has the fox. Finish your work and close the Rig window with the old fox or its companion, then try ./run ink again. Do not delete rig-fox.lock.')
+    sp.run([root/'run','node','json','list'],check=True,stdout=sp.DEVNULL)
+    env['XDG_RUNTIME_DIR']=runtime
+    for name in ('XDG_SESSION_TYPE','XDG_SESSION_DESKTOP','LANGUAGE','PULSE_SERVER','PIPEWIRE_REMOTE'):
+        if name in os.environ:
+            env[name]=os.environ[name]
+    os.execve(root/'rig-companion',['rig-companion'],env)
+
+
 def model():
+    # The detached daemon and agents must not lose their scripted endpoint when
+    # KDE stops the terminal's entire user service.
+    uid = os.geteuid()
+    group = Path('/proc/self/cgroup')
+    if (root/'rig-companion').is_file() and f'/user@{uid}.service/' in group.read_text():
+        unit = f'rig-trial-model-{os.getpid()}.scope'
+        sp.run(['/usr/bin/busctl',f'--address=unix:path=/run/user/{uid}/bus','--timeout=4s',
+                'call','org.freedesktop.systemd1','/org/freedesktop/systemd1',
+                'org.freedesktop.systemd1.Manager','StartTransientUnit','ssa(sv)a(sa(sv))',
+                unit,'fail','1','PIDs','au','1',str(os.getpid()),'0'],
+               env={},check=True,stdout=sp.DEVNULL)
+        until = time.monotonic()+4
+        while unit not in group.read_text():
+            if time.monotonic()>until:
+                raise SystemExit('The trial model did not move into its scope.')
+            time.sleep(.01)
     handler = runpy.run_path(str(root / 'model.py'))['Trial']
     with http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
         server.timeout = .25
@@ -67,7 +105,12 @@ def stop_all():
         if time.monotonic() > until:
             raise SystemExit('Still running. Check ./run node status')
         time.sleep(.15)
+    # Acknowledgement precedes the shutdown of live peer connections.
+    daemon = os.pidfd_open(call({'status':True})['pid'])
     sp.run([root / 'rig', 'node', 'shutdown'], env=env, check=True)
+    if not select.select([daemon],[],[],20)[0]:
+        raise SystemExit('The trial node has not exited yet. Keep the folder in place.')
+    os.close(daemon)
     address.unlink(missing_ok=True)
     with (home/'model.lock').open('a') as held:
         fcntl.flock(held,fcntl.LOCK_EX)
@@ -82,6 +125,11 @@ if __name__ == '__main__':
     work.mkdir(exist_ok=True)
     (root / 'runtime').mkdir(exist_ok=True)
     os.chdir(work)
+    if (root/'rig-companion').is_file():
+        if args == ['ink']:
+            ink()
+        if args == ['talk']:
+            os.execve(root/'rig-companion',['rig-companion','talk'],env)
     if args == ['stop-all']:
         stop_all()
         sys.exit()
