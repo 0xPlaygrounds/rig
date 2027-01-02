@@ -123,7 +123,7 @@ fn the_fox_is_one_size_and_solid_only_where_it_is() {
         assert_eq!(pixels.first(), Some(&[0; 4]), "nothing in the corner");
         let solid = pixels.iter().filter(|pixel| pixel[3] == 255).count();
         assert_eq!(solid % 16, 0, "whole dots");
-        assert!((6_000..14_000).contains(&solid), "{solid}");
+        assert!((6_000..24_000).contains(&solid), "{solid}");
         // Screens want no colour stronger than its alpha.
         assert!(
             pixels

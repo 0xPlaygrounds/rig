@@ -171,6 +171,38 @@ impl Build {
         }
     }
 
+    /// Where the middle of her head is while she is awake and still, and half its width, on
+    /// [`Canvas::FOX`].
+    pub fn head_at(&self) -> [i32; 3] {
+        let (_, y) = self.stands(if self.sits == Sits::Floats {
+            36.0
+        } else {
+            40.0
+        });
+        [26, round(y), round(self.head[0])]
+    }
+
+    /// The middle of her body and of her head, with her feet at `foot`.
+    fn stands(&self, foot: f64) -> (f64, f64) {
+        let high = self.size()[1];
+        let (over, sunk) = match self.sits {
+            Sits::Loaf => (0.35, 0.75),
+            _ => (0.62, 0.8),
+        };
+        let body = foot - high;
+        (body, body - high * over - self.head[1] * sunk)
+    }
+
+    /// Half the width and the height of her body as she sits.
+    fn size(&self) -> [f64; 2] {
+        let [wide, high] = self.body;
+        match self.sits {
+            Sits::Loaf => [wide + 4.5, high * 0.62],
+            Sits::Tall => [wide * 0.72, high * 1.25],
+            Sits::Up | Sits::Floats => [wide, high],
+        }
+    }
+
     fn ear(&self, shape: &mut Shape, [x, y]: [f64; 2], side: f64, high: i32, drop: f64) {
         for j in 0..high {
             let down = f64::from(j) / f64::from((high - 1).max(1));
@@ -375,14 +407,9 @@ pub fn draw(build: &Build, pose: &Pose) -> Canvas {
         } else {
             0.0
         };
-    let [wide, high] = match build.sits {
-        Sits::Loaf => [build.body[0] + 4.5, build.body[1] * 0.62],
-        Sits::Tall => [build.body[0] * 0.72, build.body[1] * 1.25],
-        Sits::Up | Sits::Floats => build.body,
-    };
-    let body = foot - high;
-    let (over, sunk) = if loaf { (0.35, 0.75) } else { (0.62, 0.8) };
-    let y = body - high * over - build.head[1] * sunk + breath * 0.8;
+    let [wide, high] = build.size();
+    let (body, y) = build.stands(foot);
+    let y = y + breath * 0.8;
     for i in 0..build.tails {
         let turn = 0.05 - f64::from(i) * 0.42;
         build.tail(out, [middle + wide * 0.8, foot - 3.0], turn, i, pose);

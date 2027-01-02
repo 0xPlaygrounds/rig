@@ -9,6 +9,8 @@ const LITTER: usize = 24;
 const TRIES: usize = 600;
 /// How many of the youngest foxes a kit is compared with.
 const LIVING: usize = 40;
+/// So many foxes are a young family, whose kits are wilder.
+const YOUNG: usize = 12;
 /// Each how many-th kit is a wild one.
 const WILD: usize = 5;
 const SYLLABLES: [&str; 16] = [
@@ -120,11 +122,11 @@ impl Line {
         if all.is_empty() {
             all = self.0.iter().collect();
         }
-        // With Ink alone they would all be hers.
-        let wild = match all.len() {
+        // Among a few they would all look like Ink.
+        let wild = match self.0.len() {
             _ if wild => 0.95,
-            1 => 0.75,
-            _ => 0.35,
+            ..YOUNG => 0.75,
+            _ => 0.45,
         };
         let mut kits = Vec::new();
         for _ in 0..TRIES {
@@ -150,10 +152,7 @@ impl Line {
             }
         }
         let living: Vec<_> = self.0.iter().rev().take(LIVING).collect();
-        let living: Vec<_> = living
-            .iter()
-            .map(|fox| lit(&draw(&fox.genome().build(), &Pose::default())))
-            .collect();
+        let living: Vec<_> = living.iter().map(|fox| both(&fox.genome())).collect();
         let apart = |looks: &[bool]| {
             let apart = living.iter().map(|one| {
                 let pairs = one.iter().zip(looks);
@@ -162,7 +161,7 @@ impl Line {
             apart.min().unwrap_or_default()
         };
         // Mostly the one least like the living, and now and then any.
-        let chosen = match chance.next() < 1.0 / 3.0 {
+        let chosen = match chance.next() < 0.2 {
             true => kits.pop(),
             false => kits.into_iter().max_by_key(|(_, looks, _)| apart(looks)),
         };
@@ -204,6 +203,17 @@ fn lit(picture: &Canvas) -> Vec<bool> {
     picture.pixels.iter().map(lit).collect()
 }
 
+/// The same of her awake and asleep, where foxes look more alike.
+fn both(genome: &Genome) -> Vec<bool> {
+    let build = genome.build();
+    let asleep = |asleep| Pose {
+        asleep,
+        ..Pose::default()
+    };
+    let pictures = [false, true].map(|is| lit(&draw(&build, &asleep(is))));
+    pictures.concat()
+}
+
 /// What a kit looks like, if she fits on her picture, has her eyes apart and inside her head, and
 /// stays mostly dark.
 fn looks(kit: &Genome) -> Option<Vec<bool>> {
@@ -228,7 +238,7 @@ fn looks(kit: &Genome) -> Option<Vec<bool>> {
     };
     let fits =
         (70..=across * down * 17 / 100).contains(&count) && !lit.iter().enumerate().any(edge);
-    fits.then_some(lit)
+    fits.then(|| both(kit))
 }
 
 /// Chance from a seed (mulberry32): the same session gets the same fox of the same family.

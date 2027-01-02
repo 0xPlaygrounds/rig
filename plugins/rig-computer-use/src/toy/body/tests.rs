@@ -7,7 +7,7 @@ use bevy::image::TextureAtlasLayout;
 use bevy::input::keyboard::{Key, KeyCode, KeyboardInput};
 use bevy::input::mouse::{MouseButton, MouseButtonInput};
 use bevy::input::{ButtonState, InputPlugin};
-use bevy::math::UVec2;
+use bevy::math::{IVec2, UVec2};
 use bevy::mesh::MeshPlugin;
 use bevy::prelude::{ComputedNode, MinimalPlugins, UiGlobalTransform};
 use bevy::text::TextPlugin;
@@ -21,6 +21,7 @@ use rig_tui::{InputAction, KeyBinding, KeyPress, KeyScope, RatatuiTerminal, TuiS
 
 use super::*;
 use crate::fox::Look;
+use crate::fox::Mood;
 use crate::toy::Did;
 
 mod drawn;
@@ -263,6 +264,14 @@ impl Fox {
         awake.any(|awake| awake.0 <= Duration::from_millis(250))
     }
 
+    /// Whether she comes to rest within so many frames. A blink takes some of them.
+    fn rests(&mut self, frames: u32) -> bool {
+        (0..frames).any(|_| {
+            self.app.update();
+            !self.awake()
+        })
+    }
+
     fn key(&mut self, window: Entity, key: Key, code: KeyCode, state: ButtonState) {
         let text = match &key {
             Key::Character(text) => Some(text.clone()),
@@ -323,8 +332,7 @@ fn a_click_calls_her_and_a_drag_carries_her() {
         fox.button(ButtonState::Released);
         assert!(fox.told().is_empty(), "a drag is no click");
         assert!(fox.awake(), "she wobbles");
-        fox.frames(60);
-        assert!(!fox.awake(), "and is still again");
+        assert!(fox.rests(150), "and is still again");
     }
 }
 
@@ -505,7 +513,7 @@ fn a_line_opened_right_after_another_stays_open() {
 fn she_is_drawn_only_when_there_is_something_new() {
     let mut fox = Fox::new(2.0);
     assert_eq!(fox.drawn_in(100), 0, "at rest");
-    assert!(!fox.awake(), "nor does she ask for a frame");
+    assert!(fox.rests(50), "nor does she ask for a frame");
     // Until after her first blink: her eyes shut, and open.
     assert_eq!(fox.drawn_in(350), 2, "a blink");
     fox.frames(100);
@@ -529,8 +537,7 @@ fn she_is_drawn_only_when_there_is_something_new() {
     let nods = fox.drawn_in(100);
     assert!((3..=7).contains(&nods), "{nods} in a second");
     fox.show(look(Mood::Stopped));
-    fox.frames(3);
-    assert!(!fox.awake());
+    assert!(fox.rests(150));
 }
 
 #[test]

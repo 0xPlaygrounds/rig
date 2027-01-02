@@ -477,7 +477,7 @@ impl Figure {
             Mood::Thinking => {
                 pose.look = [0.5, -0.9];
                 pose.twitch |= turn == 3;
-                scene.sign = Sign::Dots(turn.max(1));
+                scene.sign = Sign::Dots(if turn == 0 { 3 } else { turn });
             }
             Mood::Stopped => {
                 (pose.drop, pose.eyes) = (1.0, Eyes::Half);
@@ -569,7 +569,17 @@ pub fn still(genome: &Genome, mood: Mood) -> Canvas {
 }
 
 fn stage(build: &Build, scene: &Scene, mood: Mood) -> Canvas {
-    let fox = draw(build, &scene.pose);
+    let mut fox = draw(build, &scene.pose);
+    // Of one without a line at her feet, black would be left there on any other ground.
+    for x in 0..fox.size[0] {
+        for y in (0..fox.size[1]).rev() {
+            match fox.pixels.get_mut(y * fox.size[0] + x) {
+                Some(pixel) if *pixel == Some(BLACK) => *pixel = None,
+                Some(None) => {}
+                _ => break,
+            }
+        }
+    }
     let mut stage = Canvas::new(STAGE);
     let [wide, high] = [Canvas::FOX[0] as f64, f64::from(FEET)];
     let (up, across) = (1.0 + scene.squash, 1.0 - scene.squash * 0.5);
@@ -589,7 +599,7 @@ fn stage(build: &Build, scene: &Scene, mood: Mood) -> Canvas {
             }
         }
     }
-    beside(&mut stage, &fox, scene, mood);
+    beside(&mut stage, build, &fox, scene, mood);
     // A dark rim, which sets her off from a light desktop.
     let drawn = stage.clone();
     for (y, x) in (0..STAGE[1] as i32).flat_map(|y| (0..STAGE[0] as i32).map(move |x| (y, x))) {
@@ -598,16 +608,56 @@ fn stage(build: &Build, scene: &Scene, mood: Mood) -> Canvas {
             stage.set(x, y, BLACK);
         }
     }
+    shine(&mut stage, scene, mood);
     stage
 }
 
+/// How far her light goes, in her own pixels: to the edge of the screen from her corner.
+const SHINES: i32 = 23;
+
+/// For a picture of both.
+#[cfg(test)]
+pub static RINGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Puts the light of her mood behind her, as dots that grow fewer on their way out. An open call has
+/// a ring around it all, whatever the mood is.
+fn shine(stage: &mut Canvas, scene: &Scene, mood: Mood) {
+    /// Which dot of each four by four is lit before which other.
+    const ORDER: [i32; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+    let listens = Mood::Listening.light();
+    let call = scene.arcs > 1;
+    let light = mood.light().or(listens.filter(|_| call));
+    #[cfg(test)]
+    let rings = RINGS.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(test))]
+    let rings = false;
+    let [x, y] = STAGE.map(|side| side as i32 / 2);
+    for (j, i) in (-SHINES..=SHINES).flat_map(|j| (-SHINES..=SHINES).map(move |i| (j, i))) {
+        if stage.get(x + i, y + j).is_some() {
+            continue;
+        }
+        let far = f64::from(i * i + j * j).sqrt();
+        let order = ORDER.get((j.rem_euclid(4) * 4 + i.rem_euclid(4)) as usize);
+        let order = order.copied().unwrap_or_default();
+        let lit = match rings {
+            true => [19.0, 15.0, 11.0]
+                .iter()
+                .any(|ring| (far - ring).abs() < 0.5),
+            false => f64::from(order) + 0.5 < (1.0 - far / 21.0) * 11.0,
+        };
+        let colour = match call && (far - 22.0).abs() < 0.9 {
+            true => listens,
+            false => light.filter(|_| lit),
+        };
+        if let Some(colour) = colour {
+            stage.set(x + i, y + j, colour);
+        }
+    }
+}
+
 /// Draws what is over her and at her sides.
-fn beside(stage: &mut Canvas, fox: &Canvas, scene: &Scene, mood: Mood) {
-    let [red, green, blue, _] = mood.glow().map(|part| part as u8);
-    let colour = match mood {
-        Mood::Resting => REST,
-        _ => [red, green, blue],
-    };
+fn beside(stage: &mut Canvas, build: &Build, fox: &Canvas, scene: &Scene, mood: Mood) {
+    let colour = mood.light().unwrap_or(REST);
     let wide = fox.size[0] as i32;
     let row_of = |y: i32| (0..wide).filter(move |x| fox.get(*x, y).is_some());
     let top = (0..FEET).find(|y| row_of(*y).next().is_some()).unwrap_or(0);
@@ -643,26 +693,15 @@ fn beside(stage: &mut Canvas, fox: &Canvas, scene: &Scene, mood: Mood) {
         }
     }
     if scene.arcs > 0 {
-        // As far out as her head is at its widest, and level with it.
-        let ears = top - AT[1] + scene.lift;
-        let level = ears + 16;
-        let out = |to: fn(i32, i32) -> i32| (ears..level).flat_map(row_of).reduce(to);
-        let left = out(i32::min).unwrap_or(MIDDLE) + AT[0];
-        let right = out(i32::max).unwrap_or(MIDDLE) + AT[0];
-        let level = level - 2 + AT[1] - scene.lift;
-        let colour = match mood {
-            Mood::Resting => {
-                let [red, green, blue, _] = Mood::Listening.glow().map(|part| part as u8);
-                [red, green, blue]
-            }
-            _ => colour,
-        };
+        let [x, y, wide] = build.head_at();
+        let (left, right) = (AT[0] + x - wide - 3, AT[0] + x + wide + 3);
+        let level = AT[1] + y - scene.lift;
         for arc in 0..scene.arcs {
             let (far, high) = (3 + arc * 3, 2 + arc * 2);
             for y in -high..=high {
                 let near = i32::from(y.abs() == high);
-                block(right + far - near, level + y, [1, 1], colour);
-                block(left - far + near, level + y, [1, 1], colour);
+                block(right + far - near, level + y, [1, 1], LINE);
+                block(left - far + near, level + y, [1, 1], LINE);
             }
         }
     }

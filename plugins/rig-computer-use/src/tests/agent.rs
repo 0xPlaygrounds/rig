@@ -149,14 +149,14 @@ pub fn fox(picture: &Picture) -> Option<[u32; 2]> {
     (found.len() > 100).then_some(middle)
 }
 
-/// Whether its glow, just above its head, is this mood's.
+/// Whether its light, beside its head, is this mood's.
 pub fn glows(picture: &Picture, mood: Mood) -> bool {
     let Some([x, y]) = fox(picture) else {
         return false;
     };
     let (pixels, [width, _]) = picture.shown();
-    let above = [x - 2, y - 16, 4, 2];
-    let sum = rows(&pixels, width, above)
+    let beside = [x - 44, y - 12, 12, 24];
+    let sum = rows(&pixels, width, beside)
         .flatten()
         .fold([0_u32; 2], |[blue, red], pixel| {
             [blue + u32::from(pixel[0]), red + u32::from(pixel[2])]

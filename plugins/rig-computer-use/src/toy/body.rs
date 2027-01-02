@@ -14,7 +14,7 @@ use bevy::asset::{AssetEventSystems, Assets, Handle, RenderAssetUsages};
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ClearColorConfig, RenderTarget};
 use bevy::image::{Image, ImageSampler};
-use bevy::math::{IVec2, Rect, Vec2};
+use bevy::math::{Rect, Vec2};
 use bevy::prelude::{
     AlignItems, BackgroundColor, BorderColor, BorderRadius, Camera, Camera2d, Color, Display,
     ImageNode, JustifyContent, Msaa, Node, NodeImageMode, PositionType, Text, TextColor, TextFont,
@@ -33,7 +33,6 @@ use rig_harness::prelude::*;
 
 use super::{FoxWindow, Hers, Mouse, Mused, Shown, Solid, ToySystems, WINDOW, her};
 use crate::figure::{Around, CELL as OWN, Figure, Hand, Picture, STAGE};
-use crate::fox::{GLOW, Mood, glows};
 use crate::sense::Feeler;
 use frame::Seen;
 use hands::{HOLD, Held};
@@ -56,8 +55,6 @@ const EDGE: Color = Color::srgb_u8(125, 129, 140);
 /// The one warm colour, of where the person writes.
 const WARM: Color = Color::srgb_u8(240, 138, 75);
 const LIGHT: Color = Color::srgb_u8(214, 217, 224);
-/// How wide her glow is, in logical pixels.
-const SHINES: f32 = 132.0;
 
 /// Whether a window's place is among all screens, as the mouse's is, or on its own.
 const AMONG_ALL: bool = cfg!(target_os = "macos");
@@ -66,7 +63,6 @@ const AMONG_ALL: bool = cfg!(target_os = "macos");
 #[derive(Component)]
 struct Body {
     camera: Entity,
-    glow: Entity,
     figure: Entity,
     picture: Handle<Image>,
     number: Entity,
@@ -145,12 +141,6 @@ fn sheet(width: usize, pixels: Vec<u8>, sampler: ImageSampler) -> Image {
     image
 }
 
-/// Which part of a sheet of images of this size the one in `row` is.
-fn in_sheet(row: usize, [width, height]: [usize; 2]) -> Option<Rect> {
-    let [width, height, top] = [width, height, row * height].map(|side| side as f32);
-    Some(Rect::new(0.0, top, width, top + height))
-}
-
 /// Makes all of her once. Her place and look are set as she lives.
 fn appear(
     added: On<Add<FoxWindow>>,
@@ -178,7 +168,6 @@ fn appear(
     let camera = camera.id();
 
     let figure = Figure::new(hers.0.clone(), time.elapsed_secs_f64());
-    let glow = images.add(sheet(GLOW, glows(), ImageSampler::linear()));
     let picture = images.add(sheet(STAGE[0], pixels(&figure), ImageSampler::nearest()));
     feels.0.is_needed(true);
     let whole = Node {
@@ -195,7 +184,6 @@ fn appear(
         };
         (Seen, image, whole.clone())
     };
-    let glow = commands.spawn(shown(glow)).id();
     let drawn = commands.spawn(shown(picture.clone())).id();
     let number = (
         Seen,
@@ -216,10 +204,7 @@ fn appear(
         height: px(her().height()),
         ..Default::default()
     };
-    let middle = commands
-        .spawn(middle)
-        .add_children(&[glow, drawn, number])
-        .id();
+    let middle = commands.spawn(middle).add_children(&[drawn, number]).id();
 
     let written = commands.spawn((Seen, beside::grid(window))).id();
     let board = Node {
@@ -249,7 +234,6 @@ fn appear(
     };
     let body = Body {
         camera,
-        glow,
         figure: drawn,
         picture,
         number,
@@ -512,24 +496,12 @@ fn move_about(
     // Whole pixels of the screen for each of hers.
     let dot = (OWN as f32 * scale).round().max(1.0);
     let size = Vec2::from(STAGE.map(|side| side as f32)) * dot;
-    for (part, size) in [
-        (body.figure, size),
-        (body.glow, Vec2::splat((SHINES * scale).round())),
-    ] {
-        let Ok(mut node) = nodes.get_mut(part) else {
-            continue;
-        };
+    if let Ok(mut node) = nodes.get_mut(body.figure) {
         let corner = ((her().size() * scale - size) / 2.0).round() / scale;
         let mut new = node.clone();
         (new.left, new.top) = (px(corner.x), px(corner.y));
         (new.width, new.height) = (px(size.x / scale), px(size.y / scale));
         node.set_if_neq(new);
-    }
-    let glow = Mood::ALL.iter().position(|one| *one == look.mood);
-    if let Ok(image) = shows.get_mut(body.glow) {
-        image
-            .map_unchanged(|image| &mut image.rect)
-            .set_if_neq(in_sheet(glow.unwrap_or(0), [GLOW; 2]));
     }
 
     if let Some(next) = next {

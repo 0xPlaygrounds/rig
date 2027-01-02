@@ -335,6 +335,10 @@ fn obey(
                 log.say(format!("look {number}"));
                 commands.insert_resource(Shown(look));
             }
+            _ if matches!(what, "rings" | "dots") => {
+                crate::figure::RINGS.store(what == "rings", Ordering::Relaxed);
+                log.say(what);
+            }
             _ => log.say(format!("no such order: {what}")),
         },
     }
