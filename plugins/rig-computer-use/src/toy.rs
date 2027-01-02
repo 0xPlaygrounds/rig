@@ -11,6 +11,7 @@ pub mod body;
 
 use bevy::math::{Rect, Vec2};
 use bevy_ecs::prelude::*;
+use rig_ink::Genome;
 
 use crate::fox::{Look, SCALE, SIDE};
 
@@ -48,6 +49,15 @@ pub enum ToySystems {
 /// - It has Bevy's `RawHandleWrapper` while there is a surface. Without one she is not drawn.
 #[derive(Component, Debug, Default)]
 pub struct FoxWindow;
+
+/// Which fox she is. Another one comes with a short change.
+#[derive(Resource, Debug, Clone, PartialEq, Eq, Default)]
+pub struct Hers(pub Genome);
+
+/// What she says by herself, for as long as she does. It is for beside her while nothing else is, and
+/// never spoken. Set by `toy::body` alone.
+#[derive(Resource, Debug, Clone, PartialEq, Eq, Default)]
+pub struct Mused(pub Option<String>);
 
 /// What there is to see of her. Set by `face` alone.
 #[derive(Resource, Debug, Clone, PartialEq, Eq)]

@@ -288,6 +288,16 @@ pub struct SessionRow {
     /// Where it works.
     #[serde(default)]
     pub folder: Option<String>,
+    /// The fox that it has for good. A node of an older build tells none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fox: Option<FoxRow>,
+}
+
+/// What a fox is called, and its genes as `rig_ink::Genome` reads them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoxRow {
+    pub name: String,
+    pub genes: String,
 }
 
 impl SessionRow {
