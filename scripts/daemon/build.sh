@@ -3,6 +3,9 @@ set -euo pipefail
 : "${LAB:?}" "${GITHUB_WORKSPACE:?}" "${GITHUB_ACTIONS:?}"
 export RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
 plugins='"rig_node::RigNodePlugin"'
+if [ -n "${HELPERS:-}" ]; then
+    plugins="$plugins, \"rig_basics::subagents::SubagentsPlugin\""
+fi
 if [ -n "${VIRTUAL:-}" ]; then
     plugins="$plugins, \"rig_computer_use::VirtualDesktopPlugin\""
 fi
