@@ -260,7 +260,10 @@ async fn main() -> Result<()> {
     let (node, address) = PairedNode::isolated(&dir, &name, port, lookup.clone()).await?;
     eprintln!("{name}: {address:?}");
     let discovery = PathBuf::from(env::var_os("CROSS_LOOKUP").context("lookup")?);
-    fs::write(discovery.join(name), serde_json::to_vec(&address)?)?;
+    let publish = env::var_os("CROSS_PRIVATE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| discovery.clone());
+    fs::write(publish.join(name), serde_json::to_vec(&address)?)?;
     tokio::spawn(async move {
         loop {
             for item in fs::read_dir(&discovery).into_iter().flatten().flatten() {

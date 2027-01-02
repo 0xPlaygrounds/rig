@@ -187,6 +187,8 @@ def crossing():
     for node,_ in nodes:
         wait(lambda:cli('Sessions',node)=={'Sessions':[]})
     print('PASS stopped all four')
+    from wake import wake
+    wake(a,b,lambda:cli('Sessions',peer)=={'Sessions':[]})
 
 
 model=ThreadingHTTPServer(('127.0.0.1',11434),Model)
