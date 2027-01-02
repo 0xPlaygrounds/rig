@@ -71,8 +71,10 @@ def begins(folder, model=None):
 
 def looks():
     """Of a session that works and is in sight, while the tab asks something."""
+    # The page hears of it a moment after the session itself knows.
+    expect(frame().locator('#agents button[aria-current=true]')).to_have_attribute('data-state', 'Working', timeout=15000)
     mark = frame().locator('#agents button[aria-current=true]').evaluate('it => getComputedStyle(it, "::before").content')
-    assert '▸' in mark, mark
+    assert '▶' in mark, mark
     colors = [page.locator(it).first.evaluate('it => getComputedStyle(it).backgroundColor') for it in ('#bar button', '#new')]
     assert colors[0] == colors[1], colors
     expect(frame().locator('.tool .head').first).to_have_text(f'running: {COMMAND}')
@@ -238,6 +240,9 @@ def picks(first):
     """The first agent is picked by itself, and only such a pick goes on once its session has ended."""
     gone = 'cannot be reached now'
     assert pick()['target']['session'] == first['id'] and pick()['revision'] == 1, pick()
+    # It is open still, with what it knew while the settings were broken.
+    page.click('#new')
+    expect(page.locator('#launch')).to_be_hidden()
     ends(0)
     begins('house')
     expect(page.locator('#launch')).to_be_hidden(timeout=90000)
