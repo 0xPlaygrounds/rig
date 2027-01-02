@@ -4,12 +4,17 @@
 //! number, and its holder knows whom each is for.
 //!
 //! While the speaker sounds the microphone is not listened to, as on loudspeakers it
-//! would hear the answer. `voice.barge_in` has it listen all the same, for headphones.
+//! would hear the answer. `voice.barge_in` has it listen all the same, for headphones, and
+//! `voice.echo_cancel` takes the answer out of what it hears.
 
+use std::borrow::Borrow;
+use std::rc::Rc;
 use std::time::Duration;
 
+use super::lane::{Asked, Lane};
 use super::*;
 use crate::audio::Sounds;
+use crate::echo::EchoCancel;
 use crate::sentence::{Cut, FRAME_MS, Sentences, is_whole};
 use crate::sentences::opening;
 use crate::trial::note;
@@ -90,6 +95,7 @@ impl Calls {
             devices: crate::trial::devices(),
             gate: settings.gate,
             barge_in: settings.barge_in,
+            echo_cancel: settings.echo_cancel,
             mute: settings.mute,
             tell: Box::new(tell),
         };
@@ -143,7 +149,7 @@ impl Drop for Calls {
 }
 
 type Transcript = Result<String, String>;
-type Later<T> = LocalBoxFuture<'static, T>;
+pub(super) type Later<T> = LocalBoxFuture<'static, T>;
 
 struct Worker {
     wanted: Arc<Mutex<Option<u64>>>,
@@ -157,6 +163,7 @@ struct Worker {
     devices: Devices,
     gate: Option<u32>,
     barge_in: bool,
+    echo_cancel: bool,
     mute: bool,
     tell: Box<dyn Fn(Event) + Send>,
 }
@@ -169,12 +176,36 @@ struct Ear {
     /// What is no whole frame yet.
     rest: Vec<i16>,
     sentences: Sentences,
+    cancels: Option<Cancels>,
+}
+
+/// What keeps her voice out of an open microphone. Its speaker is there for as long as
+/// the microphone, as the sound server takes a moment to lead a new one through it.
+struct Cancels {
+    speaker: Option<Rc<Device>>,
+    /// Last, so that it goes once the streams through it are closed.
+    _echo: Option<EchoCancel>,
+}
+
+/// A speaker for one answer. What is left of that goes with it.
+struct Lent(Rc<Device>);
+
+impl Borrow<Device> for Lent {
+    fn borrow(&self) -> &Device {
+        &self.0
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        let _ = self.0.take(usize::MAX);
+    }
 }
 
 /// What is known of the sentence that is said now, from a pause in it on.
 #[derive(Default)]
 struct Ahead {
-    coming: Option<Later<Transcript>>,
+    coming: Option<Asked<Transcript>>,
     there: Option<Transcript>,
     /// It was quiet for long enough, if that is a sentence.
     may_end: bool,
@@ -185,7 +216,14 @@ impl Ahead {
     fn take(&mut self) -> Option<Later<Transcript>> {
         let Self { coming, there, .. } = std::mem::take(self);
         let there = there.map(|there| std::future::ready(there).boxed_local());
-        there.or(coming)
+        there.or(coming.map(|coming| coming.answer))
+    }
+
+    /// The sentence goes on, or is none.
+    fn forget(&mut self, lane: &Lane) {
+        if let Some(coming) = std::mem::take(self).coming {
+            lane.give_up(coming);
+        }
     }
 }
 
@@ -215,35 +253,69 @@ impl Worker {
         }
         microphone.start()?;
         drop(still);
+        let cancels = self.echo_cancel.then(|| self.cancels()).transpose();
+        let cancels = cancels.unwrap_or_else(|why| {
+            (self.tell)(Event::Problem(format!(
+                "{why}. She cannot hear you while she speaks"
+            )));
+            None
+        });
         Ok(Some(Ear {
             call,
             low_pass: LowPass::new(microphone.rate, RATE),
             microphone,
             rest: Vec::new(),
             sentences: Sentences::new(crate::trial::pauses(), self.gate),
+            cancels,
         }))
+    }
+
+    fn cancels(&self) -> Result<Cancels, String> {
+        let speaker = (!self.mute).then(|| (self.devices.speaker)()).transpose()?;
+        Ok(Cancels {
+            _echo: crate::trial::echo(speaker.is_some())?,
+            speaker: speaker.map(Rc::new),
+        })
     }
 
     async fn run(self, mut downs: UnboundedReceiver<Down>) {
         let mut ear = None::<Ear>;
-        let mut ahead = Ahead::default();
+        let (mut ahead, mut lane) = (Ahead::default(), Lane::new(self.warms.0));
         // In the order in which they were said.
         let mut ended = FuturesOrdered::<Later<Option<Event>>>::new();
         let mut speech = None::<(UnboundedSender<String>, Later<Result<(), String>>)>;
         // Which answer is spoken, and how many of its sentences were.
         let (mut answer, mut said) = (0, 0);
+        // The last one that is not to be spoken any more.
+        let mut hushed = 0;
         // What of its first sentence was spoken before that was whole.
         let mut began = None::<String>;
         let sounds = Arc::new(Mutex::new(None::<Sounds>));
         let mut sounded = None::<Instant>;
+        let mut paused = false;
         let mut used = None::<Instant>;
         let mut warm = None::<Later<()>>;
         loop {
             // A sentence that somebody began comes before the next answer.
             let begun = ear.as_ref().is_some_and(|ear| ear.sentences.has_begun());
+            // Somebody speaks, or it is not known yet what they said: she is silent, and
+            // goes on if it was nothing.
+            let silent = ear.as_ref().is_some_and(|ear| ear.sentences.is_voice());
+            let silent = silent || !ended.is_empty();
+            if silent != paused
+                && let Ok(sounds) = sounds.lock()
+            {
+                paused = silent;
+                if speech.is_some() {
+                    note("speaker", if silent { "pauses" } else { "goes on" });
+                }
+                if let Some(sounds) = &*sounds {
+                    sounds.pause(silent);
+                }
+            }
             let coming = async {
                 match &mut ahead.coming {
-                    Some(coming) => coming.await,
+                    Some(coming) => (&mut coming.answer).await,
                     None => pending().await,
                 }
             };
@@ -280,19 +352,20 @@ impl Worker {
                         }
                     }
                     Some(Down::Close) => if let Some(mut open) = ear.take() {
-                        let _ = self.hear(&mut open, &mut ahead, &mut ended);
+                        let _ = self.hear(&mut open, &mut ahead, &lane, &mut ended);
                         let (call, rate) = (open.call, open.microphone.rate);
                         if let Some(samples) = open.sentences.finish() {
                             let heard = ahead.take().unwrap_or_else(|| {
-                                transcribe(&self.stt, &self.hears, &samples, rate)
+                                self.ask(&lane, &samples, rate).answer
                             });
                             ended.push_back(heard.map(move |it| told(call, it)).boxed_local());
                         }
-                        ahead = Ahead::default();
+                        ahead.forget(&lane);
                         drop(open);
                         (self.tell)(Event::Listens(false));
                         ended.push_back(async move { Some(Event::Over(call)) }.boxed_local());
                     },
+                    Some(Down::Say { answer: of, .. }) if of <= hushed => {}
                     Some(Down::Say { answer: of, text, done }) => {
                         if answer != of {
                             (answer, said, began) = (of, 0, None);
@@ -315,7 +388,7 @@ impl Worker {
                         }
                         for part in next.into_iter().filter(|_| !self.mute) {
                             note("sentence", &part);
-                            let (say, _) = speech.get_or_insert_with(|| self.mouth(&sounds));
+                            let (say, _) = speech.get_or_insert_with(|| self.mouth(ear.as_ref(), &sounds));
                             let _ = say.unbounded_send(part);
                         }
                         said = said.max(whole.len());
@@ -325,6 +398,10 @@ impl Worker {
                 Some(event) = ended.next(), if !ended.is_empty() => if let Some(event) = event {
                     note("told", &format!("{event:?}"));
                     used = Some(Instant::now());
+                    if matches!(event, Event::Said { .. }) {
+                        // What comes of the answer before is not spoken any more.
+                        (speech, hushed) = (None, answer);
+                    }
                     (self.tell)(event);
                 },
                 heard = coming => {
@@ -335,8 +412,9 @@ impl Worker {
                         ends_early(ear, &mut ahead, &mut ended);
                     }
                 }
+                () = lane.clears() => {}
                 () = warming => warm = None,
-                spoken = speaking, if !begun => {
+                spoken = speaking, if !begun && !silent => {
                     speech = None;
                     if let Err(why) = spoken {
                         (self.tell)(Event::Problem(why));
@@ -348,17 +426,18 @@ impl Worker {
                     if speech.is_some() && level.is_some_and(|held| held > 0) {
                         sounded = Some(now);
                     }
-                    let deaf = !self.barge_in && sounded.is_some_and(|at| now < at + RINGS);
+                    let hears = self.barge_in || ear.as_ref().is_some_and(|ear| ear.cancels.is_some());
+                    let deaf = !hears && sounded.is_some_and(|at| now < at + RINGS);
                     let Some(open) = &mut ear else { continue };
                     if deaf {
                         let _ = open.microphone.take(usize::MAX);
                         open.rest.clear();
                         open.sentences.deafen();
-                        ahead = Ahead::default();
-                    } else if let Err(why) = self.hear(open, &mut ahead, &mut ended) {
+                        ahead.forget(&lane);
+                    } else if let Err(why) = self.hear(open, &mut ahead, &lane, &mut ended) {
                         let call = open.call;
                         ear = None;
-                        ahead = Ahead::default();
+                        ahead.forget(&lane);
                         (self.tell)(Event::Problem(why));
                         (self.tell)(Event::Listens(false));
                         ended.push_back(async move { Some(Event::Over(call)) }.boxed_local());
@@ -401,19 +480,28 @@ impl Worker {
     /// Something to speak with, whose level is then in `sounds`.
     fn mouth(
         &self,
+        ear: Option<&Ear>,
         sounds: &Arc<Mutex<Option<Sounds>>>,
     ) -> (UnboundedSender<String>, Later<Result<(), String>>) {
         let (say, texts) = unbounded();
         let (tts, voice, speaks) = (self.tts.clone(), self.voice.clone(), self.speaks.clone());
         let (speaker, sounds) = (self.devices.speaker.clone(), sounds.clone());
-        let open = Arc::new(move || -> Result<Device, String> {
-            let speaker = speaker()?;
+        let lent = ear.and_then(|ear| ear.cancels.as_ref()?.speaker.clone());
+        let open = move || -> Result<Lent, String> {
+            let speaker = match lent {
+                Some(speaker) => speaker,
+                None => Rc::new(speaker()?),
+            };
             if let Ok(mut sounds) = sounds.lock() {
                 *sounds = Some(speaker.sounds());
             }
-            Ok(speaker)
-        });
+            Ok(Lent(speaker))
+        };
         (say, speak(tts, voice, speaks, open, texts).boxed_local())
+    }
+
+    fn ask(&self, lane: &Lane, samples: &[i16], rate: u32) -> Asked<Transcript> {
+        lane.ask(transcribe(&self.stt, &self.hears, samples, rate))
     }
 
     /// Takes what the microphone holds, and does what it says of the sentence.
@@ -421,6 +509,7 @@ impl Worker {
         &self,
         ear: &mut Ear,
         ahead: &mut Ahead,
+        lane: &Lane,
         ended: &mut FuturesOrdered<Later<Option<Event>>>,
     ) -> Result<(), String> {
         let (rate, call) = (ear.microphone.rate, ear.call);
@@ -440,15 +529,13 @@ impl Worker {
                 }
                 Cut::Look(samples) => {
                     note("cut", "Look");
-                    *ahead = Ahead {
-                        coming: Some(transcribe(&self.stt, &self.hears, &samples, rate)),
-                        ..Ahead::default()
-                    };
+                    ahead.forget(lane);
+                    ahead.coming = Some(self.ask(lane, &samples, rate));
                     continue;
                 }
                 Cut::GoesOn => {
                     note("cut", "GoesOn");
-                    *ahead = Ahead::default();
+                    ahead.forget(lane);
                     continue;
                 }
                 Cut::MayEnd => {
@@ -461,7 +548,7 @@ impl Worker {
             };
             note("cut", "Ends");
             let heard = ahead.take();
-            let heard = heard.unwrap_or_else(|| transcribe(&self.stt, &self.hears, &samples, rate));
+            let heard = heard.unwrap_or_else(|| self.ask(lane, &samples, rate).answer);
             ended.push_back(heard.map(move |it| told(call, it)).boxed_local());
         }
         Ok(())

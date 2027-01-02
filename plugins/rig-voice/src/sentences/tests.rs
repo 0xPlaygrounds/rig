@@ -70,8 +70,12 @@ fn a_long_sentence_can_begin_at_its_comma() {
     let whole = sentences(text, true);
     let first = whole.first().map(String::as_str).unwrap_or_default();
     assert!(first.starts_with("The build is done,"));
+    let text = "The build is done and all of its tests passed this time.";
+    assert_eq!(opening(text).as_deref(), Some("The build is done"));
+    assert_eq!(opening("The build is done and all of its"), None);
     for none in [
         "Yes, it is done.",
+        "I like the cats and the dogs.",
         "It is done. Well, nearly.",
         "```\na long line, of code",
         "",

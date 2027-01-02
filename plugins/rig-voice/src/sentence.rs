@@ -149,6 +149,11 @@ impl Sentences {
         self.now.is_some()
     }
 
+    /// Whether that is long enough to be a voice.
+    pub(crate) fn is_voice(&self) -> bool {
+        (self.now.as_ref()).is_some_and(|now| now.loud >= SHORTEST)
+    }
+
     /// Ends what was begun, and gives it if it is more than noise.
     pub(crate) fn finish(&mut self) -> Option<Vec<i16>> {
         let now = self.now.take()?;

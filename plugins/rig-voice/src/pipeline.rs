@@ -7,6 +7,7 @@
 //! runs while voice is on ([`Down`] in, [`Up`] out). A device is open only
 //! while it records or plays.
 
+use std::borrow::Borrow;
 use std::collections::VecDeque;
 use std::future::pending;
 use std::path::Path;
@@ -91,6 +92,7 @@ const MANNERS: &str = "Voice is on: the user may speak to you, and your answers 
     not read. What they said was transcribed, so a word may be misheard.";
 
 pub mod call;
+mod lane;
 
 /// The [`NAME`] when `name` is it.
 pub(crate) fn named(name: &str) -> Option<&'static str> {
@@ -792,7 +794,7 @@ impl Worker {
                             let (say, texts) = unbounded();
                             let (tts, voice) = (self.tts.clone(), self.voice.clone());
                             let (speaks, open) = (self.speaks.clone(), self.devices.speaker.clone());
-                            (say, speak(tts, voice, speaks, open, texts).boxed_local())
+                            (say, speak(tts, voice, speaks, move || open(), texts).boxed_local())
                         });
                         let _ = say.unbounded_send(text);
                     },
@@ -855,15 +857,16 @@ fn failure(service: &str, why: &dyn std::fmt::Display) -> String {
 /// Says `texts` in order until none is left and the speaker is silent. The
 /// next one's audio is asked for as soon as the last one's came, which is
 /// while it still plays. Dropping this silences it.
-async fn speak(
+async fn speak<D: Borrow<Device>>(
     tts: Model<Speech>,
     (voice, speed): (String, f32),
     service: String,
-    open: Arc<dyn Fn() -> Result<Device, String> + Send + Sync>,
+    open: impl FnOnce() -> Result<D, String>,
     mut texts: UnboundedReceiver<String>,
 ) -> Result<(), String> {
     let failed = |why: &dyn std::fmt::Display| failure(&service, why);
     let speaker = open().map_err(|why| format!("cannot speak: {why}"))?;
+    let speaker: &Device = speaker.borrow();
     let play = |pcm: &[u8]| {
         let samples = pcm.chunks_exact(2).filter_map(|pair| pair.try_into().ok());
         let samples: Vec<_> = samples.map(i16::from_le_bytes).collect();

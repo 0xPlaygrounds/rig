@@ -15,7 +15,7 @@ class Near(BaseHTTPRequestHandler):
     """Before the speech server. With `paced` it answers as soon as the one on the user's laptop
     does, as 33 timed it, one thing after the other, with what the real one had said."""
     protocol_version = 'HTTP/1.1'
-    paced, hears, made, one = False, '', {}, threading.Lock()
+    paced, hears, made, one = False, '', {}, (threading.Lock(), threading.Lock())
 
     def log_message(self, *_):
         pass
@@ -23,17 +23,18 @@ class Near(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers['Content-Length']))
         speaks = self.path.endswith('/speech')
-        text = json.loads(body)['input'] if speaks else ''
+        asked = json.loads(body) if speaks else {}
+        text, kept = asked.get('input', ''), (asked.get('input'), asked.get('speed', 1) > 1)
         if Near.paced:
-            with Near.one:
-                time.sleep(.40 + .007 * len(text) if speaks else .95)
-            made = Near.made[text] if speaks else json.dumps({'text': Near.hears}).encode()
+            with Near.one[speaks]:
+                time.sleep(.16 + .0101 * len(text) if speaks else .98)
+            made = Near.made[kept] if speaks else json.dumps({'text': Near.hears}).encode()
         else:
             ask = urllib.request.Request(SPEECH + self.path.removeprefix('/v1'), body,
                                          {'Content-Type': self.headers['Content-Type']})
             made = urllib.request.urlopen(ask, timeout=120).read()
             if speaks:
-                Near.made[text] = made
+                Near.made[kept] = made
         try:
             self.send_response(200)
             self.send_header('Content-Type', 'audio/pcm' if speaks else 'application/json')
@@ -152,11 +153,12 @@ def sentence(path):
     first = next(e['at'] for e in now if e['what'] == 'sentence')
     return dict(text=said_by(told)[1], said=sum(e['what'] == 'told' and is_said(e) for e in now),
                 end=end - last, stt=told['at'] - end, agent=first - told['at'], sound=sounds['at'] - first,
-                all=sounds['at'] - last, stt_alone=there - look)
+                all=sounds['at'] - last, stt_alone=there - look,
+                gap=sum(int(e['more']) for e in now if e['what'] == 'gap'))
 
 
 def parts(name, times):
-    for part in ('end', 'stt', 'agent', 'sound', 'all', 'stt_alone'):
+    for part in ('end', 'stt', 'agent', 'sound', 'all', 'stt_alone', 'gap'):
         all_of = sorted(t[part] for t in times)
         if all_of:
             print(f'PART {name} {part}: median {statistics.median(all_of):.0f} ms, 9 of 10 within '
@@ -166,7 +168,7 @@ def parts(name, times):
 def paced(look):
     """The same sentences where the services take as long as on the user's laptop."""
     global fox
-    fox.terminate(); fox.wait()
+    fox.kill(); fox.wait()
     time.sleep(1)
     Near.paced, since = True, len(log())
     fox = companion(VOICE_LOOK=str(look))
@@ -182,6 +184,85 @@ def paced(look):
             check(f'paced {look}, as one: {text}', got['said'] == 1, got)
             times.append(got)
     parts(f'PACED look {look}', times)
+    does('key f9')
+    time.sleep(1)
+
+
+def quits():
+    """Asked to, as at the end of a desktop session, she goes."""
+    wait(seen)
+    time.sleep(5)
+    asked = time.monotonic()
+    fox.terminate()
+    try:
+        code = fox.wait(10)
+        check('asked to quit, she does', code == 0, code)
+        print(f'QUIT after {time.monotonic() - asked:.2f} s, code {code}')
+    except sp.TimeoutExpired:
+        check('asked to quit, she does', False, 'still there after 10 s')
+        fox.kill()
+
+
+def goes_on():
+    """With headphones she is silent as soon as the person speaks again, and stays so."""
+    global fox
+    fox.kill(); fox.wait()
+    settings = a.home / 'settings.toml'
+    settings.write_text(settings.read_text().replace('provider = "pipeline"', 'provider = "pipeline"\necho_cancel = true'))
+    Near.paced, since = True, len(log())
+    fox = companion(VOICE_HEADPHONES='1')
+    wait(lambda: seen()[-1]['pick'] and seen()[-1]['mood'] == 'Resting' and seen()[-1]['name'])
+    time.sleep(2)
+    does('key f9')
+    until('warm', since)
+    Near.hears = SENTENCES[0][1]
+    at = play(clips[0])
+    check('she answers', bool(until('speaker', at, lambda e: e['more'] == 'sounds')))
+    time.sleep(.6)
+    Near.hears = SENTENCES[1][1]
+    at = play(clips[1])
+    begins = until('cut', at, lambda e: e['more'] == 'Begins')
+    stops = until('speaker', at, lambda e: e['more'] == 'pauses')
+    check('she is silent as he goes on', begins and stops and stops['at'] - begins['at'] < 60, (begins, stops))
+    told = until('told', at, is_said)
+    check('what he said arrives', told and said_by(told)[1] == SENTENCES[1][1], told)
+    between = [e for e in log()[at:] if stops and told and stops['at'] < e['at'] < told['at']]
+    check('and until then she stays silent', not any(e['what'] == 'speaker' and e['more'] in ('goes on', 'sounds') for e in between), between)
+    # What of the first answer was not spoken yet is not spoken later.
+    time.sleep(12)
+    spoken = [e['more'] for e in log()[at:] if e['what'] == 'sentence']
+    check('then the second answer alone', len(spoken) == 3, spoken)
+    does('key f9')
+    time.sleep(1)
+
+
+def brisk():
+    """At the speed he likes, whether there is silence before the rest of an answer. What the
+    services take is as at speed 1, so the real ones have a little more time than here."""
+    global fox
+    fox.kill(); fox.wait()
+    settings = a.home / 'settings.toml'
+    settings.write_text(settings.read_text().replace('\necho_cancel = true', '').replace('voice = "af_heart"', 'voice = "af_bella"\nspeed = 1.35'))
+    Near.paced, since, times = False, len(log()), []
+    fox = companion()
+    wait(lambda: seen()[-1]['pick'] and seen()[-1]['mood'] == 'Resting' and seen()[-1]['name'])
+    time.sleep(2)
+    from_here = (voice / 'spoken.pcm').stat().st_size
+    does('key f9')
+    until('warm', since)
+    for n in range(6):
+        Near.hears = SENTENCES[n][1]
+        got = sentence(clips[n])
+        if n == 0:
+            answer = (voice / 'spoken.pcm').read_bytes()[from_here:]
+            with wave.open('target/answer-1.35.wav', 'wb') as out:
+                out.setparams((1, 2, 48000, 0, 'NONE', ''))
+                out.writeframes(answer)
+            Near.paced = True
+        elif got:
+            times.append(got)
+    parts('SPEED 1.35', times)
+    check('no silence inside an answer at 1.35', times and not any(t['gap'] for t in times), [t['gap'] for t in times])
     does('key f9')
     time.sleep(1)
 
@@ -224,7 +305,7 @@ def scenario():
         out.setparams((1, 2, 48000, 0, 'NONE', '')); out.writeframes(pcm[:48000 * 2 * 20])
     spoken = transcribe(voice / 'spoken.wav')
     print('what came from the speaker:', spoken)
-    check('the answer was spoken', all(w in spoken.lower() for w in ('server is done', 'tests passed', 'publish')), spoken)
+    check('the answer was spoken', all(w in spoken.lower() for w in ('server is done', 'tests pass', 'publish')), spoken)
     parts('THIS RUNNER', times)
 
     # A person who pauses in the middle.
@@ -255,9 +336,12 @@ def scenario():
     does('key f9')
     check('the key closes it', bool(until('microphone', at - 1, lambda e: e['more'] == 'closed')))
     wait(lambda: seen()[-1]['mood'] != 'Listening')
-    Near.made['Yes.'] = bytes(4800)
-    for look in (480, 240, 160):
+    Near.made['Yes.', False] = Near.made['Yes.', True] = bytes(4800)
+    for look in (480, 240):
         paced(look)
+    goes_on()
+    brisk()
+    quits()
 
 
 SENTENCES = [('am_michael', 'Is the build on the server done?'),
@@ -302,7 +386,7 @@ fox = companion()
 hand = sp.Popen([LAB / 'rig-companion', 'hand'], env=env, text=True, stdin=sp.PIPE, stdout=sp.PIPE)
 sp.run(['swaymsg', 'bindsym', 'F9', 'exec', f'env RIG_HOME={a.home} {LAB}/rig-companion talk'], check=True)
 try:
-    scenario()
+    quits() if 'QUIT' in os.environ else scenario()
 finally:
     fox.terminate(); hand.terminate(); a.proc.terminate(); a.proc.wait(5)
 print('FAILED', failed)

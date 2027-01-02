@@ -99,6 +99,7 @@ tables they are OpenAI's, with the key saved by `/login openai` or in
 | `base_url` | OpenAI | OpenAI |
 | `model` | `gpt-4o-transcribe` | `gpt-4o-mini-tts` |
 | `voice` | | `marin` |
+| `speed` | | 1 |
 | `key_env` | | |
 
 With another `base_url`, name its `model` and `voice`. Your OpenAI key is never

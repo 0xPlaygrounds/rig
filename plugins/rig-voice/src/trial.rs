@@ -18,8 +18,15 @@ pub(crate) fn pauses() -> crate::sentence::Pauses {
     crate::sentence::Pauses::default()
 }
 
+#[cfg(not(feature = "companion-trial"))]
+pub(crate) fn echo(speaker: bool) -> Result<Option<crate::echo::EchoCancel>, String> {
+    let echo = crate::echo::EchoCancel::load()?;
+    echo.adopt(speaker)?;
+    Ok(Some(echo))
+}
+
 #[cfg(feature = "companion-trial")]
-pub(crate) use pretended::{devices, note, pauses};
+pub(crate) use pretended::{devices, echo, note, pauses};
 
 #[cfg(feature = "companion-trial")]
 mod pretended {
@@ -108,6 +115,11 @@ mod pretended {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (ear, room) = (Arc::downgrade(&shared), room.clone());
         let (mut clip, mut after, mut noise) = (VecDeque::<i16>::new(), 0, 1_u32);
+        // With headphones nothing of the speaker reaches it.
+        let echo = match std::env::var_os("VOICE_HEADPHONES") {
+            Some(_) => i16::MAX,
+            None => 3,
+        };
         locked(&room).clear();
         note("microphone", "open");
         beat(move || {
@@ -126,7 +138,7 @@ mod pretended {
                     noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                     let hiss = (noise >> 27) as i16 - 16;
                     let said = clip.pop_front().unwrap_or_default();
-                    let echo = locked(&room).pop_front().unwrap_or_default() / 3;
+                    let echo = locked(&room).pop_front().unwrap_or_default() / echo;
                     said.saturating_add(echo).saturating_add(hiss)
                 })
                 .collect();
@@ -144,6 +156,8 @@ mod pretended {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (held, room) = (Arc::downgrade(&shared), room.clone());
         let (mut sounds, mut quiet) = (false, 0);
+        // For how many steps it had nothing to play, once it had something.
+        let mut dry = None::<u32>;
         beat(move || {
             let Some(held) = held.upgrade() else {
                 if sounds {
@@ -153,7 +167,17 @@ mod pretended {
             };
             let now: Vec<i16> = {
                 let mut held = locked(&held);
-                let count = COUNT.min(held.samples.len());
+                let count = match held.paused {
+                    true => 0,
+                    false => COUNT.min(held.samples.len()),
+                };
+                if count == 0 && !held.paused {
+                    dry = dry.map(|dry| dry + 1);
+                } else if count > 0
+                    && let Some(steps) = dry.replace(0).filter(|steps| *steps > 0)
+                {
+                    note("gap", &(steps * 10).to_string());
+                }
                 held.samples.drain(..count).collect()
             };
             if now.iter().any(|it| it.saturating_abs() > LOUD) {
@@ -177,6 +201,14 @@ mod pretended {
             true
         });
         Device::pretend(RATE, &shared)
+    }
+
+    /// `VOICE_HEADPHONES` stands for one that works.
+    pub(crate) fn echo(_: bool) -> Result<Option<crate::echo::EchoCancel>, String> {
+        match std::env::var_os("VOICE_HEADPHONES") {
+            Some(_) => Ok(None),
+            None => Err("echo_cancel: none here".to_owned()),
+        }
     }
 
     pub(crate) fn devices() -> Devices {

@@ -81,6 +81,8 @@ impl LowPass {
 #[derive(Default)]
 pub(crate) struct Shared {
     pub(crate) samples: VecDeque<i16>,
+    /// The speaker keeps what it holds, and is silent.
+    pub(crate) paused: bool,
     failed: Option<String>,
 }
 
@@ -144,6 +146,13 @@ impl Sounds {
     /// How many samples it still has to play.
     pub(crate) fn held(&self) -> usize {
         self.0.lock().map_or(0, |shared| shared.samples.len())
+    }
+
+    /// Silences it at once, or lets it go on from there.
+    pub(crate) fn pause(&self, paused: bool) {
+        if let Ok(mut shared) = self.0.lock() {
+            shared.paused = paused;
+        }
     }
 }
 
@@ -217,6 +226,7 @@ pub fn speaker() -> Result<Device, String> {
         for frame in data.chunks_mut(channels.max(1)) {
             let sample = shared
                 .as_mut()
+                .filter(|shared| !shared.paused)
                 .and_then(|shared| shared.samples.pop_front());
             frame.fill(f32::from(sample.unwrap_or_default()) / 32_768.0);
         }
