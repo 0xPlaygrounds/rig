@@ -4,14 +4,32 @@ import subprocess as sp
 from lab import Machine, pair, wait
 import model
 import time
+import threading
 
 COMMAND = model.COMMAND
+
+
+paused = threading.Event()
 
 
 class Model(model.Model):
     def respond(self, body, stream=False):
         for choice in body.get('choices', []):
             message = choice['delta' if stream else 'message']
+            if 'tool_calls' in message and model.COMMAND == 'interrupted':
+                assert stream
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                tool = message['tool_calls'][0]
+                tool['function']['arguments'] = '{"command":"touch should-not-run'
+                for delta in [{'role':'assistant','reasoning_content':'public summary'},
+                              {'tool_calls':[tool]}]:
+                    choice.update(delta=delta, finish_reason=None)
+                    self.wfile.write(f'data: {json.dumps(body)}\n\n'.encode())
+                    self.wfile.flush()
+                paused.wait(15)
+                return
             if 'tool_calls' in message and 'background-now' in model.COMMAND:
                 watch = {'label': 'deployment', 'check': 'echo building',
                          'until': ['done'], 'while': ['building']}
@@ -40,6 +58,14 @@ def scenario():
 
         def call(op, **fields):
             return run('call', row['id'], body=dict(op=op, **fields))
+
+        def ask(op):
+            req = dict(node='local' if machine is a else peer, session=row['id'],
+                       agent=row['agents'][0]['agent'], op=op)
+            return a.ask({'call': req})
+
+        def chat():
+            return ask({'Read': {'after': None}})['Snapshot']
 
         work = machine.work/'demo'
         try:
@@ -77,9 +103,27 @@ def scenario():
             (work/'release').touch()
             wait(lambda: len(background()) == 1)
             print('PASS', machine.name, 'detached command clock, output and age', flush=True)
+            model.COMMAND = 'interrupted'
+            paused.clear()
+            run('send', row['id'], 'PleaseRunInterrupted')
+            def streaming():
+                snapshot = chat()
+                rows = snapshot['rows']
+                if any('should-not-run' in r['text'] for r in rows):
+                    assert any(r['text'] == 'public summary' for r in rows), rows[-4:]
+                    return snapshot
+            snapshot = wait(streaming, 6)
+            ask({'Cancel': dict(id='cancel', turn=snapshot['turn'])})
+            wait(lambda: chat().get('turn') is None, 5)
+            paused.set()
+            stopped = chat()['rows']
+            assert any('did not run' in r.get('by','') and 'should-not-run' in r['text'] for r in stopped), stopped[-4:]
+            assert not (work/'should-not-run').exists()
+            print('PASS', machine.name, 'summary and partial call stopped before execution', flush=True)
         except (AssertionError, sp.CalledProcessError, TimeoutError) as error:
             failed.append((machine.name, str(error)))
         finally:
+            paused.set()
             (work/'release').touch()
             run('stop', row['id'], '--yes')
             wait(lambda: not run('list'))

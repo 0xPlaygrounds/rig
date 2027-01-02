@@ -48,6 +48,8 @@ pub(crate) struct Live {
     pub(crate) calls: Vec<(CallRef, bool, Option<(CallStatus, String)>)>,
     /// What the reply on its way has so far.
     pub(crate) partial: String,
+    pub(crate) reasoning: String,
+    pub(crate) opening: Vec<(String, String)>,
     /// The messages the agent has not taken, each with an id of its own.
     pub(crate) waiting: Vec<(u64, Author, String, RowKind)>,
 }
@@ -275,6 +277,25 @@ impl Rows<'_> {
                         AssistantContent::Text(text) => {
                             self.push(format!("{name}.{at}"), RowKind::Agent, &text.text, None);
                         }
+                        AssistantContent::Reasoning(reason) if !reason.redacted => {
+                            self.push(
+                                format!("{name}.{at}"),
+                                RowKind::Notice,
+                                &reason.text,
+                                Some("Reasoning".into()),
+                            );
+                        }
+                        AssistantContent::ToolCall(call)
+                            if reply.stop.as_ref().is_some_and(|stop| stop.is_failure()) =>
+                        {
+                            let function = &call.function;
+                            self.push(
+                                format!("{name}.{at}"),
+                                RowKind::Notice,
+                                &format!("{} {}", function.name.as_str(), function.raw_arguments()),
+                                Some("Interrupted · did not run".into()),
+                            );
+                        }
                         AssistantContent::ToolCall(call) => {
                             let at = id.map(|reply| CallRef {
                                 reply,
@@ -464,6 +485,20 @@ pub(crate) fn rows(
     for (_, id, text, author) in ends {
         all.push(id, RowKind::Notice, &text, None);
         all.sent(author);
+    }
+    all.push(
+        "thinking".to_owned(),
+        RowKind::Notice,
+        &live.reasoning,
+        Some("Reasoning".into()),
+    );
+    for (index, (tool, arguments)) in live.opening.iter().enumerate() {
+        all.push(
+            format!("opening {index}"),
+            RowKind::Notice,
+            &format!("{tool} {arguments}"),
+            Some("Receiving arguments · not started".into()),
+        );
     }
     all.push("live".to_owned(), RowKind::Agent, &live.partial, None);
     for (id, author, text, kind) in &live.waiting {
