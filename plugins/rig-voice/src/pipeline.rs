@@ -261,7 +261,7 @@ impl Pipeline {
     fn send(&self, down: Down) {
         if let Some(line) = &self.line {
             match &down {
-                Down::Record(number) => {
+                Down::Record(number, _) => {
                     *line.recording.lock().unwrap_or_else(|e| e.into_inner()) = Some(*number)
                 }
                 Down::Transcribe => {
@@ -734,12 +734,14 @@ impl Worker {
                     Some(Down::Record(number, to)) => {
                         (speech, failed) = (None, false);
                         if *self.wanted.lock().unwrap_or_else(|e| e.into_inner()) != Some(number) {
+                            (self.tell)(Up::Heard(to, Ok(String::new())));
                             continue;
                         }
                         // A key release, a new recording or voice off can overtake device discovery.
                         let microphone = (self.devices.microphone)();
                         let wanted = self.wanted.lock().unwrap_or_else(|e| e.into_inner());
                         if *wanted != Some(number) {
+                            (self.tell)(Up::Heard(to, Ok(String::new())));
                             continue;
                         }
                         let started = microphone.and_then(|mic| mic.start().map(|()| mic));

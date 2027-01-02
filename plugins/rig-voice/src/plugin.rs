@@ -284,9 +284,12 @@ fn connect(app: &mut App) {
             commands.queue(move |world: &mut World| {
                 world.insert_resource(presence);
                 world.resource_mut::<VoiceWanted>().open = false;
+                // A picked agent has its own wish, independent of VoiceWanted.
+                world.resource_mut::<Pipeline>().wanted = false;
                 if matches!(presence, WindowPresence::Shown(_)) {
                     return;
                 }
+                world.resource_mut::<Pipeline>().finishing = false;
                 pipeline::close(world);
                 hang_up(world);
             });
@@ -423,6 +426,7 @@ fn reconcile(world: &mut World) {
         Some(WindowPresence::Closed)
     ) {
         world.resource_mut::<VoiceWanted>().open = false;
+        world.resource_mut::<Pipeline>().wanted = false;
         return;
     }
     let wanted = world.resource::<VoiceWanted>().clone();

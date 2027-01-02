@@ -93,8 +93,8 @@ stdin; `rig help-agents` says how.
                          built in a rig checkout.
   rig --window           With the window view on (rig_tui::WindowPlugin, off by
                          default): the same view in a window, with or
-                         without a terminal. A bare `rig` on a terminal of a
-                         graphical desktop opens it too.
+                         without a terminal. Without the node plugin, a bare `rig`
+                         on a graphical desktop opens it too.
   rig --terminal         Keep the view in the terminal, whatever is built;
                          it goes wherever an option goes.
   rig --safe [options…]  Start with rig's default plugins alone, ignoring
@@ -177,13 +177,13 @@ pub fn main() -> ExitCode {
             run::run(launch, rest, safe)
         }
         #[cfg(unix)]
-        [] | ["--terminal"] | ["--window"]
+        [] | ["--terminal"] | ["--window"] | ["-r" | "--resume", _]
             if !safe
                 && launch.carry.reason.is_none()
                 && (launch.terminal || args == ["--window"]) =>
         {
             match node::enabled(&home) {
-                Ok(true) => node::launch(&launch, args == ["--window"]),
+                Ok(true) => node::launch(&launch, args == ["--window"], args.get(1).copied()),
                 Ok(false) => run::run(launch, &args, safe),
                 Err(error) => Err(error),
             }

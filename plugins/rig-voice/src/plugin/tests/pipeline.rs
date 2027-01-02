@@ -248,6 +248,25 @@ fn putting_away_the_window_drops_the_recording_device() {
 }
 
 #[test]
+fn closing_the_only_view_also_disarms_a_picked_agent() {
+    let mut talk = talk("picked-hidden", "not sent", json!({}), json!({}));
+    talk.pick(Some("a"));
+    talk.press();
+    talk.until(|world| world.resource::<Pipeline>().doing == Doing::Recording);
+    talk.app
+        .world_mut()
+        .trigger(rig_tui::WindowPresence::Closed);
+    talk.app.update();
+    talk.app
+        .world_mut()
+        .trigger(rig_tui::WindowPresence::Shown(Instant::now()));
+    talk.app.update();
+    let pipeline = talk.app.world().resource::<Pipeline>();
+    assert!(!pipeline.is_open());
+    assert!(!pipeline.wanted);
+}
+
+#[test]
 fn only_a_fresh_press_can_record_after_reopening() {
     use rig_tui::WindowPresence;
     let mut talk = talk("reopen", "not sent", json!({}), json!({}));
@@ -749,8 +768,15 @@ fn speaks_to(
             script.extend(heard);
         }
         talk.pick(*to);
-        talk.press();
-        talk.press();
+        // Let the device start, not the transcription finish. Releasing before
+        // the device opens now cancels the recording.
+        if matches!(ends, Ends::Deaf) {
+            talk.press();
+            talk.until(|world| !world.resource::<Pipeline>().records_now());
+        } else {
+            talk.speak();
+            talk.until(|world| world.resource::<Pipeline>().doing != Doing::Recording);
+        }
     }
     talk.pick(Some("somebody else"));
     let mut reached = Vec::new();
@@ -843,9 +869,9 @@ fn back_at_33_slow_words_are_finished_though_the_next_recording_failed() {
         .world_mut()
         .resource_mut::<VoiceSettings>()
         .provider = None;
-    for _ in 0..3 {
-        talk.press();
-    }
+    talk.speak();
+    talk.press();
+    talk.until(|world| !world.resource::<Pipeline>().records_now());
     talk.pick(None);
     let words = talk.words(1);
     assert_eq!(words.iter().map(|(_, to)| to).collect::<Vec<_>>(), ["a"]);
@@ -869,8 +895,7 @@ fn slow_words_are_finished_though_the_person_only_passes_by_33() {
             .world_mut()
             .resource_mut::<VoiceSettings>()
             .provider = None;
-        talk.press();
-        talk.press();
+        talk.speak();
         talk.pick(None);
         talk.pick(Some(next));
         let words = talk.words(1);

@@ -268,7 +268,6 @@ fn closed(
     mut asked: MessageReader<WindowCloseRequested>,
     own: Query<Entity, With<RigWindow>>,
     #[cfg(unix)] resident: Option<ResMut<resident::Resident>>,
-    #[cfg(unix)] home: Res<rig_harness::prelude::RigHome>,
     mut commands: Commands,
 ) {
     if let Some(close) = asked
@@ -278,7 +277,7 @@ fn closed(
     {
         #[cfg(unix)]
         if let Some(mut resident) = resident {
-            return resident.close(close.window, &home, &mut commands);
+            return resident.close(close.window, &mut commands);
         }
         commands.trigger(Exit(ExitReason::Quit));
     }

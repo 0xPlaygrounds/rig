@@ -9,15 +9,13 @@ use std::time::Instant;
 
 use super::*;
 use crate::WindowPresence;
-use rig_harness::harness_protocol::{env, fs, without_secrets};
-use rig_harness::prelude::{AppCommandsExt, CommandArgs, Notice, Picked, Picker, RigHome};
+use rig_harness::harness_protocol::{env, without_secrets};
 
 #[derive(Resource)]
 pub(super) struct Resident {
     channel: UnixStream,
     window: Window,
     show: Arc<AtomicBool>,
-    asking: bool,
 }
 
 pub(super) fn install(app: &mut App, window: Window) -> io::Result<Option<Window>> {
@@ -32,9 +30,7 @@ pub(super) fn install(app: &mut App, window: Window) -> io::Result<Option<Window
         channel,
         window: window.clone(),
         show,
-        asking: false,
     })
-    .add_command("window", "On close: keep, quit or ask", preference)
     .add_systems(Startup, listen)
     .add_systems(First, reveal);
     if hidden == [1] {
@@ -89,76 +85,8 @@ fn reveal(
     }
 }
 
-fn preference(In(args): In<CommandArgs>, home: Res<RigHome>, mut notices: MessageWriter<Notice>) {
-    let path = home.0.root().join("window-close");
-    let text = args.args.trim();
-    let notice = match text {
-        "keep" | "quit" | "ask" => match fs::replace(&path, text.as_bytes()) {
-            Ok(()) => Notice::info(args.agent, format!("On close: {text}")),
-            Err(e) => Notice::error(args.agent, e.to_string()),
-        },
-        _ => Notice::info(args.agent, "/window keep, /window quit or /window ask"),
-    };
-    notices.write(notice);
-}
-
 impl Resident {
-    pub(super) fn close(&mut self, entity: Entity, home: &RigHome, commands: &mut Commands) {
-        if self.asking {
-            return;
-        }
-        let path = home.0.root().join("window-close");
-        match std::fs::read_to_string(&path).as_deref() {
-            Ok("keep") => self.hide(entity, commands),
-            Ok("quit") => commands.trigger(Exit(ExitReason::Quit)),
-            _ => {
-                let question = commands
-                    .spawn(
-                        Picker::new(
-                            "Keep Rig running after you close this window? Your agents go on.",
-                        )
-                        .body("Change later with /window")
-                        .item("Keep running", "")
-                        .item("Quit Rig", ""),
-                    )
-                    .observe(
-                        move |picked: On<Picked>,
-                              mut resident: ResMut<Resident>,
-                              mut commands: Commands| {
-                            resident.asking = false;
-                            let choice = picked.chosen.as_ref().map(|c| c.items.as_slice());
-                            let value = match choice {
-                                Some([0]) => "keep",
-                                Some([1]) => "quit",
-                                _ => return,
-                            };
-                            if let Err(error) = fs::replace(&path, value.as_bytes()) {
-                                commands.write_message(Notice::error(
-                                    None,
-                                    format!("Could not save the close choice: {error}"),
-                                ));
-                                return;
-                            }
-                            if value == "keep" {
-                                resident.hide(entity, &mut commands);
-                            } else {
-                                commands.trigger(Exit(ExitReason::Quit));
-                            }
-                        },
-                    )
-                    .id();
-                self.asking = true;
-                commands.queue(move |world: &mut World| {
-                    world
-                        .resource_mut::<crate::view::TuiView>()
-                        .queue
-                        .insert(0, question);
-                });
-            }
-        }
-    }
-
-    fn hide(&mut self, entity: Entity, commands: &mut Commands) {
+    pub(super) fn close(&mut self, entity: Entity, commands: &mut Commands) {
         if self.channel.write_all(b"-").is_err() {
             commands.trigger(Exit(ExitReason::Quit));
             return;
@@ -170,13 +98,13 @@ impl Resident {
             let args = [
                 "/usr/bin/osascript",
                 "-e",
-                r#"display notification "Run rig --window to return" with title "Rig is still running""#,
+                r#"display notification "Run rig node attach to return" with title "Rig is still running""#,
             ];
             #[cfg(not(target_os = "macos"))]
             let args = [
                 "/usr/bin/notify-send",
                 "Rig is still running",
-                "Run rig --window to return",
+                "Run rig node attach to return",
             ];
             let [program, title, message] = args;
             #[allow(
@@ -189,7 +117,7 @@ impl Resident {
                 .status()
                 .is_ok_and(|s| s.success())
             {
-                bevy_log::warn!("Rig is still running. Run rig --window to return.");
+                bevy_log::warn!("Rig is still running. Run rig node attach to return.");
             }
         });
     }

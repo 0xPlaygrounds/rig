@@ -94,9 +94,18 @@ pub(super) fn start(
     Ok((holder, link, home.run(u32::from_le_bytes(leader))))
 }
 
-pub(crate) fn launch(launch: &Launch, window: bool) -> Result<ExitCode, Box<dyn Error>> {
+pub(crate) fn launch(
+    launch: &Launch,
+    window: bool,
+    resume: Option<&str>,
+) -> Result<ExitCode, Box<dyn Error>> {
     let home = launch.home();
     let _caller = Caller;
+    let mut extra = Vec::new();
+    if let Some(saved) = resume {
+        extra.push("--resume".into());
+        extra.push(home.find(saved)?.to_string().into());
+    }
     let mut command = launch.reexec();
     command.env_remove(DESKTOP).env_remove("RIG_NODE_START");
     if window {
@@ -107,7 +116,7 @@ pub(crate) fn launch(launch: &Launch, window: bool) -> Result<ExitCode, Box<dyn 
     }
     super::ensure(launch)?;
     let key = uuid::Uuid::new_v4().to_string();
-    let (mut holder, link, run) = start(&home, &key, command, window, vec![])?;
+    let (mut holder, link, run) = start(&home, &key, command, window, extra)?;
     eprintln!("Rig is now held in the background.");
     if !window {
         return show(
