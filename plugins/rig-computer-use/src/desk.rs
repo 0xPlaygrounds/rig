@@ -228,8 +228,10 @@ impl Desk {
         Ok(())
     }
 
-    /// What an answer says of the screens: of which one the picture is, and which others there are.
-    pub fn screens(&self) -> Result<(String, String), String> {
+    /// What an answer says of the screens: of which one the picture is, and which others there are. The
+    /// window in `front` can be on any where the computer does not tell, as sway with one behind what
+    /// fills the screen.
+    pub fn screens(&self, front: Option<&Window>) -> Result<(String, String), String> {
         let (all, on) = self.monitors()?;
         let here = all.iter().find(|it| it.id == on).filter(|_| all.len() > 1);
         let Some(here) = here else {
@@ -239,11 +241,11 @@ impl Desk {
             let [width, height] = it.size;
             format!("{} ({width}x{height}, {})", it.name, it.beside(here))
         });
-        let others = others.collect::<Vec<_>>().join(" and ");
-        Ok((
-            format!(" of {}", here.name),
-            format!("; also there: {others}"),
-        ))
+        let mut others = format!("; also there: {}", others.collect::<Vec<_>>().join(" and "));
+        if front.is_some_and(|window| window.on.is_empty()) {
+            others.push_str("; it is not known which one the window in front is on");
+        }
+        Ok((format!(" of {}", here.name), others))
     }
 
     /// On which screen a window is, as far as the computer tells. It can be there and not be seen.

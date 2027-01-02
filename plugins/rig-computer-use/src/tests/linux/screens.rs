@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use rig_harness_test_support::scratch_dir;
 use serde_json::{Value, json};
 
-use super::super::agent::{Agent, run, sees_as_in};
+use super::super::agent::{Agent, run};
 use super::super::until;
 use super::{Program, installed};
 use crate::desk::{Place, open};
@@ -118,12 +118,17 @@ fn shown(agent: &Agent) -> Picture {
     seen.unwrap_or_default()
 }
 
-/// The colour of what the agent sees, away from the middle, where the mouse can be.
-fn colour(agent: &Agent) -> [u8; 4] {
-    let (pixels, [width, height]) = shown(agent).shown();
-    let place = (height / 4 * width + width / 4) as usize;
-    let pixel = pixels.as_chunks::<4>().0.get(place);
+/// The colour of what the agent sees at a place.
+fn colour_at(agent: &Agent, [x, y]: [u32; 2]) -> [u8; 4] {
+    let (pixels, [width, _]) = shown(agent).shown();
+    let pixel = pixels.as_chunks::<4>().0.get((y * width + x) as usize);
     pixel.copied().unwrap_or_default()
+}
+
+/// The colour away from the middle, where the mouse can be.
+fn colour(agent: &Agent) -> [u8; 4] {
+    let [width, height] = shown(agent).shown().1;
+    colour_at(agent, [width / 4, height / 2])
 }
 
 fn says(answer: &str, (screen, [width, height]): (&str, [u32; 2])) {
@@ -231,6 +236,37 @@ fn every_place_of_either_screen_is_reached() {
     }
 }
 
+/// As sway does not of what is behind a window that fills the screen, and then not of that one either.
+#[test]
+fn a_window_in_front_can_be_on_a_screen_that_nobody_tells() {
+    let Some(two) = Two::start("screens-untold") else {
+        return;
+    };
+    let agent = two.agent();
+    says(&agent.done(json!({"action": "look"})), HIGH);
+    two.sway("focus output HEADLESS-1");
+    let opened = agent.done(json!({"action": "open", "argv": ["foot"]}));
+    says(&opened, HIGH);
+    assert!(
+        of(&opened).contains("it is not known which one"),
+        "{opened:.500}"
+    );
+    // A place is still one of the picture.
+    agent.click([50, 60]);
+    assert_eq!(
+        two.notes("green", 2).first().map(String::as_str),
+        Some("down 60 72")
+    );
+    assert_eq!(fs::read_to_string(two.file("red")).unwrap_or_default(), "");
+    two.sway("focus output HEADLESS-1");
+    says(&agent.done(json!({"action": "look", "screen": LOW.0})), LOW);
+    agent.click([50, 60]);
+    assert_eq!(
+        two.notes("red", 2).first().map(String::as_str),
+        Some("down 50 60")
+    );
+}
+
 #[test]
 fn a_place_is_not_guessed_on_another_screen() {
     let Some(two) = Two::start("screens-steps") else {
@@ -264,7 +300,7 @@ fn a_screen_can_go_and_come_and_turn() {
     let agent = two.agent();
     says(&agent.done(json!({"action": "look"})), HIGH);
 
-    // Turned, it is upright all the same, and a place is where it is seen.
+    // A place in a picture from before a change is no place any more.
     two.sway("output HEADLESS-2 transform 90");
     until("the pad to be tall", || {
         let [width, height] = two.size("green")?;
@@ -273,17 +309,33 @@ fn a_screen_can_go_and_come_and_turn() {
     let stale = agent.does(json!({"action": "click", "at": [10, 10]}));
     let stale = stale.err().unwrap_or_default();
     assert!(stale.contains("look"), "{stale}");
-    let turned = (HIGH.0, [900, 1600]);
-    says(&agent.done(json!({"action": "look"})), turned);
-    let theirs = two.scratch.join("theirs.png");
-    let file = theirs.to_string_lossy();
-    run(&two.desktop.desk().host, "grim", &["-s", "1", "-o", HIGH.0, &file]);
-    sees_as_in(&agent, &theirs);
-    agent.click([90, 1500]);
-    assert_eq!(
-        two.notes("green", 2).first().map(String::as_str),
-        Some("down 108 1800")
-    );
+    // However it hangs, the mark in the pad's first corner is there, and a place is where it is seen.
+    for (turn, lies) in [
+        ("90", true),
+        ("180", false),
+        ("270", true),
+        ("flipped", false),
+        ("flipped-90", true),
+        ("normal", false),
+    ] {
+        two.sway(&format!("output HEADLESS-2 transform {turn}"));
+        let (own, size) = if lies {
+            ([1080, 1920], [900, 1600])
+        } else {
+            ([1920, 1080], [1600, 900])
+        };
+        until("the pad to fill the turned screen", || {
+            (two.size("green")? == own).then_some(())
+        });
+        says(&agent.done(json!({"action": "look"})), (HIGH.0, size));
+        let (right, low) = (size[0] - 60, size[1] - 60);
+        let corners = [[60, 60], [right, 60], [60, low]].map(|at| colour_at(&agent, at));
+        assert_eq!(corners, [[255; 4], GREEN, GREEN], "{turn}");
+        agent.click([right, 120]);
+        let notes = two.notes("green", 2);
+        let came = format!("down {} 144", right * 6 / 5);
+        assert_eq!(notes.first(), Some(&came), "{turn}");
+    }
 
     // Another scale of the same screen.
     two.sway("output HEADLESS-2 transform normal scale 2");

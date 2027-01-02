@@ -296,9 +296,10 @@ pub fn answer(
         }
     };
     let tool = place.tool_name();
-    let (here, others) = desk.screens()?;
-    let mut said = format!("{tool}: {width}x{height}{here}{by}{note}{others}. Windows:");
     let windows = desk.windows()?;
+    let front = windows.iter().find(|window| window.focused);
+    let (here, others) = desk.screens(front)?;
+    let mut said = format!("{tool}: {width}x{height}{here}{by}{note}{others}. Windows:");
     if windows.is_empty() {
         said.push_str(" none");
     }

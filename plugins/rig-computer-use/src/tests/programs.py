@@ -61,7 +61,9 @@ if kind == "editor":
     parts["text"] = inside
     inside.add(text)
 elif kind in ("red", "green"):
-    colours.load_from_data(b"* { background: linear-gradient(to right, %s 70%%, black 85%%); }" % kind.encode())
+    colours.load_from_data(
+        b"* { background: linear-gradient(white, white) 0 0 / 200px 200px no-repeat, %s; }" % kind.encode()
+    )
     inside = Gtk.EventBox(can_focus=True)
     inside.add_events(Gdk.EventMask.ALL_EVENTS_MASK)
     window.fullscreen()
