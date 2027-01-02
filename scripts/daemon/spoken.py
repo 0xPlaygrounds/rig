@@ -199,7 +199,7 @@ def paced(look):
     time.sleep(1)
 
 
-HER, MARK = (1244, 684), (1244, 603)
+HER, MARK = (1244, 611), (1244, 530)
 
 
 def by_hand():

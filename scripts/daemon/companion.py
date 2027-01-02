@@ -111,7 +111,7 @@ class Fox:
         time.sleep(rest)
         at = len(self.seen())
         for _ in range(4):
-            self.does('click 1244 684')
+            self.does('click 1244 611')
             if self.until('the line', lambda s: s['line'], 5, at):
                 break
         else:
