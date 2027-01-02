@@ -503,9 +503,15 @@ addEventListener('keydown', event => {
 
 // --- the parts in files of their own
 
+let begun = false
+
 /** What a part can use. It asks for what is now, and keeps nothing of it. */
 const page = {
   $, send: rig.send, row, show,
+  /** Asks the node: `page.call(page.target, { op: 'commands' })`. Gives its answer, or fails with `{ text, why }`. */
+  call: rig.call,
+  /** Tells the tab the commands of all parts anew, after one has others. */
+  commandsChanged() { if (begun) offer() },
   /** The key of the agent in sight, the agent, and all of them. */
   get target() { return target },
   get agent() { return agents.find(agent => agent.target === target) },
@@ -520,10 +526,12 @@ const page = {
   over(node) { node.classList.add('over'); $('composer').prepend(node); return () => { node.remove(); page.line?.focus() } },
 }
 hooks.push(...parts.map(part => part(page) ?? {}))
-const commands = hooks.flatMap(part => part.commands ?? [])
-if (commands.length) rig.send({ t: 'commands', list: commands.map(({ key, name, group }) => ({ key, name, group })) })
+const commands = () => hooks.flatMap(part => part.commands ?? [])
+const offer = () => rig.send({ t: 'commands', list: commands().map(({ key, name, group }) => ({ key, name, group })) })
+begun = true
+if (commands().length) offer()
 /** The person took one in the list of commands. */
-hear.command = ({ name }) => commands.find(one => one.name === name)?.does()
+hear.command = ({ name }) => commands().find(one => one.name === name)?.does()
 
 cutName($('name'))
 rig.listen(messages => {

@@ -722,6 +722,10 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
         return desktop::picture(&tab, &head.headers, &body).await;
     }
     let answer = match path.as_str() {
+        "/call" => match call(&tab, &head.headers, &body).await {
+            Ok(answer) => Some(answer),
+            Err(status) => return no(status, "Not taken"),
+        },
         "/session" => match session(&tab, &head.headers, &body).await {
             Ok(answer) => Some(answer),
             Err(status) => return no(status, "Not taken"),
@@ -746,6 +750,61 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
             ))
         },
     )
+}
+
+/// What a page asks the node for: `request` for the agent `target`, or for this machine.
+/// The same `id` is the same call, and `page` is the version that asks.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Called {
+    id: String,
+    page: String,
+    target: Option<String>,
+    request: Value,
+}
+
+/// How long a call can be.
+const CALL: usize = 64 * 1024;
+
+/// The answer to a call: `ok`, or `error` with a sentence for the person. Who may do what is
+/// decided where it is done.
+async fn call(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, StatusCode> {
+    if body.len() > CALL {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let Called {
+        id,
+        page,
+        target,
+        request,
+    } = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let (router, target) = {
+        let inner = tab.lock();
+        if !allowed(&inner, headers) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let target = match target {
+            Some(key) => match inner.page.listing(&key) {
+                Some(target) => Some(target),
+                None => {
+                    let gone = "That agent is not there any more.";
+                    return Ok(json!({"error": {"text": gone, "why": "gone"}}));
+                }
+            },
+            None => None,
+        };
+        (inner.choice.clone(), target)
+    };
+    let answer = router.invoke(target, id, page, request).await;
+    tab.stirred.notify_one();
+    match answer {
+        Ok(answer) => Ok(answer),
+        Err(Lost::Unsent) => Err(StatusCode::SERVICE_UNAVAILABLE),
+        Err(Lost::Unknown) => {
+            let text = "It is not known whether that was done.";
+            Ok(json!({"error": {"text": text, "why": "uncertain"}}))
+        }
+    }
 }
 
 /// What the person wants of sessions. The page in a frame cannot ask for it.

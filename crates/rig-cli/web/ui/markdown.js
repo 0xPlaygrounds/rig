@@ -108,7 +108,10 @@ function blocks(lines, depth = 0) {
       const start = ++at
       const closes = new RegExp(`^ *${mark[0]}{${mark.length},} *$`)
       while (at < lines.length && !closes.test(lines[at])) at++
-      found.push(element('pre', {}, element('code', {}, ...lined(lines.slice(start, at).join('\n')))))
+      const code = element('code', {}, ...lined(lines.slice(start, at).join('\n')))
+      const named = /^ *(?:`+|~+) *\{?\.?([^\s,}`]+)/.exec(line)?.[1]
+      if (named) all(code, named)
+      found.push(element('pre', {}, code))
       at++
     } else if (title) {
       found.push(element(`h${title[1].length}`, {}, ...inline(line.slice(title[0].length).trimEnd().replace(/(?<! ) +#+$/, ''))))

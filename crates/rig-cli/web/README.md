@@ -105,7 +105,8 @@ export const mine = page => ({
 
 `page` has `target` (the key of the agent in sight), `agent`, `agents`, `rows`, `line` (the
 box to write in), `write(text, from, to)`, `send(message)`, `show(agent)`, `notice(text)`,
-`row(className, text)`, `$` (an element by its id) and `over(node)`, which puts something
+`row(className, text)`, `call(target, request)` (asks the node, and is a Promise that fails with
+`{ text, why }`), `commandsChanged()` after a part has other commands, `$` (an element by its id) and `over(node)`, which puts something
 over the line, such as a list to choose from, and gives the function that takes it away.
 Ask it each time, as all of it changes. Its looks go into `style.css` under a name of its own.
 

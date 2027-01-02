@@ -124,6 +124,27 @@ def on_touch(browser):
     print('PASS with touch too the page is as high as its window, and never scrolls as a whole')
 
 
+def asks_the_node():
+    """What parts of the page ask the node through the tab: the commands of the session, one of them, and a name."""
+    page.keyboard.press('/')
+    page.keyboard.type('help')
+    expect(page.locator('#commands')).to_contain_text('help', timeout=15000)
+    page.keyboard.press('Enter')
+    reply = frame().locator('.session-command .reply')
+    expect(reply).to_contain_text('/model', timeout=15000)
+    page.keyboard.press('Escape')
+    expect(frame().locator('.session-command')).to_have_count(0)
+    command('r')
+    page.keyboard.type('roofer')
+    page.keyboard.press('Enter')
+    expect(tabs().first).to_contain_text('roofer', timeout=15000)
+    has_the_keys('page', 'after a rename')
+    gone = frame().locator('body').evaluate("() => rig.call('k0', { op: 'commands' }).then(() => 'answered', ({ why }) => why)")
+    unknown = frame().locator('body').evaluate("() => rig.call(null, { op: 'unheard of' }).then(() => 'answered', ({ why }) => why)")
+    assert (gone, unknown) == ('gone', 'invalid'), (gone, unknown)
+    print('PASS a part of the page asks the node: commands, one of them, a name, and it hears why not')
+
+
 def middle(what):
     it = page.locator(what).bounding_box()
     return it['x'] + it['width']/2, it['y'] + it['height']/2
@@ -186,6 +207,7 @@ def person():
     no_numbers()
     print('PASS the form closes and the new session is in sight')
     every_way()
+    asks_the_node()
 
     first, = roster()
     says('PleaseRun the roof')
