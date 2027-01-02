@@ -1,10 +1,15 @@
-//! Rig's page in a window of its own, drawn by Chromium. It opens the address it is given
-//! and nothing else, and knows nothing of agents. Closing it ends nothing.
+//! Rig's page in a window of its own, drawn by Chromium. It asks the node of this home for
+//! the page, as `rig node open` does, shows that and nothing else, and knows nothing of
+//! agents. Closing it ends nothing. A second start shows the window there is.
 //!
 //! Chromium starts this program again for each of its processes.
 
 use std::cell::RefCell;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use cef::{args::Args, *};
 use url::Url;
@@ -36,12 +41,11 @@ fn run() -> Result<ExitCode, String> {
     if smoke() {
         return smoke_test(args.as_main_args(), &mut app);
     }
-    address()?;
-    let home = std::env::var("RIG_HOME").map_err(|_| "RIG_HOME is not set")?;
+    let home = home()?.join("window");
     let settings = Settings {
         // Without it the program has to be owned by root, or the kernel has to allow namespaces.
         no_sandbox: std::env::var_os("RIG_WINDOW_NO_SANDBOX").is_some().into(),
-        root_cache_path: CefString::from(format!("{home}/window").as_str()),
+        root_cache_path: CefString::from(home.to_string_lossy().as_ref()),
         background_color: 0xFF05_0404,
         log_severity: LogSeverity::ERROR,
         ..Default::default()
@@ -53,7 +57,13 @@ fn run() -> Result<ExitCode, String> {
         std::ptr::null_mut(),
     ) != 1
     {
-        return Err("Chromium did not start".to_owned());
+        // Another one runs, and was told to show itself.
+        return match get_exit_code()
+            == sys::cef_resultcode_t::CEF_RESULT_CODE_NORMAL_EXIT_PROCESS_NOTIFIED as i32
+        {
+            true => Ok(ExitCode::SUCCESS),
+            false => Err("Chromium did not start".to_owned()),
+        };
     }
     run_message_loop();
     shutdown();
@@ -70,11 +80,16 @@ const SMOKE: &str = "data:text/html,<body style='background:rgb(5,4,4)'><canvas 
 let n=0;for(let i=0;i<3e7;i++)n=(n+i*7)%25251;const p=c.getContext('2d');p.fillRect(0,0,9,9);\
 document.title='ran '+n+' '+p.getImageData(1,1,1,1).data[3]</script>";
 
+thread_local! {
+    /// The one window, on the thread that draws it.
+    static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
+}
+
 static SAID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static PAINTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn smoke_test(args: &MainArgs, app: &mut App) -> Result<ExitCode, String> {
-    let began = std::time::Instant::now();
+    let began = Instant::now();
     let home = std::env::temp_dir().join(format!("rig-window-smoke-{}", std::process::id()));
     let settings = Settings {
         no_sandbox: i32::from(std::env::var_os("RIG_WINDOW_NO_SANDBOX").is_some()),
@@ -102,7 +117,7 @@ fn smoke_test(args: &MainArgs, app: &mut App) -> Result<ExitCode, String> {
     );
     let said = loop {
         do_message_loop_work();
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(5));
         let said = SAID.lock().ok().and_then(|said| said.clone());
         let painted = PAINTED.load(std::sync::atomic::Ordering::Relaxed);
         if let Some(said) = said.filter(|_| painted > 0) {
@@ -179,10 +194,35 @@ wrap_render_handler! {
     }
 }
 
-/// The page of this machine, and no other.
-fn address() -> Result<Url, String> {
-    let given = std::env::args().next_back().unwrap_or_default();
-    let url = Url::parse(&given).map_err(|why| format!("no address of a page: {why}"))?;
+/// The home that the node belongs to.
+fn home() -> Result<PathBuf, String> {
+    let set = std::env::var_os("RIG_HOME").map(PathBuf::from);
+    let usual = || Some(PathBuf::from(std::env::var_os("HOME")?).join(".rig"));
+    set.or_else(usual).ok_or_else(|| "no home".to_owned())
+}
+
+/// Asks the node for its page, or for the one that is built in. The address has a code that
+/// works once, so it comes in a private file and is never on a command line.
+fn address(built_in: bool) -> Result<Url, String> {
+    let open = || -> std::io::Result<String> {
+        let home = home().map_err(std::io::Error::other)?;
+        let mut node = UnixStream::connect(home.join("node/control.sock"))?;
+        node.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let which = if built_in { "built-in" } else { "current" };
+        node.write_all(format!("{{\"open\":\"{which}\"}}\n").as_bytes())?;
+        let mut file = String::new();
+        BufReader::new(node).read_line(&mut file)?;
+        let file = file.trim().trim_matches('"');
+        std::fs::read_to_string(file)
+    };
+    let page = open()
+        .map_err(|why| format!("the node does not answer ({why}). Start it with rig node serve"))?;
+    let url = page
+        .split("url=")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next());
+    let url = Url::parse(url.unwrap_or_default())
+        .map_err(|why| format!("no address of a page: {why}"))?;
     match url.host_str() {
         Some("127.0.0.1") => Ok(url),
         _ => Err("only the page of this machine is shown".to_owned()),
@@ -224,11 +264,26 @@ wrap_browser_process_handler! {
     }
 
     impl BrowserProcessHandler {
+        /// Somebody started this program again: the window there is comes to the front.
+        fn on_already_running_app_relaunch(&self, _line: Option<&mut CommandLine>, _folder: Option<&CefString>) -> i32 {
+            if let Some(window) = WINDOW.with_borrow(Clone::clone) {
+                window.restore();
+                window.activate();
+            }
+            1
+        }
+
         fn on_context_initialized(&self) {
             if smoke() {
                 return;
             }
-            let Ok(url) = address() else { return };
+            let url = match address(false) {
+                Ok(url) => url,
+                Err(why) => {
+                    eprintln!("rig-window-cef: {why}");
+                    return quit_message_loop();
+                }
+            };
             let mut client = RigClient::new(url.port());
             *self.client.borrow_mut() = Some(client.clone());
             let url = CefString::from(url.as_str());
@@ -276,15 +331,28 @@ wrap_window_delegate! {
             window.add_child_view(Some(&mut View::from(view)));
             window.show();
             view.request_focus();
+            WINDOW.set(Some(window.clone()));
         }
 
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {
             *self.view.borrow_mut() = None;
+            WINDOW.set(None);
         }
 
         fn can_close(&self, _window: Option<&mut Window>) -> i32 {
             let host = self.view.borrow().as_ref().and_then(|view| view.browser()?.host());
             host.map_or(1, |host| host.try_close_browser())
+        }
+
+        /// The name that the desktop knows it by, for its icon.
+        fn linux_window_properties(&self, _window: Option<&mut Window>, properties: Option<&mut LinuxWindowProperties>) -> i32 {
+            if let Some(properties) = properties {
+                let name = || CefString::from("rig-window");
+                properties.wayland_app_id = name();
+                properties.wm_class_class = name();
+                properties.wm_class_name = name();
+            }
+            1
         }
 
         fn window_runtime_style(&self) -> RuntimeStyle {
@@ -307,8 +375,8 @@ wrap_client! {
             Some(Requests::new(self.port))
         }
 
-        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
-            None
+        fn keyboard_handler(&self) -> Option<KeyboardHandler> {
+            Some(Keys::new(()))
         }
     }
 }
@@ -357,6 +425,43 @@ wrap_request_handler! {
             if let Some(browser) = browser {
                 browser.reload();
             }
+        }
+    }
+}
+
+wrap_keyboard_handler! {
+    struct Keys {
+        nothing: (),
+    }
+
+    impl KeyboardHandler {
+        /// Ctrl+Shift+Backspace brings back the page that is built in, whatever the one in
+        /// use does with its keys and buttons. F5 loads it anew.
+        fn on_pre_key_event(
+            &self,
+            browser: Option<&mut Browser>,
+            event: Option<&KeyEvent>,
+            _os_event: Option<&mut sys::XEvent>,
+            _is_shortcut: Option<&mut i32>,
+        ) -> i32 {
+            let (Some(browser), Some(event)) = (browser, event) else { return 0 };
+            const SHIFT_AND_CONTROL: u32 = 1 << 1 | 1 << 2;
+            if event.type_ != KeyEventType::RAWKEYDOWN {
+                return 0;
+            }
+            match event.windows_key_code {
+                0x74 => browser.reload(),
+                8 if event.modifiers & SHIFT_AND_CONTROL == SHIFT_AND_CONTROL => match address(true) {
+                    Ok(url) => {
+                        if let Some(frame) = browser.main_frame() {
+                            frame.load_url(Some(&CefString::from(url.as_str())));
+                        }
+                    }
+                    Err(why) => eprintln!("rig-window-cef: {why}"),
+                },
+                _ => return 0,
+            }
+            1
         }
     }
 }

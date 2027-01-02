@@ -24,6 +24,8 @@ jobs:
           ldd pack/rig-window/rig-window-cef | grep "not found" || true
           ls -l pack/rig-window; du -sh pack/rig-window
           tar -C pack -cJf rig-window-arm64.tar.xz rig-window; ls -l rig-window-arm64.tar.xz
+          # Ubuntu takes from programs without a profile what the sandbox needs. Fedora and Arch do not.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           sh pack/rig-window/smoke.sh
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}

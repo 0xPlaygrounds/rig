@@ -11,6 +11,8 @@ dbus-run-session sway -c "$XDG_RUNTIME_DIR/conf" > "/tmp/$name-sway.log" 2>&1 &
 until ls "$XDG_RUNTIME_DIR"/wayland-? >/dev/null 2>&1 && ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock >/dev/null 2>&1; do sleep .1; done
 export WAYLAND_DISPLAY=$(basename "$(ls -d "$XDG_RUNTIME_DIR"/wayland-? | head -1)") SWAYSOCK=$(ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock)
 mkdir -p target/shots
+# A desktop without devices gives its windows no keyboard. This one is there all the time, and does nothing.
+(while :; do wtype -s 100000; done) & keyboard=$!
 python3 window/demo/demo.py $program > "/tmp/$name.log" 2>&1 &
 demo=$!
 for step in "$@"; do
@@ -18,9 +20,10 @@ for step in "$@"; do
   case $1 in
     wait) sleep "$2" ;;
     shot) grim "target/shots/$name-$2.png" && echo "shot $2" ;;
-    type) shift; wtype -d 30 "$*" ;;
-    key) wtype -k "$2" ;;
-    click) swaymsg -q seat seat0 cursor set "$2" "$3"; sleep .1; swaymsg -q seat seat0 cursor press button1; sleep .05; swaymsg -q seat seat0 cursor release button1 ;;
+    type) shift; wtype -s 600 -d 30 "$*" -s 200 ;;
+    key) shift; wtype -s 600 "$@" -s 200 ;;
+    click) wlrctl pointer move -5000 -5000; wlrctl pointer move "$2" "$3"; sleep .1; wlrctl pointer click left ;;
+    crash) kill -9 $(ps -eo pid,args | grep "type=renderer" | grep -v grep | cut -c1-8) ;;
     run) shift; eval "$*" ;;
   esac
 done
@@ -28,4 +31,5 @@ swaymsg -t get_tree | grep -o '"app_id": "[^"]*"\|"name": "Rig[^"]*"' | sort -u
 kill -0 $demo 2>/dev/null && echo "still runs" || echo "it ended"
 swaymsg -q '[title=".*"] kill'; sleep 2; kill $demo 2>/dev/null
 echo "--- what it said"; tail -n 25 "/tmp/$name.log"; grep -i "error" "/tmp/$name-sway.log" | tail -n 4
+kill $keyboard
 swaymsg -q exit
