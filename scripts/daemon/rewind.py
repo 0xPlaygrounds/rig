@@ -40,8 +40,13 @@ def trial(machine, browser, forks):
         expect(selected).to_have_count(0)
         line.fill('x')
         line.press('Alt+ArrowUp')
-        line.press('Alt+ArrowUp')
-        line.press('Enter')
+        page.keyboard.down('Alt')
+        line.press('ArrowUp')
+        page.keyboard.down('Enter')
+        page.keyboard.up('Alt')
+        page.wait_for_timeout(540)
+        page.keyboard.down('Enter')
+        page.keyboard.up('Enter')
         if forks:
             expect(line).to_have_value('second question', timeout=15000)
             expect(chat).to_contain_text('Answered first question')
@@ -59,8 +64,7 @@ def trial(machine, browser, forks):
             page.wait_for_timeout(1000)
             assert requests[-1] == ['first question', 'second question'], requests[-1]
             expect(line).to_have_value('x')
-            expect(selected).to_have_text('second question')
-            line.press('Escape')
+            expect(selected).to_have_count(0)
             line.press('Enter')
             expect(chat).to_contain_text('Answered x', timeout=15000)
             assert requests[-1] == ['first question', 'second question', 'x'], requests[-1]

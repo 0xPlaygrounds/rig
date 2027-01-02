@@ -209,6 +209,8 @@ export const line = page => {
   })
   // Alt+Up reads the transcript. Plain Up still walks what the person typed.
   let selected
+  const branching = new Set()
+  page.reading = target => branching.has(target) || target === page.target && !!selected
   function select(item) {
     selected?.nodes.forEach(node => node.removeAttribute('aria-current'))
     selected = item
@@ -243,12 +245,19 @@ export const line = page => {
     const { target } = page
     const { message } = selected
     if (!message) return page.notice('Select a message with Alt+Up, then press Enter to branch.')
+    branching.add(target)
     select(null)
     const still = asked()
     try {
       const { show, draft } = await page.call(target, { op: 'rewind', message })
-      page.comes(still, show, page.$('composer'), () => { if (draft) page.put(show, draft) })
-    } catch (error) { if (page.target === target) page.notice(error.text) }
+      page.comes(still, show, page.$('composer'), () => {
+        branching.delete(target)
+        if (draft) page.put(show, draft)
+      })
+    } catch (error) {
+      branching.delete(target)
+      if (page.target === target) page.notice(error.text)
+    }
   }
   // --- words that no model got yet
   const waits = () => page.rows.some(({ kind }) => kind === 'waiting')
@@ -287,7 +296,6 @@ export const line = page => {
     /** A command is run when its whole name is there. What only looks like one is said by a second Enter, and all else as it is written. */
     takes(box) {
       const text = box.value
-      if (text.trim()) select(null)
       const { target } = page
       close()
       hushed = false
@@ -311,23 +319,21 @@ export const line = page => {
       const { key, ctrlKey: ctrl, altKey: alt, metaKey: meta, shiftKey: shift } = event
       const plain = !ctrl && !alt && !meta && !shift
       const done = does => { event.preventDefault(); does(); return true }
+      if (selected && plain && key === 'Escape') return done(() => select(null))
+      if (selected && key === 'Enter') {
+        if (event.repeat || branching.has(page.target)) return true
+        const enabled = known.get(page.target)?.rewind
+        if (enabled) return done(rewind)
+        if (enabled === false) select(null)
+        const why = enabled === undefined ? 'It is not known whether this session can branch.' : 'To branch from here, this session needs the plugin “Forks and rewind”, which is off.'
+        return done(() => page.notice(`${why} Nothing was sent.`))
+      }
       if (bound(event, 'sub_next')) return done(() => page.kin?.(1))
       if (bound(event, 'sub_prev')) return done(() => page.kin?.(-1))
       if (bound(event, 'prefix')) return done(page.menu)
       const named = Object.keys(moves).find(name => bound(event, name))
       if (named) return done(() => page.command(moves[named]))
       if (alt && !ctrl && !meta && !shift && (key === 'ArrowUp' || key === 'ArrowDown')) return done(() => step(key === 'ArrowUp'))
-      if (selected?.nodes.some(node => node.isConnected) && !shift) {
-        if (key === 'Escape' && plain) return done(() => select(null))
-        // Nobody looks at the line then, so that nothing of it is sent.
-        if (key === 'Enter' || key === 'Tab' && page.agent?.busy) {
-          const enabled = known.get(page.target)?.rewind
-          // Alt may be down yet from choosing it.
-          if (key === 'Enter' && enabled && !ctrl && !meta) return done(rewind)
-          const why = enabled === undefined ? 'It is not known whether this session can branch.' : enabled ? 'A message is selected.' : 'To branch from here, this session needs the plugin “Forks and rewind”, which is off.'
-          return done(() => page.notice(`${why} Nothing was sent. Esc goes back to the line.`))
-        }
-      }
       const only = ctrl && !alt && !meta && !shift ? key.toLowerCase() : ''
       const way = plain && key === 'ArrowUp' || only === 'p' ? 1 : plain && key === 'ArrowDown' || only === 'n' ? -1 : 0
       if (items.length) {

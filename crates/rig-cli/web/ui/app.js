@@ -473,10 +473,12 @@ function press(event, whose) {
   const later = event.key === 'Tab' && box.of(whose).value.trim() !== '' && busy
   if (event.key !== 'Enter' && !later || event.shiftKey || event.isComposing) return
   event.preventDefault()
-  submit(whose, later)
+  submit(whose, later, event)
 }
 /** Says what is in the line, unless a part takes it, such as a command. */
-function submit(whose, later) {
+function submit(whose, later, event) {
+  // A held key can outlast a branch and reach another draft.
+  if (event?.repeat || page.reading?.(whose)) return
   if (hooks.some(part => part.takes?.(box.of(whose))) || !box.enter(whose, later ? { queue: true } : {})) return
   leaveHistory()
   grow(box.of(whose))
