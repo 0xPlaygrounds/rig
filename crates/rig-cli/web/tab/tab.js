@@ -465,8 +465,14 @@ async function ends(agent, sure) {
 /** Closes the agent in sight, by the rule of `/agent close`: not while it works or asks, and not the last one. Its session goes on. */
 async function closes(agent) {
   if (!agent) return
+  // As in the terminal: the one to its right is next, else the one to its left, and one of its session before others.
+  const all = listed()
+  const at = all.findIndex(({ target }) => target === agent.target)
+  const near = [...all.slice(at + 1), ...all.slice(0, at).reverse()]
+  const next = near.find(({ group }) => group === agent.group) ?? near[0]
   const answer = await wants({ close: { target: agent.target, id: crypto.randomUUID() } })
   if (answer.failed) return note(`${agent.name} was not closed. ${answer.failed}`, ['All right', () => { note(''); keys() }])
+  if (!answer.unknown && target === agent.target) go(next)
   brief(answer.unknown ? `It is not known whether ${agent.name} was closed. If it was, it goes from the list.` : `${agent.name} was closed. What was said stays saved.`)
 }
 async function begins(agent, sure) {
