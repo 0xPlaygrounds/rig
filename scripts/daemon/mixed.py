@@ -71,6 +71,11 @@ with sync_playwright() as pw:
         print('DOES', name, '| notices', said(), '| bar', bar[:200], '| over', over[:300], '| form', page.locator('#launch').is_visible(), flush=True)
         if name.startswith('x ') and 'older Rig' not in bar:
             wrong.append(f'x says {bar!r}')
+        if name.startswith('settings'):
+            view = frame.locator('.panel.settings')
+            fields = view.locator('.rows :is(input, select, .switch), .rows small button').count()
+            if 'needs a newer session' not in view.inner_text() or fields:
+                wrong.append(f'the settings offer {fields} fields: {view.inner_text()[:200]!r}')
         for button in page.locator('#bar button').all()[-1:]:
             button.click()
         for _ in range(4):
