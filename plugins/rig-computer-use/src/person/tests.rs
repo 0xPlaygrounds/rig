@@ -96,3 +96,28 @@ fn a_long_hold_ends_with_a_touch() {
     assert!(since.elapsed() < Duration::from_secs(10));
     assert_eq!(touch.join().ok(), Some(true));
 }
+
+#[test]
+fn a_desktop_that_is_late_is_no_touch_and_a_hand_that_goes_on_is() {
+    for late in [true, false] {
+        let person = Arc::new(begun(false));
+        let desktop = Arc::downgrade(&person);
+        person.ask_by(move || {
+            let desktop = desktop.clone();
+            thread::spawn(move || {
+                // Stuck for a while, and then it does all at once.
+                thread::sleep(Duration::from_millis(300));
+                if let Some(person) = desktop.upgrade() {
+                    if late {
+                        person.hear(true);
+                    }
+                    person.answer();
+                }
+            });
+        });
+        assert_eq!(person.begin(), Ok(()));
+        person.hear(false);
+        assert_eq!(person.rest().is_ok(), late);
+        assert_eq!(person.has_taken(), !late);
+    }
+}

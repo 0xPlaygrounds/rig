@@ -14,7 +14,7 @@ use rig_harness::rig_core::tool::ToolOutput;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::desk::{Desk, Monitor, Place, open};
+use crate::desk::{Desk, Monitor, Place, Window, open};
 use crate::input::{Button, chord};
 use crate::screen::{Picture, Shot, Wait, lock, png, rows, shown_size, within_picture};
 
@@ -271,6 +271,11 @@ pub fn answer(
     };
     let last = args.steps.as_deref().and_then(<[Step]>::last);
     let wait = last.map_or_else(|| args.step().wait(), Step::wait);
+    if args.screen.is_none() && desk.monitors()?.0.len() > 1 {
+        // What opens can come to the front only now.
+        desk.screen.settled(since, done, wait)?;
+        desk.follow_front(args.action.goes_to_front())?;
+    }
     let (file, [width, height]) = match args.region.filter(|_| args.action == Act::Look) {
         Some(region) => {
             let picture = desk.screen.settled(since, done, wait)?;
@@ -300,7 +305,12 @@ pub fn answer(
     let tool = place.tool_name();
     let windows = desk.windows()?;
     let front = windows.iter().find(|window| window.focused);
-    *lock(&desk.front) = front.map(|window| window.id);
+    // One that came at the last moment is followed the next time.
+    let on = desk.screen.picture()?.on;
+    let seen = |window: &&Window| window.on.is_empty() || window.on.contains(&on);
+    if args.screen.is_some() || front.is_none_or(|window| seen(&window)) {
+        *lock(&desk.front) = front.map(|window| window.id);
+    }
     let (here, others) = desk.screens(front)?;
     let mut said = format!("{tool}: {width}x{height}{here}{by}{note}{others}. Windows:");
     if windows.is_empty() {
