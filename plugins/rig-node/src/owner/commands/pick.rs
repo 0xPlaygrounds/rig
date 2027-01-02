@@ -74,6 +74,7 @@ pub(super) fn answer(
     }) else {
         return Reply::Rejected(Reject::Stale);
     };
+    let mut switch = None;
     let chosen = if let Some((items, text)) = choice {
         let p = &issued.list;
         if (!p.free_text && text.is_some())
@@ -97,6 +98,12 @@ pub(super) fn answer(
         positions.dedup();
         if p.multiple {
             world.entity_mut(entity).insert(Ticked(positions.clone()));
+        } else if let [index] = positions.as_slice() {
+            switch = p
+                .items
+                .get(*index)
+                .and_then(|item| item.command.strip_prefix("agents "))
+                .map(str::to_owned);
         }
         Some(Chosen {
             items: positions,
@@ -107,5 +114,14 @@ pub(super) fn answer(
     };
     world.trigger(Pick::person(entity, chosen));
     world.flush();
+    // A terminal selection cannot move the independent window by itself.
+    if let Some(id) = switch
+        && let Some(shown) = world.get_resource::<ShownAgent>().and_then(|shown| shown.0)
+        && world
+            .get::<AgentId>(shown)
+            .is_some_and(|agent| agent.0 == id)
+    {
+        return Reply::Command(json!({"ok":{"show":id}}));
+    }
     Reply::Command(json!({"ok":{}}))
 }

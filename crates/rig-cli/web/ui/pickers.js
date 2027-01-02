@@ -39,9 +39,14 @@ export function pickers(page) {
       clearTimeout(timer)
       pending = null
       try {
-        await page.call(target, { op, id, revision, items, text })
+        const result = await page.call(target, { op, id, revision, items, text })
         if (panel !== here) return
         hide()
+        if (result.show) {
+          const agent = page.agents.find(agent => agent.target === result.show)
+          if (agent) page.show(agent)
+          else page.notice('The selected agent is not listed in this window.')
+        }
       } catch (error) {
         if (panel !== here) return
         page.notice(error.text)

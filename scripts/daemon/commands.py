@@ -148,6 +148,16 @@ def window(machine, run, session, new):
         expect(line).to_have_value('keep this text')
         line.fill('')
         print('PASS', machine.name, 'held terminal input and return to draft', flush=True)
+        slash('agents')
+        command = frame.get_by_label('Command', exact=True)
+        command.fill('/agents --all')
+        command.press('Enter')
+        menu = frame.locator('.session-picker')
+        expect(menu).to_be_visible()
+        menu.get_by_role('option').filter(has_text='Flour Mill').first.click()
+        expect(frame.locator('#agents [aria-current=true]')).to_contain_text('Flour Mill')
+        choose('T', 'billing api')
+        print('PASS', machine.name, 'an /agents --all selection changes the displayed agent', flush=True)
         key('r')
         name = frame.get_by_label('Rename agent', exact=True)
         name.fill('Flour Office')
@@ -192,7 +202,7 @@ rig-harness = {{ path = "{harness}" }}
     (fixture/'questions.rs').write_bytes(Path(__file__).with_name('questions.rs').read_bytes())
     for owner in (a, b):
         settings = owner.home/'settings.toml'
-        settings.write_text(settings.read_text().replace('enable = [', 'enable = ["rig_basics::orchestrator::OrchestratorPlugin", '))
+        settings.write_text(settings.read_text().replace('enable = [', 'enable = ["rig_basics::agent_picker::AgentPickerPlugin", "rig_basics::orchestrator::OrchestratorPlugin", '))
         with (owner.home/'settings.toml').open('a') as settings:
             settings.write(f'\n[[plugins.extra]]\ncrate = "questions"\npath = "{fixture}"\nplugin = "questions::Questions"\n')
             settings.write(f'\n[[plugins.extra]]\ncrate = "rig-workspaces"\npath = "{Path.cwd()}/plugins/rig-workspaces"\nplugin = "rig_workspaces::WorkspacesPlugin"\n')

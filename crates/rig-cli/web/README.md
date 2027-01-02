@@ -149,6 +149,8 @@ if (picker) {
 
 For `choose`, include `items` (an array of IDs) and, if the picker accepts
 free text, optional `text`. A changed list refuses an older selection.
+When `/agents` selects an agent, `choose` returns `show`, the target key
+for a page to display. Only the window that made the choice follows it.
 
 ## Questions
 
