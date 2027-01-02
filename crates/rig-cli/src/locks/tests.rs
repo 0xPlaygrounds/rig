@@ -45,6 +45,14 @@ fn the_sweep_ends_the_jobs_gone_launchers_left() {
             .spawn()
     );
     fs::write(run.groups(), format!("{}\n", job.id())).ok();
+    // A process that has just begun shows its environment a moment later.
+    let environ = format!("/proc/{}/environ", job.id());
+    for _ in 0..200 {
+        if fs::read(&environ).is_ok_and(|it| !it.is_empty()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     sweep(&home);
     let ended = job.try_wait().ok().flatten().is_some() || {
         std::thread::sleep(std::time::Duration::from_millis(200));
