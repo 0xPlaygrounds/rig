@@ -11,7 +11,7 @@ def panel(browser, folder):
     frame = page.frame_locator('iframe.shown')
     frame.locator('#agents button').filter(has_text=folder).first.click(timeout=15000)
     frame.locator('#line textarea:visible').press('/')
-    page.locator('#find').fill('plugins')
+    frame.locator('#find').fill('plugins')
     page.keyboard.press('Enter')
     form = frame.locator('.panel.plugins')
     expect(form).to_be_visible()

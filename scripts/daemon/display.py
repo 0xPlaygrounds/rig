@@ -21,7 +21,7 @@ def check(browser, machine, name):
         expect(frame.locator("#doing")).to_have_css("animation-name", "none")
     expect(frame.locator("#status.still")).to_have_count(1)
     frame.locator('#line textarea:visible').press('/')
-    page.wait_for_selector("#find:visible", timeout=5000)
+    expect(frame.locator('#find')).to_be_visible()
     page.keyboard.type('plugin transcript')
     page.keyboard.press('Enter')
     expect(frame.locator('.plugin-transcript pre')).to_contain_text('Shell from plugin <em>literal</em>')
