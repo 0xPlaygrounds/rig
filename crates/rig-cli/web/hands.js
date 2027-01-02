@@ -76,9 +76,16 @@ async function change(background, rest = 500) {
 const topRow = () => tab.inner(() => {
   const edge = document.getElementById('log').getBoundingClientRect().top
   const row = [...document.querySelectorAll('.chat:not([hidden]) > *')].find(row => row.getBoundingClientRect().bottom > edge)
-  return { text: row.textContent.slice(0, 60), offset: Math.round(row.getBoundingClientRect().top - edge) }
+  return { id: row.dataset.id, text: row.textContent.slice(0, 60), offset: Math.round(row.getBoundingClientRect().top - edge) }
 })
-const samePlace = (what, one, other) => { if (one.text !== other.text || Math.abs(one.offset - other.offset) > 4) throw new Error(`${what}: from ${JSON.stringify(one)} to ${JSON.stringify(other)}`) }
+/** The same row is where it was. Which one is the first in sight can change by a part of a pixel. */
+const samePlace = async (what, one) => {
+  const now = await tab.inner(id => {
+    const row = [...document.querySelectorAll('.chat:not([hidden]) > *')].find(row => row.dataset.id === id)
+    return row && Math.round(row.getBoundingClientRect().top - document.getElementById('log').getBoundingClientRect().top)
+  }, one.id)
+  if (typeof now !== 'number' || Math.abs(one.offset - now) > 4) throw new Error(`${what}: ${JSON.stringify(one)} is now at ${now}, and first is ${JSON.stringify(await topRow())}`)
+}
 /** Whether a word is in sight. */
 const sees = word => tab.inner(word => {
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
@@ -281,6 +288,15 @@ await check('2: one that is hidden in the middle of its trial is tried again', a
   await change('rgb(0, 70, 0)')
 })
 
+await check('the list of commands keeps the keys though the page takes them', async () => {
+  await press('Control+B')
+  await until('the list is open', () => tab.outer(() => !document.getElementById('commands').hidden))
+  await tab.inner(() => document.querySelector('textarea:not([hidden])').focus())
+  await press('n')
+  await until('the form is open', () => tab.outer(() => !document.getElementById('launch').hidden), 3000)
+  await press('Escape')
+  await until('the page has the keys again', () => tab.outer(() => document.activeElement.localName === 'iframe'), 3000)
+})
 await check('a button stays with its agent when the list changes', async () => {
   const src = await tab.outer(async () => {
     const { open } = await import('/page.js')
@@ -496,7 +512,7 @@ await check('the place is there after a change', async () => {
   const top = await topRow()
   await change('rgb(20, 20, 60)')
   await sleep(1500)
-  samePlace('the place', top, await topRow())
+  await samePlace('the place', top)
 })
 await check('older messages come above, and the place stays', async () => {
   // One fetch brings some 300 answers, so this takes more than the 500 of before.
@@ -509,7 +525,7 @@ await check('older messages come above, and the place stays', async () => {
     const top = await topRow()
     const now = await until('there are more rows', async () => { const now = await rows(); return now > before && now }, 10_000).catch(async error => { throw new Error(`${error.message}, and the button says: ${await tab.inner(() => document.getElementById('older').hidden ? 'nothing' : document.getElementById('older').textContent)}`) })
     await sleep(300)
-    samePlace('the place', top, await topRow())
+    await samePlace('the place', top)
   }
 })
 
