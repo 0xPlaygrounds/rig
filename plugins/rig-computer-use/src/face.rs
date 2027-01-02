@@ -435,8 +435,7 @@ fn come_and_go(
 /// least, so she goes over to another Rig soon after hers ends.
 fn claim(face: &mut Face) -> bool {
     if face.only.is_none() {
-        let shared = face.host.shared(&folder("fox"));
-        face.only = File::create(shared.join("rig-fox.lock")).ok();
+        face.only = place(&face.host);
     }
     face.ours = face
         .only
@@ -446,7 +445,7 @@ fn claim(face: &mut Face) -> bool {
 }
 
 /// Her window, before the system's part places it.
-fn surface() -> Surface {
+pub(crate) fn surface() -> Surface {
     let [wide, high] = WINDOW.map(|side| side as u32);
     Surface {
         title: "fox".to_owned(),
@@ -665,6 +664,19 @@ fn let_through(face: Res<Face>, shown: Res<Shown>) {
             fox.0.changed.notify_all();
         }
     }
+}
+
+/// What the one fox of this desktop holds.
+fn place(host: &Host) -> Option<File> {
+    let shared = host.shared(&folder("fox"));
+    File::create(shared.join("rig-fox.lock")).ok()
+}
+
+/// The place of the one fox of this desktop, for as long as it is kept. None while
+/// another has it.
+#[cfg(all(target_os = "linux", feature = "companion"))]
+pub(crate) fn alone(host: &Host) -> Option<File> {
+    place(host).filter(|only| only.try_lock().is_ok())
 }
 
 #[cfg(test)]

@@ -19,6 +19,8 @@
 mod act;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod call;
+#[cfg(all(target_os = "linux", feature = "companion"))]
+pub mod companion;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod computer;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

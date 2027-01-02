@@ -1,0 +1,528 @@
+//! The fox as a program of its own: whom she is for is the node's to say, and what is
+//! written to her goes there with the commands that a page uses. It has no agents and no
+//! session, and never speaks with another machine itself.
+//!
+//! What she hears will come in where a written line does: words, with whom they were
+//! begun for.
+
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::{self, sleep};
+use std::time::{Duration, Instant};
+
+use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
+use bevy::winit::WinitPlugin;
+use rig_harness::harness_protocol::Home;
+use rig_harness::prelude::*;
+use rig_nodes::{Op, Origin, Reader, Reject, Reply, Request, Row, RowKind, SessionRow, Target};
+use rig_tui::crossterm::event::KeyCode;
+use rig_tui::{InputAction, KeyBinding, KeyPress, KeyScope, TuiSurfacePlugin};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::fox::{Look, Mood};
+use crate::toy::{Did, FoxWindow, Shown, ToySystems};
+use crate::{draws, face, system, toy};
+
+/// How long it looks for what became of words, or for an answer, before it gives up.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Whom she is for, as the node has it, and what they are called.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Pick {
+    revision: u64,
+    target: Option<Target>,
+    name: String,
+}
+
+/// Something the person said, and whom they began it for.
+struct Words {
+    to: Pick,
+    text: String,
+}
+
+enum News {
+    Pick(Pick),
+    /// What an agent does that has this computer.
+    Computer(Option<Mood>),
+    /// The node is there, or is not.
+    Node(bool),
+    /// An answer, to what was said while that one was picked.
+    Answer(u64, String),
+    /// What became of words, or of a wish. Always told.
+    Told(String),
+    /// Words are on their way, or not any more.
+    Busy(bool),
+}
+
+/// The node of this machine.
+#[derive(Clone)]
+struct Node(Home);
+
+/// Why there is no reply.
+enum Lost {
+    /// Nothing left this process.
+    Unsent(String),
+    Unknown,
+}
+
+impl Node {
+    fn open(&self, first: &Value) -> Result<BufReader<UnixStream>, Lost> {
+        let unsent = |_| Lost::Unsent("the node of this machine does not run".to_owned());
+        let stream = UnixStream::connect(self.0.node_socket()).map_err(unsent)?;
+        let mut line = BufReader::new(stream);
+        let sent = line.get_mut().write_all(format!("{first}\n").as_bytes());
+        sent.map_err(|_| Lost::Unknown)?;
+        Ok(line)
+    }
+
+    fn ask(&self, what: &Value) -> Result<Value, Lost> {
+        let mut line = self.open(what)?;
+        let wait = Some(Duration::from_secs(12));
+        line.get_ref().set_read_timeout(wait).ok();
+        let mut said = String::new();
+        match line.read_line(&mut said) {
+            Ok(1..) => serde_json::from_str(&said).map_err(|_| Lost::Unknown),
+            _ => Err(Lost::Unknown),
+        }
+    }
+
+    fn call(&self, Request { target, op }: &Request) -> Result<Reply, Lost> {
+        let call =
+            json!({"node":target.node,"session":target.session,"agent":target.agent,"op":op});
+        let said = self.ask(&json!({ "call": call }))?;
+        match said.get("error").and_then(Value::as_str) {
+            Some(why @ "not connected") => Err(Lost::Unsent(format!("its machine is {why}"))),
+            Some(_) => Err(Lost::Unknown),
+            None => serde_json::from_value(said).map_err(|_| Lost::Unknown),
+        }
+    }
+
+    /// What a person knows `target` as. Without its session, only by its ids.
+    fn name(&self, target: &Target) -> String {
+        let asked = Target {
+            session: String::new(),
+            agent: String::new(),
+            ..target.clone()
+        };
+        let sessions = self.call(&Request {
+            target: asked,
+            op: Op::Sessions,
+        });
+        let Ok(Reply::Sessions(sessions)) = sessions else {
+            return format!("{} in {}", target.agent, target.session);
+        };
+        let here = |it: &SessionRow| it.id == target.session;
+        let session = sessions.into_iter().find(here);
+        let place = match target.node.as_str() {
+            "local" => "here".to_owned(),
+            node => {
+                let known = self.ask(&json!({"status":true})).unwrap_or_default();
+                let peers = known.get("peers").and_then(Value::as_array).cloned();
+                let peers = peers.unwrap_or_default();
+                let peer = peers.iter().find(|it| it.get(0) == Some(&json!(node)));
+                let name = peer.and_then(|it| it.get(1)?.as_str());
+                format!("on {}", name.unwrap_or("a machine that is gone"))
+            }
+        };
+        match session {
+            Some(session) => {
+                let agent = session.agents.iter().find(|it| it.agent == target.agent);
+                let title = agent.map_or(&target.agent, |it| &it.title);
+                format!("{title} ({}) {place}", session.start)
+            }
+            None => format!("{} {place}", target.agent),
+        }
+    }
+}
+
+/// Stays with the node, and tells whom she is for.
+fn follow(node: &Node, tell: &impl Fn(News)) {
+    #[derive(Deserialize)]
+    struct Said {
+        pick: Saved,
+        computer: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Saved {
+        revision: u64,
+        target: Option<Target>,
+    }
+    let mut last = Pick::default();
+    // A session's own fox goes first, as long as it is there.
+    let _only = loop {
+        match face::alone(&system::Host::own()) {
+            Some(only) => break only,
+            None => sleep(Duration::from_secs(1)),
+        }
+    };
+    loop {
+        if let Ok(line) = node.open(&json!({"companion":true})) {
+            for said in line.lines().map_while(Result::ok) {
+                let Ok(said) = serde_json::from_str::<Said>(&said) else {
+                    continue;
+                };
+                tell(News::Node(true));
+                tell(News::Computer(said.computer.map(|mood| match &*mood {
+                    "looking" => Mood::Looking,
+                    "acting" => Mood::Acting,
+                    "stopped" => Mood::Stopped,
+                    _ => Mood::Thinking,
+                })));
+                let Saved { revision, target } = said.pick;
+                if last.revision != revision || last.name.is_empty() {
+                    let name = target.as_ref().map(|it| node.name(it));
+                    last = Pick {
+                        revision,
+                        target,
+                        name: name.unwrap_or_default(),
+                    };
+                    tell(News::Pick(last.clone()));
+                }
+            }
+        }
+        tell(News::Node(false));
+        sleep(Duration::from_millis(150));
+    }
+}
+
+/// What the rows have of the answer to the words with this `id`: nothing of it, or what
+/// was said so far. It ends where somebody else speaks.
+fn answer(rows: &[Row], id: &str) -> Option<String> {
+    let mut rows = rows
+        .iter()
+        .skip_while(|row| row.sent.as_deref() != Some(id));
+    rows.next()?;
+    let others = [RowKind::User, RowKind::Report, RowKind::Kept];
+    let mine = rows.take_while(|row| !others.contains(&row.kind));
+    let told = mine.filter(|row| matches!(row.kind, RowKind::Agent | RowKind::Notice));
+    let told: Vec<_> = told.map(|row| row.text.as_str()).collect();
+    Some(told.join("\n"))
+}
+
+/// Sends `words` once, and follows what becomes of them. Words without a receipt are
+/// looked for, and never sent again.
+fn say(node: &Node, words: &Words, tell: &impl Fn(News)) {
+    let Words { to, text } = words;
+    let Some(target) = &to.target else { return };
+    let told = |what: &str| tell(News::Told(format!("{}: {what}.\n\n> {text}", to.name)));
+    let unsent = |why: &str| {
+        let mut file = File::options();
+        let file = file.create(true).append(true);
+        let kept = file.open(node.0.node().join("not-sent.txt"));
+        kept.and_then(|mut file| writeln!(file, "{text}")).ok();
+        told(&format!("not sent, as {why}"));
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    let op = Op::Submit {
+        id: id.clone(),
+        text: text.clone(),
+        from: Origin::Person,
+        queue: false,
+    };
+    let sent = node.call(&Request {
+        target: target.clone(),
+        op,
+    });
+    let known = match sent {
+        Ok(Reply::Accepted { .. }) => true,
+        Ok(Reply::Rejected(Reject::Uncertain)) | Err(Lost::Unknown) => false,
+        Ok(Reply::Rejected(Reject::Missing)) => return unsent("it is not there"),
+        Ok(Reply::Rejected(why)) => return unsent(&format!("it was refused ({why:?})")),
+        Ok(_) => false,
+        Err(Lost::Unsent(why)) => return unsent(&why),
+    };
+    let (mut reader, mut found, mut without) = (Reader::new(target.clone()), known, 0);
+    let begun = Instant::now();
+    while begun.elapsed() < PATIENCE {
+        let asked = reader.next();
+        if let Ok(reply) = node.call(&asked) {
+            let read = !matches!(reply, Reply::Rejected(_));
+            if reader.take(&asked, reply).is_none() {
+                reader = Reader::new(target.clone());
+            } else if let Some(said) = answer(reader.rows(), &id) {
+                found = true;
+                if reader.turn().is_none() && !said.is_empty() {
+                    return tell(News::Answer(to.revision, said));
+                }
+            } else if read && !found {
+                // What was under way when the node went can still come for a moment.
+                without += 1;
+                if without > 20 {
+                    return told(
+                        "it is not known whether that arrived. Look there before you repeat it",
+                    );
+                }
+            }
+        }
+        sleep(Duration::from_millis(250));
+    }
+    told(match found {
+        true => "it took that in, and there is no answer yet. Look there",
+        false => "it is not known whether that arrived. Look there before you repeat it",
+    });
+}
+
+/// Makes an agent like the one that is picked and turns to it, if nobody turned
+/// elsewhere meanwhile.
+fn start_fresh(node: &Node, pick: &Pick, tell: &impl Fn(News)) {
+    let Some(target) = &pick.target else { return };
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let op = Op::NewAgent { id };
+    let made = node.call(&Request {
+        target: target.clone(),
+        op,
+    });
+    let Ok(Reply::Agent(made)) = made else {
+        let why = "no new agent could be made, so this one stays";
+        return tell(News::Told(format!("{}: {why}.", pick.name)));
+    };
+    let target = Target {
+        agent: made.agent,
+        ..target.clone()
+    };
+    let turned = node.ask(&json!({"set_pick":{"revision":pick.revision,"target":target}}));
+    if turned.is_ok_and(|said| said.get("error").is_some()) {
+        let why = "a new agent is there, and you had turned elsewhere by then";
+        tell(News::Told(format!("{}: {why}.", pick.name)));
+    }
+}
+
+#[derive(Resource)]
+struct Mind {
+    node: Node,
+    news: Mutex<Receiver<News>>,
+    tell: Sender<News>,
+    pick: Pick,
+    /// Whom the line is for, while it is open.
+    line: Option<Pick>,
+    said: Option<String>,
+    computer: Option<Mood>,
+    away: bool,
+    /// The node told something.
+    met: bool,
+    busy: usize,
+    /// For a test: each thing there was to see.
+    log: Option<File>,
+    logged: Value,
+}
+
+impl Mind {
+    /// Does `work` on a thread of its own, as the node can take its time.
+    fn starts(&self, wake: &Wake, work: impl FnOnce(&Node, &dyn Fn(News)) + Send + 'static) {
+        let (node, tell, wake) = (self.node.clone(), self.tell.clone(), wake.clone());
+        thread::spawn(move || {
+            let tell = |news| {
+                tell.send(news).ok();
+                wake.wake();
+            };
+            tell(News::Busy(true));
+            work(&node, &tell);
+            tell(News::Busy(false));
+        });
+    }
+
+    fn look(&self) -> Look {
+        let mood = match self.computer.filter(|_| self.line.is_none()) {
+            Some(mood) => mood,
+            None if self.busy > 0 && self.line.is_none() => Mood::Thinking,
+            None => Mood::Resting,
+        };
+        let to = self.line.as_ref().map(|to| format!("To {}", to.name));
+        let away = "The node of this machine does not run. Nothing can be sent.";
+        let away = self.away.then(|| away.to_owned());
+        let said = [to, away, self.said.clone()].into_iter().flatten();
+        let said = said.collect::<Vec<_>>().join("\n\n");
+        Look {
+            mood,
+            hears: self.computer.is_none(),
+            number: None,
+            line: self.line.is_some(),
+            other: true,
+            said: Some(said).filter(|said| !said.is_empty()),
+        }
+    }
+}
+
+fn see(
+    mut mind: ResMut<Mind>,
+    mut did: MessageReader<Did>,
+    wake: Res<Wake>,
+    mut shown: ResMut<Shown>,
+) {
+    let mind = &mut *mind;
+    let news: Vec<_> = match mind.news.get_mut() {
+        Ok(news) => news.try_iter().collect(),
+        Err(_) => Vec::new(),
+    };
+    for news in news {
+        match news {
+            News::Pick(pick) => {
+                // What the one before said is not shown any more.
+                mind.said.take_if(|_| mind.pick.revision != pick.revision);
+                mind.pick = pick;
+            }
+            News::Computer(mood) => mind.computer = mood,
+            News::Node(there) => (mind.away, mind.met) = (!there, true),
+            News::Answer(revision, said) if revision == mind.pick.revision => {
+                mind.said = Some(said);
+            }
+            News::Answer(..) => {}
+            News::Told(said) => mind.said = Some(said),
+            News::Busy(true) => mind.busy += 1,
+            News::Busy(false) => mind.busy = mind.busy.saturating_sub(1),
+        }
+    }
+    for did in did.read() {
+        if let Some(log) = &mut mind.log {
+            let at = std::time::UNIX_EPOCH
+                .elapsed()
+                .unwrap_or_default()
+                .as_millis();
+            writeln!(log, "{}", json!({"did":format!("{did:?}"),"at":at})).ok();
+        }
+        match did {
+            Did::Called if mind.pick.target.is_none() => {
+                mind.said = Some("There is no agent yet.".to_owned());
+            }
+            Did::Called => mind.line = Some(mind.pick.clone()),
+            Did::Wrote(text) => {
+                let (to, text) = (mind.line.take(), text.as_deref().map(str::trim));
+                mind.said = None;
+                match (to, text.filter(|text| !text.is_empty())) {
+                    (Some(to), Some("/fresh")) => {
+                        mind.starts(&wake, move |node, tell| start_fresh(node, &to, &tell));
+                    }
+                    (Some(to), Some(text)) => {
+                        let words = Words {
+                            to,
+                            text: text.to_owned(),
+                        };
+                        mind.starts(&wake, move |node, tell| say(node, &words, &tell));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let look = mind.look();
+    if let Some(log) = &mut mind.log {
+        let Look {
+            mood, line, said, ..
+        } = &look;
+        let (pick, name) = (&mind.pick.target, &mind.pick.name);
+        let mood = format!("{mood:?}");
+        let seen = json!({"mood":mood,"line":line,"said":said,"pick":pick,"name":name});
+        if mind.logged != seen {
+            writeln!(log, "{seen}").ok();
+            mind.logged = seen;
+        }
+    }
+    shown.set_if_neq(Shown(look));
+}
+
+struct CompanionPlugin(Home);
+
+impl Plugin for CompanionPlugin {
+    fn build(&self, _: &mut App) {}
+
+    /// Once Bevy's renderer is there.
+    fn finish(&self, app: &mut App) {
+        toy::body::add(app);
+        system::toy::add(app);
+        let (tell, news) = channel();
+        let log = std::env::var_os("COMPANION_LOG").filter(|_| cfg!(feature = "companion-trial"));
+        let mind = Mind {
+            node: Node(self.0.clone()),
+            news: Mutex::new(news),
+            tell: tell.clone(),
+            pick: Pick::default(),
+            line: None,
+            said: None,
+            computer: None,
+            away: false,
+            met: false,
+            busy: 0,
+            log: log.and_then(|path| File::options().create(true).append(true).open(path).ok()),
+            logged: Value::Null,
+        };
+        let resting = mind.look();
+        app.insert_resource(Shown(resting))
+            .insert_resource(mind)
+            .add_message::<Did>()
+            .configure_sets(Update, ToySystems::Face)
+            .configure_sets(PostUpdate, ToySystems::Body)
+            .configure_sets(Last, ToySystems::System)
+            .add_systems(Update, (see, appear).chain().in_set(ToySystems::Face));
+        let (node, wake) = (Node(self.0.clone()), app.world().resource::<Wake>().clone());
+        thread::spawn(move || {
+            follow(&node, &|news| {
+                tell.send(news).ok();
+                wake.wake();
+            });
+        });
+        for (key, action) in [
+            (KeyCode::Enter, InputAction::Send),
+            (KeyCode::Backspace, InputAction::Backspace),
+        ] {
+            let key = KeyBinding::new(KeyPress::key(key), "").in_scope(KeyScope::Input);
+            app.world_mut().spawn((key, action));
+        }
+    }
+}
+
+/// She comes once the node said whom she is for, or is not there. By then a session
+/// that has this computer took its own fox away.
+fn appear(mut mind: ResMut<Mind>, mut there: Local<bool>, mut commands: Commands) {
+    if !*there && (mind.away || !mind.pick.name.is_empty() || mind.met) {
+        *there = true;
+        commands.spawn((face::surface(), FoxWindow));
+        if let Some(log) = &mut mind.log {
+            writeln!(log, "{}", json!({"appears":true})).ok();
+        }
+    }
+}
+
+/// Shows her for the node in `home`, until the desktop or a signal ends it. None where
+/// nothing can draw her.
+pub fn run(home: &Home) -> Option<AppExit> {
+    let mut app = App::new();
+    app.add_plugins(HeadlessPlugins);
+    let renderer = bevy_tasks::block_on(draws::renderer())?;
+    let plugins = rig_tui::window_plugins(None, renderer)
+        .disable::<WinitPlugin>()
+        .disable::<PipelinedRenderingPlugin>();
+    app.add_plugins((plugins, TuiSurfacePlugin, CompanionPlugin(home.clone())));
+    Some(rig_harness::run(app))
+}
+
+/// A person's mouse and keyboard for a test, which stay plugged in. Each line it reads
+/// is a click at a place, a key or a text.
+#[cfg(feature = "companion-trial")]
+pub fn hand() -> Result<(), String> {
+    use std::fs;
+
+    use crate::input::{Button, Input, chord};
+
+    let dir = std::env::temp_dir().join(format!("hand-{}", std::process::id()));
+    fs::create_dir_all(&dir).map_err(|why| why.to_string())?;
+    let hands = system::Host::own().hands(&dir)?;
+    let mut input = Input::new(hands, [1280, 720], None);
+    for line in std::io::stdin().lines().map_while(Result::ok) {
+        match line.split_once(' ') {
+            Some(("click", at)) => {
+                let at: Vec<u32> = at.split(' ').filter_map(|it| it.parse().ok()).collect();
+                let at = <[u32; 2]>::try_from(at).map_err(|_| "no place".to_owned())?;
+                input.click(at, Button::Left, 1)?;
+            }
+            Some(("key", key)) => input.press(&chord(key)?, 50)?,
+            Some(("text", text)) => input.type_text(text, 20)?,
+            _ => return Err("no such thing".to_owned()),
+        }
+        println!("done");
+    }
+    Ok(())
+}
