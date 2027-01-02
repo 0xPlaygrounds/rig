@@ -232,4 +232,5 @@ def main():
     child.wait(15)
 
 
-main()
+if __name__ == '__main__':
+    main()
