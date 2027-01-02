@@ -159,6 +159,9 @@ def asks_the_node():
     # Until the answer is there the form stays, and has the keys.
     expect(frame().locator('.over')).to_have_count(0, timeout=15000)
     has_the_keys('page', 'after a rename')
+    # The rest goes by the names that nobody gave.
+    (a.home/'sessions'/roster()[0]['id']/'name').unlink()
+    expect(tabs().first).to_contain_text('house · new', timeout=15000)
     gone = frame().locator('body').evaluate("() => rig.call('k0', { op: 'commands' }).then(() => 'answered', ({ why }) => why)")
     unknown = frame().locator('body').evaluate("() => rig.call(null, { op: 'unheard of' }).then(() => 'answered', ({ why }) => why)")
     assert (gone, unknown) == ('gone', 'invalid'), (gone, unknown)
