@@ -162,6 +162,10 @@ fn execute(world: &mut World, entity: Entity, command: &SessionCommand) -> Reply
         SessionCommand::Unsent { newest } => {
             Reply::Command(json!({"ok":line::unsent(world, entity, *newest)}))
         }
+        SessionCommand::Status => {
+            let question = questions::number(world, entity);
+            Reply::Command(json!({"ok": super::status::read(world, entity, question)}))
+        }
         SessionCommand::Work => Reply::Command(json!({"ok": super::work::read(world, entity)})),
         SessionCommand::Rename { name, session } => profile::rename(world, entity, name, *session),
         SessionCommand::Picker => pick::show(world, entity),

@@ -188,6 +188,16 @@ await rig.call(target, {op:'model', model:'ollama/qwen3'})
 printf '%s\n' '{"op":"model","effort":"default"}' | rig node json call "$session" "$agent"
 ```
 
+## Status line
+
+Press `…` on the status line for the session, working directory, Rig version,
+full model name and status items that did not fit. The owner supplies the
+same plugin items as the terminal, excluding names hidden by `[status] hide`.
+`await rig.call(target, {op:'status'})` returns `directory`, `version`, the
+open `question` number or null, `hide` and `parts`. Each part has `name`,
+`text`, `side`, `order` and `keep`. The owner sends up to 64 parts with at
+most 1 KiB each and 16 KiB total in names and text.
+
 ## Running work
 
 `await rig.call(target, { op: 'work' })` reads the selected agent's `calls`,

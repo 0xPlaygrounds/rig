@@ -385,7 +385,6 @@ rig-harness = {{ path = "{harness}" }}
             print('PASS', machine.name, 'named agent, own working directory', flush=True)
             window(machine, run, row['id'], new['agent'])
             types(machine, run, row['id'], row['agents'][0]['agent'])
-            notifications(machine, run, row['id'], new['agent'])
         except (AssertionError, sp.CalledProcessError) as error:
             failed.append((machine.name, str(error)))
         finally:

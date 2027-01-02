@@ -84,6 +84,7 @@ pub enum SessionCommand {
     Unsent {
         newest: bool,
     },
+    Status,
     Run {
         line: String,
     },
@@ -131,6 +132,7 @@ impl SessionCommand {
             Self::Unsent { .. } => 2048,
             Self::Work => 64,
             Self::Picker | Self::Choose { .. } | Self::Cancel { .. } => 4,
+            Self::Status => 1024,
             Self::Question | Self::Answer { .. } => 8,
             Self::Rename { .. } | Self::ModelOptions | Self::Model { .. } => 16,
         }
@@ -148,6 +150,7 @@ impl SessionCommand {
                 | Self::Writing
                 | Self::Terminal
                 | Self::Picker
+                | Self::Status
         )
     }
 }

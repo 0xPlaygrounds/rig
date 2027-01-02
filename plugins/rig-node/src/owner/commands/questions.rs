@@ -52,6 +52,11 @@ fn open(world: &mut World, agent: Entity) -> Option<Open> {
     })
 }
 
+pub(super) fn number(world: &mut World, agent: Entity) -> Option<u64> {
+    let question = open(world, agent)?;
+    Some(world.get::<Effect>(question.entity)?.id().as_u64())
+}
+
 pub(super) fn show(world: &mut World, agent: Entity) -> Reply {
     let question = open(world, agent).map(
         |Open {
