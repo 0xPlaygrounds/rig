@@ -1,4 +1,4 @@
-use super::sentences;
+use super::{opening, sentences};
 
 const ANSWER: &str = "\
 ## The *build* is __green__

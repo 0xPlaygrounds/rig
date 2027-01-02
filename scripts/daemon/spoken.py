@@ -235,6 +235,7 @@ def scenario():
     wait(lambda: not any(e for e in log()[-1:] if e['what'] == 'sentence'), 20)
     time.sleep(6)
     pieces = [said_by(e)[1] for e in log()[at:] if e['what'] == 'told' and is_said(e)]
+    print('the same recording, as a whole:', transcribe(LAB / 'jfk.wav'))
     print('A RECORDING WITH PAUSES came in', len(pieces), 'pieces:', pieces)
     check('its pieces are there once', persons(mine)[before:] == pieces, persons(mine)[before:])
 
