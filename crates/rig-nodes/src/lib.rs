@@ -99,6 +99,10 @@ pub enum Op {
     /// The session of the node that can be reached, and its agents. Of the
     /// target only the node matters.
     List,
+    /// As [`Op::List`], with what the status line of each agent says. A build
+    /// that does not know this refuses it, and refuses an [`AgentRow`] with
+    /// more than it knows, so only who asks for it gets it.
+    ListAbout,
     /// The rows above the row `before`, for a reader that stands at `at`.
     Older {
         at: Cursor,
@@ -246,7 +250,7 @@ pub struct AgentRow {
     /// A tool that it runs now, or what it waits for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
-    /// What its status line says besides.
+    /// What its status line says besides, for [`Op::ListAbout`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<About>,
 }

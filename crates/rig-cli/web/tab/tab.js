@@ -219,6 +219,9 @@ let trying = Promise.resolve()
 /** What the page in use can do here. One that is not yet, or no more, can do nothing. */
 const inUse = { asked: (action, page) => { if (page === live) asked(action) }, command: (key, page) => { if (page === live) command(key) }, then: (key, page) => { if (page === live && !menu.hidden) pressed({ key }) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
 
+/** Gives the page the keys, unless the person is in the list of commands or the form. */
+function toPage() { if (menu.hidden && launch.hidden) live?.frame.focus() }
+
 /** Opens what was in use last, or the next one that works. */
 async function first(messages) {
   let problem = new Error('there is none')
@@ -239,7 +242,8 @@ async function first(messages) {
     live = opened
     live.digest = page.digest
     live.frame.className = 'shown'
-    live.frame.focus()
+    live.frame.inert = !menu.hidden
+    toPage()
     if (page !== pages[0]) { say({ use: page.digest }); note(`The last page failed: ${problem.message}`) }
     const cursor = sessionStorage.getItem('cursor')
     sessionStorage.removeItem('cursor')
@@ -476,10 +480,17 @@ function commands(named) {
   ;[finds, chosen, find.value, find.hidden] = [named, 0, '', !named]
   menu.hidden = false
   menu.tabIndex = -1
+  // No page can take the keys from the list, and a click beside it closes it.
+  if (live) live.frame.inert = true
   draw()
   ;(named ? find : menu).focus()
 }
-function shut() { if (menu.hidden) return; menu.hidden = true; live?.frame.focus() }
+function shut() {
+  if (menu.hidden) return
+  menu.hidden = true
+  if (live) live.frame.inert = false
+  toPage()
+}
 function run(one) {
   const why = one[3]?.()
   if (why) { chosen = found().indexOf(one); draw(); return }

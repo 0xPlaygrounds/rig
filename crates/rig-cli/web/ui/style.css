@@ -138,7 +138,7 @@ pre { margin: var(--row) 0; padding: 0 1ch; background: var(--bar); border-left:
   #status button::after { content: ""; position: absolute; inset: -10px -1ch -6px; }
 }
 /* As the terminal does, what matters least goes first. */
-@media (max-width: 66rem) { #talk { display: none; } }
+@media (max-width: 66rem) { #talk span { display: none; } }
 @media (max-width: 56rem) { #others { display: none; } }
 @media (max-width: 40rem) { #effort, #context { display: none; } }
 @media (max-height: 640px) { #fox { width: 116px; height: 108px; margin: -16px auto 8px; } #name { width: 160px; height: 76px; } }

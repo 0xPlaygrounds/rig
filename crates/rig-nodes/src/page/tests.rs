@@ -78,7 +78,7 @@ fn asked(page: &mut Page) -> Request {
     assert_eq!(asks.len(), 1, "{asks:?}");
     asks.into_iter().next().unwrap_or_else(|| Request {
         target: target("none"),
-        op: Op::List,
+        op: Op::ListAbout,
     })
 }
 
@@ -370,7 +370,7 @@ fn what_one_may_not_read_any_more_is_gone_and_ones_own_words_are_not() {
     // It is back, and read from the start.
     page.round();
     let asked = answer(&mut page, listed(&["a"]));
-    assert_eq!(asked.op, Op::List);
+    assert_eq!(asked.op, Op::ListAbout);
     let asked = answer(&mut page, snapshot(1, 0, &["afresh"]));
     assert_eq!(asked.op, Op::Read { after: None });
     assert_eq!(shown(&mut page).1, ["afresh"]);
@@ -577,7 +577,7 @@ fn round(page: &mut Page, agents: &[&str]) -> Vec<Request> {
         }
         for asked in asks {
             match &asked.op {
-                Op::List => page.take(&asked, Ok(listed(agents))),
+                Op::ListAbout => page.take(&asked, Ok(listed(agents))),
                 Op::Read { .. } => page.take(&asked, Ok(snapshot(10, 2, &["c", "d"]))),
                 _ => goes.push(asked),
             }
