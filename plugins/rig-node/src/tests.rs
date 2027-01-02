@@ -25,6 +25,7 @@ mod faults;
 mod killed;
 mod load;
 pub(crate) mod ordinary;
+mod stream;
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct Args {
