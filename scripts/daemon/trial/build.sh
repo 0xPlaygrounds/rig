@@ -13,6 +13,7 @@ cargo build --locked -p rig --no-default-features --features cli --bin rig
 cp target/debug/rig "$trial/"
 printf '[model]\ndefault = "ollama/qwen3"\n' >"$RIG_HOME/settings.toml"
 if test "$3" = nodes; then
+    mkdir -m 700 "$trial/work/third"
     printf '[plugins]\nenable = ["rig_node::RigNodePlugin"]\n' >>"$RIG_HOME/settings.toml"
 fi
 "$trial/rig" build

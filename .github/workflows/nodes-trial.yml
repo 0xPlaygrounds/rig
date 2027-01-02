@@ -8,7 +8,7 @@ permissions:
 env:
   RUSTFLAGS: -Copt-level=0 -Cdebuginfo=0
   CARGO_PROFILE_DEV_DEBUG: '0'
-  NODE_SHA: d948c41a8d72d8ea1db8b96fed304304a8c72d88
+  NODE_SHA: cf2aded7da4a6551b64dc0b14b910e44e153027a
 jobs:
   package:
     if: ${{ !contains(github.event.head_commit.message, '[cost-only]') }}

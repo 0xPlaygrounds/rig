@@ -23,7 +23,7 @@ class Terminal:
         os.set_inheritable(self.fd,False)
         if choose is not None:
             choices=self.until(b'Session number:')
-            choice=re.search(rb'(?m)^([0-9]+): '+re.escape(choose.encode())+rb' ',choices)
+            choice=re.search(rb'(?m)^([0-9]+): '+re.escape(choose.encode())+rb'\r?$',choices)
             assert choice, choices
             os.write(self.fd,choice.group(1)+b'\r')
         self.until(b'qwen3')
