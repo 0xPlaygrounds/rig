@@ -1,8 +1,9 @@
 // The new agent starts on the selected agent's machine, not where the window is.
+import { asked } from './asked.js'
 import { form } from './list.js'
 
 export function create(page) {
-  let active, made
+  let active
   function open() {
     const target = page.target
     if (!target) return page.notice('Choose an agent first.')
@@ -21,12 +22,14 @@ export function create(page) {
     submit.onclick = async () => {
       if (active !== opened || target !== page.target || submit.disabled) return
       submit.disabled = true
+      const still = asked()
       try {
         const reply = await page.call(target, { op: 'create_agent', name: name.value, folder: folder.value })
-        if (active !== opened) return
-        close()
-        made = { target, key: reply.made }
-        mark()
+        page.comes(still, reply.made, panel, stays => {
+          if (active !== opened) return
+          submit.disabled = false
+          if (!stays) close()
+        })
       } catch (why) {
         error.textContent = why.text
         submit.disabled = why.why === 'uncertain'
@@ -36,10 +39,6 @@ export function create(page) {
   }
   function mark() {
     if (active && active.target !== page.target) active.close()
-    if (made?.target !== page.target) made = null
-    if (!made) return
-    const agent = page.agents.find(agent => agent.target === made.key)
-    if (agent) { made = null; page.show(agent) }
   }
   const commands = [{ key: 't', name: 'new agent in this session', group: 'Sessions', does: open }]
   // An older session takes no name or folder. There the window's own command makes a plain one.

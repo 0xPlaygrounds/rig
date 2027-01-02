@@ -15,7 +15,7 @@ use super::lane::{Asked, Lane};
 use super::*;
 use crate::audio::Sounds;
 use crate::echo::EchoCancel;
-use crate::sentence::{Cut, FRAME_MS, Sentences, is_whole};
+use crate::sentence::{Cut, FRAME_MS, Pauses, Sentences, is_whole};
 use crate::sentences::opening;
 use crate::trial::note;
 
@@ -41,6 +41,8 @@ pub enum Event {
     /// Nothing more comes of that call.
     Over(u64),
     Problem(String),
+    /// The microphone is held open, and nobody was heard for so long that nobody can be there.
+    Quiet(u64),
 }
 
 /// A live model thinks for itself, so here only the pipeline hears and speaks. Without it
@@ -60,8 +62,13 @@ fn usable(settings: &VoiceSettings) -> Result<(), String> {
 }
 
 enum Down {
-    Open(u64),
+    /// For as long as somebody holds a key, or else until it is closed.
+    Open(u64, bool),
+    /// Nobody holds it any more, and it goes on.
+    Stays,
     Close,
+    /// Closes it, and forgets what was said.
+    Drop,
     Say {
         answer: u64,
         text: String,
@@ -135,10 +142,22 @@ impl Calls {
         *self.wanted.lock().unwrap_or_else(|e| e.into_inner()) = call;
     }
 
-    /// Opens the microphone for the call of this number, and stops what is spoken.
-    pub fn open(&self, call: u64) {
+    /// Opens the microphone for the call of this number, and stops what is spoken. All that is said while
+    /// it is `held` is one thing. Else each sentence is told as it ends.
+    pub fn open(&self, call: u64, held: bool) {
         self.want(Some(call));
-        let _ = self.down.unbounded_send(Down::Open(call));
+        let _ = self.down.unbounded_send(Down::Open(call, held));
+    }
+
+    /// It was held, and goes on without that.
+    pub fn stays(&self) {
+        let _ = self.down.unbounded_send(Down::Stays);
+    }
+
+    /// Closes the microphone and forgets what was said in this call.
+    pub fn forget(&self) {
+        self.want(None);
+        let _ = self.down.unbounded_send(Down::Drop);
     }
 
     /// Closes the microphone. What was said until then is still told.
@@ -194,6 +213,10 @@ struct Ear {
     /// What is no whole frame yet.
     rest: Vec<i16>,
     sentences: Sentences,
+    /// While it is held, when there was last a sound.
+    sound: Option<Instant>,
+    /// Whether the device has given anything yet.
+    begun: bool,
     cancels: Option<Cancels>,
 }
 
@@ -257,7 +280,7 @@ fn told(call: u64, heard: Transcript) -> Option<Event> {
 }
 
 impl Worker {
-    fn start(&self, call: u64) -> Result<Option<Ear>, String> {
+    fn start(&self, call: u64, held: bool) -> Result<Option<Ear>, String> {
         let wanted = || self.wanted.lock().unwrap_or_else(|e| e.into_inner());
         if *wanted() != Some(call) {
             return Ok(None);
@@ -283,7 +306,16 @@ impl Worker {
             low_pass: LowPass::new(microphone.rate, RATE),
             microphone,
             rest: Vec::new(),
-            sentences: Sentences::new(crate::trial::pauses(), self.gate),
+            sentences: Sentences::new(
+                if held {
+                    Pauses::HELD
+                } else {
+                    crate::trial::pauses()
+                },
+                self.gate,
+            ),
+            sound: held.then(Instant::now),
+            begun: false,
             cancels,
         }))
     }
@@ -311,6 +343,8 @@ impl Worker {
         let sounds = Arc::new(Mutex::new(None::<Sounds>));
         let mut sounded = None::<Instant>;
         let mut paused = false;
+        // Whether it was told that the microphone that is open listens.
+        let mut shows = false;
         let mut used = None::<Instant>;
         let mut warm = None::<Later<()>>;
         loop {
@@ -352,15 +386,14 @@ impl Worker {
             tokio::select! {
                 down = downs.next() => match down {
                     None => return,
-                    Some(Down::Open(call)) => {
+                    Some(Down::Open(call, held)) => {
                         speech = None;
-                        match self.start(call) {
+                        match self.start(call, held) {
                             Ok(Some(open)) => {
-                                ear = Some(open);
+                                (ear, shows) = (Some(open), false);
                                 if used.is_none_or(|used| used.elapsed() > COLD) {
                                     warm = Some(self.warm());
                                 }
-                                (self.tell)(Event::Listens(true));
                             }
                             Ok(None) => (self.tell)(Event::Over(call)),
                             Err(why) => {
@@ -382,6 +415,15 @@ impl Worker {
                         drop(open);
                         (self.tell)(Event::Listens(false));
                         ended.push_back(async move { Some(Event::Over(call)) }.boxed_local());
+                    },
+                    Some(Down::Stays) => if let Some(open) = &mut ear {
+                        open.sound = None;
+                        open.sentences.wait(crate::trial::pauses());
+                    },
+                    Some(Down::Drop) => if let Some(open) = ear.take() {
+                        ahead.forget(&lane);
+                        (self.tell)(Event::Listens(false));
+                        ended.push_back(async move { Some(Event::Over(open.call)) }.boxed_local());
                     },
                     Some(Down::Say { answer: of, .. }) if of <= hushed => {}
                     Some(Down::Say { answer: of, text, done }) => {
@@ -459,6 +501,12 @@ impl Worker {
                         (self.tell)(Event::Problem(why));
                         (self.tell)(Event::Listens(false));
                         ended.push_back(async move { Some(Event::Over(call)) }.boxed_local());
+                    } else if open.begun && !std::mem::replace(&mut shows, true) {
+                        // Only now is anything kept of what is said.
+                        (self.tell)(Event::Listens(true));
+                    } else if open.sound.is_some_and(|sound| sound.elapsed() > LOST) {
+                        open.sound = None;
+                        (self.tell)(Event::Quiet(open.call));
                     }
                 }
             }
@@ -532,12 +580,17 @@ impl Worker {
     ) -> Result<(), String> {
         let (rate, call) = (ear.microphone.rate, ear.call);
         let taken = ear.microphone.take(usize::MAX)?;
+        ear.begun |= !taken.is_empty();
         ear.rest.extend(ear.low_pass.pass(&taken));
         let size = (rate * FRAME_MS / 1_000).max(1) as usize;
         let whole = ear.rest.len() / size * size;
         let frames: Vec<i16> = ear.rest.drain(..whole).collect();
         for frame in frames.chunks_exact(size) {
-            let Some(cut) = ear.sentences.hear(frame) else {
+            let cut = ear.sentences.hear(frame);
+            if ear.sound.is_some() && ear.sentences.is_loud() {
+                ear.sound = Some(Instant::now());
+            }
+            let Some(cut) = cut else {
                 continue;
             };
             let samples = match cut {

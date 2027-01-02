@@ -1,6 +1,7 @@
 // The session chooses the commands. Arguments and replies never enter a draft.
 import { pickers } from './pickers.js'
 
+import { asked } from './asked.js'
 import { form } from './list.js'
 import { patient } from './line.js'
 
@@ -63,20 +64,21 @@ export function sessionCommands(page) {
     done.onclick = dismiss
     async function send() {
       if (target !== page.target || run.disabled || close !== dismiss) return
+      const still = asked()
       run.disabled = line.disabled = true
       output.textContent = 'Running…'
       try {
         const { notices } = await page.call(target, { op: 'run', line: line.value.trim() })
         if (close !== dismiss) return
-        menus.check(target)
+        menus.check(target, still)
         if (!notices.length) return dismiss()
         output.textContent = notices.join('\n')
         run.hidden = true
-        done.focus()
+        page.rest(done)
       } catch (error) {
         if (close !== dismiss) return
         output.textContent = error.text
-        if (error.why !== 'uncertain') { run.disabled = line.disabled = false; line.focus() }
+        if (error.why !== 'uncertain') { run.disabled = line.disabled = false; page.rest(line) }
       }
     }
     run.onclick = send

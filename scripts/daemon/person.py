@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess as sp
 import time
 from playwright.sync_api import expect, sync_playwright
@@ -164,7 +165,6 @@ def another():
     expect(frame().locator('.new-agent')).to_be_visible()
     page.wait_for_timeout(300)
     page.keyboard.press('Enter')
-    page.keyboard.press('Enter')
     expect(frame().locator('.new-agent')).to_have_count(0, timeout=15000)
 
 
@@ -270,6 +270,135 @@ def quits():
     print('PASS /quit asks by name, and ends nothing by itself')
 
 
+def news():
+    """What comes by itself leaves alone what is open: it stays, with its words, its keys and the agent it is for."""
+    press, type_ = page.keyboard.press, page.keyboard.type
+    over = lambda name: frame().locator(f'.over{name}')
+    open_ = [
+        ('the list', lambda: press('Control+b'), lambda: control('Commands'), False),
+        ('the form of a new session', lambda: command('n'), lambda: control('New session'), True),
+        ('the form of a name', lambda: command('r'), lambda: over('.agent-profile'), True),
+        ('the form of a new agent', lambda: command('t'), lambda: over('.new-agent'), True),
+        ('the list of agents', lambda: command('T'), lambda: over('.agent-switch'), True),
+        ('the question', lambda: command('E'), lambda: control('Confirmation').get_by_role('button', name='End the session', exact=True), False),
+    ]
+    told = lambda: frame().locator('#notices').inner_text()
+    writes = lambda: frame().locator('body').evaluate("() => document.activeElement.value ?? ''")
+    wrong = []
+    first, = roster()
+    name = a.home/'sessions'/first['id']/'name'
+    name.write_text('homestead')
+    home = frame().locator('#agents button').filter(has_text='homestead')
+    expect(home).to_be_visible(timeout=15000)
+    for what, opens, where, field in open_:
+        for kind in ('is ready', 'has ended'):
+            known = {row['id'] for row in roster()}
+            rows = tabs().count()
+            held = None
+            if kind == 'is ready':
+                begins('house')
+                # That form is the one that starts it. Any other is open beside it.
+                if what == 'the form of a new session':
+                    expect(tabs()).to_have_count(rows + 1, timeout=90000)
+                    expect(control('New session')).to_be_hidden()
+                    home.click()
+                    continue
+                box().click()
+            else:
+                # It is held still until something is open, as one is that has much to put away.
+                held, = [row['pid'] for row in roster() if row['id'] != first['id']]
+                frame().locator('#agents button').filter(has_not_text='homestead').click()
+                sure = control('Confirmation').get_by_role('button', name='End the session', exact=True)
+                # A busy machine may have to be asked again, and the page says so.
+                for _ in range(5):
+                    command('E')
+                    expect(control('Confirmation')).to_contain_text(re.compile('End the session house|Try again'))
+                    if sure.is_visible():
+                        break
+                    page.wait_for_timeout(1500)
+                expect(control('Confirmation')).to_contain_text('End the session house')
+                os.kill(held, signal.SIGSTOP)
+                sure.click()
+                home.click()
+            opens()
+            try:
+                expect(where()).to_be_visible(timeout=3000)
+                page.wait_for_timeout(200)
+                if field:
+                    type_('ab')
+                    assert writes() == 'ab', f'its field has {writes()!r} before anything came'
+                early = {row['id'] for row in roster()} != known
+                if held:
+                    os.kill(held, signal.SIGCONT)
+                    held = None
+                wait(lambda: {row['id'] for row in roster()} != known, 60)
+                expect(tabs()).to_have_count(rows + (1 if kind == 'is ready' else -1), timeout=10000)
+                page.wait_for_timeout(700)
+                print(f'{what}, {kind}{", which came early" if early else ""}: {shown().inner_text()!r}', flush=True)
+                assert where().is_visible(), 'it is gone'
+                assert home.get_attribute('aria-current') == 'true', f'another agent is in sight: {shown().inner_text()}'
+                if field:
+                    type_('c')
+                    assert writes() == 'abc', f'the next letter is not in it: {writes()!r}'
+                assert box().input_value() == '', f'the message has {box().input_value()!r}'
+            except Exception as why:
+                wrong.append(f'{what}, {kind}: {" ".join(str(why).split())[:160]} | bar {control("Confirmation").inner_text()!r}, notices {told()!r}, rows {tabs().all_inner_texts()}')
+                print('WRONG', wrong[-1], flush=True)
+            if held:
+                os.kill(held, signal.SIGCONT)
+            # Once it is closed the news is told. Beside a question it is told at once, above the line.
+            heard = told()
+            keep = control('Confirmation').get_by_role('button', name='Keep it', exact=True)
+            if keep.count():
+                keep.click()
+            elif where().count() and where().is_visible():
+                press('Escape')
+            expect(where()).to_be_hidden()
+            page.wait_for_timeout(700)
+            if kind == 'is ready' and 'is ready' not in heard + control('Confirmation').inner_text():
+                wrong.append(f'{what}: nobody said that the new one is ready')
+                print('WRONG', wrong[-1], flush=True)
+            home.click()
+            box().fill('')
+            if kind == 'has ended':
+                expect(tabs()).to_have_count(1, timeout=20000)
+    # The form that started one is used for the next before that is ready, opened anew or as it is.
+    (a.work/'my-second-folder').mkdir(exist_ok=True)
+    for anew in (True, False):
+        said, rows = len(requests), tabs().count()
+        box().fill('half a tho')
+        begins('house')
+        if anew:
+            press('Escape')
+            command('n')
+        control('Folder').fill('')
+        type_('my-second-')
+        expect(tabs()).to_have_count(rows + 1, timeout=90000)
+        page.wait_for_timeout(1200)
+        type_('folder')
+        how = 'opened anew' if anew else 'as it is'
+        got = (control('New session').is_visible(), control('Folder').input_value(), home.get_attribute('aria-current'), box().input_value())
+        if got != (True, 'my-second-folder', 'true', 'half a tho'):
+            wrong.append(f'the form of the next session, {how}: {got}')
+            print('WRONG', wrong[-1], flush=True)
+        press('Enter')
+        expect(tabs()).to_have_count(rows + 2, timeout=90000)
+        # This one he waits for.
+        expect(shown()).to_contain_text('my-second-folder', timeout=15000)
+        assert len(requests) == said, requests[said:]
+        home.click()
+        box().fill('')
+        for row in roster():
+            if row['id'] != first['id']:
+                sp.run([a.env['CROSS_RIG'], 'node', 'stop', row['id'], '--yes'], env=a.env, check=True, stdout=sp.DEVNULL)
+        expect(tabs()).to_have_count(1, timeout=20000)
+        if control('Confirmation').is_visible():
+            press('Escape')
+    name.unlink()
+    assert not wrong, wrong
+    print('PASS news that comes by itself leaves a list, a form and a question as they are')
+
+
 def refusals():
     gone = frame().locator('body').evaluate("() => rig.call('k0', { op: 'commands' }).then(() => 'answered', ({ why }) => why)")
     unknown = frame().locator('body').evaluate("() => rig.call(null, { op: 'unheard of' }).then(() => 'answered', ({ why }) => why)")
@@ -346,6 +475,7 @@ def person():
     no_name()
     small('refusals', refusals)
     small('/quit', quits)
+    small('news that comes by itself', news)
 
     first, = roster()
     says('PleaseRun the roof')
@@ -361,8 +491,12 @@ def person():
     except AssertionError as why:
         MISSED.append('the looks while it works')
         print('MISSED the looks while it works |', ' '.join(str(why).split())[:400], flush=True)
-    control('Confirmation').get_by_role('button', name='Keep it', exact=True).click()
-    assert len(roster()) == 1
+    # Esc in the line answers the question before it stops anything.
+    box().click()
+    page.keyboard.press('Escape')
+    expect(control('Confirmation')).to_be_hidden()
+    page.wait_for_timeout(1500)
+    assert [agent['state'] for row in roster() for agent in row['agents']] == ['working'], roster()
     another()
     expect(shown()).to_contain_text('new agent', timeout=15000)
     assert len(roster()) == 1 and len(roster()[0]['agents']) == 2
@@ -484,7 +618,9 @@ def person():
     command('n')
     control('Folder').fill('house')
     control('New session').get_by_role('button', name='Start', exact=True).click()
+    box().click()
     expect(control('New session').locator('output')).to_contain_text('Not started.', timeout=15000)
+    expect(box()).to_be_focused()
     assert control('New session').is_visible()
     settings.write_text(before)
     print('PASS a start that fails says why:', why, control('New session').locator('output').inner_text())
@@ -511,10 +647,20 @@ def picks(first):
     # It is open still, with what it knew while the settings were broken.
     control('Folder').press('Escape')
     expect(control('New session')).to_be_hidden()
+    # The form of the next one hears last that it is there, so that the end of this one is told with it.
+    def late(route):
+        answer = route.fetch()
+        if '"made"' in answer.text():
+            time.sleep(3)
+        route.fulfill(response=answer)
     ends(0)
+    page.route('**/call', late)
     begins('house')
     expect(control('New session')).to_be_hidden(timeout=90000)
+    page.unroute_all(behavior='wait')
     second, = roster()
+    expect(frame().locator('#agents button').filter(has_text='house · new')).to_have_attribute('aria-current', 'true', timeout=15000)
+    expect(control('Confirmation')).not_to_contain_text('Show it')
     wait(lambda: pick()['target']['session'] == second['id'], 10)
     expect(frame().locator('#agents button').first).to_have_attribute('title', re.compile(r'\(fox\)'), timeout=15000)
     expect(frame().locator('#nodes')).not_to_contain_text(gone)

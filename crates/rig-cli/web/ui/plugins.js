@@ -1,7 +1,7 @@
 // Ticks are local until Apply. A build uses the revision returned by the batch, never a later read.
 import { element, finds, keyed, marked, text } from './list.js'
 
-export function plugins(root, { machine, call, current, close, problem }) {
+export function plugins(root, { machine, call, current, close, problem, rest }) {
   const search = element('input', { type: 'search', placeholder: 'Search by what it does', aria: { 'aria-label': 'Search' } })
   const list = element('div', { className: 'rows', role: 'listbox' })
   const availability = text('availability', '')
@@ -114,7 +114,7 @@ export function plugins(root, { machine, call, current, close, problem }) {
       if (current()) problem(error.text)
     } finally {
       saving = false
-      if (current()) { keys.draw(); root.focus() }
+      if (current()) { keys.draw(); rest(root) }
     }
   }
   return read

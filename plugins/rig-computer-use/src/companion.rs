@@ -32,15 +32,15 @@ use serde_json::{Value, json};
 
 use crate::figure::Talk;
 use crate::fox::{Look, Mood};
-use crate::toy::{CanCall, Did, FoxWindow, Hers, Shown, ToySystems};
+use crate::toy::{CanCall, Did, FoxWindow, Hers, KeyName, Shown, ToySystems};
 use crate::{draws, face, system, toy};
 
 /// How long it looks for what became of words, or for an answer, before it gives up.
 const PATIENCE: Duration = Duration::from_secs(60);
 /// How often it looks whether a session that was gone is there.
 const AGAIN: Duration = Duration::from_secs(10);
-/// How long the talk key is down when it is held and not tapped.
-const HOLD: Duration = Duration::from_millis(400);
+/// How long the talk key is down when it is held and not only pressed.
+const HOLD: Duration = Duration::from_millis(300);
 
 /// Whom she is for, as the node has it, and what they are called.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -67,8 +67,12 @@ impl Pick {
 
 /// What hears the person and speaks to them. Each call has a number.
 pub trait Voice: Send + Sync + 'static {
-    /// Opens the microphone, and stops what is spoken.
-    fn open(&self, call: u64);
+    /// Opens the microphone, and stops what is spoken. What is said while it is `held` is one thing.
+    fn open(&self, call: u64, held: bool);
+    /// It was held, and goes on without that.
+    fn stays(&self);
+    /// Closes it, and what was said is for nobody.
+    fn forget(&self);
     /// Closes it. What was said until then is still told.
     fn close(&self);
     /// Speaks what is new of an answer, which is `text` so far.
@@ -86,6 +90,8 @@ pub enum Heard {
     },
     /// Nothing more comes of that call.
     Over(u64),
+    /// It is held, and there was no sound for so long that the release must be lost.
+    Quiet(u64),
     Problem(String),
 }
 
@@ -130,6 +136,10 @@ enum News {
     Heard(Heard),
     /// `rig-companion talk`.
     Pressed,
+    /// The talk key, by a command of the desktop.
+    Key(TalkKey),
+    /// The screen is locked, or the computer goes to sleep: nobody is there to be heard.
+    Locked,
     /// What became of words, or of a wish. Always told.
     Told(String),
     /// Words are on their way, or not any more.
@@ -437,6 +447,11 @@ struct Mind {
     listens: bool,
     /// Since when the talk key is down, if that opened it.
     since: Option<Instant>,
+    /// Whether there was something to end as it went down, and whether that was an open microphone.
+    ends: bool,
+    was_open: bool,
+    /// Whether a short press opens the microphone until the next one.
+    toggles: bool,
     /// How many calls and words there were.
     count: u64,
     /// The words whose answer is spoken.
@@ -502,7 +517,48 @@ impl Mind {
         (self.call, self.since, self.aloud) = (Some(self.count), down, None);
         self.calls.insert(self.count, self.pick.clone());
         self.said = None;
-        voice.open(self.count);
+        voice.open(self.count, down.is_some());
+    }
+
+    /// Follows the talk key as its setting has it: she listens for as long as it is down, and a short
+    /// press ends what goes on, or opens the microphone until the next one.
+    fn follow(&mut self, key: TalkKey, there: bool, name: Option<&str>) {
+        match key {
+            TalkKey::Down(at) => {
+                self.ends = self.call.is_some() || self.aloud.is_some();
+                self.was_open = self.call.is_some();
+                match self.was_open && !self.toggles {
+                    true => self.since = Some(at),
+                    false => self.press(there, Some(at)),
+                }
+            }
+            TalkKey::Up(at) => {
+                let Some(since) = self.since.take() else {
+                    return;
+                };
+                if self.was_open || at.duration_since(since) >= HOLD {
+                    self.hang_up();
+                } else if self.toggles {
+                    self.stays_open();
+                } else if self.call.take().is_some() {
+                    if let Some(voice) = &self.voice {
+                        voice.forget();
+                    }
+                    if !self.ends {
+                        let key = name.unwrap_or("the key");
+                        self.said = Some(format!("Hold {key} while you speak."));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The call goes on without anything that is held.
+    fn stays_open(&mut self) {
+        self.since = None;
+        if let Some(voice) = self.voice.as_ref().filter(|_| self.call.is_some()) {
+            voice.stays();
+        }
     }
 
     fn hang_up(&mut self) {
@@ -560,7 +616,22 @@ impl Mind {
 
     fn hears(&mut self, wake: &Wake, heard: Heard) {
         match heard {
-            Heard::Listens(open) => self.listens = open,
+            Heard::Listens(open) => {
+                if let Some(since) = self.since.filter(|_| open) {
+                    let after = since.elapsed().as_millis();
+                    bevy_log::info!(
+                        "voice: what is said is kept from {after} ms after the key went down"
+                    );
+                }
+                self.listens = open;
+            }
+            Heard::Quiet(call) => {
+                if self.call == Some(call) {
+                    self.hang_up();
+                    self.said =
+                        Some("I heard nothing for a while, so I stopped listening.".to_owned());
+                }
+            }
             Heard::Said { call, text } => {
                 if let Some(to) = self.calls.get(&call).cloned() {
                     self.said = None;
@@ -621,6 +692,7 @@ fn see(
     wake: Res<Wake>,
     mut shown: ResMut<Shown>,
     mut hers: ResMut<Hers>,
+    key_name: Res<KeyName>,
 ) {
     let mind = &mut *mind;
     let there = !there.is_empty();
@@ -628,17 +700,9 @@ fn see(
         // Nobody could see that the microphone is open.
         mind.hang_up();
     }
+    let name = key_name.0.as_deref();
     for key in keys.read() {
-        match *key {
-            TalkKey::Down(at) => mind.press(there, Some(at)),
-            // Held, it is for as long as that. Tapped, until the next.
-            TalkKey::Up(at) => {
-                let held = mind.since.take().map(|since| at.duration_since(since));
-                if held.is_some_and(|held| held >= HOLD) {
-                    mind.hang_up();
-                }
-            }
-        }
+        mind.follow(*key, there, name);
     }
     let news: Vec<_> = match mind.news.get_mut() {
         Ok(news) => news.try_iter().collect(),
@@ -682,6 +746,8 @@ fn see(
             }
             News::Heard(heard) => mind.hears(&wake, heard),
             News::Pressed => mind.press(there, None),
+            News::Key(key) => mind.follow(key, there, name),
+            News::Locked => mind.hang_up(),
             News::Told(said) => mind.said = Some(said),
             News::Busy(true) => mind.busy += 1,
             News::Busy(false) => mind.busy = mind.busy.saturating_sub(1),
@@ -703,7 +769,7 @@ fn see(
             // While she listens that is the way to close the microphone, and no more.
             Did::Called if mind.call.is_some() => mind.hang_up(),
             Did::Called => mind.line = Some(mind.pick.clone()),
-            Did::Stays => mind.since = None,
+            Did::Stays => mind.stays_open(),
             Did::Wrote(text) => {
                 let (to, text) = (mind.line.take(), text.as_deref().map(str::trim));
                 mind.said = None;
@@ -750,16 +816,16 @@ fn door(home: &Home) -> PathBuf {
     home.node().join("companion.sock")
 }
 
-/// Presses the talk key of the companion that is there.
+/// Does `what` with the talk key of the companion that is there: `talk`, or `down` and `up`.
 ///
 /// # Errors
 /// When there is none.
-pub fn press(home: &Home) -> std::io::Result<()> {
-    UnixStream::connect(door(home))?.write_all(b"talk\n")
+pub fn press(home: &Home, what: &str) -> std::io::Result<()> {
+    UnixStream::connect(door(home))?.write_all(format!("{what}\n").as_bytes())
 }
 
 /// Tells of each press.
-fn open_door(home: &Home, pressed: impl Fn() + Send + 'static) {
+fn open_door(home: &Home, pressed: impl Fn(&str) + Send + 'static) {
     let path = door(home);
     // That of one that is gone, as this one has the fox's place.
     std::fs::remove_file(&path).ok();
@@ -772,8 +838,9 @@ fn open_door(home: &Home, pressed: impl Fn() + Send + 'static) {
             stream.set_read_timeout(Some(Duration::from_secs(1))).ok();
             let mut said = String::new();
             let read = BufReader::new(stream).read_line(&mut said);
-            if read.is_ok() && said == "talk\n" {
-                pressed();
+            let said = said.trim_end();
+            if read.is_ok() && ["talk", "down", "up"].contains(&said) {
+                pressed(said);
             }
         }
     });
@@ -782,7 +849,8 @@ fn open_door(home: &Home, pressed: impl Fn() + Send + 'static) {
 /// Gives what hears and speaks, which tells by what it is given.
 type Opens = Box<dyn FnOnce(Box<dyn Fn(Heard) + Send>) -> Result<Box<dyn Voice>, String> + Send>;
 
-struct CompanionPlugin(Home, Mutex<Option<Opens>>);
+/// And whether a short press of the talk key opens the microphone until the next one.
+struct CompanionPlugin(Home, Mutex<Option<Opens>>, bool);
 
 impl Plugin for CompanionPlugin {
     fn build(&self, _: &mut App) {}
@@ -827,6 +895,9 @@ impl Plugin for CompanionPlugin {
             looking: Arc::default(),
             listens: false,
             since: None,
+            ends: false,
+            was_open: false,
+            toggles: self.2,
             count: 0,
             aloud: None,
             log: log.and_then(|path| File::options().create(true).append(true).open(path).ok()),
@@ -850,8 +921,18 @@ impl Plugin for CompanionPlugin {
                 }
             };
             let (pressed, wakes) = (tell.clone(), wake.clone());
-            open_door(&home, move || {
-                pressed.send(News::Pressed).ok();
+            open_door(&home, move |what| {
+                let news = match what {
+                    "down" => News::Key(TalkKey::Down(Instant::now())),
+                    "up" => News::Key(TalkKey::Up(Instant::now())),
+                    _ => News::Pressed,
+                };
+                pressed.send(news).ok();
+                wakes.wake();
+            });
+            let (locked, wakes) = (tell.clone(), wake.clone());
+            crate::linux::toy::tell_locks(move || {
+                locked.send(News::Locked).ok();
                 wakes.wake();
             });
             follow(&node, &|news| {
@@ -875,10 +956,12 @@ fn appear(mut mind: ResMut<Mind>, mut there: Local<bool>, mut commands: Commands
     }
 }
 
-/// Shows her for the node in `home`, until the desktop or a signal ends it, with what
-/// `opens` gives to hear and speak with. None where nothing can draw her.
+/// Shows her for the node in `home`, until the desktop or a signal ends it. With `toggles` a short press
+/// of the talk key opens the microphone until the next one. She hears
+/// and speaks with what `opens` gives. None where nothing can draw her.
 pub fn run(
     home: &Home,
+    toggles: bool,
     opens: impl FnOnce(Box<dyn Fn(Heard) + Send>) -> Result<Box<dyn Voice>, String> + Send + 'static,
 ) -> Option<AppExit> {
     let mut app = App::new();
@@ -893,7 +976,7 @@ pub fn run(
     app.add_plugins((
         plugins,
         TuiSurfacePlugin,
-        CompanionPlugin(home.clone(), Mutex::new(Some(Box::new(opens)))),
+        CompanionPlugin(home.clone(), Mutex::new(Some(Box::new(opens))), toggles),
     ));
     // A signal. There is no session here whose calls would have to end first.
     app.add_observer(|_: On<Exit>, mut exits: MessageWriter<AppExit>| {

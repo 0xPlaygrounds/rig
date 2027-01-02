@@ -1,4 +1,6 @@
 // A workspace belongs to the session, and only its current attachment may take input.
+import { asked } from './asked.js'
+
 export function terminal(page) {
   let current, timer, panel, token
   function hide() {
@@ -11,19 +13,20 @@ export function terminal(page) {
     hide()
     refresh()
   }
-  function refresh() {
+  function refresh(still = asked()) {
     clearTimeout(timer)
     token = null
-    if (current && page.call) read(current)
+    if (current && page.call) read(current, still)
   }
-  async function read(target) {
+  async function read(target, still) {
     const request = token = page.call(target, { op: 'terminal' })
     try {
       const { terminal } = await request
       if (request !== token || target !== page.target) return
       if (panel?.id !== terminal?.id) {
+        const inside = panel?.root.contains(document.activeElement)
         hide()
-        if (terminal) show(target, terminal)
+        if (terminal) show(target, terminal, inside || still())
       }
       if (panel && panel.screen.textContent !== terminal.text) panel.screen.textContent = terminal.text
     } catch (reason) {
@@ -31,15 +34,15 @@ export function terminal(page) {
       if (reason.why === 'refused' || reason.why === 'invalid') return hide()
       if (panel) page.notice(reason.text)
     }
-    timer = setTimeout(() => read(target), panel ? 150 : 1500)
+    timer = setTimeout(() => read(target, still), panel ? 150 : 1500)
   }
-  function show(target, { id, name }) {
+  function show(target, { id, name }, takes) {
     const root = page.row('held-terminal', '')
     const screen = page.row('output', '')
     root.tabIndex = 0
     root.append(page.row('title', `${name} · Ctrl+B W to detach`), screen)
     const remove = page.over(root)
-    const here = panel = { id, screen, remove() { observer.disconnect(); remove() } }
+    const here = panel = { id, root, screen, remove() { observer.disconnect(); remove() } }
     here.prefix = () => send({ op: 'terminal_key', key: 'ctrl+b' })
     let queue = Promise.resolve()
     function send(fields) {
@@ -77,18 +80,19 @@ export function terminal(page) {
       event.preventDefault()
       send({ op: 'terminal_paste', text: event.clipboardData.getData('text/plain') })
     }
-    root.focus()
+    if (takes) root.focus()
   }
   async function run(action) {
     const target = page.target
     if (!target) return page.notice('Choose an agent first.')
     if (page.tooOld()) return
+    const still = asked()
     try {
       const { notices } = await page.call(target, { op: 'run', line: `/workspace ${action}` })
       if (target !== page.target) return
-      if (action === 'pick') page.checkPicker(target)
+      if (action === 'pick') page.checkPicker(target, still)
       for (const note of notices) page.notice(note)
-      refresh()
+      refresh(still)
     } catch (reason) { if (target === page.target) page.notice(reason.text) }
   }
   return { mark, hearPrefix() { panel?.prefix() }, commands: [

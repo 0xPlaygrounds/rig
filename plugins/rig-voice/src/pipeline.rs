@@ -31,7 +31,9 @@ use serde::Deserialize;
 
 use crate::audio::{self, Device, LowPass};
 use crate::engine::Provider;
+use crate::plugin::Talk;
 use crate::plugin::{VoiceSettings, VoiceWanted, api_key, report};
+use crate::sentence::is_heard;
 use crate::sentences::sentences;
 use rig_basics::orchestrator::{Spoken, TalkKey};
 
@@ -80,8 +82,11 @@ pub struct TtsSettings {
 const RATE: u32 = 24_000;
 /// 10 ms at [`RATE`], in bytes: whole samples at the rates speakers have.
 const BLOCK: usize = 480;
-/// How long the key is down, at least, for letting go of it to end what it began.
-const HOLD: Duration = Duration::from_millis(400);
+/// How long the key is down, at least, for that to be no mere press.
+pub(crate) const HOLD: Duration = Duration::from_millis(300);
+/// After this long without a sound nobody holds the key any more, whatever it says: its release can be
+/// lost, as when the screen is locked.
+pub(crate) const LOST: Duration = Duration::from_secs(20);
 /// How often the microphone is read and the speaker asked if it is done.
 const POLL: Duration = Duration::from_millis(50);
 /// What the speaker's own buffer may still hold once its queue is empty.
@@ -126,8 +131,11 @@ pub(crate) enum Doing {
 
 enum Down {
     /// The number of this recording, and whom the person speaks to in it.
-    Record(u32, Companion),
+    /// It is held if a key is down for it.
+    Record(u32, Companion, bool),
     Transcribe,
+    /// Forgets what was recorded.
+    Drop,
     Say(String),
     Hush,
 }
@@ -139,6 +147,8 @@ enum Up {
     Heard(Companion, Result<String, String>),
     /// The microphone does not record, in the recording of this number.
     Deaf(u32, String),
+    /// The recording of this number is over by itself, and what was said comes as ever.
+    Lost(u32),
     Problem(String),
 }
 
@@ -167,6 +177,10 @@ pub(crate) struct Pipeline {
     recording: bool,
     /// When it went down for that, until it is up.
     since: Option<Instant>,
+    /// Whether there was something to end as it went down: a recording, or speech.
+    ends: bool,
+    /// Whether it records without a key that is held.
+    opened: bool,
     /// How often it was, which tells a late failure from one of now.
     records: u32,
     mute: bool,
@@ -221,31 +235,67 @@ impl Pipeline {
         }
     }
 
-    /// Follows the key: held, it records until it is up; tapped, until it is tapped again.
-    pub(crate) fn follow(&mut self, key: TalkKey) {
+    /// Follows the key as its setting has it. Held, it records until it is up. A short press ends what
+    /// goes on, and with [`Talk::Toggle`] it opens the microphone until the next. Whether the person is
+    /// to be told that they have to hold it.
+    pub(crate) fn follow(&mut self, key: TalkKey, talk: Talk) -> bool {
+        if talk == Talk::Hold {
+            return self.follow_held(key);
+        }
         match key {
             TalkKey::Down(at) => {
-                self.press();
+                self.press(false);
                 self.since = self.recording.then_some(at);
             }
             TalkKey::Up(at) => {
                 let held = self.since.take().map(|since| at.duration_since(since));
                 if self.recording && held.is_some_and(|held| held >= HOLD) {
-                    self.press();
+                    self.press(false);
                 }
+            }
+        }
+        false
+    }
+
+    fn follow_held(&mut self, key: TalkKey) -> bool {
+        match key {
+            TalkKey::Down(at) => {
+                let speaks = self.reply.is_some() || self.doing == Doing::Speaking;
+                let recorded = self.recording;
+                self.ends = recorded || speaks;
+                if !recorded {
+                    self.press(true);
+                }
+                self.since = Some(at);
+                false
+            }
+            TalkKey::Up(at) => {
+                let Some(since) = self.since.take().filter(|_| self.recording) else {
+                    return false;
+                };
+                let was_open = self.ends && self.opened;
+                if was_open || at.duration_since(since) >= HOLD {
+                    self.press(false);
+                    return false;
+                }
+                self.recording = false;
+                self.send(Down::Drop);
+                !self.ends
             }
         }
     }
 
     /// Starts to record, or ends it and sends what was said.
-    pub(crate) fn press(&mut self) {
+    /// While it is `held` only a sound keeps it open.
+    pub(crate) fn press(&mut self, held: bool) {
         self.recording = !self.recording;
+        self.opened = self.recording && !held;
         if self.recording {
             (self.finishing, self.wanted) = (false, true);
             self.hush();
             self.records += 1;
             self.open += 1;
-            self.send(Down::Record(self.records, self.picked.clone()));
+            self.send(Down::Record(self.records, self.picked.clone(), held));
         } else {
             self.send(Down::Transcribe);
         }
@@ -271,10 +321,10 @@ impl Pipeline {
     fn send(&self, down: Down) {
         if let Some(line) = &self.line {
             match &down {
-                Down::Record(number, _) => {
+                Down::Record(number, ..) => {
                     *line.recording.lock().unwrap_or_else(|e| e.into_inner()) = Some(*number)
                 }
-                Down::Transcribe => {
+                Down::Transcribe | Down::Drop => {
                     *line.recording.lock().unwrap_or_else(|e| e.into_inner()) = None
                 }
                 _ => {}
@@ -364,7 +414,12 @@ pub(crate) fn open(world: &mut World, me: Entity, settings: &VoiceSettings) -> R
     });
     // The key that turned voice on also starts to record.
     if pipeline.recording {
-        pipeline.send(Down::Record(pipeline.records, pipeline.picked.clone()));
+        let held = !pipeline.opened;
+        pipeline.send(Down::Record(
+            pipeline.records,
+            pipeline.picked.clone(),
+            held,
+        ));
     }
     Ok(())
 }
@@ -490,6 +545,17 @@ fn pump(world: &mut World) {
                 pipeline.recording &= pipeline.records != number;
                 report(world, &why);
             }
+            Up::Lost(number) => {
+                let mut pipeline = world.resource_mut::<Pipeline>();
+                if pipeline.records == number {
+                    (pipeline.recording, pipeline.since) = (false, None);
+                }
+                let why = format!(
+                    "nothing was heard for {} s, so the microphone is closed",
+                    LOST.as_secs()
+                );
+                report(world, &why);
+            }
             Up::Problem(why) => report(world, &why),
         }
     }
@@ -528,7 +594,7 @@ pub(crate) fn turn(
         // leaves, and once they are back it waits for the key.
         wanted.open = false;
         if companion.is_33() && pipeline.recording {
-            pipeline.press();
+            pipeline.press(false);
         }
     }
     // What was said so far still goes to the agent before.
@@ -539,6 +605,8 @@ pub(crate) fn turn(
 fn hear(world: &mut World, to: Companion, heard: Result<String, String>) {
     let text = match &heard {
         Ok(text) => text.trim(),
+        // Dropped: a short press says nothing.
+        Err(why) if why.is_empty() => return,
         Err(why) => {
             let to = to.partner();
             let to = to.map(|to| format!("what you said to {}: ", to.name));
@@ -708,6 +776,8 @@ struct Recording {
     low_pass: LowPass,
     samples: Vec<i16>,
     rate: u32,
+    /// When there was last a sound in it, if a key is held for it.
+    sound: Option<Instant>,
 }
 
 impl Recording {
@@ -715,13 +785,30 @@ impl Recording {
     fn take(&mut self) -> Result<(), String> {
         if let Some(microphone) = &self.microphone {
             let taken = microphone.take(usize::MAX)?;
-            self.samples.extend(self.low_pass.pass(&taken));
+            let taken = self.low_pass.pass(&taken);
+            if self.sound.is_some() && is_heard(&taken) {
+                self.sound = Some(Instant::now());
+            }
+            self.samples.extend(taken);
         }
         Ok(())
     }
 }
 
 impl Worker {
+    /// What is said in a recording that is over.
+    fn hears(&self, mut recording: Recording) -> LocalBoxFuture<'static, Up> {
+        // What it took before a failure is still sent.
+        let _ = recording.take();
+        let samples = audio::resample(&recording.samples, recording.rate, RATE);
+        let to = recording.to;
+        if samples.is_empty() {
+            return std::future::ready(Up::Heard(to, Ok(String::new()))).boxed_local();
+        }
+        let text = transcribe(&self.stt, &self.hears, &samples, RATE);
+        text.map(move |text| Up::Heard(to, text)).boxed_local()
+    }
+
     /// Works until the other side is dropped.
     async fn run(self, mut downs: UnboundedReceiver<Down>) {
         let mut recording = None::<Recording>;
@@ -754,7 +841,7 @@ impl Worker {
             tokio::select! {
                 down = downs.next() => match down {
                     None => return,
-                    Some(Down::Record(number, to)) => {
+                    Some(Down::Record(number, to, held)) => {
                         (speech, failed) = (None, false);
                         if *self.wanted.lock().unwrap_or_else(|e| e.into_inner()) != Some(number) {
                             (self.tell)(Up::Heard(to, Ok(String::new())));
@@ -777,21 +864,16 @@ impl Worker {
                                 low_pass: LowPass::new(microphone.rate, RATE),
                                 microphone: Some(microphone),
                                 samples: Vec::new(),
+                                sound: held.then(Instant::now),
                             }),
                             Err(why) => (self.tell)(Up::Deaf(number, format!("cannot record: {why}"))),
                         }
                     }
-                    Some(Down::Transcribe) => if let Some(mut recording) = recording.take() {
-                        // What it took before a failure is still sent.
-                        let _ = recording.take();
-                        let samples = audio::resample(&recording.samples, recording.rate, RATE);
-                        let to = recording.to;
-                        if samples.is_empty() {
-                            (self.tell)(Up::Heard(to, Ok(String::new())));
-                            continue;
-                        }
-                        let text = transcribe(&self.stt, &self.hears, &samples, RATE);
-                        heard.push_back(text.map(move |text| Up::Heard(to, text)).boxed_local());
+                    Some(Down::Transcribe) => if let Some(recording) = recording.take() {
+                        heard.push_back(self.hears(recording));
+                    },
+                    Some(Down::Drop) => if let Some(recording) = recording.take() {
+                        (self.tell)(Up::Heard(recording.to, Err(String::new())));
                     },
                     Some(Down::Say(text)) => if !failed {
                         let (say, _) = speech.get_or_insert_with(|| {
@@ -818,6 +900,11 @@ impl Worker {
                         let number = now.number;
                         recording = None;
                         (self.tell)(Up::Deaf(number, why));
+                    } else if now.sound.is_some_and(|sound| sound.elapsed() > LOST) {
+                        if let Some(lost) = recording.take() {
+                            (self.tell)(Up::Lost(lost.number));
+                            heard.push_back(self.hears(lost));
+                        }
                     } else if now.samples.len() > LONGEST * now.rate as usize
                         && now.microphone.take().is_some()
                     {

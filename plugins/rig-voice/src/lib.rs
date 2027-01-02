@@ -14,4 +14,4 @@ pub mod trace;
 mod trial;
 
 pub use pipeline::{SttSettings, TtsSettings, call};
-pub use plugin::{VoicePlugin, VoiceSettings, VoiceWanted};
+pub use plugin::{Talk, VoicePlugin, VoiceSettings, VoiceWanted};

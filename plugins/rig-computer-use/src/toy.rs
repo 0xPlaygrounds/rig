@@ -72,6 +72,10 @@ pub struct Shown(pub Look);
 #[derive(Resource, Debug, Default)]
 pub struct CanCall;
 
+/// What the person calls the key to talk, where the desktop tells it.
+#[derive(Resource, Debug, Clone, PartialEq, Eq, Default)]
+pub struct KeyName(pub Option<String>);
+
 /// Where her window takes the mouse, in logical pixels from its top left. Clicks elsewhere reach what
 /// is under it. Set by `toy::body` alone.
 #[derive(Component, Debug, Clone, PartialEq, Default)]
