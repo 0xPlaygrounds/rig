@@ -47,6 +47,7 @@ fn session(store: &MemoryStore, fresh: bool) -> (App, Receiver<()>) {
 
 /// Gives `agent` every set of tools, as its person does.
 fn give_controls(app: &mut App, agent: Entity) {
+    app.insert_resource(orchestrator::Screen);
     for set in ["agents", "rig", "screen"] {
         let line = format!("controls {set} on");
         app.world_mut().trigger(RunCommand::new(agent, line));

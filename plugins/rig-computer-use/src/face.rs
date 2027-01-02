@@ -543,7 +543,7 @@ fn hand_on(
         commands.spawn(words);
         return;
     }
-    let Some(agent) = to.near(&agents) else {
+    let Some(agent) = to.near(agents) else {
         return;
     };
     face.here = face.picked.is_still(&to);
@@ -566,7 +566,7 @@ fn said_elsewhere(
     if let Ok((message, to, spoken)) = messages.get(delivered.entity)
         && message.author.kind == AuthorKind::User
         && face.picked.is_33()
-        && face.picked.near(&agents) == Some(to.0)
+        && face.picked.near(agents) == Some(to.0)
     {
         face.here = spoken;
         face.said = None;
@@ -586,7 +586,7 @@ fn say_answer(
         return;
     }
     let answer = match outcome {
-        _ if face.picked.near(&agents) != Some(of.0) => None,
+        _ if face.picked.near(agents) != Some(of.0) => None,
         TurnOutcome::Answered(message) => message.final_answer(),
         TurnOutcome::Failed(failure) => Some(failure.why().to_owned()),
         TurnOutcome::Stopped(_) => None,
@@ -604,7 +604,7 @@ fn say_questions(
     agents: Query<(Entity, &AgentId), With<Agent>>,
     mut face: ResMut<Face>,
 ) {
-    let me = face.picked.near(&agents);
+    let me = face.picked.near(agents);
     let mut open = asks.iter().filter(|(_, _, of, _)| Some(of.0) == me);
     let open = open.find(|(.., decision)| !decision.is_decided());
     let asks = open.map(|(id, ask, ..)| (id, format!("{}\n\n{}", ask.title, ask.body)));
@@ -645,7 +645,7 @@ fn show(
     mut shown: ResMut<Shown>,
 ) {
     face.listening = listening.0.clone();
-    let near = face.picked.near(&agents);
+    let near = face.picked.near(agents);
     let activity = near.and_then(|agent| activities.get(agent).ok());
     let waits = |(words, reply): (&Words, &Reply)| face.picked.has_begun(words) && !reply.is_over();
     let busy = match face.picked.is_33() {

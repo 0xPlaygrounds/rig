@@ -55,9 +55,15 @@ fn an_unknown_provider_opens_nothing_and_is_named() {
         std::fs::write(file, r#"{"key":"none"}"#).expect("a key");
     }
     let boss = |app: &mut App| {
-        spawn_root(app.world_mut(), AgentId("orchestrator".into()));
+        let world = app.world_mut();
+        spawn_root(world, AgentId("orchestrator".into()));
+        // As the next frame does, which here would take the terminal.
+        world.run_schedule(First);
+        let picked = world.resource::<Companion>().clone();
+        world.resource_mut::<Pipeline>().picked = picked;
     };
     let (mut app, _) = started(clip(Some("gemni")));
+    boss(&mut app);
     app.world_mut().resource_mut::<VoiceWanted>().open = true;
     reconcile(app.world_mut());
     assert!(app.world().resource::<Live>().session.is_none());
@@ -70,10 +76,10 @@ fn an_unknown_provider_opens_nothing_and_is_named() {
         app.insert_resource(RigHome(home.clone()));
         app.world_mut().resource_mut::<VoiceWanted>().open = true;
         reconcile(app.world_mut());
-        // There is nobody to call without 33.
+        // There is nobody to call without an agent.
         assert!(app.world().resource::<Live>().session.is_none());
         let said = notices(&mut app);
-        assert!(said.contains("agent 33"), "{said}");
+        assert!(said.contains("no agent to talk to"), "{said}");
 
         boss(&mut app);
         app.world_mut().resource_mut::<VoiceWanted>().open = true;

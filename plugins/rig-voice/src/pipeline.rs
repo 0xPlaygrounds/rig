@@ -564,7 +564,7 @@ fn on_delivered(
 ) {
     if let Ok((message, to, spoken)) = messages.get(delivered.entity)
         && message.author.kind == AuthorKind::User
-        && pipeline.picked.near(&agents) == Some(to.0)
+        && pipeline.picked.near(agents) == Some(to.0)
     {
         pipeline.aloud = spoken;
     }
@@ -576,7 +576,7 @@ fn on_stop(
     agents: Query<(Entity, &AgentId), With<Agent>>,
     mut pipeline: ResMut<Pipeline>,
 ) {
-    if pipeline.picked.near(&agents) == Some(stop.event_target()) {
+    if pipeline.picked.near(agents) == Some(stop.event_target()) {
         pipeline.hush();
     }
 }
@@ -599,7 +599,7 @@ fn read_aloud(
     if !pipeline.picked.is_33() {
         return deltas.clear();
     }
-    let near = pipeline.picked.near(&agents);
+    let near = pipeline.picked.near(agents);
     for StreamDelta { effect, event, .. } in deltas.read() {
         let ours = calls.get(*effect).is_ok_and(|(of, _)| near == Some(of.0));
         if !ours || !pipeline.is_open() {
