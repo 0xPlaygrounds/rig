@@ -143,30 +143,7 @@ pub(super) fn choose(launch: &Launch, name: Option<&str>) -> Result<ExitCode, Bo
     super::ensure(launch)?;
     let home = launch.home();
     let rows = super::sessions(&home)?;
-    if rows.is_empty() {
-        return Err("no live sessions; run rig to start one".into());
-    }
-    let row = if let Some(name) = name {
-        let id = if rows.iter().any(|row| row.id == name) {
-            name.to_owned()
-        } else {
-            home.find(name)?.to_string()
-        };
-        rows.iter()
-            .find(|row| row.id == id)
-            .ok_or("session is not running")?
-    } else {
-        for (i, row) in rows.iter().enumerate() {
-            let name = home.session(&row.id.parse()?).name()?.unwrap_or_default();
-            eprintln!("{}: {} {}", i + 1, row.id, name.escape_default());
-        }
-        eprint!("Session number: ");
-        std::io::stderr().flush()?;
-        let mut line = String::new();
-        std::io::stdin().read_line(&mut line)?;
-        rows.get(line.trim().parse::<usize>()?.wrapping_sub(1))
-            .ok_or("no such session")?
-    };
+    let row = select(&rows, name)?;
     let layout = HoldLayout::new(home.root()).launcher();
     let held = Held::contact(&layout, &row.incarnation)?.ok_or("session has no held view")?;
     if let Some(display) = &held.desktop {
@@ -202,4 +179,36 @@ fn show(
         }
         Err(why) => Err(why.into()),
     }
+}
+
+pub(super) fn select<'a>(
+    rows: &'a [rig_nodes::SessionRow],
+    name: Option<&str>,
+) -> Result<&'a rig_nodes::SessionRow, Box<dyn Error>> {
+    if rows.is_empty() {
+        return Err("no live sessions; run rig to start one".into());
+    }
+    let row = if let Some(name) = name {
+        if let Some(row) = rows.iter().find(|row| row.id == name) {
+            return Ok(row);
+        }
+        let mut matches = rows.iter().filter(|row| row.name.as_deref() == Some(name));
+        let row = matches.next().ok_or("session is not running")?;
+        if matches.next().is_some() {
+            return Err("several sessions have that name; use an ID".into());
+        }
+        row
+    } else {
+        for (i, row) in rows.iter().enumerate() {
+            let name = row.name.as_deref().unwrap_or_default();
+            eprintln!("{}: {} {}", i + 1, row.id, name.escape_default());
+        }
+        eprint!("Session number: ");
+        std::io::stderr().flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        rows.get(line.trim().parse::<usize>()?.wrapping_sub(1))
+            .ok_or("no such session")?
+    };
+    Ok(row)
 }

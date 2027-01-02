@@ -949,6 +949,7 @@ fn a_second_session_with_the_same_agent_id_does_not_replace_the_first() {
     let mut page = Page::default();
     page.machines(machine("n"));
     let session = |name: &str| crate::SessionRow {
+        name: None,
         id: name.into(),
         start: name.into(),
         incarnation: name.into(),

@@ -117,6 +117,7 @@ impl Running {
                 return;
             };
             let row = SessionRow {
+                name: None,
                 id: session,
                 agents,
                 pid: 1,

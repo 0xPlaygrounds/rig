@@ -162,6 +162,11 @@ impl Desk {
             .map(|owner| (owner.row.clone(), owner.queue.clone()))
             .collect();
         futures::future::join_all(owners.into_iter().map(|(mut row, queue)| async move {
+            row.name = row
+                .id
+                .parse()
+                .ok()
+                .and_then(|id| self.launcher.home().session(&id).name().ok().flatten());
             let target = Target {
                 node: self.node.id(),
                 session: row.id.clone(),

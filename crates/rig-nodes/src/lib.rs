@@ -242,6 +242,9 @@ pub enum AgentState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRow {
     pub id: String,
+    /// The current `/name` on the machine that owns the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub start: String,
     pub incarnation: String,
     pub pid: u32,
