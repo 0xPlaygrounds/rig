@@ -486,6 +486,23 @@ function submit(whose, later) {
 }
 // A finger that sends leaves the keys, and the keyboard on the screen, where they are.
 $('send').onmousedown = event => event.preventDefault()
+/** What is pressed with one agent in sight does nothing for another that is in sight as the finger goes up. Stop remembers whom it is for. */
+let began = null
+addEventListener('pointerdown', () => { began = target }, true)
+addEventListener('click', event => {
+  if (!event.detail || began === target || $('stop').contains(event.target)) return
+  event.preventDefault()
+  event.stopImmediatePropagation()
+}, true)
+/** A key that is held does its work once, unless it writes or goes somewhere in a text. Else Enter would send after it chose, and F9 close one agent after the other. */
+addEventListener('keydown', event => {
+  const { key, repeat, ctrlKey, altKey, metaKey, shiftKey } = event
+  if (!repeat || event.isComposing || /^(Process|Dead|Unidentified)$/.test(key) || event.target.closest?.('.held-terminal')) return
+  if (/^(Arrow\w+|Home|End|Page\w+|Backspace|Delete)$/.test(key) || key === 'Enter' && shiftKey) return
+  if (key.length === 1 && !altKey && (!ctrlKey && !metaKey || /^[zynpj]$/i.test(key))) return
+  event.preventDefault()
+  event.stopImmediatePropagation()
+}, true)
 $('send').onclick = () => {
   if (target === null) return
   // First, as a command may open something that takes the keys.

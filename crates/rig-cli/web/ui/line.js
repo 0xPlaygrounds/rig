@@ -317,12 +317,13 @@ export const line = page => {
       const named = Object.keys(moves).find(name => bound(event, name))
       if (named) return done(() => page.command(moves[named]))
       if (alt && !ctrl && !meta && !shift && (key === 'ArrowUp' || key === 'ArrowDown')) return done(() => step(key === 'ArrowUp'))
-      if (selected?.nodes.some(node => node.isConnected) && plain) {
-        if (key === 'Escape') return done(() => select(null))
+      if (selected?.nodes.some(node => node.isConnected) && !shift) {
+        if (key === 'Escape' && plain) return done(() => select(null))
         // Nobody looks at the line then, so that nothing of it is sent.
         if (key === 'Enter' || key === 'Tab' && page.agent?.busy) {
           const enabled = known.get(page.target)?.rewind
-          if (key === 'Enter' && enabled) return done(rewind)
+          // Alt may be down yet from choosing it.
+          if (key === 'Enter' && enabled && !ctrl && !meta) return done(rewind)
           const why = enabled === undefined ? 'It is not known whether this session can branch.' : enabled ? 'A message is selected.' : 'To branch from here, this session needs the plugin “Forks and rewind”, which is off.'
           return done(() => page.notice(`${why} Nothing was sent. Esc goes back to the line.`))
         }
