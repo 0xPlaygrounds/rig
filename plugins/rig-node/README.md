@@ -21,9 +21,14 @@ to move a live local terminal view here, including one started from the page.
 `rig -r <id or name>` resumes saved history. The first start builds
 the agent. The launcher starts the node for you.
 
-`rig node open` opens the page. Choose **New session**, select a machine, and
-give a folder name under the directory its daemon was started in. These sessions
-run without a window. Closing the browser does not stop them.
+`rig node open` opens the page. Choose **New session**, a machine, a folder that is
+there, such as `~/project`, and a model. These sessions
+run without a window. Closing the browser does not stop them. **New agent** makes
+another one in the session in sight, with the same model and an empty conversation.
+**End session** ends it. Both ask first only if something is working.
+
+A session goes by the name that `/name` gave it, or by its folder and the first thing
+it was asked, as in `rig · fix the login page`. Its number is added where that does not tell two apart.
 
 Enter sends what you typed now, and Tab once the agent's turn is over. Rig keeps what you write, for each agent apart, also
 when it restarts or you load the tab again. What you write while Rig is away is lost if
@@ -33,7 +38,7 @@ Later, or if nobody knows whether one arrived, the page asks you. Opening anothe
 ends the one before. If an agent changed the page and
 it is no good, `rig node open --built-in` brings back the one that Rig came with.
 
-`rig node status` shows the running local session IDs. `rig node stop ID` asks
+`rig node status` shows the running local sessions. `rig node stop <id or name>` asks
 before stopping a session. In a script append `--yes`. `rig node shutdown`
 ends the daemon, not the sessions. `rig node serve` starts it in the foreground.
 After updating the launcher restart the daemon to load the new version.

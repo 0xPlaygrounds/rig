@@ -122,6 +122,9 @@ impl Running {
                 pid: 1,
                 incarnation: "first".into(),
                 start: "first".into(),
+                name: None,
+                first: None,
+                folder: None,
             };
             let mut wire = BufReader::new(a);
             let service = owner.owner(&mut wire, row);

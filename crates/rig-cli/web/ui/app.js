@@ -274,6 +274,8 @@ const hear = {
     if (fox != null && agents.length && !agents.some(agent => agent.target === fox)) $('nodes').append(row('', 'The agent you talk to cannot be reached now. What you say goes to no other.'))
     mark()
   },
+  /** The person is taken to an agent that they had made, or from one that they ended. */
+  turn({ target: next }) { show(agents.find(({ target }) => target === next)) },
   drafts({ drafts }) { box.drafts(drafts) },
   chat(chat) {
     // Else it is of one that was in sight before.

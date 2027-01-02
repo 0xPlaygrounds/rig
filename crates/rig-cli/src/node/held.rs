@@ -147,18 +147,17 @@ pub(super) fn choose(launch: &Launch, name: Option<&str>) -> Result<ExitCode, Bo
         return Err("no live sessions; run rig to start one".into());
     }
     let row = if let Some(name) = name {
-        let id = if rows.iter().any(|row| row.id == name) {
-            name.to_owned()
-        } else {
-            home.find(name)?.to_string()
-        };
-        rows.iter()
-            .find(|row| row.id == id)
-            .ok_or("session is not running")?
+        match super::find(&rows, name) {
+            Some(row) => row,
+            None => {
+                let id = home.find(name)?.to_string();
+                let row = rows.iter().find(|row| row.id == id);
+                row.ok_or("session is not running")?
+            }
+        }
     } else {
-        for (i, row) in rows.iter().enumerate() {
-            let name = home.session(&row.id.parse()?).name()?.unwrap_or_default();
-            eprintln!("{}: {} {}", i + 1, row.id, name.escape_default());
+        for (i, name) in rig_nodes::SessionRow::names(&rows).iter().enumerate() {
+            eprintln!("{}: {name}", i + 1);
         }
         eprint!("Session number: ");
         std::io::stderr().flush()?;

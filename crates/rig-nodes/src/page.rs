@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AgentRow, AgentState, Change, Cursor, MAX_REQUEST, Op, Origin, Reader, Reject, Reply, Request,
-    Row, Target,
+    Row, SessionRow, Target,
 };
 
 mod desk;
@@ -162,6 +162,10 @@ pub struct Machine {
 pub struct Agent {
     pub target: String,
     pub node: String,
+    /// Its session: a name for the program, and what the person calls it. Empty of an
+    /// agent that is in no list.
+    pub group: String,
+    pub session: String,
     pub name: String,
     pub status: String,
     pub state: &'static str,
@@ -292,6 +296,9 @@ struct View {
     key: String,
     target: Target,
     row: AgentRow,
+    /// What the person calls its session, and which run of it that is.
+    session: String,
+    incarnation: String,
     /// A message did not get through, so none is tried before the next round.
     rests: bool,
     reader: Reader,
@@ -309,6 +316,8 @@ impl View {
             reader: Reader::new(target.clone()),
             target,
             row,
+            session: String::new(),
+            incarnation: String::new(),
             rests: false,
             read: false,
             older: false,
@@ -350,6 +359,8 @@ impl View {
         Agent {
             target: self.key.clone(),
             node: session.map_or_else(|| "not there".to_owned(), |it| it.name.clone()),
+            group: format!("{:016x}", hash(&[&self.target.node, &self.target.session])),
+            session: self.session.clone(),
             name: self.row.title.clone(),
             status: [
                 status.as_str(),
@@ -575,6 +586,17 @@ impl Page {
         Some(&view.key)
     }
 
+    /// The key that the agent `target` has, or will have once it is listed.
+    pub fn key_of(target: &Target) -> String {
+        key(target)
+    }
+
+    /// The agent with this key, and the run of its session, if it is in the list.
+    pub fn listing(&self, key: &str) -> Option<(Target, String)> {
+        let view = self.views.iter().find(|view| view.key == key)?;
+        Some((view.target.clone(), view.incarnation.clone()))
+    }
+
     /// Asks everything anew, as about once a second.
     pub fn round(&mut self) {
         for session in &mut self.sessions {
@@ -744,6 +766,8 @@ impl Page {
                 .map_or("an agent", String::as_str);
             Some(Agent {
                 node: session.map_or("not there", |it| &it.name).to_owned(),
+                group: String::new(),
+                session: String::new(),
                 name: name.to_owned(),
                 status: status.to_owned(),
                 state: "Unknown",
@@ -996,8 +1020,19 @@ impl Page {
             return;
         };
         let groups = match reply {
-            Ok(Reply::Agents { session, agents }) => vec![(session, agents)],
-            Ok(Reply::Sessions(rows)) => rows.into_iter().map(|row| (row.id, row.agents)).collect(),
+            Ok(Reply::Agents { session, agents }) => vec![(session, agents, None)],
+            Ok(Reply::Sessions(rows)) => {
+                let names = SessionRow::names(&rows);
+                let alone = rows.len() == 1;
+                let named = rows.into_iter().zip(names);
+                let named = named.map(|(row, name)| {
+                    // The id of the only one tells nobody anything.
+                    let says = !alone || name != row.id;
+                    let called = (name, row.incarnation, says);
+                    (row.id, row.agents, Some(called))
+                });
+                named.collect()
+            }
             Ok(Reply::Rejected(Reject::Denied)) => {
                 here.why = Some("not allowed".into());
                 here.listed = true;
@@ -1019,16 +1054,20 @@ impl Page {
         here.why = None;
         self.keep(|view| {
             !view.is_on(node)
-                || groups.iter().any(|(id, rows)| {
+                || groups.iter().any(|(id, rows, _)| {
                     view.target.session == *id
                         && rows.iter().any(|row| row.agent == view.target.agent)
                 })
         });
-        let multiple = groups.len() > 1;
-        for (session, rows) in groups {
+        for (session, rows, called) in groups {
+            let single = rows.len() == 1;
+            let (name, incarnation, says) = called.unwrap_or_default();
             for mut row in rows {
-                if multiple {
-                    row.title = format!("{session} / {}", row.title);
+                if says {
+                    row.title = match single {
+                        true => name.clone(),
+                        false => format!("{name} / {}", row.title),
+                    };
                 }
                 let target = Target {
                     node: node.to_owned(),
@@ -1040,11 +1079,16 @@ impl Page {
                 if let Some(letters) = self.desk.all.get_mut(&key) {
                     letters.name.clone_from(&row.title);
                 }
+                let (name, incarnation) = (name.clone(), incarnation.clone());
                 match self.views.iter_mut().find(|view| view.key == key) {
-                    Some(view) => view.row = row,
+                    Some(view) => {
+                        (view.row, view.session, view.incarnation) = (row, name, incarnation);
+                    }
                     None => self.views.push(View {
                         // One in sight is read at once.
                         read: self.desk.shown.as_ref() == Some(&key),
+                        session: name,
+                        incarnation,
                         ..View::new(key, target, row)
                     }),
                 }

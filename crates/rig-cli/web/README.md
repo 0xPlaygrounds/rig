@@ -35,4 +35,6 @@ Five rules keep the page apart from what is behind it:
 - The page cannot approve a call, pair a machine or change its own version.
 
 `Action` and `Tell` in `crates/rig-nodes/src/page.rs` are all that is said
-between the two.
+between the two, but for `turn`, with which the tab has the page show another agent.
+The strip above the page is the tab's own: sessions are begun and ended there, and
+no version of the page can do that.

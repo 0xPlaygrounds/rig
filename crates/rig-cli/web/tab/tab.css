@@ -1,15 +1,18 @@
 html, body { height: 100%; margin: 0; overflow: hidden; background: #16181d; color: #e6e8ee; font: 15px system-ui, sans-serif; }
+/* What is the tab's own has a place of its own, and grows at the cost of the page's. So nothing covers the page. */
+body { display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); }
+[hidden] { display: none !important; }
+#top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 12px; background: #2b3040; font-size: 13px; }
+#top button, #top input, #top select { font: inherit; color: inherit; background: #1f222a; border: 1px solid #454c60; border-radius: 6px; padding: 2px 8px; }
+#here { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#launch { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 4px 0; }
+#folder { width: 22em; }
+#model { max-width: 22em; }
+#result { overflow-wrap: anywhere; }
 /* One on trial lies under the one in use: out of sight, and drawn. */
-iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; z-index: 0; pointer-events: none; }
+iframe { grid-area: 2 / 1; width: 100%; height: 100%; border: 0; z-index: 0; pointer-events: none; }
 iframe.shown { z-index: 1; pointer-events: auto; }
 #bar { position: absolute; z-index: 2; right: 12px; bottom: 110px; padding: 6px 14px; border-radius: 8px; background: #2b3040; box-shadow: 0 2px 10px #0008; }
-/* Over every page, so that none can cover it. */
-#back { position: absolute; z-index: 2; top: 0; right: 0; padding: 0 5px; border: 0; background: #2b3040; color: inherit; opacity: .6; }
-#bar[hidden] { display: none; }
 #bar button { margin-left: 10px; font: inherit; }
-#left { position: absolute; inset: 0; z-index: 1; overflow: auto; padding: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+#left { grid-area: 2 / 1; z-index: 1; overflow: auto; padding: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 #left:empty { display: none; }
-
-#start { position: absolute; z-index: 2; right: 34px; top: 0; padding: 4px 10px; background: #2b3040; border-radius: 6px; }
-#start summary { cursor: pointer; }
-#launch { display: grid; gap: 10px; padding: 12px 0; }

@@ -1,0 +1,241 @@
+"""One person in Firefox at 1280 wide, with real sessions of one machine: what begins,
+ends and names a session. Each line that passed says so."""
+import json
+from pathlib import Path
+import subprocess as sp
+from playwright.sync_api import expect, sync_playwright
+from lab import Machine, wait
+from model import models, requests, serve
+from view import Terminal
+
+USUAL, OTHER = 'ollama/qwen3', 'ollama/qwen3-coder'
+
+
+def call(op):
+    return a.ask({'call': dict(node='local', session='', agent='', op=op)})
+
+
+def roster():
+    answer = call('Sessions')
+    return answer.get('Sessions', []) if isinstance(answer, dict) else []
+
+
+def asked(text):
+    """The last request in which this was said last."""
+    return next((at for at in reversed(range(len(requests))) if requests[at][-1] == text), None)
+
+
+def frame():
+    return page.frame_locator('iframe.shown')
+
+
+def tabs():
+    return frame().locator('#agents button .name')
+
+
+def shown():
+    return frame().locator('#agents button[aria-current=true] .name')
+
+
+def box():
+    return frame().locator('textarea:visible')
+
+
+def says(text):
+    box().fill(text)
+    box().press('Enter')
+
+
+def uncovered(what):
+    """Nothing of the tab lies over the page, and the last agent can be pressed."""
+    strip = page.locator('#top').bounding_box()
+    below = page.locator('iframe.shown').bounding_box()
+    assert strip['y'] + strip['height'] <= below['y'] + .5, (what, strip, below)
+    assert below['y'] + below['height'] <= 800.5 and below['width'] == 1280, (what, below)
+    for control in page.locator('#top button:visible').all():
+        it = control.bounding_box()
+        assert it['x'] >= 0 and it['x'] + it['width'] <= 1280, (what, it)
+    # It fails if anything else would get the click.
+    frame().locator('#agents button').last.click()
+
+
+def begins(folder, model=None):
+    if not page.locator('#launch').is_visible():
+        page.click('#new')
+    expect(page.locator('#model option').first).to_have_text(USUAL)
+    page.fill('#folder', folder)
+    if model:
+        page.select_option('#model', model)
+    page.click('#launch button')
+
+
+def no_numbers():
+    text = ' '.join([*tabs().all_inner_texts(), page.locator('#here').inner_text()])
+    assert not [row['id'] for row in roster() if row['id'] in text], text
+
+
+def person():
+    page.goto(Path(a.ask({'open': 'current'})).as_uri(), wait_until='commit')
+    page.wait_for_selector('#machine option', state='attached')
+
+    begins('huose')
+    expect(page.locator('#result')).to_contain_text('There is no folder')
+    expect(page.locator('#result')).to_contain_text('huose')
+    assert page.locator('#launch').is_visible() and page.input_value('#folder') == 'huose'
+    assert not (a.work/'huose').exists() and roster() == []
+    print('PASS a wrong folder is said, makes nothing and keeps the form')
+
+    assert page.locator('#model option:checked').inner_text() == USUAL
+    begins('house')
+    expect(page.locator('#result')).to_contain_text('Starting')
+    expect(page.locator('#launch')).to_be_hidden(timeout=450000)
+    expect(shown()).to_have_text('alpha / house · new', timeout=15000)
+    expect(box()).to_be_focused()
+    no_numbers()
+    print('PASS the form closes and the new session is in sight')
+
+    first, = roster()
+    says('PleaseRun the roof')
+    wait(lambda: (a.work/'house/began').exists())
+    assert models[-1] == 'qwen3', models
+    page.click('#end')
+    expect(page.locator('#bar')).to_contain_text('still working')
+    page.click('#bar button:text("Leave it")')
+    page.click('#fresh')
+    expect(page.locator('#bar')).to_contain_text('still working')
+    page.click('#bar button:text("Start a new agent")')
+    expect(shown()).to_contain_text('new agent', timeout=15000)
+    assert len(roster()) == 1 and len(roster()[0]['agents']) == 2
+    print('PASS a working session asks before it ends, and before a new agent')
+
+    says('paint the door')
+    wait(lambda: asked('paint the door') is not None)
+    assert not any('roof' in turn for turn in requests[asked('paint the door')]), requests
+    expect(shown()).to_contain_text('paint the door', timeout=15000)
+    (a.work/'house/release').touch()
+    wait(lambda: (a.work/'house/effects').exists())
+    wait(lambda: roster()[0].get('first'))
+    expect(tabs().first).to_contain_text('house · PleaseRun the roof')
+    assert (a.work/'house/effects').read_text().splitlines() == ['done']
+    wait(lambda: all(agent['state'] == 'done' for agent in roster()[0]['agents']))
+    expect(frame().locator('#agents [data-state=Done]')).to_have_count(2, timeout=15000)
+    page.click('#fresh')
+    expect(tabs()).to_have_count(3, timeout=15000)
+    expect(shown()).to_contain_text('new agent', timeout=15000)
+    assert page.locator('#bar').is_hidden()
+    no_numbers()
+    print('PASS a new agent has an empty conversation, and nothing is asked while all rests')
+
+    page.click('#new')
+    uncovered('the form is open')
+    begins(str(a.work/'house'), OTHER)
+    # Somebody who writes meanwhile stays where they write.
+    box().fill('half a tho')
+    page.locator('#bar button:text("Show it")').wait_for(timeout=90000)
+    assert box().input_value() == 'half a tho'
+    expect(page.locator('#launch')).to_be_hidden()
+    page.click('#bar button:text("Show it")')
+    expect(shown()).to_have_text('alpha / house · new', timeout=15000)
+    says('mend the fence')
+    wait(lambda: asked('mend the fence') is not None)
+    assert models[asked('mend the fence')] == OTHER.split('/')[1], models
+    expect(shown()).to_have_text('alpha / house · mend the fence', timeout=15000)
+    uncovered('the form is closed')
+    print('PASS the chosen model is used, and nobody is taken away from what they write')
+
+    second = next(row for row in roster() if row['id'] != first['id'])
+    names = ['house · PleaseRun the roof', 'house · mend the fence']
+    status = sp.check_output([a.env['CROSS_RIG'], 'node', 'status'], env=a.env, text=True)
+    assert all(name in status for name in names), status
+    assert first['id'] not in status and second['id'] not in status, status
+    view = Terminal(a, a.work, 'node', 'attach')
+    view.until(b'Session number: ')
+    assert all(name.encode() in view.data for name in names), view.data
+    assert first['id'].encode() not in view.data, view.data
+    view.send(b'\x03')
+    view.close()
+    view = Terminal(a, a.work, 'node', 'attach', names[1])
+    view.until(b'fence')
+    assert view.close()
+    (a.home/'sessions'/second['id']/'name').write_text('fence')
+    expect(frame().locator('#agents')).to_contain_text('alpha / fence', timeout=15000)
+    view = Terminal(a, a.work, 'node', 'attach', 'fence')
+    view.until(b'fence')
+    assert view.close()
+    print('PASS the same names in status and attach, and by name')
+
+    begins('house')
+    expect(page.locator('#launch')).to_be_hidden(timeout=90000)
+    expect(shown()).to_have_text('alpha / house · new', timeout=15000)
+    begins('house')
+    expect(page.locator('#launch')).to_be_hidden(timeout=90000)
+    same = [row for row in roster() if not row['first']]
+    assert len(same) == 2
+    for row in same:
+        expect(frame().locator('#agents')).to_contain_text(f"house · new ({row['id']})", timeout=15000)
+    print('PASS the number tells two of one name apart')
+
+    for left in (3, 2):
+        expect(page.locator('#here')).to_contain_text('house · new', timeout=15000)
+        page.click('#end')
+        wait(lambda: len(roster()) == left)
+        expect(page.locator('#bar')).not_to_contain_text('still working')
+        if left == 3:
+            frame().locator('#agents button').filter(has_text='house · new').first.click()
+    expect(shown()).to_contain_text('PleaseRun the roof', timeout=15000)
+    print('PASS an idle session ends at once, and another is in sight')
+
+    frame().locator('#agents button').filter(has_text='fence').click()
+    (a.work/'house/release').unlink()
+    (a.work/'house/began').unlink()
+    says('PleaseRun again')
+    wait(lambda: (a.work/'house/began').exists())
+    page.click('#end')
+    page.click('#bar button:text("End it")')
+    wait(lambda: len(roster()) == 1)
+    expect(shown()).to_contain_text('PleaseRun the roof', timeout=15000)
+    print('PASS a working session ends once that is confirmed')
+
+    assert call({'Start': dict(id='bad', folder='house', resume='nobody')}) == 'Starting'
+    why = wait(lambda: call({'Started': {'id': 'bad'}}) != 'Starting' and call({'Started': {'id': 'bad'}}), 120)
+    assert why.get('Failed'), why
+    settings = a.home/'settings.toml'
+    before = settings.read_text()
+    settings.write_text('not = [toml')
+    page.click('#new')
+    page.fill('#folder', 'house')
+    page.click('#launch button')
+    expect(page.locator('#result')).to_contain_text('Not started.', timeout=15000)
+    assert page.locator('#launch').is_visible()
+    settings.write_text(before)
+    print('PASS a start that fails says why:', why, page.locator('#result').inner_text())
+
+    page.click('#end')
+    wait(lambda: roster() == [])
+
+
+serve()
+a = Machine('alpha')
+(a.work/'house').mkdir()
+# One that is over and had another model.
+old = a.home/'sessions/1700000000-1'
+(old/'files').mkdir(parents=True)
+(old/'saved').touch()
+(old/'files/meta.json').write_text(json.dumps({'title': 'old', 'model': OTHER, 'updated': 1}))
+a.start()
+try:
+    with sync_playwright() as pw:
+        browser = pw.firefox.launch()
+        page = browser.new_page(viewport={'width': 1280, 'height': 800})
+        page.on('pageerror', lambda why: print('browser error', why))
+        try:
+            person()
+        except BaseException:
+            page.screenshot(path='page.png')
+            print('strip:', page.locator('#top').inner_text(), '| bar:', page.locator('#bar').inner_text())
+            print('agents:', tabs().all_inner_texts(), roster())
+            raise
+        browser.close()
+finally:
+    a.proc.terminate()
+    a.proc.wait(5)

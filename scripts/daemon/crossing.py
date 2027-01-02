@@ -1,57 +1,12 @@
 """Start four real Rigs and keep four shell commands alive across router death."""
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import subprocess as sp
 import sys
-import threading
 from playwright.sync_api import expect, sync_playwright
 from lab import Machine, pair, wait
+from model import requests, serve
 from view import Terminal
-
-requests=[]
-class Model(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.respond({'models': [{'name': 'qwen3', 'model': 'qwen3'}]})
-
-    def respond(self, body, stream=False):
-        data = json.dumps(body)
-        if stream:
-            data = f'data: {data}\n\ndata: [DONE]\n\n'
-        self.send_response(200)
-        self.send_header('Content-Type', 'text/event-stream' if stream else 'application/json')
-        self.send_header('Content-Length', str(len(data)))
-        self.end_headers()
-        self.wfile.write(data.encode())
-
-    def do_POST(self):
-        req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        if self.path.startswith('/api/show'):
-            return self.respond({'capabilities': ['completion', 'tools'],
-                                 'model_info': {'general.context_length': 131072}})
-        messages = req['messages']
-        def text_of(content):
-            if isinstance(content, str):
-                return content
-            return ' '.join(item.get('text', '') for item in content)
-        turns = [text_of(m['content']) for m in messages if m['role'] == 'user']
-        print('model turns:', turns)
-        requests.append(turns)
-        finish = 'stop'
-        message = {'role': 'assistant', 'content': 'Answered ' + turns[-1]}
-        if 'PleaseRun' in turns[-1] and messages[-1]['role'] == 'user':
-            command = 'pwd >> began; while ! test -f release; do sleep .1; done; echo done >> effects; echo finished'
-            function = {'name': 'shell', 'arguments': json.dumps({'command': command})}
-            call = {'index': 0, 'id': 'one', 'type': 'function', 'function': function}
-            message = {'role': 'assistant', 'content': None, 'tool_calls': [call]}
-            finish = 'tool_calls'
-        stream = req.get('stream', False)
-        key = 'delta' if stream else 'message'
-        choice = {'index': 0, key: message, 'finish_reason': finish}
-        usage = {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}
-        self.respond({'id': 'c', 'object': 'chat.completion.chunk' if stream else 'chat.completion',
-                      'created': 0, 'model': 'qwen3', 'choices': [choice], 'usage': usage}, stream)
-
 
 
 def cli(op, node, session='', agent=''):
@@ -71,7 +26,16 @@ def roster(node):
     return answer.get('Sessions',[]) if isinstance(answer,dict) else []
 
 
+def name(session):
+    """Names it after its id, as /name does, so that it can be found on the page."""
+    for m in (a,b):
+        saved=m.home/'sessions'/session['id']
+        if saved.exists():
+            (saved/'name').write_text(session['id'])
+
+
 def select(session):
+    name(session)
     ui=page.frame_locator('iframe.shown')
     ui.locator('#agents button').filter(has_text=session['id']).first.click()
     return ui
@@ -86,13 +50,14 @@ def crossing():
         wait(lambda: cli('Sessions',node)=={'Sessions':[]})
         print('PASS paired with no sessions', m.name)
     for node,m in nodes:
-        page.click('#start summary')
+        for folder in ('page','terminal'):
+            (m.work/folder).mkdir()
+        page.click('#new')
         page.select_option('#machine',node)
         page.fill('#folder','page')
         print('page start',m.name)
         page.click('#launch button')
-        expect(page.locator('#result')).to_have_text('Starting',timeout=15000)
-        page.click('#start summary')
+        expect(page.locator('#launch')).to_be_hidden(timeout=450000)
         assert cli({'Start':dict(id='terminal',folder='terminal',resume=None)},node)=='Starting'
     owners=[]
     for node,m in nodes:
@@ -270,8 +235,7 @@ def crossing():
     sp.run([a.env['CROSS_RIG'],'node','shutdown'],env=a.env,check=True)
 
 
-model=ThreadingHTTPServer(('127.0.0.1',11434),Model)
-threading.Thread(target=model.serve_forever,daemon=True).start()
+serve()
 a,b=Machine('alpha'),Machine('bravo')
 a.start(); b.start()
 try:

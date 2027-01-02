@@ -105,11 +105,10 @@ async function greet() {
 
 const hear = {
   machines({ peers }) {
-    const select = document.querySelector('#machine')
-    const before = select.options.length ? select.value : 'local'
-    select.replaceChildren(new Option('This machine', 'local'), ...peers.map(([id, name]) => new Option(name, id)))
+    const before = machine.options.length ? machine.value : 'local'
+    machine.replaceChildren(new Option('This machine', 'local'), ...peers.map(([id, name]) => new Option(name, id)))
     // Removing the selected peer must never turn a remote start into a local one.
-    select.value = before
+    machine.value = before
   },
   tell({ messages }) { tell(withHeld(messages)) },
   all({ messages }) {
@@ -120,6 +119,7 @@ const hear = {
   offer(version) { offered = version.src; trying = trying.then(() => tries(version)) },
   moved() {
     moved = true
+    top.hidden = true
     // It sends nothing any more.
     live?.close()
     live = null
@@ -140,6 +140,8 @@ async function tell(messages) {
 /** The agent in sight, and what Rig said last of the messages to it. */
 let [target, pending] = [null, []]
 const names = new Map()
+/** All agents that Rig told of last, and how often the person did something in the page. */
+let [agents, acts] = [[], 0]
 /** The same, and those that Rig has not taken. */
 function waiting() {
   const why = token ? null : 'Rig is away, and this is not saved yet'
@@ -149,18 +151,20 @@ function waiting() {
 const tellPending = () => { if (target !== null) tell([{ t: 'pending', target, pending: waiting() }]) }
 function withHeld(messages) {
   for (const message of messages) {
-    if (message.t === 'world') for (const { target, name } of message.agents) names.set(target, name)
+    if (message.t === 'world') { ({ agents } = message); for (const { target, name } of agents) names.set(target, name) }
     if (message.t === 'chat') target ??= message.target
     if ((message.t === 'chat' || message.t === 'pending') && message.target === target) { ({ pending } = message); message.pending = waiting() }
   }
-  return messages
+  strip()
+  return [...messages, ...arrivals()]
 }
 
 /** What a page asks for. */
 function asked(action) {
   if (action.t === 'dismiss' && stream.takesBack(action.id)) return tellPending()
   stream.did(action, Date.now())
-  if (action.t === 'show') [target, pending] = [action.target, []]
+  if (['show', 'prompt', 'draft'].includes(action.t)) acts++
+  if (action.t === 'show') { [target, pending] = [action.target, []]; strip() }
   if (action.t === 'show' || action.t === 'prompt') tellPending()
   if (!token) away()
   deliver(action.t === 'draft' || action.t === 'place' ? 250 : 0)
@@ -291,20 +295,110 @@ function fails(error) {
   if (before) note(`This page failed: ${error.message}`, ['Use the one before', () => change(before)])
 }
 
-const launch = document.querySelector('#launch')
+// --- sessions. Only the person begins and ends them, so no version of the page can ask for it.
+
+const [top, here, fresh, end, opens, launch, machine, folder, model, result] = ['top', 'here', 'fresh', 'end', 'new', 'launch', 'machine', 'folder', 'model', 'result'].map(id => document.getElementById(id))
+/** Asks Rig for something of a session. It says what it `made`, why it `failed`, or that it is `unknown`. */
+async function wants(what) {
+  if (!token) return { failed: 'Rig is away. Try again once it is back.' }
+  return await post('session', what, { 'x-rig-token': token }).catch(() => null) ?? { unknown: true }
+}
+const inSight = () => agents.find(agent => agent.target === target && agent.group)
+const works = agent => agent.busy || agent.state === 'Waiting'
+function strip() {
+  const agent = inSight()
+  here.textContent = here.title = agent ? `${agent.node} / ${agent.session}` : ''
+  fresh.hidden = end.hidden = !agent
+}
+
+/** An agent that was made, to be shown once it is in the list, and a session that is to end. Each with what the person had done until then. */
+let [made, ending] = [null, null]
+/** What there is to tell the page of them now. Somebody who did something in the page meanwhile is not taken away from it. */
+function arrivals() {
+  if (ending && !agents.some(({ group }) => group === ending.group)) {
+    const { name, since } = ending
+    ending = null
+    brief(`${name} has ended.`)
+    const other = agents.find(({ group }) => group)
+    if (other && since === acts && !inSight()) return turnTo(other.target)
+  }
+  const agent = made && agents.find(({ target, group }) => group && target === made.target)
+  if (!agent) return []
+  const { since } = made
+  made = null
+  if (since === acts) return turnTo(agent.target)
+  note(`${agent.name} is ready.`, ['Show it', () => { note(''); tell(turnTo(agent.target)) }])
+  return []
+}
+function turnTo(target) { live?.frame.focus(); return [{ t: 'turn', target }] }
+
+function show(shown) {
+  launch.hidden = !shown
+  opens.setAttribute('aria-expanded', shown)
+}
+opens.onclick = () => {
+  show(launch.hidden)
+  if (launch.hidden) return
+  choices()
+  folder.focus()
+}
+/** Fills in the models of the machine, the usual one first and chosen. */
+async function choices() {
+  const node = machine.value
+  model.replaceChildren(new Option('the usual one', ''))
+  const { model: usual, models = [], folder: where, failed } = await wants({ choices: { node } })
+  if (node !== machine.value) return
+  if (failed) result.value = failed
+  model.replaceChildren(new Option(usual ?? 'the usual one', ''), ...models.map(name => new Option(name)))
+  folder.title = where ? `A whole path, one from ~, or one from ${where}` : ''
+}
+machine.onchange = () => { result.value = ''; choices() }
 launch.onsubmit = async event => {
   event.preventDefault()
-  if (!token) return away()
-  const target = {node: launch.querySelector('#machine').value, session: '', agent: ''}
-  const folder = launch.querySelector('#folder').value
-  const result = launch.querySelector('#result')
   const button = launch.querySelector('button')
+  const [node, id, since] = [machine.value, crypto.randomUUID(), acts]
   button.disabled = true
-  result.value = ''
-  const op = {Start: {id: crypto.randomUUID(), folder, resume: null}}
-  const reply = await post('start', {target, op}, {'x-rig-token': token}).catch(() => null)
-  result.value = reply === 'Starting' ? 'Starting' : 'Not confirmed. Check the session list.'
+  result.value = 'Starting. The first time on a machine this takes some minutes.'
+  let answer = await wants({ start: { node, id, folder: folder.value.trim(), model: model.value || null } })
+  while (!answer.made && !answer.failed && !moved) {
+    await sleep(500)
+    if (token) answer = await wants({ started: { node, id } })
+  }
   button.disabled = false
+  result.value = answer.failed ? `Not started. ${answer.failed}` : ''
+  show(!!answer.failed)
+  if (!answer.made) return
+  folder.value = ''
+  made = { target: answer.made, since }
+  tell(arrivals())
+}
+
+/** Says something that needs no answer, for a while. */
+function brief(text) { note(text); setTimeout(() => { if (bar.textContent === text) note('') }, 6000) }
+/** Does `act` at once, or first asks if `busy`. */
+const sure = (busy, text, yes, act) => busy ? note(text, [yes, () => { note(''); act() }], ['Leave it', () => note('')]) : act()
+end.onclick = () => {
+  const { target, group, session: name } = inSight() ?? {}
+  if (!group) return
+  sure(agents.some(agent => agent.group === group && works(agent)), `${name} is still working. Ending it stops that.`, 'End it', async () => {
+    const since = acts
+    const answer = await wants({ end: { target, id: crypto.randomUUID() } })
+    if (answer.failed) return note(`${name} was not ended. ${answer.failed}`)
+    note(answer.unknown ? `It is not known whether ${name} ends. If it does, it goes from the list.` : `${name} is ending.`)
+    ending = { group, name, since }
+    tell(arrivals())
+  })
+}
+fresh.onclick = () => {
+  const agent = inSight()
+  if (!agent) return
+  sure(works(agent), `${agent.name} is still working. It goes on beside the new agent.`, 'Start a new agent', async () => {
+    const since = acts
+    const answer = await wants({ fresh: { target: agent.target, id: crypto.randomUUID() } })
+    if (!answer.made) return note(answer.failed ? `No new agent. ${answer.failed}` : 'It is not known whether there is a new agent. If there is, it comes into the list.')
+    made = { target: answer.made, since }
+    tell(arrivals())
+  })
 }
 
 // --- from the start to the end of the tab

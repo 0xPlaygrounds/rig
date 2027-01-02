@@ -174,7 +174,7 @@ pub fn main() -> ExitCode {
         #[cfg(unix)]
         [node::UNATTENDED, rest @ ..] => {
             launch.args.push(node::UNATTENDED.into());
-            run::run(launch, rest, safe)
+            node::ended(&home, run::run(launch, rest, safe))
         }
         #[cfg(unix)]
         [] | ["--terminal"] | ["--window"] | ["-r" | "--resume", _]

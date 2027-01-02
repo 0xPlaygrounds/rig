@@ -43,7 +43,7 @@ fn make(world: &mut World, wishes: &std::sync::mpsc::Receiver<Wish>) {
             continue;
         }
         let id = format!("{peer}-{id}");
-        let fresh = format!("fresh-{id}");
+        let fresh = format!("{}{id}", list::FRESH);
         if agent(world, &fresh).is_none() {
             let made = agent(world, &like).and_then(|like| {
                 let spec = AgentSpec {
@@ -116,6 +116,8 @@ pub(super) fn install(app: &mut App) {
         },
     );
     app.insert_resource(ResumeWithoutMessages);
+    let folder = std::env::current_dir().ok();
+    let folder = folder.map(|folder| folder.to_string_lossy().into_owned());
     let stop = Arc::new(AtomicBool::new(false));
     let quit = stop.clone();
     let wake = app.world().resource::<Wake>().clone();
@@ -174,6 +176,10 @@ pub(super) fn install(app: &mut App) {
                     incarnation: incarnation.clone(),
                     pid: std::process::id(),
                     agents,
+                    // The node reads those anew each time.
+                    name: None,
+                    first: None,
+                    folder: folder.clone(),
                 };
                 writeln!(
                     reader.get_mut(),

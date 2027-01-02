@@ -2,12 +2,32 @@
 
 use rig_harness::prelude::*;
 use rig_harness::rig_core::conversation::{Conversation, TurnEnd};
+use rig_harness::rig_core::message::{Message, UserContent};
 use rig_nodes::{AgentRow, AgentState};
 
 use crate::rows::{is_said, kept, loses_a_call};
 
 /// The most of a name that is sent.
 const LONGEST: usize = 256;
+
+/// How the id of an agent begins that was made from a page. It says nothing.
+pub(crate) const FRESH: &str = "fresh-";
+
+/// The start of the first thing that the person said, for an agent without a name.
+fn asked(conversation: &Conversation) -> String {
+    let said = (conversation.entries()).filter(|entry| is_said(entry.message, entry.author));
+    let first = said.into_iter().find_map(|entry| {
+        let Message::User { content } = entry.message else {
+            return None;
+        };
+        content.iter().find_map(|part| match part {
+            UserContent::Text(text) => Some(rig_memory::title_of(&text.text)),
+            _ => None,
+        })
+    });
+    let first = first.filter(|text| !text.is_empty());
+    first.unwrap_or_else(|| "new agent".to_owned())
+}
 
 fn short(text: &str) -> String {
     let (text, _) = text.split_at(text.floor_char_boundary(LONGEST));
@@ -63,7 +83,11 @@ pub(crate) fn listed(
     let tool = tools.find(|tool| !tool.waiting && tool.held_by.is_empty());
     AgentRow {
         agent: id.0.clone(),
-        title: short(title.or(name.map(Name::as_str)).unwrap_or(&id.0)),
+        title: match title.or(name.map(Name::as_str)) {
+            Some(title) => short(title),
+            None if id.0.starts_with(FRESH) => asked(conversation),
+            None => short(&id.0),
+        },
         kept: state != AgentState::Working && (waits || keeps(conversation)),
         state,
         tool: coming.or(tool.map(|tool| tool.name.as_str())).map(short),

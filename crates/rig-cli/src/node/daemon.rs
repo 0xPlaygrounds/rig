@@ -2,6 +2,8 @@
 use super::tab::Tab;
 use anyhow::{Context, Result, ensure};
 use rig_harness_protocol::{
+    SessionDir,
+    config::SettingsFile,
     fs,
     launch::{Launch, Purpose},
 };
@@ -65,6 +67,19 @@ async fn write(w: &mut Wire, v: Value) -> Result<()> {
     w.get_mut().write_all(format!("{v}\n").as_bytes()).await?;
     Ok(())
 }
+/// What a session's listing says, as `rig_memory::SessionMeta` keeps it.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct Meta {
+    title: Option<String>,
+    model: String,
+    updated: u64,
+}
+fn meta(session: &SessionDir) -> Meta {
+    let file = session.path().join("files/meta.json");
+    let bytes = fs::read(file).unwrap_or_default();
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
 fn safe(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes()
@@ -97,12 +112,100 @@ impl Desk {
             agent: agent.into(),
         })
     }
+    /// The folder that the person calls `asked`, or why there is none.
+    fn folder(&self, asked: &str) -> Result<PathBuf> {
+        let here = self.launcher.here.as_deref();
+        let own = asked.strip_prefix('~');
+        let own = own.filter(|rest| rest.is_empty() || rest.starts_with('/'));
+        let path = match own {
+            Some(rest) => std::env::home_dir()
+                .context("This user has no home folder.")?
+                .join(rest.trim_start_matches('/')),
+            None => here.context("no working directory")?.join(asked),
+        };
+        let shown = path.display();
+        ensure!(!asked.is_empty(), "Say which folder.");
+        ensure!(path.try_exists()?, "There is no folder {shown}.");
+        ensure!(path.is_dir(), "{shown} is a file, not a folder.");
+        Ok(path)
+    }
+    /// The file that says why a start ended, which [`super::ended`] writes.
+    fn ended(&self, run: &str) -> PathBuf {
+        self.dir.join(format!("ended-{run}"))
+    }
+    async fn started(&self, peer: &str, id: &str) -> Result<Reply> {
+        ensure!(safe(peer) && safe(id), "bad name");
+        let key = match fs::read(self.dir.join(format!("start-{peer}-{id}"))) {
+            Ok(key) => key,
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Reply::Rejected(Reject::Missing));
+            }
+            Err(why) => return Err(why.into()),
+        };
+        let key: Value = serde_json::from_slice(&key)?;
+        let run = key.get("run").and_then(Value::as_str).context("run")?;
+        let owners = self.owners.lock().await;
+        let row = owners.values().find(|it| it.row.incarnation == run);
+        if let Some(owner) = row {
+            return Ok(Reply::Started(self.known(owner.row.clone())));
+        }
+        drop(owners);
+        Ok(match fs::optional(fs::read_to_string(self.ended(run)))? {
+            Some(why) => Reply::Failed(why),
+            None => Reply::Starting,
+        })
+    }
+    /// `row` with what this home knows of the session by now.
+    fn known(&self, mut row: SessionRow) -> SessionRow {
+        if let Ok(id) = row.id.parse() {
+            let session = self.launcher.home().session(&id);
+            row.name = session.name().ok().flatten();
+            row.first = meta(&session).title;
+        }
+        row
+    }
+    fn choices(&self) -> Result<Reply> {
+        let home = self.launcher.home();
+        let settings = SettingsFile::read(&home.settings())?;
+        let usual = settings.document.get("model");
+        let usual = usual.and_then(|table| table.get("default")?.as_str());
+        let saved = home.saved_sessions();
+        let mut used: Vec<_> = saved.iter().map(|(_, session)| meta(session)).collect();
+        used.sort_by_key(|it| std::cmp::Reverse(it.updated));
+        let mut models: Vec<String> = Vec::new();
+        for model in used.into_iter().map(|it| it.model) {
+            if !model.is_empty() && Some(model.as_str()) != usual && !models.contains(&model) {
+                models.push(model);
+            }
+        }
+        models.truncate(30);
+        let here = self.launcher.here.as_deref();
+        Ok(Reply::Choices {
+            model: usual.map(str::to_owned),
+            models,
+            folder: here.context("no working directory")?.display().to_string(),
+        })
+    }
     async fn launch(&self, peer: &str, op: &Op) -> Result<Reply> {
-        let Op::Start { id, folder, resume } = op else {
+        let Op::Start {
+            id,
+            folder,
+            resume,
+            model,
+        } = op
+        else {
             anyhow::bail!("not start")
         };
+        let fits = |model: &String| {
+            (1..=256).contains(&model.len())
+                && !model.starts_with('-')
+                && !model.contains(|it: char| it.is_control() || it.is_whitespace())
+        };
         ensure!(
-            safe(id) && safe(folder) && safe(peer) && resume.as_deref().is_none_or(safe),
+            safe(id)
+                && safe(peer)
+                && resume.as_deref().is_none_or(safe)
+                && model.as_ref().is_none_or(fits),
             "bad name"
         );
         let _guard = self.start.lock().await;
@@ -118,19 +221,18 @@ impl Desk {
                 Reply::Rejected(Reject::Conflict)
             });
         }
-        ensure!(
-            super::enabled(&self.launcher.home())
-                .map_err(|why| anyhow::anyhow!(why.to_string()))?,
-            "enable rig_node::RigNodePlugin before starting sessions"
-        );
-        let work = self
-            .launcher
-            .here
-            .as_deref()
-            .context("no working directory")?
-            .join(folder);
-        fs::create_dir_all(&work)?;
-        ensure!(fs::symlink_metadata(&work)?.is_dir(), "not directory");
+        match super::enabled(&self.launcher.home()) {
+            Ok(true) => {}
+            Ok(false) => {
+                let why = "First turn on the plugin rig_node::RigNodePlugin on that machine.";
+                return Ok(Reply::Failed(why.to_owned()));
+            }
+            Err(why) => return Ok(Reply::Failed(why.to_string())),
+        }
+        let work = match self.folder(folder) {
+            Ok(work) => work,
+            Err(why) => return Ok(Reply::Failed(why.to_string())),
+        };
         let run = Uuid::new_v4().to_string();
         let mut cmd = self.launcher.build_child(Purpose::Node);
         cmd.current_dir(work)
@@ -140,14 +242,31 @@ impl Desk {
         if let Some(saved) = resume {
             args.extend(["-r".into(), saved.into()]);
         }
+        if let Some(model) = model {
+            args.extend(["--model".into(), model.into()]);
+        }
         let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
         writeln!(tmp, "{}", json!({"op":op,"run":run}))?;
         tmp.as_file().sync_all()?;
         tmp.persist_noclobber(key)?;
         fs::open(OpenOptions::new().read(true), &self.dir)?.sync_all()?;
-        let (mut child, _, _) = super::held::start(&self.launcher.home(), &run, cmd, false, args)?;
+        let ended = self.ended(&run);
+        let held = super::held::start(&self.launcher.home(), &run, cmd, false, args);
+        let (mut child, _, _) = match held {
+            Ok(held) => held,
+            Err(why) => {
+                let why = why.to_string();
+                fs::replace(&ended, why.as_bytes())?;
+                return Ok(Reply::Failed(why));
+            }
+        };
         std::thread::spawn(move || {
-            eprintln!("launcher {} exit {:?}", child.id(), child.wait());
+            let status = child.wait();
+            eprintln!("launcher {} exit {status:?}", child.id());
+            // It says why itself, unless it was killed.
+            if !ended.exists() {
+                let _ = fs::replace(&ended, b"It was ended before it was ready.");
+            }
         });
         Ok(Reply::Starting)
     }
@@ -185,15 +304,17 @@ impl Desk {
             {
                 row.agents = agents;
             }
-            row
+            self.known(row)
         }))
         .await
     }
 
     async fn dispatch(&self, peer: String, req: Request) -> Result<Reply> {
         ensure!(req.target.node == self.node.id(), "wrong node");
-        if matches!(req.op, Op::Start { .. } | Op::Sessions)
-            && (!req.target.session.is_empty() || !req.target.agent.is_empty())
+        if matches!(
+            req.op,
+            Op::Start { .. } | Op::Started { .. } | Op::Choices | Op::Sessions
+        ) && (!req.target.session.is_empty() || !req.target.agent.is_empty())
             || matches!(req.op, Op::Stop { .. }) && !req.target.agent.is_empty()
         {
             return Ok(Reply::Rejected(Reject::Invalid));
@@ -201,6 +322,8 @@ impl Desk {
         match &req.op {
             Op::Sessions => return Ok(Reply::Sessions(self.sessions(&peer).await)),
             Op::Start { .. } => return self.launch(&peer, &req.op).await,
+            Op::Started { id } => return self.started(&peer, id).await,
+            Op::Choices => return self.choices(),
             _ => {}
         }
         let queue = self

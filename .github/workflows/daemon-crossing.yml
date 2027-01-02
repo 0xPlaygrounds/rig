@@ -1,7 +1,7 @@
 name: Daemon crossing
 on:
   push:
-    branches: [nodes/daemon]
+    branches: [nodes/daemon, nodes/daemon-page]
 permissions:
   contents: read
 jobs:
@@ -22,6 +22,46 @@ jobs:
             find "$LAB" -name "*.log" -exec tail -30 {} \;
             exit 1
           }
+  person:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - run: |
+          export LAB=$(mktemp -d /tmp/c.XXXXXXXX)
+          bash scripts/daemon/build.sh
+          python3 -m venv "$LAB/python"
+          "$LAB/python/bin/pip" install -q playwright
+          "$LAB/python/bin/playwright" install --with-deps firefox
+          timeout 900 "$LAB/python/bin/python" -u scripts/daemon/person.py || {
+            find "$LAB" -name "*.log" -exec tail -30 {} \;
+            exit 1
+          }
+      - if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: page
+          path: page.png
+  hands:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: |
+          export RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
+          cargo test --locked -p rig-cli --lib --no-run
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth python3-xlib
+          xvfb-run -a -s '-screen 0 1100x900x24' cargo test --locked -p rig-cli --lib the_tab_works_under_the_hands -- --ignored --nocapture
   session-and-page:
     runs-on: ubuntu-24.04
     timeout-minutes: 35

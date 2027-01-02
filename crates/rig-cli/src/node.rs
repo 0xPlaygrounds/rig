@@ -8,10 +8,10 @@ mod tests;
 
 use crate::run::{ask_secret, refused};
 use rig_harness_protocol::{
-    DescribedSecret, Home, config,
+    DescribedSecret, Home, config, fs,
     launch::{Launch, Purpose},
 };
-use rig_nodes::{PAIRING_DEFAULT, PairedNode};
+use rig_nodes::{PAIRING_DEFAULT, PairedNode, SessionRow};
 use serde_json::{Value, json};
 use std::{
     error::Error,
@@ -22,11 +22,11 @@ use std::{
 };
 
 pub(crate) const USAGE: &str =
-    "Usage: rig node serve | shutdown | status | attach [ID|NAME] | stop ID [--yes] | open [--built-in] | invite | pair | unpair <name>
+    "Usage: rig node serve | shutdown | status | attach [ID|NAME] | stop ID|NAME [--yes] | open [--built-in] | invite | pair | unpair <name>
   serve     Run this user's node in the foreground. Sessions reconnect on restart.
   attach    Return to a local session by id, name or numbered list.
   status    Show the node, sessions and pairings.
-  stop ID   Stop just the named session after confirmation.
+  stop      Stop just that session after confirmation.
   shutdown  Disconnect the node without stopping its sessions.
   open      Open the session page in your browser. This also starts the node.
   invite    Show a one-time code for another machine.
@@ -135,8 +135,9 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
                         .and_then(Value::as_str)
                         .ok_or("missing node status")?
                 );
-                for row in sessions(&home)? {
-                    println!("{}: {} agents", row.id, row.agents.len());
+                let rows = sessions(&home)?;
+                for (row, name) in rows.iter().zip(SessionRow::names(&rows)) {
+                    println!("{name}: {} agents", row.agents.len());
                 }
             }
             Err(e) if absent(&e) => println!(
@@ -149,15 +150,13 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
             request(&home, json!({"shutdown":true}))?;
         }
         ["stop", id] | ["stop", id, "--yes"] => {
-            let row = sessions(&home)?
-                .into_iter()
-                .find(|row| row.id == *id)
-                .ok_or("no such session")?;
+            let rows = sessions(&home)?;
+            let row = find(&rows, id).ok_or("no such session")?;
             if words.len() == 2 {
                 if !launch.terminal {
                     return Ok(refused("use --yes to stop without a terminal"));
                 }
-                eprint!("Stop session {id} and any work in progress? [y/N] ");
+                eprint!("Stop {id} and any work in progress? [y/N] ");
                 let mut answer = String::new();
                 io::stdin().read_line(&mut answer)?;
                 if !answer.trim().eq_ignore_ascii_case("y") {
@@ -166,9 +165,9 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
             }
             let op = rig_nodes::Op::Stop {
                 id: uuid::Uuid::new_v4().to_string(),
-                incarnation: row.incarnation,
+                incarnation: row.incarnation.clone(),
             };
-            if local(&home, id, op)? != rig_nodes::Reply::Stopping {
+            if local(&home, &row.id, op)? != rig_nodes::Reply::Stopping {
                 return Err("not stopped".into());
             }
             println!("Stopping {id}.");
@@ -249,7 +248,34 @@ fn local(home: &Home, session: &str, op: rig_nodes::Op) -> io::Result<rig_nodes:
     Ok(serde_json::from_value(v)?)
 }
 
-fn sessions(home: &Home) -> io::Result<Vec<rig_nodes::SessionRow>> {
+/// The one of `rows` with this id, or that is shown by this name.
+fn find<'a>(rows: &'a [SessionRow], wanted: &str) -> Option<&'a SessionRow> {
+    let names = SessionRow::names(rows);
+    let named = rows.iter().zip(names).find(|(_, name)| name == wanted);
+    let by_id = rows.iter().find(|row| row.id == wanted);
+    by_id.or_else(|| named.map(|(row, _)| row))
+}
+
+/// Keeps why a session that the node started ended, for whoever asked for it.
+pub(crate) fn ended(
+    home: &Home,
+    result: Result<ExitCode, Box<dyn Error>>,
+) -> Result<ExitCode, Box<dyn Error>> {
+    if std::env::var_os("RIG_NODE_START").is_some()
+        && let Ok(run) = std::env::var("RIG_NODE_RUN")
+    {
+        let why = match &result {
+            Ok(_) => {
+                "It ended before it was ready. Start rig in that folder to see why.".to_owned()
+            }
+            Err(why) => why.to_string().chars().take(2000).collect(),
+        };
+        let _ = fs::replace(&home.node().join(format!("ended-{run}")), why.as_bytes());
+    }
+    result
+}
+
+fn sessions(home: &Home) -> io::Result<Vec<SessionRow>> {
     let rig_nodes::Reply::Sessions(rows) = local(home, "", rig_nodes::Op::Sessions)? else {
         return Err(io::Error::other("could not list sessions"));
     };
