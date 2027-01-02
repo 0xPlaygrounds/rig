@@ -34,6 +34,43 @@ def select(session):
     return ui
 
 
+def scripts():
+    def run(node, *args):
+        command = [a.env['CROSS_RIG'], 'node', 'json', *node, *args]
+        return json.loads(sp.check_output(command, env=a.env, timeout=60))
+
+    def start(node):
+        token = run(node, 'start', 'automation')['start']
+        return wait(lambda: next((s['id'] for s in run(node, 'list') if s['start']==token), None))
+
+    def answer(node, receipt):
+        row = run(node, 'wait', receipt['session'], receipt['id'], receipt['agent'])
+        assert row['kind']=='agent' and not row.get('cut')
+        return row['text']
+
+    here, there = [], ['--node', 'bravo']
+    left, right = start(here), start(there)
+    literal = '/quit\nλ & $(false)'
+    first = run(there, 'send', right, literal)
+    text = answer(there, first)
+    assert text.endswith(literal) and 'rig node json' in text
+    print('PASS script sent multiline slash text as program input, not a command')
+    relay = run(here, 'send', left, text)
+    slow = run(there, 'send', right, 'PleaseRunAutomated')
+    work = b.work/'automation'
+    wait(lambda:(work/'began').exists())
+    assert answer(here, relay).endswith(text)
+    print('PASS remote answer fed to local session during independent remote shell')
+    (work/'release').touch()
+    assert answer(there, slow).endswith('PleaseRunAutomated')
+    assert answer(there, first)==text
+    assert (work/'effects').read_text().splitlines()==['done']
+    print('PASS late receipt lookup after a later tool turn, no replay')
+    for node, session in [(here,left),(there,right)]:
+        assert run(node, 'stop', session, '--yes')=={'stopping':session}
+        wait(lambda:not run(node, 'list'))
+
+
 def crossing():
     open_page()
     pair(a,b)
@@ -178,6 +215,7 @@ def crossing():
         wait(lambda:cli('Sessions',node)=={'Sessions':[]})
     assert a.ask({'pick':True})==dict(revision=2,target=chosen)
     print('PASS stopped all four, no fallback from a missing pick')
+    scripts()
     from wake import wake
     wake(a,b,lambda:cli('Sessions',peer)=={'Sessions':[]})
     sp.run([a.env['CROSS_RIG'],'node','shutdown'],env=a.env,check=True)

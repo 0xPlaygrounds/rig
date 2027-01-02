@@ -18,7 +18,7 @@ use std::{error::Error, io, sync::mpsc, time::Duration};
 use unicode_width::UnicodeWidthChar;
 use uuid::Uuid;
 
-fn call(launch: &Launch, target: &Target, op: Op) -> io::Result<Reply> {
+pub(super) fn call(launch: &Launch, target: &Target, op: Op) -> io::Result<Reply> {
     let (_, value) = request(
         &launch.home(),
         json!({"call":{
@@ -36,6 +36,18 @@ fn peers(launch: &Launch) -> io::Result<Vec<(String, String)>> {
     Ok(serde_json::from_value(list.clone())?)
 }
 
+pub(super) fn machine_target(launch: &Launch, machine: &str) -> io::Result<Target> {
+    let (node, _) = peers(launch)?
+        .into_iter()
+        .find(|(_, name)| name == machine)
+        .ok_or_else(|| io::Error::other("no such paired machine; see rig node status"))?;
+    Ok(Target {
+        node,
+        session: String::new(),
+        agent: String::new(),
+    })
+}
+
 pub(super) fn attach(
     launch: &Launch,
     machine: &str,
@@ -45,15 +57,7 @@ pub(super) fn attach(
         return Err("attach at a terminal".into());
     }
     ensure(launch)?;
-    let (node, _) = peers(launch)?
-        .into_iter()
-        .find(|(_, name)| name == machine)
-        .ok_or("no such paired machine; see rig node status")?;
-    let mut target = Target {
-        node,
-        session: String::new(),
-        agent: String::new(),
-    };
+    let mut target = machine_target(launch, machine)?;
     let Reply::Sessions(rows) = call(launch, &target, Op::Sessions)? else {
         return Err("cannot list paired sessions".into());
     };

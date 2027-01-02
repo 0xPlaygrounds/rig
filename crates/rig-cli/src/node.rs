@@ -2,6 +2,7 @@
 mod daemon;
 mod held;
 mod remote;
+mod script;
 pub(crate) use held::{UNATTENDED, channel, enable_input, launch, view_control};
 mod tab;
 #[cfg(test)]
@@ -27,6 +28,8 @@ pub(crate) const USAGE: &str =
   serve     Run this user's node in the foreground. Sessions reconnect on restart.
   attach    Return to a local session by id, name or numbered list.
   attach --node MACHINE [SESSION [AGENT]]  Open a paired conversation here.
+  json [--node MACHINE] list | start FOLDER | send SESSION TEXT [AGENT]
+                        | wait SESSION MESSAGE_ID [AGENT] | stop SESSION --yes
   status    Show the node, sessions and pairings.
   stop ID   Stop just the named session after confirmation.
   shutdown  Disconnect the node without stopping its sessions.
@@ -117,6 +120,7 @@ pub(super) fn ensure(launch: &Launch) -> io::Result<()> {
 pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn Error>> {
     let home = launch.home();
     match words {
+        ["json", args @ ..] => println!("{}", script::run(launch, args)?),
         ["attach", "--node", machine, rest @ ..] if rest.len() <= 2 => {
             return remote::attach(launch, machine, rest);
         }
