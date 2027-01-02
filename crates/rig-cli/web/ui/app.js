@@ -245,6 +245,7 @@ let sewn = null
 function dress() {
   const { group } = agents.find(agent => agent.target === target) ?? {}
   if (group && group !== sewn || sewn === null) sew(sewn = group || 'rig')
+  if (group || !agents.length) largeOne(group)
   const empty = agents.length || target !== null ? target !== null && !opening && !view.first && !view.seen.length && !$('pending').firstChild : told
   document.body.classList.toggle('home', empty)
   $('none').hidden = agents.length > 0 || target !== null
@@ -252,23 +253,38 @@ function dress() {
 }
 /** The colors of a fox: of her line, and of the rest. Which pair it is her genes say. */
 const TONES = LOOK === 'ink' ? [['#ffffff', '#7d818c'], ['#ffffff', '#e8793a'], ['#c9ccd4', '#7d818c']] : [['#e8e2d2', '#b8b0a0'], ['#e8e2d2', '#c5824f'], ['#dcba67', '#b8b0a0']]
-/** The person's own, and the kits of her that the sessions have. */
-let mine = INK
-let her = fox($('fox'), mine, TONES, { touch: true })
+/** The fox of each session, by its group: bred from its id, or given to it. */
+const given = new Map()
+const bred = new Map()
+const genesFor = group => { if (given.has(group)) return given.get(group); if (!bred.has(group)) bred.set(group, kitOf(INK, stream(seedOf(group) ^ 0x1f0c))); return bred.get(group) }
+/** The one of the session in sight, large where nothing was said yet. */
+let [her, hers] = [null, null]
+function largeOne(group) {
+  const g = group ? genesFor(group) : INK
+  if (g !== hers) { hers = g; her = fox($('fox'), g, TONES) }
+}
+$('fox').onpointerdown = () => her?.love()
+/** The small one in the row, by her canvas. */
 const kits = new Map()
 function kit(button, { group, state }) {
   const canvas = button.lastChild
-  const known = kits.get(canvas)
-  if (known?.mine !== mine || known.group !== group) kits.set(canvas, { mine, group, its: fox(canvas, group ? kitOf(mine, stream(seedOf(group) ^ 0x1f0c)) : mine, TONES) })
-  const { its } = kits.get(canvas)
-  its.state(state === 'Working', !['Working', 'Waiting', 'Starting'].includes(state))
+  const g = group ? genesFor(group) : INK
+  if (kits.get(canvas)?.g !== g) kits.set(canvas, fox(canvas, g, TONES))
+  kits.get(canvas).state(state === 'Working', !['Working', 'Waiting', 'Starting'].includes(state))
 }
-addEventListener('pointermove', event => { if (document.body.classList.contains('home')) her.sees(event.clientX, event.clientY) }, { passive: true })
-addEventListener('keydown', event => { if (document.body.classList.contains('home') && $('composer').contains(event.target)) { const at = event.target.getBoundingClientRect(); her.sees(at.x + at.width / 2, at.y) } })
+addEventListener('pointermove', event => { if (document.body.classList.contains('home')) her?.sees(event.clientX, event.clientY) }, { passive: true })
+addEventListener('keydown', event => { if (document.body.classList.contains('home') && $('composer').contains(event.target)) { const at = event.target.getBoundingClientRect(); her?.sees(at.x + at.width / 2, at.y) } })
 // Who works wags now and then. Without anyone who does nothing runs.
-setInterval(() => { if (document.visibilityState === 'visible') for (const { its } of kits.values()) its.wags() }, 2600)
-const view9 = foxes($('foxes'), TONES, chosen => { mine = chosen; her = fox($('fox'), mine, TONES, { touch: true }); her.love(); for (const agent of agents) kit(buttons.get(agent.target), agent) }, shown => document.body.classList.toggle('foxes', shown))
-$('foxes-open').onclick = () => view9.open(mine)
+setInterval(() => { if (document.visibilityState === 'visible') for (const its of kits.values()) its.wags() }, 2600)
+const family = foxes($('foxes'), TONES, chosen => {
+  const { group } = agents.find(agent => agent.target === target) ?? {}
+  if (!group) return
+  given.set(group, chosen)
+  for (const agent of agents) if (agent.group === group) kit(buttons.get(agent.target), agent)
+  largeOne(group)
+  her.love()
+}, shown => document.body.classList.toggle('foxes', shown))
+$('foxes-open').onclick = () => family.open(hers ?? INK)
 /** Whether Rig said which agents there are. */
 let told = false
 

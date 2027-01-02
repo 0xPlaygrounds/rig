@@ -25,7 +25,7 @@ export function foxes(root, tones, choose, shows) {
   })
   const back = button('Back', () => { line.pop(); show() })
   const over = button('Start over', () => { line = [begin(INK)]; show() })
-  const win = button('This is my fox', () => { const { kin, kept } = now(); choose(kin[[...kept][0]].g); close() }, { className: 'win' })
+  const win = button('Give her to this session', () => { const { kin, kept } = now(); choose(kin[[...kept][0]].g); close() }, { className: 'win' })
   const shut = button('Close', () => close())
   root.append(element('header', {}, title, shut), arena, element('footer', {}, next, back, element('label', {}, 'Calm', wild, 'Wild'), over, win, note))
   function mark() {
@@ -50,5 +50,5 @@ export function foxes(root, tones, choose, shows) {
   }
   function close() { root.hidden = true; shows(false) }
   root.addEventListener('keydown', event => { if (event.key === 'Escape') close() })
-  return { open(g) { if (!line.length) line = [begin(g)]; show(); root.hidden = false; shows(true); next.focus() }, codeOf, genesOf }
+  return { open(g) { if (!line.length || line.length === 1 && !now().kept.size) line = [begin(g)]; show(); root.hidden = false; shows(true); next.focus() }, codeOf, genesOf }
 }
