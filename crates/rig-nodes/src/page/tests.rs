@@ -1045,7 +1045,9 @@ fn an_agent_keeps_its_number_and_says_that_it_ended_out_of_sight() {
             .collect(),
     };
     let told = |page: &mut Page| match page.world() {
+        // One that is gone and still in sight has no number.
         Tell::World { agents, .. } => (agents.iter())
+            .filter(|it| it.number > 0)
             .map(|it| (it.number, it.unseen))
             .collect::<Vec<_>>(),
         _ => Vec::new(),

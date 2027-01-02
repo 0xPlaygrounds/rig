@@ -1315,6 +1315,7 @@ fn an_open_turn_without_live_work_has_an_unknown_outcome() {
         &Activity::default(),
         (&conversation, false),
         None,
+        None,
     );
     assert_eq!(row.state, AgentState::Uncertain);
 }

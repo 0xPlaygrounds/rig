@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 pub use host::RigNodePlugin;
-use list::listed;
+use list::{Lines, listed};
 pub use queue::Client;
 use queue::{Asked, PLACES, Senders, queue};
 use rows::{Ended, Live, UNCERTAIN, first_change, newest, rows, status, unanswered};
@@ -663,6 +663,7 @@ fn answer(
     mut waiting: ResMut<Waiting>,
     log: Log,
     coming: Coming,
+    mut lines: Lines,
 ) {
     let node = &mut *node;
     for _ in 0..PLACES {
@@ -692,6 +693,7 @@ fn answer(
                     activity,
                     (conversation, waits),
                     sources.as_deref(),
+                    lines.of(agent, activity),
                 )
             });
             let mut rows: Vec<_> = rows.collect();

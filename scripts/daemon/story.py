@@ -19,7 +19,8 @@ def show(title):
 
 
 def start(node, folder):
-    page.click('#new')
+    page.keyboard.press('Control+b')
+    page.keyboard.press('n')
     page.select_option('#machine',node)
     page.fill('#folder',folder)
     page.click('#launch button')
