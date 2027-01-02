@@ -188,12 +188,12 @@ function asked(action) {
   deliver(action.t === 'draft' || action.t === 'place' ? 250 : 0)
 }
 
-/** What the page asks the node for, and its answer. One that is lost on the way is asked again under the same id, so that nothing is done twice. */
+/** What the page asks the node for, also while it is opened, and its answer. One that is lost on the way is asked again under the same id, so that nothing is done twice. */
 async function calls({ n, target, request }, page) {
   const body = { id: crypto.randomUUID(), page: page.digest ?? '', target, request }
   const end = Date.now() + 15_000
   let answer = null
-  for (let wait = 200; answer === null && page === live; wait = Math.min(2 * wait, 2000)) {
+  for (let wait = 200; answer === null && page.frame.isConnected; wait = Math.min(2 * wait, 2000)) {
     const from = token && await ask('call', body, { 'x-rig-token': token }).catch(() => null)
     if (from?.ok) answer = await from.json().catch(() => null)
     else if (from && from.status !== 503 && from.status !== 403) answer = { error: { why: 'invalid', text: from.status === 413 ? 'That is too long.' : 'Rig did not take that.' } }
@@ -256,7 +256,7 @@ let live = null
 let pages = []
 let trying = Promise.resolve()
 /** What the page in use can do here. One that is not yet, or no more, can do nothing. */
-const inUse = { calls: (call, page) => { if (page === live) calls(call, page) }, touched: page => { if (page === live) { aside = true; keys() } }, asked: (action, page) => { if (action.t === 'paint') return paints(action, page); if (action.t === 'commands') page.commands = action.list; if (page === live) asked(action) }, command: (key, page) => { if (page === live) command(key) }, then: (key, page) => { if (page === live && !menu.hidden) pressed({ key }) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
+const inUse = { calls: (call, page) => calls(call, page), touched: page => { if (page === live) { aside = true; keys() } }, asked: (action, page) => { if (action.t === 'paint') return paints(action, page); if (action.t === 'commands') page.commands = action.list; if (page === live) asked(action) }, command: (key, page) => { if (page === live) command(key) }, then: (key, page) => { if (page === live && !menu.hidden) pressed({ key }) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
 
 // Who has the keys: the list of commands while it is open, else the form, else the page.
 // This is the only place that gives them. Whatever opens, closes or takes them calls `keys`.
@@ -465,8 +465,14 @@ async function ends(agent, sure) {
 /** Closes the agent in sight, by the rule of `/agent close`: not while it works or asks, and not the last one. Its session goes on. */
 async function closes(agent) {
   if (!agent) return
+  // As in the terminal: the one to its right is next, else the one to its left, and one of its session before others.
+  const all = listed()
+  const at = all.findIndex(({ target }) => target === agent.target)
+  const near = [...all.slice(at + 1), ...all.slice(0, at).reverse()]
+  const next = near.find(({ group }) => group === agent.group) ?? near[0]
   const answer = await wants({ close: { target: agent.target, id: crypto.randomUUID() } })
   if (answer.failed) return note(`${agent.name} was not closed. ${answer.failed}`, ['All right', () => { note(''); keys() }])
+  if (!answer.unknown && target === agent.target) go(next)
   brief(answer.unknown ? `It is not known whether ${agent.name} was closed. If it was, it goes from the list.` : `${agent.name} was closed. What was said stays saved.`)
 }
 async function begins(agent, sure) {

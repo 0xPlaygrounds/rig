@@ -170,6 +170,21 @@ await rig.call(target, {op:'model', model:'ollama/qwen3'})
 printf '%s\n' '{"op":"model","effort":"default"}' | rig node json call "$session" "$agent"
 ```
 
+## Running work
+
+`await rig.call(target, { op: 'work' })` reads the selected agent's `calls`,
+`finished` details (exit or read line range), and `background.rows` (detached
+commands and watches). Clocks are seconds on the owner. The page samples once
+a second while visible, with at most one request outstanding. Each sample
+has room for 32 foreground calls sharing 8 KiB of live output, 32 completed
+calls with details and 32 background rows. The `omitted` counts report excess
+foreground and background work. The regular transcript still has tool results.
+
+Reasoning text the provider shows, arguments being received and calls cut off
+before dispatch appear as notice rows. The owner also keeps the last 200
+session and agent notices in their transcript positions across a reload.
+These notices do not become messages to the model.
+
 ## New agent
 
 Ctrl+B t asks for a name and a working directory. Both can be empty. A

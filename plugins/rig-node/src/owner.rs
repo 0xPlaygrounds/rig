@@ -198,6 +198,7 @@ pub(super) fn install(app: &mut App) {
         }
     });
     background::install(app);
+    crate::notices::install(app);
     let actions = commands::install(app);
     let (wish, wishes) = std::sync::mpsc::channel::<Wish>();
     let wishes = Mutex::new(wishes);
