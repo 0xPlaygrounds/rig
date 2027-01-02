@@ -256,7 +256,7 @@ let live = null
 let pages = []
 let trying = Promise.resolve()
 /** What the page in use can do here. One that is not yet, or no more, can do nothing. */
-const inUse = { calls: (call, page) => calls(call, page), touched: page => { if (page === live) { aside = true; keys() } }, asked: (action, page) => { if (action.t === 'paint') return paints(action, page); if (action.t === 'commands') page.commands = action.list; if (page === live) asked(action) }, command: (key, page) => { if (page === live) command(key) }, then: (key, page) => { if (page === live && !menu.hidden) pressed({ key }) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
+const inUse = { calls: (call, page) => calls(call, page), touched: page => { if (page === live) { aside = true; keys() } }, asked: (action, page) => { if (action.t === 'paint') return paints(action, page); if (action.t === 'commands') page.commands = action.list; if (page === live) asked(action) }, command: (key, page) => { if (page === live) command(key) }, then: (key, page) => { if (page !== live) return; if (held) held.push(key); else if (!menu.hidden) pressed({ key }) }, fails: (error, page) => { if (page === live) fails(error) }, floods: page => { if (page === live) floods() } }
 
 // Who has the keys: the list of commands while it is open, else the form, else the page.
 // This is the only place that gives them. Whatever opens, closes or takes them calls `keys`.
@@ -534,7 +534,7 @@ let all = own
 let theirs = []
 function offers(list) {
   if (!Array.isArray(list)) return
-  theirs = list.slice(0, 200).filter(one => typeof one?.name === 'string' && one.name.length < 80).map(({ key, name, group }) => ({ group: typeof group === 'string' ? group.slice(0, 40) : 'This page', one: [typeof key === 'string' && (LENT.includes(key) || !own.some(([its]) => its === key)) ? key.slice(0, 12) : '', name, () => tell([{ t: 'command', name }])] }))
+  theirs = list.slice(0, 200).filter(one => typeof one?.name === 'string' && one.name.length < 80).map(({ key, name, group }) => ({ group: typeof group === 'string' ? group.slice(0, 40) : 'This page', one: [typeof key === 'string' && (LENT.includes(key) || !own.some(([its]) => its === key)) ? key.slice(0, 12) : '', name, () => hands(name), null, true] }))
   const taken = theirs.map(({ one: [key] }) => key).filter(key => LENT.includes(key))
   all = [...own.filter(([key]) => !taken.includes(key)), ...theirs.map(({ one }) => one)]
   if (!menu.hidden) draw()
@@ -579,9 +579,30 @@ function shut() {
   menu.hidden = true
   keys()
 }
+/** What is typed while a command of the page opens its field. It goes into that field. */
+let held = null
+async function hands(name) {
+  const page = live
+  if (!page || held) return
+  held = []
+  // The list has the keys until the page did it, so that none of them comes into the message box.
+  await page.tell([{ t: 'command', name }]).catch(() => {})
+  menu.hidden = true
+  page.frame.focus()
+  do await page.ask('keys', held.splice(0)).catch(() => {}); while (held.length)
+  held = null
+  keys()
+}
+addEventListener('keydown', event => {
+  if (!held || event.isComposing || event.ctrlKey || event.altKey || event.metaKey) return
+  event.preventDefault()
+  event.stopImmediatePropagation()
+  held.push(event.key)
+}, true)
 function run(one) {
   const why = one[3]?.()
   if (why) { chosen = found().indexOf(one); draw(); return }
+  if (one[4]) return one[2]()
   shut()
   one[2]()
 }
