@@ -285,6 +285,22 @@ function fails(error) {
   if (before) note(`This page failed: ${error.message}`, ['Use the one before', () => change(before)])
 }
 
+const launch = document.querySelector('#launch')
+launch.onsubmit = async event => {
+  event.preventDefault()
+  if (!token) return away()
+  const target = {node: launch.querySelector('#machine').value, session: '', agent: ''}
+  const folder = launch.querySelector('#folder').value
+  const result = launch.querySelector('#result')
+  const button = launch.querySelector('button')
+  button.disabled = true
+  result.value = ''
+  const op = {Start: {id: crypto.randomUUID(), folder, resume: null}}
+  const reply = await post('start', {target, op}, {'x-rig-token': token}).catch(() => null)
+  result.value = reply === 'Starting' ? 'Starting' : 'Not confirmed. Check the session list.'
+  button.disabled = false
+}
+
 // --- from the start to the end of the tab
 
 const code = new URLSearchParams(location.hash.slice(1)).get('code')
@@ -316,20 +332,4 @@ if (moved) {
   const left = document.getElementById('left')
   const before = JSON.parse(sessionStorage.getItem('left') ?? '{"did":[]}').did
   for (const { t, target, text } of [...before, ...stream.held.map(({ action }) => action)]) if (t === 'prompt' || t === 'draft' && text) left.append(Object.assign(document.createElement('p'), { textContent: `Not sent to ${names.get(target) ?? 'an agent'}: ${text}` }))
-}
-
-const launch = document.querySelector('#launch')
-launch.onsubmit = async event => {
-  event.preventDefault()
-  if (!token) return away()
-  const target = {node: launch.querySelector('#machine').value, session: '', agent: ''}
-  const folder = launch.querySelector('#folder').value
-  const result = launch.querySelector('#result')
-  const button = launch.querySelector('button')
-  button.disabled = true
-  result.value = ''
-  const op = {Start: {id: crypto.randomUUID(), folder, resume: null}}
-  const reply = await post('start', {target, op}, {'x-rig-token': token}).catch(() => null)
-  result.value = reply === 'Starting' ? 'Starting' : 'Not confirmed. Check the session list.'
-  button.disabled = false
 }

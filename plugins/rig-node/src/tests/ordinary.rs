@@ -184,7 +184,7 @@ fn what_waits_is_neither_taken_nor_lost_while_who_is_paired_cannot_be_read() {
 }
 
 /// The first message of a session is taken while its tools are still coming. The
-/// session is found by then, as by `rig node start -r`, and has it.
+/// session is found by then, as by `rig -r`, and has it.
 #[test]
 fn a_session_is_found_once_its_first_message_is_accepted() {
     let dir = need(tempfile::tempdir().ok(), "no directory");

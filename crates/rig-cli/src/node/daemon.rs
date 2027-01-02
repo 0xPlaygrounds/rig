@@ -96,6 +96,9 @@ impl Desk {
             "bad name"
         );
         let _guard = self.start.lock().await;
+        if !PairedNode::known(&self.dir)?.is_some_and(|ids| ids.iter().any(|id| id == peer)) {
+            return Ok(Reply::Rejected(Reject::Denied));
+        }
         let key = self.dir.join(format!("start-{peer}-{id}"));
         if key.try_exists()? {
             let previous: Value = serde_json::from_slice(&fs::read(key)?)?;
@@ -174,6 +177,12 @@ impl Desk {
 
     async fn dispatch(&self, peer: String, req: Request) -> Result<Reply> {
         ensure!(req.target.node == self.node.id(), "wrong node");
+        if matches!(req.op, Op::Start { .. } | Op::Sessions)
+            && (!req.target.session.is_empty() || !req.target.agent.is_empty())
+            || matches!(req.op, Op::Stop { .. }) && !req.target.agent.is_empty()
+        {
+            return Ok(Reply::Rejected(Reject::Invalid));
+        }
         match &req.op {
             Op::Sessions => return Ok(Reply::Sessions(self.sessions(&peer).await)),
             Op::Start { .. } => return self.launch(&peer, &req.op).await,
@@ -271,6 +280,7 @@ impl Desk {
         tmp.persist(self.dir.join("pick"))?;
         *pick = next;
         self.news.send_modify(|at| *at += 1);
+        fs::File::open(&self.dir)?.sync_all()?;
         Ok(json!({"revision":pick.revision}))
     }
     /// The companion, for as long as it is connected: each line is all it has to know.
@@ -401,6 +411,7 @@ impl Desk {
                     _=w.fill_buf()=>break,
                     job=rx.recv()=>{
                         let Some((peer,req,answer))=job else {break};
+                        if answer.is_closed() { continue; }
                         write(w,json!([peer,req])).await?;
                         let reply=serde_json::from_value(read(w).await?)?;
                         if let Reply::Agents{agents,..} = &reply {
@@ -414,6 +425,7 @@ impl Desk {
                         } else if let Reply::Agent(made) = &reply {
                             self.publish(&id, &made.agent)?;
                             if let Some(owner) = self.owners.lock().await.get_mut(&id)
+                                && owner.queue.same_channel(&handle)
                                 && !owner.row.agents.iter().any(|it| it.agent == made.agent)
                             {
                                 owner.row.agents.push(made.clone());
@@ -438,6 +450,7 @@ impl Desk {
     async fn client(&self, w: &mut Wire, tab: &Tab) -> Result<()> {
         let v = read(w).await?;
         let response = if let Some(row) = v.get("owner") {
+            ensure!(v["protocol"] == 1, "incompatible owner protocol");
             return self.owner(w, serde_json::from_value(row.clone())?).await;
         } else if v.get("companion").is_some() {
             return self.companion(w).await;

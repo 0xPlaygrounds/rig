@@ -61,7 +61,7 @@ def cli(op, node, session='', agent=''):
 
 def open_page():
     path = a.ask({'open':'current'})
-    page.goto(Path(path).as_uri())
+    page.goto(Path(path).as_uri(),wait_until='commit')
     page.wait_for_selector('#machine option',state='attached')
 
 
@@ -103,6 +103,9 @@ def crossing():
             owners.append((s,target,label,m.work/s['start']))
             print('owner',label,s['pid'],s['id'])
     assert len({s['pid'] for s,*_ in owners})==4
+    for s,*_ in owners:
+        select(s)
+    print('PASS both sessions on each machine selectable on the same browser page')
     for s,target,label,work in owners:
         if s['start']=='page':
             box=select(s).locator('textarea:visible')
@@ -161,6 +164,13 @@ def crossing():
         rows=cli({'Read':{'after':None}},*target)['Snapshot']['rows']
         assert [r['text'] for r in rows if r['kind']=='agent']==['Answered '+label]
     print('PASS changed UDP port, same pairing and remote owners')
+    initial=a.ask({'pick':True})
+    assert initial['revision']==1 and initial['target']['node']=='local'
+    remote=next(target for _,target,*_ in owners if target[0]==peer)
+    chosen=dict(zip(('node','session','agent'),remote))
+    change={'set_pick':dict(revision=initial['revision'],target=chosen)}
+    assert a.ask(change)=={'revision':2}
+    assert a.ask(change)=={'error':'changed'}
     before=[m.ask({'status':True}) for m in (a,b)]
     for m in (a,b):
         m.proc.kill()
@@ -183,12 +193,14 @@ def crossing():
         rows=cli({'Read':{'after':None}},*target)['Snapshot']['rows']
         assert [r['text'] for r in rows if r['kind']=='agent']==['Answered '+label]
         assert (work/'effects').read_text().splitlines()==['done']
+    assert a.ask({'pick':True})==dict(revision=2,target=chosen)
     print('PASS both UDP ports changed, same pairings, owners and answers')
     for s,target,*_ in owners:
         assert cli({'Stop':dict(id='stop',incarnation=s['incarnation'])},*target[:2])=='Stopping'
     for node,_ in nodes:
         wait(lambda:cli('Sessions',node)=={'Sessions':[]})
-    print('PASS stopped all four')
+    assert a.ask({'pick':True})==dict(revision=2,target=chosen)
+    print('PASS stopped all four, no fallback from a missing pick')
     # Give each plain invocation a real terminal, no front flags or node command.
     terminals=[]
     for name in ('plain1','plain2'):

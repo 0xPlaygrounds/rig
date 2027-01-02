@@ -7,7 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// An agent to make like another, and who waits for its id.
-type Wish = (String, String, std::sync::mpsc::Sender<Option<String>>);
+struct Wish {
+    peer: String,
+    id: String,
+    like: String,
+    tell: std::sync::mpsc::Sender<Option<String>>,
+}
 
 /// The agents that were made and are not known to be saved.
 #[derive(Resource, Default)]
@@ -21,7 +26,23 @@ fn agent(world: &mut World, id: &str) -> Option<Entity> {
 
 /// Makes the agents that were asked for. The id of each says what asked for it.
 fn make(world: &mut World, wishes: &std::sync::mpsc::Receiver<Wish>) {
-    while let Ok((id, like, tell)) = wishes.try_recv() {
+    while let Ok(Wish {
+        peer,
+        id,
+        like,
+        tell,
+    }) = wishes.try_recv()
+    {
+        let dir = RigHome::of(world).node();
+        if !PairedNode::known(&dir)
+            .ok()
+            .flatten()
+            .is_some_and(|ids| ids.contains(&peer))
+        {
+            let _ = tell.send(None);
+            continue;
+        }
+        let id = format!("{peer}-{id}");
         let fresh = format!("fresh-{id}");
         if agent(world, &fresh).is_none() {
             let made = agent(world, &like).and_then(|like| {
@@ -150,7 +171,11 @@ pub(super) fn install(app: &mut App) {
                     pid: std::process::id(),
                     agents,
                 };
-                writeln!(reader.get_mut(), "{}", serde_json::json!({"owner":row}))?;
+                writeln!(
+                    reader.get_mut(),
+                    "{}",
+                    serde_json::json!({"owner":row,"protocol":1})
+                )?;
                 loop {
                     let mut line = String::new();
                     if (&mut reader).take(65537).read_line(&mut line)? == 0 || !line.ends_with('\n')
@@ -188,7 +213,14 @@ pub(super) fn install(app: &mut App) {
                         let like = request.target.agent.clone();
                         if !(1..=64).contains(&id.len())
                             || !valid()
-                            || wish.send((format!("{peer}-{id}"), like, tell)).is_err()
+                            || wish
+                                .send(Wish {
+                                    peer,
+                                    id: id.clone(),
+                                    like,
+                                    tell,
+                                })
+                                .is_err()
                         {
                             Reply::Rejected(Reject::Denied)
                         } else {
@@ -227,9 +259,15 @@ pub(super) fn install(app: &mut App) {
                     writeln!(reader.get_mut(), "{}", serde_json::to_string(&reply)?)?;
                 }
             };
+            let mut delay = Duration::from_millis(150);
             while !stop.load(Ordering::SeqCst) {
+                let began = std::time::Instant::now();
                 let _ = handle();
-                std::thread::sleep(Duration::from_millis(150));
+                if began.elapsed() >= Duration::from_secs(2) {
+                    delay = Duration::from_millis(150);
+                }
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_secs(4));
             }
         });
     });

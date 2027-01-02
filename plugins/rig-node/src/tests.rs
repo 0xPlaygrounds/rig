@@ -310,13 +310,6 @@ impl Running {
         self.app.world().resource::<Node>().client()
     }
 
-    /// Names its machine `node`.
-    pub(crate) fn called(&mut self, node: &str) -> Client {
-        let mut this = self.app.world_mut().resource_mut::<Node>();
-        this.node = node.to_owned();
-        this.client()
-    }
-
     fn reader(&self) -> Reader {
         Reader::new(target(&self.agent))
     }

@@ -1,8 +1,7 @@
 # Your other machines
 
-With this plugin your agents keep working with no window open, and you can read
-them, write to them and stop them from any of your machines, in a terminal or in a
-tab of your browser. It needs Linux or macOS. It is off until you turn it on.
+Use one browser tab to read and write to the agents of all your paired machines.
+Sessions started from the page keep working with no window open. It needs Linux or macOS. It is off until you turn it on.
 
 ## Start
 
@@ -17,8 +16,9 @@ the agent. The launcher starts the node for you.
 
 `rig node open` opens the page. Choose **New session**, select a machine, and
 give a folder name under the directory its daemon was started in. These sessions
-run without a window. Closing the browser does not stop them. Enter sends what you typed now, and
-Tab once the agent's turn is over. Rig keeps what you write, for each agent apart, also
+run without a window. Closing the browser does not stop them.
+
+Enter sends what you typed now, and Tab once the agent's turn is over. Rig keeps what you write, for each agent apart, also
 when it restarts or you load the tab again. What you write while Rig is away is lost if
 you close the tab before Rig is back; your browser asks first. Messages to one
 agent go in the order in which you sent them, and by themselves only within a minute.

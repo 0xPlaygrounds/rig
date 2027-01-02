@@ -30,6 +30,43 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/rust-setup
+        with:
+          nextest: "true"
       - run: |
           export RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
-          cargo test --locked --no-fail-fast -p rig-cli -p rig-nodes -p rig-node --lib --features rig-nodes/test-utils
+          cargo nextest run --locked --no-fail-fast --retries 0 -p rig-cli -p rig-nodes -p rig-node --lib --features rig-nodes/test-utils
+  rejection:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 6d505ae7885a667d2aeec1ef64ae4a46306dc6d0
+          path: judge
+          sparse-checkout: |
+            test-support/rig-nodes-conformance
+            scripts/daemon
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - run: |
+          set -euo pipefail
+          export LAB=$(mktemp -d /tmp/c.XXXXXXXX)
+          bash scripts/daemon/build.sh
+          cp -r judge/test-support/rig-nodes-conformance/src/. test-support/rig-nodes-conformance/src/
+          sed 's/CROSS_RUN/RIG_NODE_RUN/g' judge/scripts/daemon/rejection.py > scripts/daemon/rejection.py
+          RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0' cargo build --locked -p rig-nodes-conformance --bins
+          mkdir "$LAB/port"
+          cp target/debug/nodes-port "$LAB/port/"
+          base=$LAB
+          code=0
+          for test in ownership-start ownership-submit ownership-update removal removal-dies; do
+            export LAB=$(mktemp -d /tmp/c.XXXXXXXX)
+            mkdir "$LAB/lookup"
+            ln -s "$base"/{seed,cargo,port} "$LAB/"
+            cp "$base/rig" "$LAB/rig"
+            timeout 360 target/debug/rejection "$test" || code=1
+          done
+          exit "$code"

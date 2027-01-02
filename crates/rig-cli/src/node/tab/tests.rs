@@ -25,15 +25,15 @@ fn calling() -> rig_harness::rig_core::Model<
 mod hands;
 
 /// A session, and the tab of its machine. Nothing of it is the user's own.
-pub(crate) struct Seat {
-    pub(crate) store: MemoryStore,
-    pub(crate) node: PairedNode,
-    pub(crate) running: Running,
-    pub(crate) tab: Tab,
-    pub(crate) dir: tempfile::TempDir,
+struct Seat {
+    store: MemoryStore,
+    node: PairedNode,
+    running: Running,
+    tab: Tab,
+    dir: tempfile::TempDir,
 }
 
-pub(crate) fn seat() -> Seat {
+fn seat() -> Seat {
     let dir = need(tempfile::tempdir().ok(), "no directory");
     let store = MemoryStore::default();
     let home = dir.path().join("node");
