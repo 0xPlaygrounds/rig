@@ -17,6 +17,10 @@ fi
 cargo build --locked -p rig --no-default-features --features "$features" --bin rig
 cp target/debug/rig "$trial/"
 printf '[model]\ndefault = "ollama/qwen3"\n' >"$RIG_HOME/settings.toml"
+if test -f "$trial/role"; then
+    # The 30-second stamp should finish in the turn that requested it.
+    printf '[tools]\npatience_secs = 120\n' >>"$RIG_HOME/settings.toml"
+fi
 if test "$3" != plain; then
     mkdir -m 700 "$trial/work/third"
     printf '[plugins]\nenable = ["rig_node::RigNodePlugin"]\n' >>"$RIG_HOME/settings.toml"
