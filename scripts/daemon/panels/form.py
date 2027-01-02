@@ -9,7 +9,7 @@ def settings(page):
         {path:['retry','limit'], default:4, description:'Requests allowed', kind:'number'},
         {path:['retry','token'], default:null, description:'Private', kind:'text', secret:true},
         {path:['retry','active'], default:false, description:'Active', kind:'switch'}]
-      window.form = {revision:'one',sections:[{name:'retry',fields}]}
+      window.form = {changes:true,revision:'one',sections:[{name:'retry',fields}]}
       const call = async (target, request) => {
         if (target !== 'paired') throw Error('wrong owner')
         if (request.op === 'settings') return structuredClone(request.revision === form.revision ? {revision:form.revision} : form)
@@ -60,5 +60,62 @@ def settings(page):
     assert 'TEST_PRIVATE' not in page.content()
     page.evaluate("form.revision='external'; form.sections[0].fields[0].value=2")
     expect(field).to_have_value('2')
+    key('Escape')
+    expect(panel).to_have_count(0)
+
+
+def plugins(page):
+    page.evaluate('''async () => {
+      const {panels} = await import('./panels.js')
+      window.owner = {revision:'one',plugins:[
+        {id:'one',name:'Tree',wanted:true,on:true,needs:[],state:'Running'},
+        {id:'two',parent:'one',name:'Fox',wanted:false,on:false,needs:['Tree'],why:'Needs restart',state:'Off'}]}
+      window.requests = []
+      const call = async (target, request) => {
+        if (target !== 'paired') throw Error('wrong owner')
+        if (request.op === 'plugins') return structuredClone(owner)
+        requests.push(request)
+        if (request.op === 'run' && request.line === '/reload cancel') { owner.build=null; return {} }
+        if (request.revision !== owner.revision) throw {why:'conflict', text:'Changed elsewhere'}
+        if (request.op === 'turn') {
+          for (const {id,on} of request.changes) owner.plugins.find(it=>it.id===id).wanted=on
+          owner.revision='two'
+        } else if (request.op === 'build') owner.build={now:'Compiling',failed:false}
+        return structuredClone(owner)
+      }
+      window.host = {target:'paired',agent:{node:'bravo'},call}
+      window.part = panels(host)
+      part.commands.find(it=>it.name==='plugins').does()
+    }''')
+    panel = page.locator('.panel.plugins')
+    expect(panel).to_be_visible()
+    key = page.keyboard.press
+    key('Space')
+    key('ArrowDown')
+    key('Space')
+    expect(panel.locator('.apply')).to_contain_text('2 changes')
+    assert page.evaluate('requests') == []
+    key('a')
+    expect(panel.locator('.state')).to_contain_text('Compiling')
+    assert page.evaluate('requests') == [dict(op='turn',revision='one',changes=[dict(id='one',on=False),dict(id='two',on=True)]),dict(op='build',revision='two')]
+    panel.get_by_text('Stop',exact=True).click()
+    expect(panel.locator('.state')).to_be_hidden()
+    page.evaluate("owner.build={now:'Failed safely',failed:true}")
+    expect(panel.locator('.state')).to_contain_text('Failed safely')
+    panel.get_by_text('Try again',exact=True).click()
+    expect(panel.locator('.state')).to_contain_text('Compiling')
+    page.evaluate("host.target='elsewhere'; part.mark()")
+    expect(panel).to_have_count(0)
+    page.evaluate('''() => {
+      host.target='paired'; owner.build=null
+      part.commands.find(it=>it.name==='plugins').does()
+    }''')
+    expect(panel.locator('.box')).to_have_count(2)
+    key('Space')
+    page.evaluate("owner.revision='external'")
+    key('a')
+    expect(panel.get_by_role('alert')).to_contain_text('changed elsewhere', ignore_case=True)
+    expect(panel.locator('.apply')).to_have_text('Build and reload')
+    assert page.evaluate("requests.filter(it=>it.op==='build').length") == 2
     key('Escape')
     expect(panel).to_have_count(0)

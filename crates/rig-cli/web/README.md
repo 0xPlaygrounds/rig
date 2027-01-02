@@ -48,7 +48,7 @@ be smaller to fit the link. An unchanged screen waits up to a second and returns
 204. A missing or stale view returns 404. A replaced tab gets 403. The stream
 accepts no keyboard or pointer input and does not show the person's screen.
 
-## Reading settings
+## Settings
 
 A settings request names a live agent by its opaque `world` key. The owner
 reports the tables read by its installed plugins, not raw TOML. The frame
@@ -83,6 +83,12 @@ Each returns the new form. `conflict` means read it again. `history` holds
 up to 32 edits in this running session, without values. Secret edits cannot
 be undone. Settings that take effect on reload stay pending until then.
 
+```js
+const path = ['retry', 'max_retries']
+const changed = await rig.call(target, {op: 'set', path, value: 3, revision: form.revision})
+if (changed.undo) await rig.call(target, {op: 'undo', revision: changed.revision})
+```
+
 ## Plugins
 
 Ask the selected agent for `plugins`. Each row gives its `id`, `parent`,
@@ -103,6 +109,11 @@ Poll `plugins` for `build` (`null` when idle, otherwise `{now, failed}`).
 Cancel with `{op: 'run', line: '/reload cancel'}`. A failed build leaves
 the previous agent running. Build diagnostics stay on its machine. Building
 requires Cargo and the plugin sources there, even for a prebuilt agent.
+
+```sh
+printf '%s\n' '{"op":"plugins"}' | rig node json --node "$machine" call "$session" "$agent"
+```
+
 
 ## A part in a file of its own
 

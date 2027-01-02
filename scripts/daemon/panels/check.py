@@ -3,7 +3,7 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from playwright.sync_api import sync_playwright, expect
-from form import settings
+from form import settings, plugins
 
 
 def pick(page):
@@ -48,6 +48,9 @@ def check():
             page.reload()
             settings(page)
             print("PASS", engine.name, "settings", flush=True)
+            page.reload()
+            plugins(page)
+            print("PASS", engine.name, "plugins", flush=True)
             browser.close()
         server.shutdown()
 
