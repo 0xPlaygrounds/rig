@@ -2,6 +2,7 @@
 from pathlib import Path
 import selectors
 import socket
+import subprocess
 import threading
 import time
 from lab import wait
@@ -49,6 +50,19 @@ class Mappings:
 
 
 def wake(a, b, read):
+    # Iroh can exchange private candidates over the connection. On this single
+    # runner those would be routable, unlike the two sides of a NAT.
+    ports = ':'.join(m.env['CROSS_PORT'] for m in (a, b))
+    assert ports == '42104:42105'
+    rule = ['OUTPUT', '-o', 'lo', '-p', 'udp', '--sport', ports, '--dport', ports, '-j', 'DROP']
+    subprocess.run(['sudo', 'iptables', '-I', *rule], check=True)
+    try:
+        remap(a, b, read)
+    finally:
+        subprocess.run(['sudo', 'iptables', '-D', *rule], check=True)
+
+
+def remap(a, b, read):
     machines = (a, b)
     # Each replacement starts with only its own private record. Publish both
     # external mappings only after both endpoints have bound their sockets.
@@ -72,6 +86,6 @@ def wake(a, b, read):
     try:
         wait(read, 60)
         assert before == [m.ask({'status': True}) for m in machines]
-        print('PASS live UDP remap, unchanged daemons, seconds', time.monotonic()-start)
     finally:
         new.close()
+    print('PASS live UDP remap, unchanged daemons, seconds', time.monotonic()-start)
