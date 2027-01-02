@@ -43,7 +43,7 @@ fn stream_cost() {
             let mut step = |streaming: usize, piece: usize| {
                 for (_, call) in agents.iter().take(streaming) {
                     let mut partial = need(world.get_mut::<Partial>(*call), "no call");
-                    if piece % 32 == 0 {
+                    if piece.is_multiple_of(32) {
                         partial.text.clear();
                     }
                     partial.text.push_str("word");
@@ -87,6 +87,104 @@ fn stream_cost() {
                     "rows={rows} agents={count} streaming={streaming} rounds={n} cpu_ns_per_piece={} wall_ns_per_round_median={median} p95={p95}",
                     total / (n * streaming) as u128
                 );
+            }
+        }
+    }
+}
+
+/// Compare the complete projection and the reader's exact rollback point on every step.
+#[test]
+fn cached_rows_match_full_rendering() {
+    use rig_harness::rig_core::conversation::CallRef;
+    use rig_harness::rig_core::message::{AssistantContent, ToolName};
+    let tool = need(ToolName::new("lookup").ok(), "tool");
+    for seed in 1..=12_u32 {
+        let mut random = seed;
+        let mut conversation = Saved::from_messages([Message::user("start")]);
+        let mut archive = BTreeMap::new();
+        let mut ticks = (Tick::new(0), None);
+        let mut view = View::default();
+        let mut live = Live::default();
+        let mut last = 0;
+        let mut turn = Some(1);
+        for step in 1..=384 {
+            random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+            match random >> 27 {
+                0 => live.partial.clear(),
+                1 => live.reasoning.push_str("why "),
+                2 => live.opening.push(("lookup".into(), step.to_string())),
+                3 => live.opening.clear(),
+                4 => live.waiting.push((
+                    step.into(),
+                    Author::user(),
+                    format!("ask {step}"),
+                    RowKind::Waiting,
+                )),
+                5 => live.waiting.clear(),
+                6 => live.notices.push(notices::Line {
+                    id: format!("note {step}"),
+                    after: conversation.entries().next_back().map(|e| (e.id, 0)),
+                    by: "test".into(),
+                    text: format!("saw {step}"),
+                }),
+                7 => live.notices.clear(),
+                8 => turn = turn.is_none().then_some(step.into()),
+                9 => {
+                    conversation.push(Message::assistant(std::mem::take(&mut live.partial)));
+                }
+                10 => {
+                    let call =
+                        AssistantContent::tool_call(format!("id{step}"), tool.clone(), json!({}));
+                    let reply = conversation.push(Message::from(call));
+                    live.calls.push((CallRef { reply, index: 0 }, true, None));
+                }
+                11 => {
+                    if let Some((_, _, result)) = live.calls.last_mut() {
+                        *result = Some((CallStatus::Done, format!("late {step}")));
+                    }
+                }
+                12 => live.calls.clear(),
+                13 => {
+                    let before = conversation.messages().to_vec();
+                    let entries = (0..before.len())
+                        .filter_map(|n| conversation.entry(n))
+                        .collect();
+                    if let Some(summary) = apply_summary(&mut conversation, &before, "summary") {
+                        archive.insert(need(summary.changed.first().copied(), "summary"), entries);
+                        ticks.1 = Some(Tick::new(step));
+                    }
+                }
+                14 => {
+                    conversation = Saved::from_messages([Message::user(format!("reset {step}"))]);
+                    ticks.0 = Tick::new(step);
+                    archive.clear();
+                    ticks.1 = None;
+                }
+                15 => {
+                    if let Some(entries) = archive.values_mut().next_back() {
+                        *entries = vec![Entry::new(Message::user(format!("archive {step}")))];
+                        ticks.1 = Some(Tick::new(step));
+                    }
+                }
+                _ => live.partial.push_str(" 🦊"),
+            }
+            let (expected, tail) = rows(&conversation, &archive, &live, None);
+            let at = first_change(&view.rows, &expected)
+                .or((step == 1 || view.turn != turn).then_some(expected.len()));
+            let before = last;
+            view.refresh(
+                &conversation,
+                &archive,
+                ticks,
+                live.clone(),
+                turn,
+                &mut last,
+            );
+            assert_eq!(view.rows, expected, "seed={seed} step={step}");
+            assert_eq!(view.tail, tail);
+            assert_eq!(last, before + u64::from(at.is_some()));
+            if let Some(at) = at {
+                assert_eq!(view.changes.back(), Some(&(last, at)));
             }
         }
     }
