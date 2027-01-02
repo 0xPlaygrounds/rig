@@ -95,7 +95,7 @@ impl Node {
             json!({"node":target.node,"session":target.session,"agent":target.agent,"op":op});
         let said = self.ask(&json!({ "call": call }))?;
         match said.get("error").and_then(Value::as_str) {
-            Some(why @ "not connected") => Err(Lost::Unsent(format!("its machine is {why}"))),
+            Some("Unsent") => Err(Lost::Unsent("its machine is not connected".to_owned())),
             Some(_) => Err(Lost::Unknown),
             None => serde_json::from_value(said).map_err(|_| Lost::Unknown),
         }
