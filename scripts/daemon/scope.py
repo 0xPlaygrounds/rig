@@ -57,7 +57,7 @@ def check(name, binary, fixed):
     assert [s['pid'] for s in sessions()]==[owner['pid']]
     view=Terminal(machine,machine.work,'node','attach',owner['id'])
     view.until(b'qwen3')
-    view.send(b'/quit\r')
+    view.quit()
     wait(lambda:not sessions())
     assert view.close()
     machine.ask({'shutdown':True})
