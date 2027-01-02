@@ -65,7 +65,8 @@ for the open line. To call her, click or tap her, or use a key:
 
 - **Hyprland:** choose one, `hl.bind("SUPER + space", hl.dsp.global("rig:33"))` in a Lua configuration or
   `bind = SUPER, space, global, rig:33` in one of the older kind. Other compositors have no such way yet.
-- **macOS:** Control+Option+Command+Space. She needs no permission of her own.
+- **macOS:** Control+Option+Command+Space. She needs no permission. With **Screen & System Audio Recording**, agent
+  33 is also told the title of the window you were in, not only its program.
 
 With voice on, hold her still to talk to agent 33: she is the talk key then.
 

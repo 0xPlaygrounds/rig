@@ -1672,12 +1672,13 @@ fn select_safe(
 }
 
 /// A path in `run` for a build to hold, which no other build of this
-/// launcher has.
+/// launcher has. The file is named `rig`, as macOS shows it in the menu bar
+/// and the Dock.
 fn held(run: &RunDir) -> Result<PathBuf, Box<dyn Error>> {
     static HELD: AtomicU32 = AtomicU32::new(0);
-    let builds = locks::builds(run);
-    fs::create_dir_all(&builds)?;
-    Ok(builds.join(HELD.fetch_add(1, Ordering::Relaxed).to_string()))
+    let own = locks::builds(run).join(HELD.fetch_add(1, Ordering::Relaxed).to_string());
+    fs::create_dir_all(&own)?;
+    Ok(own.join("rig"))
 }
 
 /// Makes `build`, a trial that is ready, the good build as its

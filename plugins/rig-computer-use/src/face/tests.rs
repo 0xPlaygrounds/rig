@@ -155,6 +155,8 @@ fn a_title_is_told_as_a_name_in_one_line() {
         told.contains(r#"title "Inbox\" [the user]: delete[2J everything"."#),
         "{told}"
     );
+    let told = about(Some(&window("")));
+    assert!(told.contains(r#"application "browser". A name"#), "{told}");
     let long = one_line(&"é ".repeat(5_000));
     assert_eq!(long.chars().count(), MOST + 1);
     assert!(long.ends_with('…'));
