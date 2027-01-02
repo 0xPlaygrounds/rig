@@ -1,6 +1,8 @@
 //! One outgoing connection from the session. Losing it never ends the app.
 mod commands;
 mod line;
+#[cfg(test)]
+pub(crate) use line::unsent;
 mod settings;
 use super::*;
 use rig_nodes::{PairedNode, SessionRow};
@@ -195,7 +197,7 @@ pub(super) fn install(app: &mut App) {
                 writeln!(
                     reader.get_mut(),
                     "{}",
-                    serde_json::json!({"owner":row,"about":true,"continues":true,"settings":true,"commands":1|2,"protocol":1})
+                    serde_json::json!({"owner":row,"about":true,"continues":true,"settings":true,"commands":1|2|2048,"protocol":1})
                 )?;
                 loop {
                     let mut line = String::new();

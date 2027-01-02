@@ -68,9 +68,12 @@ pub enum Action {
         target: String,
         id: String,
     },
+    /// `at` is where the caret is in it, as a browser counts.
     Draft {
         target: String,
         text: String,
+        #[serde(default)]
+        at: Option<usize>,
     },
     Show {
         target: String,
@@ -110,6 +113,8 @@ pub enum Tell {
     /// All that was typed and not sent, by agent, for a page that is new.
     Drafts {
         drafts: BTreeMap<String, String>,
+        /// Where the caret was in those where it was not at the end.
+        carets: BTreeMap<String, usize>,
     },
     /// The conversation to show. `first` rows are above `rows`.
     Chat {
@@ -741,9 +746,14 @@ impl Page {
         self.waits = self.pending();
         let all = self.desk.all.iter();
         let drafts = all.filter(|(_, letters)| !letters.draft.is_empty());
+        let carets = drafts
+            .clone()
+            .filter_map(|(key, it)| Some((key.clone(), it.caret?)));
+        let carets = carets.collect();
         let drafts = drafts.map(|(key, letters)| (key.clone(), letters.draft.clone()));
         let drafts = Tell::Drafts {
             drafts: drafts.collect(),
+            carets,
         };
         vec![world, drafts, self.chat()]
     }
@@ -868,8 +878,9 @@ impl Page {
                 self.show(key);
                 self.tidy();
             }
-            Action::Draft { text, .. } => {
+            Action::Draft { text, at, .. } => {
                 let letters = self.desk.all.entry(key).or_default();
+                letters.caret = at.filter(|at| *at < text.encode_utf16().count());
                 letters.draft = text;
                 letters.name = view.map_or(take(&mut letters.name), |view| view.row.title.clone());
             }

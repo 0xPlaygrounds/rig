@@ -48,6 +48,7 @@ impl Actions {
 }
 
 pub(super) fn install(app: &mut App) -> Actions {
+    line::install(app);
     let (send, jobs) = mpsc::channel::<Job>();
     let jobs = Mutex::new(jobs);
     let mut recent = VecDeque::new();
@@ -131,6 +132,9 @@ fn execute(world: &mut World, entity: Entity, command: &SessionCommand) -> Reply
             Reply::Command(json!({"ok":line::complete(world, entity, text)}))
         }
         SessionCommand::Writing => Reply::Command(json!({"ok":line::writing(world)})),
+        SessionCommand::Unsent { newest } => {
+            Reply::Command(json!({"ok":line::unsent(world, entity, *newest)}))
+        }
         SessionCommand::Commands => {
             let mut commands: Vec<_> = world
                 .query::<(&Name, &SlashCommand)>()

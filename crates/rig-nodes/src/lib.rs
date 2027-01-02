@@ -67,6 +67,11 @@ pub enum SessionCommand {
     /// What the line to write in goes by: the person's own keys, and what they
     /// wrote before in this project, the newest last.
     Writing,
+    /// Gives back words of a person that no model got, and that none gets then: all that
+    /// wait for the agent or that a stopped turn left over, or the `newest` alone.
+    Unsent {
+        newest: bool,
+    },
 }
 
 impl SessionCommand {
@@ -75,6 +80,7 @@ impl SessionCommand {
         match self {
             Self::Commands | Self::Run { .. } => 1,
             Self::Tree | Self::Complete { .. } | Self::Writing => 2,
+            Self::Unsent { .. } => 2048,
         }
     }
 

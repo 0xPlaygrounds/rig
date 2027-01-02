@@ -31,6 +31,8 @@ pub(super) struct Letters {
     /// The name of the agent, for when it is gone.
     pub name: String,
     pub draft: String,
+    /// Where the caret is in it, if it is not at the end.
+    pub caret: Option<usize>,
     /// Where the person reads.
     pub place: String,
     /// The messages, in the order of Enter.
