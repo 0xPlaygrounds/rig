@@ -199,9 +199,14 @@ sizes.observe(log)
 
 // --- what Rig says
 
+/** Makes the box as high as what is in it, up to what style.css allows. */
+function grow(node) {
+  node.style.height = ''
+  if (node.scrollHeight > node.clientHeight) node.style.height = `${node.scrollHeight}px`
+}
 const box = boxes(whose => {
   const node = Object.assign(document.createElement('textarea'), { rows: 2, ariaLabel: 'Message', hidden: true })
-  node.oninput = () => box.typed(whose)
+  node.oninput = () => { box.typed(whose); grow(node) }
   node.onkeydown = event => press(event, whose)
   $('composer').insertBefore(node, $('acts'))
   return node
@@ -212,6 +217,7 @@ function turn() {
   lookAt(target)
   box.of(target).hidden = false
   for (const [whose, node] of box.all) node.hidden = whose !== target
+  grow(box.of(target))
 }
 /** From now on all that is typed and pressed is for `next`, whatever Rig still says of the one before. */
 function show(next) {
@@ -343,6 +349,7 @@ function press(event, whose) {
   if (event.key !== 'Enter' && !later || event.shiftKey || event.isComposing) return
   event.preventDefault()
   if (!box.enter(whose, later ? { queue: true } : {})) return
+  grow(box.of(whose))
   place = ''
   keep()
   go()
@@ -350,7 +357,7 @@ function press(event, whose) {
 $('composer').onsubmit = event => {
   event.preventDefault()
   if (target === null) return
-  if (box.enter(target, {})) { place = ''; keep(); go() }
+  if (box.enter(target, {})) { grow(box.of(target)); place = ''; keep(); go() }
   box.of(target).focus()
 }
 $('talk').onclick = () => rig.send({ t: 'companion', target })

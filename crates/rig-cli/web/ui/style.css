@@ -105,7 +105,7 @@ pre { margin: 12px 0; padding: 10px 14px; background: var(--card); border-left: 
 
 #composer { flex: none; margin: 8px 0 14px; padding: 10px 14px 6px; background: var(--card); border: 2px solid var(--hem); }
 #composer:focus-within { border-color: var(--gold); }
-#composer textarea { display: block; width: 100%; padding: 0; resize: none; outline: 0; caret-color: var(--gold); }
+#composer textarea { display: block; width: 100%; max-height: 40vh; padding: 0; resize: none; outline: 0; caret-color: var(--gold); }
 #composer textarea::placeholder { color: var(--grey); opacity: 1; }
 #acts { display: flex; align-items: center; gap: 18px; font-size: 13px; color: var(--grey); }
 #acts button { padding: 0 2px; }
