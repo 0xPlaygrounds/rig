@@ -498,6 +498,7 @@ fn move_about(
         mood: look.mood,
         talk: look.talk,
         reached: look.reached,
+        waits: look.waits,
         beside: look.line || look.said.is_some(),
         hand: match &life.held {
             Some(held) if held.dragged => Hand::Carries,

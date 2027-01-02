@@ -72,6 +72,7 @@ mod mac {
             reached: true,
             hears: true,
             number: None,
+            waits: false,
             line: false,
             said: None,
         };
