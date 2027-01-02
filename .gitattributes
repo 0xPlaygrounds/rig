@@ -7,3 +7,6 @@ crates/rig-cassette/fixtures/cassettes/** whitespace=-blank-at-eof
 # Sync writes the catalog with LF line ends, and `cargo xtask catalog check`
 # compares it byte for byte, so a CRLF checkout must not rewrite it.
 crates/rig-core/src/catalog/models.json text eol=lf
+
+# Compressed syntax grammars and painter, read byte for byte by the window.
+crates/rig-cli/web/shiki.pack binary

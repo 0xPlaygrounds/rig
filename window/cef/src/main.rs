@@ -387,7 +387,11 @@ wrap_browser_view_delegate! {
 /// takes the icon of that.
 fn icon() -> Option<Image> {
     let icon = image_create()?;
-    for (scale, png) in [(1., &include_bytes!("../icon-64.png")[..]), (2., include_bytes!("../icon-128.png")), (4., include_bytes!("../icon-256.png"))] {
+    for (scale, png) in [
+        (1., &include_bytes!("../icon-64.png")[..]),
+        (2., include_bytes!("../icon-128.png")),
+        (4., include_bytes!("../icon-256.png")),
+    ] {
         icon.add_png(scale, Some(png));
     }
     Some(icon)
