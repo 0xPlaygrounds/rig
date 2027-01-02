@@ -198,13 +198,13 @@ function paints({ id, named, text }, page) {
   if (!painter) {
     painter = new Worker('painter.js', { type: 'module' })
     painter.onmessage = ({ data }) => { const it = painting.get(data.id); painting.delete(data.id); clearTimeout(it?.late); it?.tells(data.pieces) }
-    painter.onerror = ends
+    painter.onerror = givesUp
   }
-  painting.set(++painted, { tells, late: setTimeout(ends, 8000) })
+  painting.set(++painted, { tells, late: setTimeout(givesUp, 8000) })
   painter.postMessage({ id: painted, named, text })
 }
 /** A text can hold anything, also what a grammar never ends with. Then those that wait stay plain, and the next one gets a new worker. */
-function ends() {
+function givesUp() {
   painter?.terminate()
   painter = null
   for (const { tells, late } of painting.values()) { clearTimeout(late); tells(null) }

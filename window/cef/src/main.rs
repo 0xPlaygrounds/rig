@@ -356,6 +356,16 @@ wrap_browser_view_delegate! {
     }
 }
 
+/// Ink, as the page draws her head. A desktop that knows `rig-window` by an entry of its own
+/// takes the icon of that.
+fn icon() -> Option<Image> {
+    let icon = image_create()?;
+    for (scale, png) in [(1., &include_bytes!("../icon-64.png")[..]), (2., include_bytes!("../icon-128.png")), (4., include_bytes!("../icon-256.png"))] {
+        icon.add_png(scale, Some(png));
+    }
+    Some(icon)
+}
+
 wrap_window_delegate! {
     struct RigWindow {
         view: RefCell<Option<BrowserView>>,
@@ -392,6 +402,10 @@ wrap_window_delegate! {
             let view = self.view.borrow();
             let (Some(window), Some(view)) = (window, view.as_ref()) else { return };
             window.set_title(Some(&CefString::from("Rig")));
+            if let Some(mut icon) = icon() {
+                window.set_window_icon(Some(&mut icon));
+                window.set_window_app_icon(Some(&mut icon));
+            }
             window.add_child_view(Some(&mut View::from(view)));
             window.show();
             view.request_focus();

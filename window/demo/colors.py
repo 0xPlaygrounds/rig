@@ -20,8 +20,8 @@ def call(id, tool, text, **given):
     return demo.row(id, 'tool', text, call=dict(tool=tool, arguments=json.dumps(given), status='done'))
 
 
-PAINT = 'crates/rig-cli/src/node/paint.rs'
-RUST = part(PAINT, '/// Where the code of a template begins', 6) + '\n\n' + part(PAINT, '/// The grammar for the name', 6)
+PAINT = 'crates/rig-cli/src/node/tab.rs'
+RUST = part(PAINT, '/// A file of [`SHIKI`], compressed.', 9) + '\n\n' + part(PAINT, '/// The files in `dir`, if there are any.', 8)
 SHELL = 'for file in $(git diff --name-only "$base"...HEAD -- \'*.rs\'); do rustfmt --edition 2024 --check "$file" || bad=1; done  # all of them'
 OLD = '        for line in text.get(self.done..)?.lines() {\n            let units = paint(&mut self.parser, line, self.done)?;\n            self.done += line.len();'
 NEW = '        for line in text.get(self.done.0..)?.split_inclusive(\'\\n\') {\n            let units = paint(&mut self.parser, &mut self.stack, line, self.done.1)?;\n            self.done = (self.done.0 + line.len(), self.done.1 + units);'
