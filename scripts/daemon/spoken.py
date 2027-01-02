@@ -47,7 +47,7 @@ class Near(BaseHTTPRequestHandler):
 
 voice = LAB / 'voice'
 voice.mkdir()
-failed = []
+checked, failed = [], []
 # The measurements take longer than all checks together, so they are a run of their own.
 SPEEDS = 'SPEEDS' in os.environ
 
@@ -68,6 +68,7 @@ class Model(scripted.Model):
 
 
 def check(name, ok, *more):
+    checked.append(name)
     print('PASS' if ok else 'FAIL', name, *(() if ok else more), flush=True)
     if not ok:
         failed.append(name)
@@ -573,5 +574,5 @@ try:
     quits() if 'QUIT' in os.environ else scenario()
 finally:
     fox.terminate(); hand.terminate(); a.proc.terminate(); a.proc.wait(5)
-print('FAILED', failed)
+print('FAILED', failed, 'of', len(checked))
 raise SystemExit(bool(failed))
