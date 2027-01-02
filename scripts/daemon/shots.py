@@ -149,7 +149,7 @@ def pictures():
     wait(lambda: (a.work/'bookshop/began').exists())
     expect(frame().locator('#agents')).to_contain_text('basket', timeout=15000)
     expect(frame().locator('#agents')).to_contain_text('Fix the login page', timeout=15000)
-    frame().locator('.tool').first.wait_for()
+    frame().locator('.chat:not([hidden]) .tool').first.wait_for()
     shot('2-sessions-one-working')
     starts('website')
     shot('1-empty')
