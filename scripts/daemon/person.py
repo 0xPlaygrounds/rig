@@ -656,6 +656,12 @@ def picks(first):
         if '"made"' in answer.text():
             time.sleep(3)
         route.fulfill(response=answer)
+    # What was written to it long ago and never sent is in its way.
+    expect(box()).to_have_value('half a tho')
+    command('E')
+    expect(control('Confirmation')).to_contain_text('was not sent')
+    assert len(roster()) == 1
+    box().fill('')
     ends(0)
     page.route('**/call', late)
     begins('house')
