@@ -485,7 +485,8 @@ async fn read_body<R: AsyncBufRead + Unpin>(stream: &mut R, head: &Head) -> io::
 }
 
 /// Writes a whole response to a `method` request. A 1xx, 204 or 304 response has
-/// no body and no content headers; a HEAD response has the headers without the body.
+/// no body and no content headers; a 205 has zero content length. A HEAD response
+/// has the representation headers without the body.
 async fn write_unary(
     stream: &mut TcpStream,
     method: &str,
@@ -496,9 +497,11 @@ async fn write_unary(
         Value::String(text) => ("text/plain; charset=utf-8", text.clone()),
         other => ("application/json", other.to_string()),
     };
-    let content = !matches!(status, 100..=199 | 204 | 304);
+    let content = !matches!(status, 100..=199 | 204 | 205 | 304);
     let mut head = format!("HTTP/1.1 {status} \r\nConnection: close\r\n");
-    if content {
+    if status == 205 {
+        head.push_str("Content-Length: 0\r\n");
+    } else if content {
         let length = body.len();
         head.push_str(&format!(
             "Content-Type: {kind}\r\nContent-Length: {length}\r\n"
