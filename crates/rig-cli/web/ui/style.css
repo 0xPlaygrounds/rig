@@ -223,3 +223,10 @@ pre, code, .tool { font-variant-ligatures: none; }
 .new-agent { display: flex; flex-wrap: wrap; gap: 1ch; padding: 1ch var(--edge); }
 .new-agent input { flex: 1 1 40ch; min-width: 0; background: var(--band); }
 .new-agent .error { color: var(--red); }
+/* Files for the current message */
+#attached { display: flex; flex-wrap: wrap; gap: 1ch; padding: 0 1ch; max-height: 20vh; overflow-y: auto; }
+#attached button { overflow-wrap: anywhere; color: var(--grey); }
+#attached button.ready { color: var(--text); }
+#attached button.failed { color: var(--red); }
+#attached button:hover { text-decoration: underline; }
+.thought img { display: block; max-width: 100%; max-height: 60vh; }

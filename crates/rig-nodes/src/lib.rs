@@ -53,6 +53,20 @@ pub struct Cursor {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionCommand {
     Commands,
+    /// One base64 chunk. `at` counts decoded bytes. The last chunk returns a sealed ID.
+    Put {
+        id: String,
+        name: String,
+        kind: String,
+        at: usize,
+        more: bool,
+        data: String,
+    },
+    /// Read a saved user image by transcript row, in base64 chunks.
+    Image {
+        row: String,
+        at: usize,
+    },
     Work,
     Run {
         line: String,
@@ -82,6 +96,7 @@ impl SessionCommand {
         match self {
             Self::Commands | Self::Run { .. } => 1,
             Self::Work => 64,
+            Self::Put { .. } | Self::Image { .. } => 512,
             Self::Question | Self::Answer { .. } => 8,
             Self::Rename { .. } | Self::ModelOptions | Self::Model { .. } => 16,
         }
@@ -90,7 +105,7 @@ impl SessionCommand {
     pub fn reads(&self) -> bool {
         matches!(
             self,
-            Self::Commands | Self::Work | Self::Question | Self::ModelOptions
+            Self::Commands | Self::Work | Self::Question | Self::ModelOptions | Self::Image { .. }
         )
     }
 }
@@ -195,6 +210,9 @@ pub enum Op {
     /// it with `queue`, as in the terminal at the machine.
     Submit {
         id: String,
+        /// Sealed IDs of this sender's files in this session and agent.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attached: Vec<String>,
         /// A previous submission by this peer to this agent that the person continues.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         continues: Option<String>,

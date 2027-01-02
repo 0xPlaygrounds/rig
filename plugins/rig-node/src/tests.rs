@@ -147,6 +147,7 @@ fn target(agent: &str) -> Target {
 
 pub(crate) fn submit(id: &str, text: &str) -> Op {
     Op::Submit {
+        attached: Vec::new(),
         continues: None,
         id: id.into(),
         text: text.into(),
@@ -449,6 +450,7 @@ fn a_busy_agent_takes_a_message_into_its_turn_or_after_it() {
             return;
         };
         running.take(Op::Submit {
+            attached: Vec::new(),
             continues: None,
             id,
             text,
@@ -485,6 +487,7 @@ fn a_removed_machine_loses_what_it_has_waiting_and_no_more() {
         let taken = running.ask_as(
             peer,
             Op::Submit {
+                attached: Vec::new(),
                 continues: None,
                 id: "2".into(),
                 text: text.into(),
@@ -543,6 +546,7 @@ fn only_a_persons_words_are_the_users_and_they_run_and_answer_nothing() {
     running.take(submit("1", "/model and @note"));
     running.says("finished");
     running.take(Op::Submit {
+        attached: Vec::new(),
         continues: None,
         id: "2".into(),
         text: "from a script".into(),
@@ -669,6 +673,7 @@ fn a_waiting_message_keeps_its_receipt_and_its_sender_over_a_crash() {
     let second = (AgentId("second".into()), connection);
     spawn_root(running.app.world_mut(), second);
     let waits = |id: &str, text: &str| Op::Submit {
+        attached: Vec::new(),
         continues: None,
         id: id.into(),
         text: text.into(),
@@ -835,6 +840,7 @@ fn a_machine_removed_while_the_session_was_down_has_nothing_waiting() {
     });
     for peer in ["tablet", "laptop"] {
         let waits = Op::Submit {
+            attached: Vec::new(),
             continues: None,
             id: "2".into(),
             text: format!("from the {peer}"),
@@ -1168,6 +1174,7 @@ fn a_removal_is_confirmed_once_it_is_saved() {
         statuses(rows) == [CallStatus::Running]
     });
     let waits = Op::Submit {
+        attached: Vec::new(),
         continues: None,
         id: "2".into(),
         text: "from the tablet".into(),
@@ -1301,6 +1308,7 @@ fn two_removals_before_one_frame_drop_all_waiting_messages() {
     });
     for peer in ["tablet", "laptop"] {
         let message = Op::Submit {
+            attached: Vec::new(),
             continues: None,
             id: "2".into(),
             text: peer.into(),

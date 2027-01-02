@@ -42,6 +42,8 @@ pub(super) struct Letters {
 pub(super) struct Out {
     pub id: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attached: Vec<String>,
     pub queue: bool,
     /// When the person wanted it to go, by the clock on the wall.
     pub entered: u64,

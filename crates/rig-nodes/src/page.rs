@@ -49,6 +49,8 @@ pub enum Action {
     /// was pressed, in milliseconds.
     Prompt {
         target: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attached: Vec<String>,
         text: String,
         #[serde(default)]
         queue: bool,
@@ -698,6 +700,7 @@ impl Page {
             let request = Request {
                 target: view.target.clone(),
                 op: Op::Submit {
+                    attached: out.attached.clone(),
                     continues: None,
                     id: out.id.clone(),
                     text: out.text.clone(),
@@ -896,7 +899,11 @@ impl Page {
                 }
             }
             Action::Prompt {
-                text, queue, age, ..
+                text,
+                queue,
+                age,
+                attached,
+                ..
             } => {
                 let target = view.as_ref().map(|view| view.target.clone());
                 let more = match &target {
@@ -906,6 +913,7 @@ impl Page {
                 let request = Request {
                     target: target.unwrap_or_else(|| list("").target),
                     op: Op::Submit {
+                        attached: attached.clone(),
                         continues: None,
                         id: id.clone(),
                         text: text.clone(),
@@ -923,6 +931,7 @@ impl Page {
                 }
                 letters.out.push(Out {
                     id,
+                    attached,
                     text,
                     queue,
                     entered: self.now.saturating_sub(age),

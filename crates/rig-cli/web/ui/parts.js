@@ -4,6 +4,7 @@
 
 import { selection } from './selection.js'
 import { sticky } from './sticky.js'
+import { files } from './files.js'
 import { sessionCommands } from './commands.js'
 import { work } from './work.js'
 import { questions } from './questions.js'
@@ -13,6 +14,7 @@ import { create } from './create.js'
 export const parts = [
   selection,
   sticky,
+  files,
   sessionCommands,
   work,
   questions,

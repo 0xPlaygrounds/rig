@@ -199,3 +199,21 @@ const { made } = await rig.call(target, {op:'create_agent', name:'review', folde
 ```sh
 printf '%s\n' '{"op":"create_agent","name":"review","folder":"tests"}' | rig node json call "$session" "$agent"
 ```
+
+## Files with a message
+
+Paste or drop files, or press `+` beside the message. Each agent has its own
+list. A file with `…` is still uploading. Press its name to remove it. Send
+after the uploads finish, with or without text. The owner takes up to eight
+UTF-8 text files or PNG, JPEG, GIF and WebP pictures of at most 8 MiB each.
+A model that does not read pictures gets their names instead.
+
+For an editable page, send each file through `rig.call(target, {op:'put',
+id, name, kind, at, more, data})`. Use a fresh ID per file, a filename without
+a path, the MIME type, a byte offset starting at zero and up to 40 KiB of
+base64 per call. Set `more` to false for the last part. The answer gives the
+next offset and, on the final part, a sealed `id`. Put those IDs in `attached`
+on the `prompt` action. They are valid once, on this agent and this session
+run only, for an hour. Reloading the page before sending loses the selection.
+`rig.call(target, {op:'image', row, at})` reads a saved image by row ID and
+base64 offset, starting at zero, returning `kind`, `data` and `more`.

@@ -15301,6 +15301,7 @@ name = "rig-node"
 version = "0.48.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "bevy_ecs",
  "rig-basics",
  "rig-harness",

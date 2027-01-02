@@ -80,6 +80,11 @@ fn apply(world: &mut World, job: &Job, recent: &mut VecDeque<Receipt>) -> Result
         return Err(Reject::Denied);
     }
     let entity = agent(world, &job.target).ok_or(Reject::Missing)?;
+    if matches!(job.command, SessionCommand::Put { .. }) {
+        return world
+            .resource_mut::<crate::files::Files>()
+            .put(&job.peer, entity, &job.command);
+    }
     if job.command.reads() {
         return Ok(execute(world, entity, &job.command));
     }
@@ -129,6 +134,10 @@ fn invalid(text: &str) -> Reply {
 
 fn execute(world: &mut World, entity: Entity, command: &SessionCommand) -> Reply {
     match command {
+        SessionCommand::Image { row, at } => {
+            crate::files::image(world, entity, row, *at).unwrap_or(Reply::Rejected(Reject::Missing))
+        }
+        SessionCommand::Put { .. } => Reply::Rejected(Reject::Invalid),
         SessionCommand::Work => Reply::Command(json!({"ok": super::work::read(world, entity)})),
         SessionCommand::Rename { name, session } => profile::rename(world, entity, name, *session),
         SessionCommand::ModelOptions => profile::options(world, entity),

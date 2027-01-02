@@ -313,6 +313,7 @@ fn say(node: &Node, words: &Words, tell: &impl Fn(News)) {
         before.goes_on.store(true, Ordering::Relaxed);
     }
     let op = Op::Submit {
+        attached: Vec::new(),
         continues: before.map(|before| before.id.clone()),
         id: id.clone(),
         text: text.clone(),
