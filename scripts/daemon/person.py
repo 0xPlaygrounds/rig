@@ -134,8 +134,29 @@ def another():
     expect(frame().locator('.new-agent')).to_have_count(0, timeout=15000)
 
 
-def asks_the_node():
-    """What parts of the page ask the node through the tab: the commands of the session, one of them, and a name."""
+MISSED = []
+
+
+def small(what, does, *given):
+    """A step that the ones after it do not need. A miss is noted, the page set right, and all goes on."""
+    try:
+        does(*given)
+    except Exception as why:
+        MISSED.append(what)
+        page.screenshot(path=f'missed-{len(MISSED)}.png')
+        print('MISSED', what, '|', ' '.join(str(why).split())[:400], flush=True)
+        # Esc only where something is open: in the line it stops the turn.
+        for _ in range(3):
+            if page.locator('#commands').is_visible() or page.locator('#launch').is_visible() or frame().locator('.over').count():
+                page.keyboard.press('Escape')
+                page.wait_for_timeout(200)
+        for it in frame().locator('.over button:text-matches("Close|Cancel")').all():
+            it.click()
+        box().click()
+        box().fill('')
+
+
+def commands_of_the_session():
     page.keyboard.press('/')
     page.keyboard.type('help')
     expect(page.locator('#commands')).to_contain_text('help', timeout=15000)
@@ -144,7 +165,12 @@ def asks_the_node():
     expect(reply).to_contain_text('/model', timeout=15000)
     page.keyboard.press('Escape')
     expect(frame().locator('.session-command')).to_have_count(0)
-    # However fast somebody types: what comes before the list has the keys is for it too.
+    print('PASS a command of the session runs from the list, and says what it did')
+
+
+def fast():
+    """What comes before the list has the keys is for it too."""
+    reply = frame().locator('.session-command .reply')
     for _ in range(12):
         page.wait_for_timeout(30)
         page.keyboard.type('/help')
@@ -152,6 +178,10 @@ def asks_the_node():
         expect(reply).to_contain_text('/model', timeout=5000)
         page.keyboard.press('Escape')
         expect(frame().locator('.session-command')).to_have_count(0)
+    print('PASS however fast somebody types a command, all of it arrives')
+
+
+def renames():
     command('r')
     page.keyboard.type('roofer')
     page.keyboard.press('Enter')
@@ -159,13 +189,20 @@ def asks_the_node():
     # Until the answer is there the form stays, and has the keys.
     expect(frame().locator('.over')).to_have_count(0, timeout=15000)
     has_the_keys('page', 'after a rename')
-    # The rest goes by the names that nobody gave.
-    (a.home/'sessions'/roster()[0]['id']/'name').unlink()
+    print('PASS a new name is in the row, and the form is closed')
+
+
+def no_name():
+    """The rest goes by the names that nobody gave."""
+    (a.home/'sessions'/roster()[0]['id']/'name').unlink(missing_ok=True)
     expect(tabs().first).to_contain_text('house · new', timeout=15000)
+
+
+def refusals():
     gone = frame().locator('body').evaluate("() => rig.call('k0', { op: 'commands' }).then(() => 'answered', ({ why }) => why)")
     unknown = frame().locator('body').evaluate("() => rig.call(null, { op: 'unheard of' }).then(() => 'answered', ({ why }) => why)")
     assert (gone, unknown) == ('gone', 'invalid'), (gone, unknown)
-    print('PASS a part of the page asks the node: commands, one of them, a name, and it hears why not')
+    print('PASS a page that asks for what is not there hears why')
 
 
 def middle(what):
@@ -229,8 +266,12 @@ def person():
     expect(box()).to_be_focused()
     no_numbers()
     print('PASS the form closes and the new session is in sight')
-    every_way()
-    asks_the_node()
+    small('the keys, by every way in and out', every_way)
+    small('a command of the session', commands_of_the_session)
+    small('a command typed fast', fast)
+    small('a rename', renames)
+    no_name()
+    small('refusals', refusals)
 
     first, = roster()
     says('PleaseRun the roof')
@@ -241,7 +282,11 @@ def person():
     page.click('#bar button')
     command('E')
     expect(page.locator('#bar')).to_contain_text('one still works')
-    looks()
+    try:
+        looks()
+    except AssertionError as why:
+        MISSED.append('the looks while it works')
+        print('MISSED the looks while it works |', ' '.join(str(why).split())[:400], flush=True)
     page.click('#bar button:text("Keep it")')
     assert len(roster()) == 1
     another()
@@ -433,7 +478,7 @@ try:
         page.on('pageerror', lambda why: print('browser error', why))
         try:
             person()
-            on_touch(browser)
+            small('touch', on_touch, browser)
         except BaseException:
             page.screenshot(path='page.png')
             print('commands:', page.locator('#commands').is_visible(), '| bar:', page.locator('#bar').inner_text())
@@ -443,3 +488,5 @@ try:
 finally:
     a.proc.terminate()
     a.proc.wait(5)
+print('ALL THROUGH', f'but {len(MISSED)} small: {MISSED}' if MISSED else 'and nothing missed')
+raise SystemExit(2 if MISSED else 0)
