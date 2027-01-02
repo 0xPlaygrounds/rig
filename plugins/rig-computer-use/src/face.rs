@@ -286,6 +286,7 @@ impl Face {
             reached: true,
             hears: hears(mood),
             number: self.number.filter(|_| worn.is_some()),
+            waits: false,
             line,
             // Nothing in the way of an agent that has the computer.
             said: said.filter(|_| line || mood.is_none() || names),
@@ -354,6 +355,7 @@ pub fn add(app: &mut App, host: Host) {
         reached: true,
         hears: true,
         number: None,
+        waits: false,
         line: false,
         said: None,
     };
