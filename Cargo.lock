@@ -15010,6 +15010,7 @@ dependencies = [
  "rig-harness-test-support",
  "rig-linear",
  "rig-mcp-client",
+ "rig-node",
  "rig-plugins",
  "rig-tui",
  "serde_json",

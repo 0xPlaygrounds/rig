@@ -32,6 +32,7 @@ rig-harness-test-support = { path = "../rig-harness-test-support" }
 rig-plugins = { path = "../../plugins/rig-plugins", features = ["fold", "inspect", "traffic"] }
 rig-bridge = { path = "../../plugins/rig-bridge" }
 rig-computer-use = { path = "../../plugins/rig-computer-use" }
+rig-node = { path = "../../plugins/rig-node" }
 rig-mcp-client = { path = "../../plugins/rig-mcp-client", features = ["acp"] }
 rig-linear = { path = "../../plugins/rig-linear", features = ["devlog", "linear"] }
 serde_json = { workspace = true }
