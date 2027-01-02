@@ -60,3 +60,7 @@ Every socket is opened with the settings rig-core's link contract asks of a one-
 | kernel backlog of unsent bytes | `TCP_NOTSENT_LOWAT` of 4 KiB | not bounded |
 
 A setting that cannot be applied fails `connect` with the system's error. No bound on how long a control frame waits behind frames already handed over is claimed on any system: this backend has not been run against the contract's pass mark, and where the backlog is not bounded a frame also waits behind whatever the operating system buffered.
+
+### Server side
+
+A server keeps its own listener and handshake. `rig_http::tungstenite::accepted` turns an upgraded `WebSocketStream` over any tokio I/O into the same `WebSocket`, with status 101 and empty headers. Build the stream with `write_buffer_size(0)`, or `accepted` refuses it. Call `rig_http::tungstenite::tune` on the accepted `TcpStream` before TLS or an HTTP upgrade takes it: it sets the two TCP options in the table above, and `accepted` cannot check that it ran. The backend's automatic pong and close replies are not reported to the caller.

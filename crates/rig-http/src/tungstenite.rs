@@ -1,18 +1,23 @@
 //! Native [`WebSocketClientExt`] implementation over tokio-tungstenite.
 //! The caller polls each socket in the current Tokio runtime or the lazy
-//! fallback provided by [`crate::runtime`].
+//! fallback provided by [`crate::runtime`]. A server's upgraded socket becomes
+//! the same [`WebSocket`] through [`accepted()`].
 //!
 //! ```
 //! let backend = rig_http::tungstenite::TungsteniteClient::new();
 //! ```
 
+pub use accepted::{accepted, tune};
 pub use tokio_tungstenite;
 
+mod accepted;
 mod connection;
 
 use crate::http_client::{Error, NoBody, Request};
 use crate::ws_client::{ConnectOptions, WebSocket, WebSocketClientExt};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::runtime::Handle;
 use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
@@ -48,13 +53,25 @@ impl WebSocketClientExt for TungsteniteClient {
         let (socket, response) =
             crate::runtime::bind(Box::pin(handshake(request, options.timeout)))?.await?;
         let (parts, _) = response.into_parts();
-        let (up, down) = connection::split(socket, handle);
-        Ok(WebSocket {
-            status: parts.status,
-            headers: parts.headers,
-            sink: Box::pin(up),
-            stream: Box::pin(down),
-        })
+        Ok(web_socket(socket, handle, parts.status, parts.headers))
+    }
+}
+
+fn web_socket<S>(
+    socket: tokio_tungstenite::WebSocketStream<S>,
+    handle: Handle,
+    status: http::StatusCode,
+    headers: http::HeaderMap,
+) -> WebSocket
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (up, down) = connection::split(socket, handle);
+    WebSocket {
+        status,
+        headers,
+        sink: Box::pin(up),
+        stream: Box::pin(down),
     }
 }
 
