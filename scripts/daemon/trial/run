@@ -1,0 +1,99 @@
+#!/usr/bin/python3 -I
+"""Start only the frozen build, in this folder, without user credentials."""
+import fcntl
+import http.server
+import json
+import os
+from pathlib import Path
+import runpy
+import socket
+import subprocess as sp
+import sys
+import time
+
+os.umask(0o077)
+root = Path(__file__).resolve().parent
+home = root / 'home'
+work = root / 'work'
+address = home / 'scripted-url'
+keep = ['TERM', 'COLORTERM', 'LANG', 'LC_ALL', 'DISPLAY', 'WAYLAND_DISPLAY',
+        'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_CURRENT_DESKTOP', 'XAUTHORITY']
+env = {k: os.environ[k] for k in keep if k in os.environ}
+env.update(TRIAL_DISPLAY_RUNTIME=os.environ.get('XDG_RUNTIME_DIR',''), HOME=str(root), RIG_HOME=str(home), RIG_SOURCE=str(root / 'source'),
+           PATH=f'{root}/prebuilt:/usr/bin:/bin', NO_PROXY='127.0.0.1,localhost',
+           no_proxy='127.0.0.1,localhost', XDG_RUNTIME_DIR=str(root / 'runtime'))
+
+
+def model():
+    handler = runpy.run_path(str(root / 'model.py'))['Trial']
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
+        server.timeout = .25
+        url = f'http://127.0.0.1:{server.server_port}'
+        address.write_text(url)
+        print(url, flush=True)
+        sys.stdout.close()
+        while address.exists() and address.read_text() == url:
+            server.handle_request()
+
+
+def call(request):
+    with socket.socket(socket.AF_UNIX) as wire:
+        wire.settimeout(15)
+        wire.connect(str(home / 'node/control.sock'))
+        wire.sendall(json.dumps(request).encode() + b'\n')
+        result = json.loads(wire.makefile('rb').readline())
+        if isinstance(result, dict) and 'error' in result:
+            raise RuntimeError(result['error'])
+        return result
+
+
+def stop_all():
+    def sessions():
+        return call({'call':dict(node='local',session='',agent='',op='Sessions')})['Sessions']
+    try:
+        rows = sessions()
+    except (FileNotFoundError, ConnectionRefusedError):
+        raise SystemExit('Node offline. Start it with ./run node open, then retry stop-all.')
+    for row in rows:
+        sp.run([root / 'rig', 'node', 'stop', row['id'], '--yes'], env=env, check=True)
+    until = time.monotonic()+30
+    while sessions():
+        if time.monotonic() > until:
+            raise SystemExit('Still running. Check ./run node status')
+        time.sleep(.15)
+    sp.run([root / 'rig', 'node', 'shutdown'], env=env, check=True)
+    address.unlink(missing_ok=True)
+    with (home/'model.lock').open('a') as held:
+        fcntl.flock(held,fcntl.LOCK_EX)
+    print('Trial sessions, node and scripted model stopped.')
+
+
+if __name__ == '__main__':
+    args = sys.argv[1:]
+    if args == ['--scripted']:
+        model()
+        sys.exit()
+    work.mkdir(exist_ok=True)
+    (root / 'runtime').mkdir(exist_ok=True)
+    os.chdir(work)
+    if args == ['stop-all']:
+        stop_all()
+        sys.exit()
+    if not (not args or args[:1] == ['-r'] or args in (['node','status'], ['node','open'])):
+        raise SystemExit('Use: run | run -r ID | run node status | run node open | run stop-all')
+    if args != ['node','status']:
+        with (home / 'start.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            held = (home/'model.lock').open('a')
+            try:
+                fcntl.flock(held,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                with (home/'model.log').open('ab') as log:
+                    server = sp.Popen([root / 'run', '--scripted'], start_new_session=True,
+                                      stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=log, env=env, pass_fds=(held.fileno(),))
+                    if not server.stdout.readline():
+                        raise SystemExit('Scripted model failed. See home/model.log')
+            env['OLLAMA_API_BASE_URL'] = address.read_text()
+    os.execve(root / 'rig', ['rig', *args], env)
