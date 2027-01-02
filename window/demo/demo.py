@@ -5,6 +5,7 @@
   demo.py --hold              only says the address, and ends with Enter
 
 Nothing here has a model or runs a command. Its home is the folder `home` beside it."""
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -36,8 +37,9 @@ def ask(value):
 
 
 class Agent:
-    def __init__(self, id, title, rows, state):
+    def __init__(self, id, title, rows, state, model='anthropic/claude-opus-5-6', effort='high', context=12, doing='writing', since=0):
         self.id, self.title, self.rows, self.state = id, title, rows, state
+        self.model, self.effort, self.context, self.doing, self.since = model, effort, context, doing, int(time.time()*1000) - since*1000
         self.at, self.changes, self.turn, self.count = 1, [], None, 0
         self.lock = threading.Lock()
 
@@ -64,6 +66,7 @@ class Agent:
         words = 900 if 'long' in asked else 90
         with self.lock:
             self.state, self.turn = 'working', (self.turn or 0) + 1
+            self.doing, self.since = 'running tools', int(time.time()*1000)
             call = {'tool': 'shell', 'arguments': '{"command":"./tests.sh"}', 'status': 'running'}
             self.says('tool', '', call=call)
             step = len(self.rows) - 1
@@ -72,6 +75,7 @@ class Agent:
             self.rows[step] = {**self.rows[step], 'text': 'login: 11 passed\n[exit code 0]', 'call': {**call, 'status': 'done'}}
             self.changed(step)
             self.says('agent', '')
+            self.doing, self.since = 'writing', int(time.time()*1000)
             live = len(self.rows) - 1
         text, mine = '', self.turn
         for i in range(words):
@@ -99,7 +103,8 @@ class Session(threading.Thread):
             (kept/'name').write_text(name)
 
     def list(self):
-        return [{'agent': it.id, 'title': it.title, 'state': it.state, **({'tool': 'shell'} if it.state == 'working' else {})} for it in self.agents]
+        return [{'agent': it.id, 'title': it.title, 'state': it.state, **({'tool': 'shell'} if it.state == 'working' else {}),
+                 'about': {'model': it.model, 'effort': it.effort, 'doing': it.doing, 'since': it.since, 'context': it.context}} for it in self.agents]
 
     def reply(self, request):
         op = request['op']
@@ -170,17 +175,29 @@ def sessions():
              row('2', 'agent', 'Three of the 48 titles:\n\n1. *The Lighthouse Cookbook*\n2. *Birds of the North Coast*\n3. *A Short History of Bridges*\n\nShall I order them?')]
     basket = [row('1', 'user', 'Run all the tests, then tidy up the basket'), tool('2', './check.sh', '', 'running')]
     asks = [row('1', 'user', 'Delete the old photos'), tool('2', 'rm old/*.jpg', '', 'waiting')]
-    return [
-        Session('1798800001-1', None, '/work/website', 'Fix the login page', [Agent('a1', 'agent', website, 'done')]),
-        Session('1798800002-1', 'stock list', '/work/bookshop', 'Which books are out of stock?', [Agent('a2', 'agent', books, 'done')]),
-        Session('1798800003-1', 'basket', '/work/bookshop', 'Run all the tests', [Agent('a3', 'agent', basket, 'working')]),
-        Session('1798800004-1', 'photos', '/work/photos', 'Delete the old photos', [Agent('a4', 'agent', asks, 'asking')]),
-        Session('1798800005-1', 'long conversation', '/work/engine', 'Go on', [Agent('a5', 'agent', long(500), 'done')]),
-        Session('1798800006-1', None, '/work/garden', '', [Agent('a6', 'agent', [], 'idle')]),
+    engine = [row('1', 'user', 'Why does the reader lose its place after a reload?'),
+              row('2', 'agent', 'I will look at how the place is kept first.'),
+              tool('3', "rg -n 'place' src/reader.js", "src/reader.js:41:  place = row.id + ' ' + offset\nsrc/reader.js:88:  if (!node) place = ''\n[exit code 0]"),
+              row('4', 'tool', "  const node = rowIn(view, place)\n  if (!node) place = ''\n  go(place)", call={'tool': 'read', 'arguments': '{"path":"src/reader.js","offset":80,"limit":20}', 'status': 'done'}),
+              row('5', 'agent', f"Found it. After a reload only the newest rows are here, so the row that holds the place is missing and the place is dropped:\n\n```js\nif (!node) place = ''\n```\n\nIt should ask for **older rows** first. I change that and run the tests:"),
+              row('6', 'tool', 'src/reader.js: 1 change', call={'tool': 'edit', 'arguments': json.dumps({'path': 'src/reader.js', 'edits': [{'old_text': "if (!node) place = ''", 'new_text': 'if (!node && first > 0) return more()'}]}), 'status': 'done'}),
+              tool('7', 'cargo nextest run -p reader --no-fail-fast', '    Starting 212 tests across 3 binaries\n        PASS [   0.011s] reader place::it_is_kept_in_a_long_chat\n        PASS [   0.013s] reader place::it_is_kept_after_a_reload', 'running')]
+    eight = [
+        ('1798800001-1', None, '/work/website', 'Fix the login page', Agent('a1', 'agent', website, 'done', context=18)),
+        ('1798800002-1', 'reader', '/work/engine', 'Why does the reader lose its place', Agent('a2', 'agent', engine, 'working', context=34, doing='running tools', since=47)),
+        ('1798800003-1', 'stock list', '/work/bookshop', 'Which books are out of stock?', Agent('a3', 'agent', books, 'done', model='openai/gpt-5.4', effort='medium')),
+        ('1798800004-1', 'basket', '/work/bookshop', 'Run all the tests', Agent('a4', 'agent', basket, 'working', doing='running tools', since=312)),
+        ('1798800005-1', 'photos', '/work/photos', 'Delete the old photos', Agent('a5', 'agent', asks, 'asking')),
+        ('1798800006-1', 'long conversation', '/work/engine', 'Go on', Agent('a6', 'agent', long(500), 'done', context=71)),
+        ('1798800007-1', None, '/work/garden', 'Plan the vegetable beds for spring', Agent('a7', 'agent', books, 'failed')),
+        ('1798800008-1', None, '/work/garden', '', Agent('a8', 'agent', [], 'idle', context=0)),
     ]
+    return [Session(id, name, folder, first, [agent]) for id, name, folder, first, agent in eight]
 
 
-def main():
+@contextlib.contextmanager
+def up():
+    """The node with its sessions, and the address of its page."""
     HOME.mkdir(exist_ok=True)
     (HOME/'settings.toml').write_text('[model]\ndefault = "demo/model"\n')
     log = open(HERE/'node.log', 'w')
@@ -198,14 +215,7 @@ def main():
             one.start()
             time.sleep(.05)
         page = Path(ask({'open': 'current'})).read_text()
-        address = re.search(r'url=([^"]+)"', page)[1]
-        if sys.argv[1:] == ['--hold']:
-            print(address, flush=True)
-            sys.stdin.readline()
-            return 0
-        # One that is Rig's own asks the node itself.
-        own = 'rig-window' in sys.argv[1] or 'measure' in sys.argv[1]
-        return sp.call(sys.argv[1:] if own else [*sys.argv[1:], address], env=ENV)
+        yield re.search(r'url=([^"]+)"', page)[1]
     finally:
         try:
             ask({'shutdown': True})
@@ -214,4 +224,15 @@ def main():
             node.kill()
 
 
-sys.exit(main())
+def main():
+    with up() as address:
+        if sys.argv[1:] == ['--hold']:
+            print(address, flush=True)
+            sys.stdin.readline()
+            return 0
+        own = 'rig-window' in sys.argv[1] or 'measure' in sys.argv[1]
+        return sp.call(sys.argv[1:] if own else [*sys.argv[1:], address], env=ENV)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
