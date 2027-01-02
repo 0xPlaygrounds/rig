@@ -165,7 +165,7 @@ export const line = page => {
     if (now.keys) keys = now.keys
     return now.comes
   }
-  /** Where the person is in it, and what they had written. */
+  /** Where the person is in it, with which agent, and what they had written. */
   let walk = null
   const written = () => {
     const { rows } = page
@@ -177,8 +177,8 @@ export const line = page => {
     return all.filter((text, i) => all.lastIndexOf(text) === i)
   }
   /** One who changes a text that came back goes on with that. What they had written before is kept. */
-  function leaves(whose = page.target) {
-    if (walk?.at) keep(walk.own, whose)
+  function leaves() {
+    if (walk?.at) keep(walk.own, walk.whose)
     walk = null
   }
   function go(by) {
@@ -190,7 +190,7 @@ export const line = page => {
       Promise.resolve(learn()).then(() => { if (page.target === target && page.line.value === text) go(by) })
       return
     }
-    if (walk?.shows !== box.value) { leaves(); walk = { all: written(), at: 0, own: box.value, shows: box.value } }
+    if (walk?.shows !== box.value) { leaves(); walk = { whose: target, all: written(), at: 0, own: box.value, shows: box.value } }
     const { all } = walk
     const at = back(all, walk.at, by)
     if (at === walk.at) return
@@ -199,7 +199,8 @@ export const line = page => {
     page.write(text, 0, box.value.length)
     close()
   }
-  page.keep = text => keep(text, page.target)
+  /** Puts `text` in the history of `whose` project, who need not be in sight any more as it is thrown away. */
+  page.keep = keep
   /** Empties the line. What was in it can be had back with Up. */
   function empty() {
     const text = page.line.value
@@ -254,7 +255,7 @@ export const line = page => {
     mark() {
       // Where the caret is matters when the person comes back.
       if (page.target !== last[0]) leave()
-      if (page.target !== last[0]) { leaves(last[0]); last = [page.target, last[0]]; refused = null; close(); keys = known.get(page.target)?.keys ?? keys }
+      if (page.target !== last[0]) { leaves(); last = [page.target, last[0]]; refused = null; close(); keys = known.get(page.target)?.keys ?? keys }
       learn()
     },
     /** A command is run when its whole name is there. What only looks like one is said by a second Enter, and all else as it is written. */
