@@ -109,19 +109,32 @@ export function called(tool, args) {
   try { given = JSON.parse(args) } catch { /* shortened, and shown as it came */ }
   if (Object(given) !== given || Array.isArray(given)) return `${tool} ${args}`.trim()
   const main = ['command', 'pattern', 'path'].find(name => typeof given[name] === 'string')
-  // An edit shows its lines, and a file its content, below.
-  const hides = name => name === 'edits' && changes(args).length || name === 'content' && typeof given.path === 'string'
+  // These are arguments, not a record of what was applied. Keep options such as replace_all.
+  const proposal = proposed(given)
   const plain = value => typeof value === 'string' ? value : JSON.stringify(value)
-  const rest = Object.entries(given).filter(([name, value]) => name !== main && value !== null && !hides(name)).map(([name, value]) => `${name}: ${plain(value)}`)
+  const rest = Object.entries(given).filter(([name, value]) => name !== main && value !== null && name !== proposal).map(([name, value]) => `${name}: ${plain(value)}`)
+  if (proposal === 'edits') given.edits.forEach(({ old_text, new_text, ...options }, i) => {
+    if (Object.keys(options).length) rest.push(`edit ${i + 1}: ${plain(options)}`)
+  })
+  if (proposal) rest.push(`proposed ${proposal}`)
   return [main === 'command' ? '' : tool, given[main], rest.length ? `(${rest.join(', ')})` : ''].filter(Boolean).join(' ')
+}
+
+function proposed(given) {
+  if (typeof given?.path !== 'string') return
+  const { edits, content } = given
+  if (Array.isArray(edits) && edits.length && edits.every(one => typeof one?.old_text === 'string' && typeof one.new_text === 'string' && (one.old_text || one.new_text))) return 'edits'
+  if (typeof content === 'string' && content) return 'content'
 }
 
 /** The lines that an edit takes out and puts in, each with its sign, or that a new file has. */
 export function changes(args) {
-  let given = null
+  let given
   try { given = JSON.parse(args) } catch { return [] }
-  const lines = (sign, text) => typeof text === 'string' && text !== '' ? text.split('\n').map(line => [sign, line]) : []
-  if (typeof given?.path !== 'string') return []
-  if (Array.isArray(given.edits)) return given.edits.flatMap(one => [...lines('-', one?.old_text), ...lines('+', one?.new_text)]).slice(0, 400)
-  return lines('+', given.content).slice(0, 400)
+  const lines = (sign, text) => text ? text.split('\n').map(line => [sign, line]) : []
+  switch (proposed(given)) {
+    case 'edits': return given.edits.flatMap(one => [...lines('-', one.old_text), ...lines('+', one.new_text)])
+    case 'content': return lines('+', given.content)
+    default: return []
+  }
 }

@@ -34,9 +34,9 @@ const CALLS = [
   ['read', '{"path":"a.rs","offset":3}', 'read a.rs (offset: 3)'],
   ['search', '{"path":"src","pattern":"x y"}', 'search x y (path: src)'],
   ['list', '{}', 'list'],
-  ['edit', '{"path":"a","edits":[{"old_text":"b","new_text":"c"}]}', 'edit a'],
+  ['edit', '{"path":"a","edits":[{"old_text":"b","new_text":"c"}]}', 'edit a (proposed edits)'],
   ['edit', '{"path":"a","edits":["b"]}', 'edit a (edits: ["b"])'],
-  ['write', '{"path":"a","content":"b"}', 'write a'],
+  ['write', '{"path":"a","content":"b"}', 'write a (proposed content)'],
   ['shell', '{"command":"./che', 'shell {"command":"./che'],
   ['odd', '[1]', 'odd [1]'],
 ]
