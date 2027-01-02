@@ -156,7 +156,8 @@ pub(crate) fn send(world: &mut World, number: usize, text: &str) -> Result<Strin
 /// Rename the top-level agent `number`, wherever the view is.
 pub fn rename(world: &mut World, number: usize, name: &str) -> Result<String, String> {
     let agent = multiplexer::resolve(world, number).ok_or_else(|| unknown(world, number))?;
-    let name = multiplexer::rename(world, agent, name)?;
+    let name =
+        rig_harness::agent_title::rename(world, agent, name).map_err(|why| why.to_string())?;
     Ok(format!("Renamed agent {number} to {name}."))
 }
 
@@ -171,7 +172,8 @@ pub(crate) fn rename_shown(world: &mut World, name: &str) -> Result<String, Stri
     {
         return rename(world, number, name);
     }
-    let name = multiplexer::rename(world, agent, name)?;
+    let name =
+        rig_harness::agent_title::rename(world, agent, name).map_err(|why| why.to_string())?;
     Ok(format!("Renamed this sub-agent to {name}."))
 }
 

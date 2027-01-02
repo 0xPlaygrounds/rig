@@ -1,4 +1,5 @@
 //! Session commands run on the owning app's thread, against its current plugins.
+mod profile;
 mod questions;
 use super::*;
 use bevy_ecs::message::Messages;
@@ -128,6 +129,11 @@ fn invalid(text: &str) -> Reply {
 
 fn execute(world: &mut World, entity: Entity, command: &SessionCommand) -> Reply {
     match command {
+        SessionCommand::Rename { name, session } => profile::rename(world, entity, name, *session),
+        SessionCommand::ModelOptions => profile::options(world, entity),
+        SessionCommand::Model { model, effort } => {
+            profile::change(world, entity, model.as_deref(), effort.as_deref())
+        }
         SessionCommand::Question => questions::show(world, entity),
         SessionCommand::Answer {
             question,
@@ -143,24 +149,26 @@ fn execute(world: &mut World, entity: Entity, command: &SessionCommand) -> Reply
             let commands: Vec<_> = commands.into_iter().map(|(name, entry)| json!({"name":name.as_str(),"help":entry.help,"args":entry.args == Args::Text})).collect();
             Reply::Command(json!({"ok":{"commands":commands}}))
         }
-        SessionCommand::Run { line } => {
-            let Some(line) = line.strip_prefix('/') else {
-                return invalid("Start a command with /.");
-            };
-            let mut cursor = world.resource::<Messages<Notice>>().get_cursor_current();
-            run_chosen(entity, line).apply(world);
-            let mut notices = vec![];
-            let mut failed = false;
-            for note in cursor.read(world.resource::<Messages<Notice>>()) {
-                if note.agent.is_none_or(|about| about == entity) {
-                    failed |= note.level == NoticeLevel::Error;
-                    notices.push(&note.text);
-                }
-            }
-            if failed {
-                return invalid(&notices.into_iter().cloned().collect::<Vec<_>>().join("\n"));
-            }
-            Reply::Command(json!({"ok":{"notices":notices}}))
+        SessionCommand::Run { line } => run(world, entity, line),
+    }
+}
+
+fn run(world: &mut World, entity: Entity, line: &str) -> Reply {
+    let Some(line) = line.strip_prefix('/') else {
+        return invalid("Start a command with /.");
+    };
+    let mut cursor = world.resource::<Messages<Notice>>().get_cursor_current();
+    run_chosen(entity, line).apply(world);
+    let mut notices = vec![];
+    let mut failed = false;
+    for note in cursor.read(world.resource::<Messages<Notice>>()) {
+        if note.agent.is_none_or(|about| about == entity) {
+            failed |= note.level == NoticeLevel::Error;
+            notices.push(&note.text);
         }
     }
+    if failed {
+        return invalid(&notices.into_iter().cloned().collect::<Vec<_>>().join("\n"));
+    }
+    Reply::Command(json!({"ok":{"notices":notices}}))
 }

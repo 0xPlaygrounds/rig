@@ -193,7 +193,7 @@ pub(super) fn install(app: &mut App) {
                 writeln!(
                     reader.get_mut(),
                     "{}",
-                    serde_json::json!({"owner":row,"about":true,"continues":true,"settings":true,"commands":(1 | 8),"protocol":1})
+                    serde_json::json!({"owner":row,"about":true,"continues":true,"settings":true,"commands":(1 | 8 | 16),"protocol":1})
                 )?;
                 loop {
                     let mut line = String::new();

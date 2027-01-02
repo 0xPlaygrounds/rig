@@ -75,6 +75,19 @@ rig-harness = {{ path = "{harness}" }}
             assert call('question')['ok']['question']['allowed']
             assert 'ok' in call('answer', **fields)
             print('PASS', machine.name, 'only the live question, once; approval gated', flush=True)
+            result = call('rename', name='billing api')
+            assert 'ok' in result, result
+            assert call('rename', name='888')['error']['why'] == 'invalid'
+            assert run('list')[0]['agents'][0]['title'] == 'billing api'
+            assert 'ok' in call('rename', name='kitchen', session=True)
+            wait(lambda: run('list')[0]['name'] == 'kitchen', 5)
+            assert 'ok' in call('model', model='ollama/qwen3-coder')
+            assert call('model', effort='not-an-effort')['error']['why'] == 'invalid'
+            changes = call('model_options')['ok']
+            assert changes['model'] == 'ollama/qwen3-coder', changes
+            if changes['efforts']:
+                assert 'ok' in call('model', effort=changes['efforts'][0]['name'])
+            print('PASS', machine.name, 'agent and session names, model and effort', flush=True)
         except (AssertionError, sp.CalledProcessError) as error:
             failed.append((machine.name, str(error)))
         finally:

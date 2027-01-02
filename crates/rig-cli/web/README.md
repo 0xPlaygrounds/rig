@@ -151,3 +151,20 @@ printf '%s\n' '{"op":"question"}' | rig node json call "$session" "$agent"
 A question holding a call can only be answered at the terminal unless you
 write `tool_approvals = true` under `[page]` by hand in the session machine's
 `settings.toml`. This lets every installed page and paired script answer it.
+
+## Names, models and reasoning
+
+Ctrl+B r renames the current agent, with a separate button for the session.
+Ctrl+B m changes the agent's model. Look for “reasoning effort” to change
+its effort. Read the choices again after changing the model.
+
+```js
+await rig.call(target, {op:'rename', name:'billing api'})
+await rig.call(target, {op:'rename', session:true, name:'accounts'})
+const { model, models, effort, efforts } = await rig.call(target, {op:'model_options'})
+await rig.call(target, {op:'model', model:'ollama/qwen3'})
+```
+
+```sh
+printf '%s\n' '{"op":"model","effort":"default"}' | rig node json call "$session" "$agent"
+```

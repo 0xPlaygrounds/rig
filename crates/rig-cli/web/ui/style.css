@@ -155,3 +155,8 @@ pre { margin: var(--row) 0; padding: 0 1ch; background: var(--bar); border-left:
 .session-question .body { color: var(--grey); white-space: pre-wrap; }
 .session-question label { display: block; cursor: pointer; }
 .session-question input:not([type]), .session-question textarea { display: block; width: 100%; background: var(--band); }
+
+.agent-profile { display: flex; flex-wrap: wrap; align-items: baseline; padding: 1ch var(--edge); gap: 1ch; }
+.agent-profile .title { color: var(--warm); }
+.agent-profile .error { color: var(--red); }
+.agent-profile input { min-width: 10ch; flex: 1; background: var(--band); }

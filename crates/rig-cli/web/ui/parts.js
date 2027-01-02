@@ -4,8 +4,10 @@
 
 import { sessionCommands } from './commands.js'
 import { questions } from './questions.js'
+import { profile } from './profile.js'
 
 export const parts = [
   sessionCommands,
   questions,
+  profile,
 ]

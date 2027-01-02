@@ -56,6 +56,16 @@ pub enum SessionCommand {
     Run {
         line: String,
     },
+    Rename {
+        name: String,
+        #[serde(default)]
+        session: bool,
+    },
+    ModelOptions,
+    Model {
+        model: Option<String>,
+        effort: Option<String>,
+    },
     Question,
     Answer {
         question: String,
@@ -71,11 +81,12 @@ impl SessionCommand {
         match self {
             Self::Commands | Self::Run { .. } => 1,
             Self::Question | Self::Answer { .. } => 8,
+            Self::Rename { .. } | Self::ModelOptions | Self::Model { .. } => 16,
         }
     }
 
     pub fn reads(&self) -> bool {
-        matches!(self, Self::Commands | Self::Question)
+        matches!(self, Self::Commands | Self::Question | Self::ModelOptions)
     }
 }
 
