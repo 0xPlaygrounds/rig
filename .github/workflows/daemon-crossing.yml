@@ -5,6 +5,32 @@ on:
 permissions:
   contents: read
 jobs:
+  terminal-service:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 44d39eca20f9442b98cf67ffb3c63059ffef369e
+          path: before
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - run: |
+          export LAB=$(mktemp -d /tmp/s.XXXXXXXX)
+          export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          sudo systemctl start "user@$(id -u).service"
+          systemctl --user show-environment >/dev/null
+          export RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
+          cargo build --manifest-path before/Cargo.toml --locked -p rig --no-default-features --features cli,rig-cli/isolated-node --bin rig --target-dir "$PWD/target"
+          cp target/debug/rig "$LAB/before"
+          bash scripts/daemon/build.sh
+          python3 -u scripts/daemon/scope.py || {
+            journalctl --user -u 'rig-terminal-*' --no-pager -n 30
+            exit 1
+          }
   crossing:
     runs-on: ubuntu-24.04
     timeout-minutes: 35

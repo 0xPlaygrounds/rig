@@ -139,6 +139,11 @@ pub fn main() -> ExitCode {
         .nth(1)
         .is_some_and(|word| word == rig_workspaces::hold::holder::READY_FLAG)
     {
+        #[cfg(target_os = "linux")]
+        if let Err(why) = node::scope("session") {
+            eprintln!("cannot start session scope: {why}");
+            return ExitCode::FAILURE;
+        }
         return rig_workspaces::hold::cli::launcher();
     }
     let mut launch = match Launch::from_process() {
