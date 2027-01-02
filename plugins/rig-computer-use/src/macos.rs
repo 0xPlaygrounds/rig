@@ -95,8 +95,8 @@ impl Host {
         Eye::open(display(on))
     }
 
-    pub fn hands(&self, _: &Path, on: u32) -> Result<Hands, String> {
-        Ok(Hands::new(display(on)))
+    pub fn hands(&self, _: &Path) -> Result<Hands, String> {
+        Ok(Hands::new())
     }
 
     pub fn windows(&self) -> Result<Windows, String> {

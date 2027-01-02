@@ -95,8 +95,8 @@ impl Host {
         Eye::connect(self.0.as_deref(), dir, on)
     }
 
-    pub fn hands(&self, dir: &Path, on: u32) -> Result<Hands, String> {
-        Hands::connect(self.0.as_deref(), dir.join("keymap"), on)
+    pub fn hands(&self, dir: &Path) -> Result<Hands, String> {
+        Hands::connect(self.0.as_deref(), dir.join("keymap"))
     }
 
     pub fn windows(&self) -> Result<Windows, String> {

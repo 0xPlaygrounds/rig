@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::input::Input;
 use crate::person::Person;
-use crate::screen::{Picture, Screen, first, follow, lock, shown_size, text};
+use crate::screen::{Screen, first, follow, lock, shown_size, text};
 use crate::system::{Host, OPENS_LATE, Windows};
 
 /// How often a picture of the person's screen is taken at most: it is large, and often moves somewhere.
@@ -41,6 +41,56 @@ pub struct Monitor {
     pub takes: [i32; 2],
     /// Whether it hangs upright, which is 0, or how it is turned.
     pub turned: u32,
+}
+
+/// Where the mouse goes: a screen, and all of them together, each by its first corner and its size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Area {
+    pub screen: [i32; 4],
+    #[cfg(target_os = "linux")]
+    pub all: [i32; 4],
+}
+
+impl Area {
+    /// The screen `on` among `all`.
+    fn of(all: &[Monitor], on: u32) -> Option<Self> {
+        let screen = all.iter().find(|it| it.id == on)?;
+        if screen.takes.iter().any(|side| *side <= 0) {
+            return None;
+        }
+        let ([x, y], [width, height]) = (screen.at, screen.takes);
+        #[cfg(target_os = "linux")]
+        let all = {
+            let least = |side: fn(&[i32; 2]) -> i32| all.iter().map(|it| side(&it.at)).min();
+            let most = |side: fn(&[i32; 2]) -> i32| {
+                all.iter().map(|it| side(&it.at) + side(&it.takes)).max()
+            };
+            let (left, top) = (least(|it| it[0])?, least(|it| it[1])?);
+            [left, top, most(|it| it[0])? - left, most(|it| it[1])? - top]
+        };
+        Some(Self {
+            screen: [x, y, width, height],
+            #[cfg(target_os = "linux")]
+            all,
+        })
+    }
+
+    /// How far into all the screens a place in a picture of this `size` is, across and down, and of how
+    /// many steps: so many that each place of the picture is a whole one.
+    #[cfg(target_os = "linux")]
+    pub fn place(&self, at: [u32; 2], size: [u32; 2]) -> [(u32, u32); 2] {
+        let [left, top, wide, high] = self.screen;
+        let [first, highest, across, down] = self.all;
+        let along = |at: u32, size: u32, sides: [i32; 3]| {
+            let [from, side, all] = sides.map(|side| side.max(0) as u32);
+            (from * size + at * side, all * size)
+        };
+        let ([x, y], [width, height]) = (at, size);
+        [
+            along(x, width, [left - first, wide, across]),
+            along(y, height, [top - highest, high, down]),
+        ]
+    }
 }
 
 impl Monitor {
@@ -98,8 +148,8 @@ impl Desk {
         screen: Arc<Screen>,
         person: Option<Arc<Person>>,
     ) -> Result<Self, String> {
-        let Picture { size, on, .. } = screen.picture()?;
-        let hands = host.hands(&dir, on)?;
+        let size = screen.picture()?.size;
+        let hands = host.hands(&dir)?;
         Ok(Self {
             input: Mutex::new(Input::new(hands, shown_size(size), person)),
             windows: Mutex::new(host.windows()?),
@@ -159,8 +209,14 @@ impl Desk {
         Ok(())
     }
 
-    /// Uses `monitor` from here on: its picture, and a mouse and keyboard that reach it. The mouse goes
-    /// there too, as the focus may follow it.
+    /// Where the mouse goes for a place on the screen in use, as they all are now.
+    pub fn area(&self) -> Result<Option<Area>, String> {
+        let (all, on) = self.monitors()?;
+        Ok(Area::of(&all, on))
+    }
+
+    /// Uses `monitor` from here on: its picture, and the mouse goes to places on it. It goes there at
+    /// once, as the focus may follow it.
     pub fn turn_to(&self, monitor: &Monitor) -> Result<(), String> {
         let Some(used) = &self.monitor else {
             return Ok(());
@@ -168,9 +224,10 @@ impl Desk {
         let mut input = lock(&self.input);
         let mut eye = self.host.eye(&self.dir, monitor.id)?;
         let (pixels, size) = first(&mut eye)?;
-        let hands = self.host.hands(&self.dir, monitor.id)?;
-        let middle = shown_size(size).map(|side| side / 2);
-        input.take_up(hands, shown_size(size));
+        let (all, _) = self.monitors()?;
+        input.area = Area::of(&all, monitor.id);
+        input.size = shown_size(size);
+        let middle = input.size.map(|side| side / 2);
         self.screen.turn_to(monitor.id, pixels, size);
         lock(used).clone_from(monitor);
         let screen = Arc::downgrade(&self.screen);
@@ -321,3 +378,6 @@ pub fn open(place: &dyn Place, argv: &[String]) -> Result<Option<String>, String
         ),
     }))
 }
+
+#[cfg(test)]
+mod tests;

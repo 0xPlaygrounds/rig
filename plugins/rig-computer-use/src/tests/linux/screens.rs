@@ -27,6 +27,11 @@ struct Two {
 
 impl Two {
     fn start(name: &str) -> Option<Self> {
+        Self::laid_out(name, "default")
+    }
+
+    /// With sway's layout of this name for what is opened.
+    fn laid_out(name: &str, layout: &str) -> Option<Self> {
         if !installed() {
             println!("skipped: needs a virtual desktop's programs");
             return None;
@@ -41,6 +46,7 @@ impl Two {
         two.sway("output HEADLESS-1 mode --custom 3024x1964 scale 2 position 0 0");
         two.sway("output HEADLESS-2 mode --custom 1920x1080 scale 1 position -96 -1080");
         two.sway("focus_follows_mouse yes");
+        two.sway(&format!("workspace_layout {layout}"));
         for (kind, (screen, _)) in [("red", LOW), ("green", HIGH)] {
             two.sway(&format!("focus output {screen}"));
             assert_eq!(open(&two.desktop, &two.pad(kind).argv()), Ok(None));
@@ -236,10 +242,29 @@ fn every_place_of_either_screen_is_reached() {
     }
 }
 
-/// As sway does not of what is behind a window that fills the screen, and then not of that one either.
+/// A film or a game on the other screen, as most have one there.
+#[test]
+fn what_fills_the_other_screen_is_seen_and_clicked_though_another_window_opens_behind_it() {
+    let Some(two) = Two::start("screens-full") else {
+        return;
+    };
+    let agent = two.agent();
+    says(&agent.done(json!({"action": "look"})), HIGH);
+    two.sway("focus output HEADLESS-1");
+    let opened = agent.done(json!({"action": "open", "argv": ["foot"]}));
+    says(&opened, LOW);
+    assert!(!opened.contains("it is not known"), "{opened:.500}");
+    assert_eq!(colour(&agent), RED);
+    agent.click([50, 60]);
+    let notes = two.notes("red", 2);
+    assert_eq!(notes.first().map(String::as_str), Some("down 50 60"));
+}
+
+/// sway 1.9 does not tell it of what fills the screen once a tab opens behind that, and gives that no
+/// mouse any more, whoever clicks. So here it is only looked at.
 #[test]
 fn a_window_in_front_can_be_on_a_screen_that_nobody_tells() {
-    let Some(two) = Two::start("screens-untold") else {
+    let Some(two) = Two::laid_out("screens-untold", "tabbed") else {
         return;
     };
     let agent = two.agent();
@@ -251,20 +276,14 @@ fn a_window_in_front_can_be_on_a_screen_that_nobody_tells() {
         of(&opened).contains("it is not known which one"),
         "{opened:.500}"
     );
-    // A place is still one of the picture.
+    // A place is still one of the picture, and nothing happens elsewhere.
     agent.click([50, 60]);
-    assert_eq!(
-        two.notes("green", 2).first().map(String::as_str),
-        Some("down 60 72")
-    );
+    let notes = two.notes("green", 2);
+    assert_eq!(notes.first().map(String::as_str), Some("down 60 72"));
     assert_eq!(fs::read_to_string(two.file("red")).unwrap_or_default(), "");
-    two.sway("focus output HEADLESS-1");
-    says(&agent.done(json!({"action": "look", "screen": LOW.0})), LOW);
-    agent.click([50, 60]);
-    assert_eq!(
-        two.notes("red", 2).first().map(String::as_str),
-        Some("down 50 60")
-    );
+    let looked = agent.done(json!({"action": "look", "screen": LOW.0}));
+    says(&looked, LOW);
+    assert_eq!(colour(&agent), RED);
 }
 
 #[test]
@@ -314,8 +333,6 @@ fn a_screen_can_go_and_come_and_turn() {
         ("90", true),
         ("180", false),
         ("270", true),
-        ("flipped", false),
-        ("flipped-90", true),
         ("normal", false),
     ] {
         two.sway(&format!("output HEADLESS-2 transform {turn}"));

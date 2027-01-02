@@ -903,7 +903,7 @@ pub fn hand() -> Result<(), String> {
 
     let dir = std::env::temp_dir().join(format!("hand-{}", std::process::id()));
     fs::create_dir_all(&dir).map_err(|why| why.to_string())?;
-    let hands = system::Host::own().hands(&dir, 0)?;
+    let hands = system::Host::own().hands(&dir)?;
     let mut input = Input::new(hands, [1280, 720], None);
     for line in std::io::stdin().lines().map_while(Result::ok) {
         match line.split_once(' ') {

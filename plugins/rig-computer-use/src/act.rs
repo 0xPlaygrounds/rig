@@ -421,7 +421,7 @@ fn perform(desk: &Desk, step: &Step, seen: Option<&Seen>) -> Result<(), String> 
     let size = shown_size(now.size);
     if step.action.points() {
         same_screen(desk, seen, &now)?;
-        input.size = size;
+        (input.size, input.area) = (size, desk.area()?);
     }
     match step.action {
         Act::Look => Ok(()),

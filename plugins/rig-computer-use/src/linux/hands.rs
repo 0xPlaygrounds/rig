@@ -8,8 +8,8 @@ use std::time::Instant;
 
 use wayland_client::protocol::wl_keyboard::KeymapFormat;
 use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
-use wayland_client::protocol::{wl_output::WlOutput, wl_seat::WlSeat};
-use wayland_client::{EventQueue, Proxy, delegate_noop};
+use wayland_client::protocol::wl_seat::WlSeat;
+use wayland_client::{EventQueue, delegate_noop};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
@@ -20,7 +20,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 };
 
 use super::connect;
-use super::outputs::output;
+use crate::desk::Area;
 use crate::input::{Button, Held, Stroke, pause, typed};
 use crate::screen::text;
 
@@ -54,19 +54,16 @@ pub struct Hands {
 impl Hands {
     /// Plugs them into the compositor at `socket`, or else the person's own. `keymap` is where to
     /// keep a file.
-    pub fn connect(socket: Option<&Path>, keymap: PathBuf, on: u32) -> Result<Self, String> {
+    pub fn connect(socket: Option<&Path>, keymap: PathBuf) -> Result<Self, String> {
         let (globals, queue) = connect::<Deaf>(socket)?;
         let handle = queue.handle();
         let seat: WlSeat = globals.bind(&handle, 1..=1, ()).map_err(text)?;
-        let output = output(&globals, &handle, on)?;
         let mice: ZwlrVirtualPointerManagerV1 = globals.bind(&handle, 1..=2, ()).map_err(text)?;
         let keyboards: ZwpVirtualKeyboardManagerV1 =
             globals.bind(&handle, 1..=1, ()).map_err(text)?;
-        let mouse = if mice.version() >= 2 {
-            mice.create_virtual_pointer_with_output(Some(&seat), Some(&output), &handle, ())
-        } else {
-            mice.create_virtual_pointer(Some(&seat), &handle, ())
-        };
+        // Of no screen in particular: one that belongs to a screen which hangs turned goes astray in
+        // some compositors.
+        let mouse = mice.create_virtual_pointer(Some(&seat), &handle, ());
         let mut hands = Self {
             mouse,
             keyboard: keyboards.create_virtual_keyboard(&seat, &handle, ()),
@@ -102,9 +99,17 @@ impl Hands {
         self.sync()
     }
 
-    /// To a place in a picture of `size`.
-    pub fn move_to(&mut self, [x, y]: [u32; 2], size: [u32; 2]) -> Result<(), String> {
-        let [width, height] = size;
+    /// To a place in a picture of `size`, which is of all there is or else of an `area` of it.
+    pub fn move_to(
+        &mut self,
+        [x, y]: [u32; 2],
+        [width, height]: [u32; 2],
+        area: Option<Area>,
+    ) -> Result<(), String> {
+        let [(x, width), (y, height)] = match area {
+            None => [(x, width), (y, height)],
+            Some(area) => area.place([x, y], [width, height]),
+        };
         self.mouse.motion_absolute(self.now(), x, y, width, height);
         self.mouse.frame();
         self.sync()
@@ -217,7 +222,6 @@ fn keymap(extra: &[char]) -> Vec<u8> {
 ignore_registry!(Deaf);
 
 delegate_noop!(Deaf: ignore WlSeat);
-delegate_noop!(Deaf: ignore WlOutput);
 delegate_noop!(Deaf: ignore ZwlrVirtualPointerManagerV1);
 delegate_noop!(Deaf: ignore ZwlrVirtualPointerV1);
 delegate_noop!(Deaf: ignore ZwpVirtualKeyboardManagerV1);
