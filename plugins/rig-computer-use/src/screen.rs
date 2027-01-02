@@ -303,6 +303,7 @@ pub struct Screen {
 }
 
 impl Screen {
+    #[cfg(any(test, target_os = "linux"))]
     pub fn show(&self, pixels: Vec<u8>, size: [u32; 2]) {
         let on = lock(&self.state).0.on;
         self.show_by(self.eyes.load(Ordering::SeqCst), on, pixels, size);
