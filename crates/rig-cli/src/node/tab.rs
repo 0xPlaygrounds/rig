@@ -37,6 +37,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc};
 
 mod desktop;
+mod notify;
 use super::daemon::Desk as Router;
 
 /// How long the code of `rig node open` can be used.
@@ -561,6 +562,7 @@ impl Tab {
 
     /// Asks for what is new while a tab listens, and tells it.
     async fn run(self, reach: Arc<Router>) {
+        let mut notifications = notify::Notifications::default();
         let mut round = tokio::time::interval(ROUND);
         round.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -594,6 +596,7 @@ impl Tab {
                 let now = inner.choice.now();
                 inner.page.companion(now);
                 let tells = inner.page.tells();
+                notifications.tell(&self, &inner, &tells);
                 if !tells.is_empty() {
                     inner.say(prefix("tell", &tells));
                 }
