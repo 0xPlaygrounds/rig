@@ -1,0 +1,65 @@
+name: Rig desktop on ARM64
+on:
+  push:
+    branches: [nodes/desktop-trial]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        role: [thor, laptop]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: a8c16cdd1b43e19820bdca547f4a8b3ab9adde17
+          path: product
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          alsa: 'true'
+      - name: Build the launcher and agent
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sway dbus-daemon mesa-vulkan-drivers libwayland-dev libxkbcommon-dev libgtk-3-dev libnss3 libgbm1 libcups2t64 desktop-file-utils
+          bash scripts/daemon/desktop/build.sh '${{ matrix.role }}'
+      - name: Pack the resized window and corrected voice
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for run in 53271531809 53270030475; do
+            gh run watch "$run" --interval 60 --exit-status
+          done
+          test "$(gh run view 53271531809 --json headSha -q .headSha)" = 802496fb358132650ad19918293b8f8d76386161
+          gh run download 53271531809 -n rig-window-arm64 -D cef
+          gh run download 53270030475 -n rig-ink-aarch64 -D voice
+          (cd voice && sha256sum -c SHA256SUMS)
+          test "$(tar xOf voice/rig-ink-aarch64.tar.gz ./commit)" = 1b82b198a11085f77f46060a271fa06f7c19af81
+          tar xzf voice/rig-ink-aarch64.tar.gz -C package ./rig-companion
+          tar xJf cef/rig-window-arm64.tar.xz -C cef
+          mkdir package/window
+          cp -a cef/rig-window/{rig-window-cef,*.so*,*.pak,*.dat,*.bin,locales} package/window/
+          for file in CREDITS.html vk_swiftshader_icd.json chrome-sandbox; do
+            if test -f "cef/rig-window/$file"; then cp "cef/rig-window/$file" package/window/; fi
+          done
+          tar -C package -czf rig-${{ matrix.role }}.tar.gz .
+          sha256sum rig-${{ matrix.role }}.tar.gz | tee SHA256SUMS
+      - name: Open the real page at handheld size
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          timeout 180 dbus-run-session -- bash scripts/daemon/desktop/smoke.sh "$PWD/rig-${{ matrix.role }}.tar.gz"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rig-${{ matrix.role }}-aarch64
+          compression-level: 0
+          path: |
+            rig-${{ matrix.role }}.tar.gz
+            SHA256SUMS

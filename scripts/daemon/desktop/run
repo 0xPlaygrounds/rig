@@ -1,0 +1,102 @@
+#!/usr/bin/python3 -I
+"""Launch the packaged Rig in the caller's desktop environment and working directory."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import subprocess as sp
+import sys
+import time
+
+root = Path(__file__).resolve().parent
+home = root / 'home'
+rig = root / 'rig'
+args = sys.argv[1:]
+os.environ['RIG_HOME'] = str(home)
+os.environ.pop('RIG_SOURCE', None)
+os.environ.pop('RIG_WINDOW_NO_SANDBOX', None)
+
+
+def node(*words):
+    return sp.check_output([rig, 'node', *words], text=True, timeout=45)
+
+
+def desktop():
+    # Two clicks while the first owner is starting must not create two sessions.
+    with (home / 'window-start.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not json.loads(node('json', 'list')):
+            node('json', 'start', str(Path.home()))
+            until = time.monotonic() + 15
+            while time.monotonic() < until:
+                time.sleep(.2)
+                if json.loads(node('json', 'list')):
+                    break
+    return root / 'window/rig-window-cef'
+
+
+def stop_all():
+    with socket.socket(socket.AF_UNIX) as stream:
+        stream.settimeout(10)
+        stream.connect(str(home / 'node/control.sock'))
+        stream.sendall(b'{"status":true}\n')
+        daemon = os.pidfd_open(json.loads(stream.makefile('rb').readline())['pid'])
+    for row in json.loads(node('json', 'list')):
+        node('stop', row['id'], '--yes')
+    until = time.monotonic() + 30
+    while json.loads(node('json', 'list')):
+        if time.monotonic() > until:
+            raise SystemExit('Still running. Check ./run node status')
+        time.sleep(.15)
+    node('shutdown')
+    if not select.select([daemon], [], [], 20)[0]:
+        raise SystemExit('The node has not exited. Keep the folder in place.')
+    os.close(daemon)
+
+
+def menus():
+    folder = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'applications'
+    folder.mkdir(parents=True, exist_ok=True)
+    executable = str(root / 'run')
+    if any(c in executable for c in '\n\r'):
+        raise SystemExit('The folder name contains a line break.')
+    for c in ('\\', '"', '`', '$'):
+        executable = executable.replace(c, '\\' + c)
+    executable = executable.replace('\\', '\\\\').replace('%', '%%')
+    for name, verb in [('Rig', 'window'), ('Ink', 'ink')]:
+        entry = folder / f'rig-trial-{verb}.desktop'
+        text = ('[Desktop Entry]\nType=Application\nTerminal=false\nCategories=Development;\n'
+                f'Name={name}\nExec="{executable}" {verb}\n')
+        temporary = entry.with_suffix(f'.{os.getpid()}.tmp')
+        with temporary.open('x') as out:
+            out.write(text)
+        temporary.replace(entry)
+        print(entry)
+
+
+if args == ['install-menu']:
+    menus()
+elif args == ['stop-all']:
+    stop_all()
+elif args == ['talk']:
+    os.execv(root / 'rig-companion', ['rig-companion', 'talk'])
+elif args in (['ink'], ['window']):
+    if args == ['ink']:
+        if not os.environ.get('WAYLAND_DISPLAY') or not os.environ.get('XDG_RUNTIME_DIR'):
+            raise SystemExit('Run Ink on the Wayland desktop.')
+        try:
+            with (Path(os.environ['XDG_RUNTIME_DIR']) / 'rig-fox.lock').open('rb') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except FileNotFoundError:
+            pass
+        except BlockingIOError:
+            raise SystemExit('Another Rig has the fox. Close it first. Do not delete rig-fox.lock.')
+        node('json', 'list')
+        program = root / 'rig-companion'
+    else:
+        program = desktop()
+    os.execv(program, [str(program)])
+else:
+    os.execv(rig, [str(rig), *args])
