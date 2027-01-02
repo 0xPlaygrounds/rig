@@ -254,7 +254,8 @@ def picks(first):
     print('PASS a pick that nobody made goes on to the next agent')
     begins('house')
     expect(page.locator('#launch')).to_be_hidden(timeout=90000)
-    expect(tabs()).to_have_count(2, timeout=15000)
+    # An agent that is gone stays as long as it has a draft.
+    expect(tabs().filter(has_text='house · new')).to_have_count(2, timeout=15000)
     third = next(row for row in roster() if row['id'] != second['id'])
     expect(page.locator('#here')).to_contain_text(third['id'], timeout=15000)
     frame().locator('#talk').click()
