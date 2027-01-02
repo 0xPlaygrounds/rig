@@ -527,13 +527,6 @@ impl Desk {
         let Some((current, queue, (continues, closes, stale))) = queue else {
             return Ok(Reply::Rejected(Reject::Missing));
         };
-        if matches!(req.op, Op::Stop { .. } | Op::CloseAgent { .. })
-            && let Some(why) = stale
-        {
-            return Ok(Reply::Failed(format!(
-                "Session {why}. Try again when it answers."
-            )));
-        }
         if let Op::Attached { incarnation, op } = req.op {
             if incarnation != current {
                 return Ok(Reply::Rejected(Reject::Stale));
@@ -545,10 +538,18 @@ impl Desk {
                     | Op::Whole { .. }
                     | Op::Submit { .. }
                     | Op::Cancel { .. }
+                    | Op::CloseAgent { .. }
             ) {
                 return Ok(Reply::Rejected(Reject::Invalid));
             }
             req.op = *op;
+        }
+        if matches!(req.op, Op::Stop { .. } | Op::CloseAgent { .. })
+            && let Some(why) = stale
+        {
+            return Ok(Reply::Failed(format!(
+                "Session {why}. Try again when it answers."
+            )));
         }
         // An old session cannot parse the extra field. Never turn a continuation
         // silently into an ordinary send, which would also change its receipt.

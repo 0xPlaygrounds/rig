@@ -20,8 +20,10 @@ to move a live local terminal view here, including one started from the page.
 The previous terminal stays open. Press Enter there to take the session back,
 or Ctrl+D to leave it here. Only one local terminal controls a session at a time.
 When started inside a Linux systemd user unit, the automatic node and each
-session use separate transient scopes via `/usr/bin/busctl`. Closing the terminal
-service does not stop them. This does not guarantee survival across logout.
+session request separate transient scopes via `/usr/bin/busctl`. When systemd
+refuses or the user bus is outside the PID namespace, startup continues without
+a scope. Stopping the terminal service can then end them. Even a separate scope
+does not guarantee survival across logout.
 `rig --window` starts a separate native window with the window plugin. Use
 `rig node attach` on that desktop to show it again. For a stopped session,
 `rig -r <id or name>` resumes saved history. The first start builds

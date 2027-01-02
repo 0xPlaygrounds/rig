@@ -30,6 +30,7 @@ def scenario():
     def call(op,**extra):
         return run('call',session['id'],body=dict(op=op,**extra))
     form=call('settings')['ok']
+    assert form["changes"] is True
     data=fields(form)
     assert data['retry','max_retries']['default']==4
     assert data['retry','max_retries']['value']==7

@@ -94,3 +94,58 @@ fn both_sides_explain_a_difference_without_guessing_which_build_is_older() {
     }
     assert!(version_notice("a", "1", None).is_some_and(|s| s.contains("unreachable")));
 }
+
+#[test]
+fn detached_start_reports_the_failure_instead_of_the_missing_socket() {
+    let home = TempHome::created("rig-node", "failed-start");
+    let binary = home.root().join("rig");
+    need_ok!(crate::test_support::write_script(
+        &binary,
+        "echo 'cannot bind node' >&2; exit 1"
+    ));
+    let launch = need_ok!(crate::test_launch(&home, &binary));
+    let began = Instant::now();
+    let failure = ensure(&launch);
+    assert!(failure.is_err_and(|why| why.to_string().contains("cannot bind node")));
+    assert!(began.elapsed() < Duration::from_secs(5));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs Linux user and PID namespaces"]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "runs this test in a separate PID namespace"
+)]
+fn a_bus_outside_the_pid_namespace_cannot_be_given_an_inner_pid() {
+    const BUS: &str = "RIG_TEST_OUTER_BUS";
+    if let Some(socket) = std::env::var_os(BUS) {
+        let connection = need_ok!(UnixStream::connect(socket));
+        assert!(!need_ok!(visible_peer(&connection)));
+        return;
+    }
+    let dir = TempHome::created("rig-node", "outer-bus");
+    let socket = dir.root().join("bus");
+    let _listener = need_ok!(std::os::unix::net::UnixListener::bind(&socket));
+    assert!(need_ok!(visible_peer(&need_ok!(UnixStream::connect(
+        &socket
+    )))));
+    let result = need_ok!(
+        Command::new("unshare")
+            .args([
+                "--user",
+                "--map-root-user",
+                "--pid",
+                "--fork",
+                "--mount-proc"
+            ])
+            .arg(need_ok!(std::env::current_exe()))
+            .args(["--ignored", "a_bus_outside_the_pid_namespace"])
+            .env(BUS, socket)
+            .output()
+    );
+    assert!(
+        result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+        "{result:?}"
+    );
+}

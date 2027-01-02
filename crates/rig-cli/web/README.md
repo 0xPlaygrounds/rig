@@ -79,6 +79,34 @@ A missing `value` means the file has no public override. A null `default`
 means no literal default is available. Secrets report only `set`, never a
 stored value or default. Do not construct inputs for `unsupported` shapes.
 
+An owner with `changes: true` accepts `set`, `reset` and `undo`. Supply the
+full form's `revision` and the field's `path`, plus `value` for `set`. For
+`undo` supply only the revision and only when the form has `undo: true`.
+Each returns the new form. `conflict` means read it again. `history` holds
+up to 32 edits in this running session, without values. Secret edits cannot
+be undone. Settings that take effect on reload stay pending until then.
+
+## Plugins
+
+Ask the selected agent for `plugins`. Each row gives its `id`, `parent`,
+`name`, `help`, `more`, `state`, `default`, running `on`, own `wanted`
+setting, and `needs` listing what provided it. A `branch` can turn off a
+whole group without changing its members' individual settings. Check `why`
+before disabling an essential plugin. A `turn` writes the whole batch or
+nothing. A `build` queues the session's normal rebuild and reload once idle.
+
+```js
+const before = await rig.call(target, {op: 'plugins'})
+const changes = [{id: 'rig_basics::fast::FastPlugin', on: true}]
+const saved = await rig.call(target, {op: 'turn', revision: before.revision, changes})
+await rig.call(target, {op: 'build', revision: saved.revision})
+```
+
+Poll `plugins` for `build` (`null` when idle, otherwise `{now, failed}`).
+Cancel with `{op: 'run', line: '/reload cancel'}`. A failed build leaves
+the previous agent running. Build diagnostics stay on its machine. Building
+requires Cargo and the plugin sources there, even for a prebuilt agent.
+
 ## A part in a file of its own
 
 A view, a command or a key of its own goes into a file in `ui/`, without a line in

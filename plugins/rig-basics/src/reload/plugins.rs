@@ -839,6 +839,47 @@ fn rows(chosen: &Plugins, running: &[(&str, Option<&str>)]) -> Vec<Row> {
     })
 }
 
+/// The terminal's plugin list for another front, without crate paths or repository URLs.
+/// `chosen` describes the settings file, while `on` reports the running session.
+pub fn catalogue(world: &mut World, chosen: &Plugins) -> Vec<serde_json::Value> {
+    use serde_json::json;
+    let mut query = world.query_filtered::<(&Name, Option<&ProvidedBy>), With<PluginSource>>();
+    let running: Vec<_> = query
+        .iter(world)
+        .map(|(name, by)| {
+            let by = by
+                .and_then(|by| world.get::<Name>(by.0))
+                .map(|name| config::built_in(name).map_or(name.as_str(), |it| it.name));
+            (name.as_str(), by)
+        })
+        .collect();
+    let tree = nodes(rows(chosen, &running), &chosen.off);
+    tree.iter().filter_map(|(node, parent)| {
+        let parent = parent.and_then(|at| match &tree.get(at)?.0 {
+            Node::Branch(name) => Some(name),
+            _ => None,
+        });
+        Some(match node {
+            Node::Branch(name) => {
+                let on = running.iter().any(|(id,_)| chosen.krate(id).is_some_and(|krate| config::holds(name,krate,id)));
+                json!({"id":name,"name":name,"parent":parent,"branch":true,"on":on,
+                    "wanted":!chosen.off.contains(name),"default":true,"help":"","more":"","state":"","needs":[],"why":null})
+            }
+            Node::Plugin(row) => {
+                let found = running.iter().find(|(id,_)| *id == row.plugin);
+                let needs: Vec<_> = found.and_then(|(_,by)| *by).into_iter().collect();
+                let builtin = config::built_in(&row.plugin);
+                let help = builtin.map_or("User plugin", |it| it.about);
+                let more = builtin.map_or(row.plugin.as_str(), |_| row.about.as_str());
+                json!({"id":row.plugin,"name":row.name,"parent":parent,"branch":false,
+                    "on":found.is_some(),"wanted":row.on,"default":row.default,"state":row.state,
+                    "help":help,"more":more,"needs":needs,"why":row.essential,"unavailable":row.unbuilt.is_some()})
+            }
+            Node::Parts | Node::Part(_) => return None,
+        })
+    }).collect()
+}
+
 /// The tree over `rows`, in the tree's order: a branch for each crate and
 /// each area of several plugins, or that `off` names, before what it
 /// holds, and a node for each plugin, each with the position of its
