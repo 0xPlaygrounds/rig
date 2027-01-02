@@ -41,11 +41,14 @@ use rig_nodes::{Cursor, Op, Origin, Reject, Reply, Request, Row, RowKind};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-pub use host::RigNodePlugin;
 use list::{Lines, listed};
 pub use queue::Client;
 use queue::{Asked, PLACES, Senders, queue};
 use rows::{Ended, Live, UNCERTAIN, first_change, newest, rows, status, unanswered};
+
+/// Shares this session with the machines paired by the launcher daemon.
+#[derive(Default)]
+pub struct RigNodePlugin;
 
 /// The kind of the aside that keeps a command that was taken.
 const TAKEN: &str = "rig.taken";

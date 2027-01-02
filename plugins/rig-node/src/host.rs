@@ -2,9 +2,7 @@
 use rig_harness::harness_protocol::env;
 use rig_harness::prelude::*;
 
-/// Shares this session with the machines paired by the launcher daemon.
-#[derive(Default)]
-pub struct RigNodePlugin;
+use crate::RigNodePlugin;
 
 impl Plugin for RigNodePlugin {
     fn build(&self, app: &mut App) {
