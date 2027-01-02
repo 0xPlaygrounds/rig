@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "building-with-rig",
+  "version": "0.48.0",
+  "description": "Teaches coding agents to write programs with the rig crate, version 0.48.",
+  "author": { "name": "Rig contributors" },
+  "repository": "https://github.com/0xPlaygrounds/rig",
+  "license": "MIT",
+  "skills": "./skills/"
+}

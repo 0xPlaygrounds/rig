@@ -1,0 +1,14 @@
+{
+  "name": "building-with-rig",
+  "version": "0.48.0",
+  "description": "Teaches coding agents to write programs with the rig crate, version 0.48.",
+  "author": { "name": "Rig contributors" },
+  "repository": "https://github.com/0xPlaygrounds/rig",
+  "license": "MIT",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Building with rig",
+    "shortDescription": "Write programs with the rig crate",
+    "category": "Developer Tools"
+  }
+}

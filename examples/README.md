@@ -22,6 +22,7 @@ Most examples expect provider API keys in the environment (e.g. `OPENAI_API_KEY`
 | `agent_prompt_chaining` (bin of `agent`) | Demonstrates prompt chaining with two agents in sequence. |
 | `agent_routing` (bin of `agent`) | Demonstrates routing one prompt into different follow-up prompts. |
 | `agent_run_stepping` | Drives the agent loop by hand with the sans-IO [`AgentRun`] state machine. |
+| `agent_skill` | An example skill (a plugin for Claude Code and Codex) that teaches coding agents to write programs with rig. Its snippets are doctests: `cargo test -p agent_skill`. |
 | `agent_stream_chat` | Demonstrates a streamed run over prior conversation history (`prompt(..).history(..).stream()`). |
 | `agent_tool_call_streaming` | Streams tool-call arguments as they arrive on a raw completion stream and an agent run: each call's start names its tool, fragments render through `parse_partial_arguments`, a hook can stop mid-call, and a summary checks the joined fragments against each call's end. Takes a provider argument. |
 | `agent_with_agent_tool` | See source. |
