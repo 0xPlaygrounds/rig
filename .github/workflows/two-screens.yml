@@ -18,3 +18,22 @@ jobs:
           components: clippy
       - run: cargo clippy --locked --no-deps --all-targets -p rig-computer-use -- -D warnings
       - run: cargo test --locked --no-fail-fast -p rig-computer-use --lib
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo apt-get update
+          sudo apt-get install -y sway swaybg wtype grim foot dbus-daemon util-linux mesa-vulkan-drivers libwayland-dev libxkbcommon-dev python3-gi gir1.2-gtk-3.0
+      - env:
+          RIG_DESKTOP: required
+          LANG: C.UTF-8
+        run: |
+          export XDG_RUNTIME_DIR=$(mktemp -d)
+          cargo build --locked -p rig-computer-use --examples
+          cargo test --locked --no-fail-fast -p rig-computer-use --lib -- --test-threads 1
