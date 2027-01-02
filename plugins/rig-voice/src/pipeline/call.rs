@@ -85,10 +85,11 @@ impl Calls {
             tts: speaks
                 .client
                 .audio_generation(speaks.or("model", &tts.model, GPT_4O_MINI_TTS)?),
-            voice: (
-                speaks.or("voice", &tts.voice, Provider::OpenAi.default_voice())?,
-                tts.speed.unwrap_or(1.0),
-            ),
+            voice: Manner {
+                voice: speaks.or("voice", &tts.voice, Provider::OpenAi.default_voice())?,
+                speed: tts.speed.unwrap_or(1.0),
+                own: !speaks.openai,
+            },
             hears: hears.named("speech to text"),
             speaks: speaks.named("text to speech"),
             warms: (!hears.openai, !speaks.openai),
@@ -155,7 +156,7 @@ struct Worker {
     wanted: Arc<Mutex<Option<u64>>>,
     stt: Model<Transcriptions>,
     tts: Model<Speech>,
-    voice: (String, f32),
+    voice: Manner,
     hears: String,
     speaks: String,
     /// Whether each of the two is somebody's own, and costs nothing.
@@ -454,7 +455,7 @@ impl Worker {
             let silence = vec![0; RATE as usize / 2];
             transcribe(&self.stt, &self.hears, &silence, RATE)
         });
-        let request = AudioGenerationRequest::new("Yes.", &self.voice.0).format(AudioEncoding::Pcm);
+        let request = self.voice.says("Yes.");
         let speaks = self
             .warms
             .1
