@@ -459,16 +459,18 @@ function press(event, whose) {
   const later = event.key === 'Tab' && box.of(whose).value.trim() !== '' && busy
   if (event.key !== 'Enter' && !later || event.shiftKey || event.isComposing) return
   event.preventDefault()
+  submit(whose, later)
+}
+function submit(whose, later) {
   if (!box.enter(whose, later ? { queue: true } : {})) return
   grow(box.of(whose))
   place = ''
   keep()
   go()
 }
-$('composer').onsubmit = event => {
-  event.preventDefault()
+$('send').onclick = () => {
   if (target === null) return
-  if (box.enter(target, {})) { grow(box.of(target)); place = ''; keep(); go() }
+  submit(target)
   box.of(target).focus()
 }
 $('talk').onclick = () => rig.send({ t: 'companion', target })

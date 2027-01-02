@@ -162,7 +162,9 @@ pre, code, .tool { font-variant-ligatures: none; }
 
 /* A finger hits more than what is seen of a line, and has no Enter at hand. */
 @media (any-pointer: coarse) {
-  #send { display: block; padding: 0 1ch; color: var(--warm); font-weight: 700; }
+  /* Above the extended hit areas of the status buttons below. */
+  #line button { position: relative; z-index: 1; padding: 0 1ch; }
+  #send { display: block; color: var(--warm); font-weight: 700; }
   #agents { overflow: visible; padding-bottom: 6px; }
   #agents button::after { content: ""; position: absolute; inset: -8px 0 -10px; }
   #status { overflow: visible; }
