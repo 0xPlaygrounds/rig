@@ -623,6 +623,14 @@ impl Page {
         Some((view.target.clone(), view.incarnation.clone()))
     }
 
+    /// Whether something was typed for the agent with this key and not sent.
+    pub fn has_draft(&self, key: &str) -> bool {
+        self.desk
+            .all
+            .get(key)
+            .is_some_and(|its| !its.draft.trim().is_empty())
+    }
+
     /// Asks everything anew, as about once a second.
     pub fn round(&mut self) {
         for session in &mut self.sessions {

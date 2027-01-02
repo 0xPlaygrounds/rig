@@ -29,7 +29,7 @@
   // These keys are Rig's, and no page gets them. One that a script made up is none.
   addEventListener('keydown', event => {
     const key = event.key === '=' ? '+' : event.key
-    if (!event.isTrusted || event.isComposing || !event.ctrlKey || event.altKey || event.metaKey || !/^[b0-9+-]$/.test(key)) return
+    if (!event.isTrusted || event.isComposing || event.altKey || event.metaKey || !(event.ctrlKey ? /^[b0-9+-]$/ : /^F9$/).test(key)) return
     event.preventDefault()
     event.stopImmediatePropagation()
     if (key === 'b') handing = event.timeStamp
@@ -136,7 +136,16 @@
   let had = null
   addEventListener('focusin', ({ target }) => { had = target }, true)
   const keys = () => { const to = had?.isConnected && had.getClientRects().length ? had : typed(); to?.focus(); return !!to }
-  const asks = { keys, count, control, textBox, drawn, cursor, point, alive: () => true, size: now => { document.documentElement.style.fontSize = `${now}px` }, ...trial ? act : {} }
+  /** Calls that wait for an answer, by number. */
+  const calls = new Map()
+  let called = 0
+  const call = (target, request) => new Promise((resolve, reject) => {
+    if (trial) return reject({ why: 'refused', text: 'Nothing is asked on trial.' })
+    calls.set(++called, { resolve, reject })
+    post({ call: { n: called, target: target ?? null, request: JSON.parse(JSON.stringify(request)) } })
+  })
+  const answered = ({ n, answer }) => { const it = calls.get(n); calls.delete(n); if (answer && 'ok' in answer) it?.resolve(answer.ok); else it?.reject(answer?.error ?? { why: 'uncertain', text: 'There was no answer.' }) }
+  const asks = { answered, keys, count, control, textBox, drawn, cursor, point, alive: () => true, size: now => { document.documentElement.style.fontSize = `${now}px` }, ...trial ? act : {} }
 
   const take = {
     tell({ messages }) { if (typeof hear !== 'function') throw new Error('The page did not call rig.listen'); hear(messages) },
@@ -166,6 +175,8 @@
   Object.defineProperty(window, 'rig', { value: Object.freeze({
     listen(listener) { hear = listener; post({ ready: true }) },
     send,
+    /** Asks the node for anything: `{ op: ... }` for the agent `target`, or for this machine without one. Fails with `{ text, why }`. */
+    call,
   }) })
   parent.postMessage('rig', '*')
 })()

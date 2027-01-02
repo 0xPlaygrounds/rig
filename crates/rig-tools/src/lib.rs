@@ -53,6 +53,7 @@ mod blocking;
 pub mod clipboard;
 mod delete;
 pub mod edit;
+pub mod find;
 pub mod fs;
 mod list;
 mod live;

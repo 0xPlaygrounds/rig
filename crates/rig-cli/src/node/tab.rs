@@ -16,7 +16,7 @@ use std::fs::DirBuilder;
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, to_bytes};
@@ -65,15 +65,36 @@ macro_rules! web {
 }
 
 /// What only the tab itself gets. No agent edits it.
-const OURS: [(&str, &str, &str); 7] = [
+const OURS: [(&str, &str, &str); 8] = [
     ("/", "text/html", web!("tab/index.html")),
     ("/tab.js", "text/javascript", web!("tab/tab.js")),
     ("/stream.js", "text/javascript", web!("tab/stream.js")),
     ("/tab.css", "text/css", web!("tab/tab.css")),
     ("/play.js", "text/javascript", web!("seam/play.js")),
     ("/page.js", "text/javascript", web!("tab/page.js")),
+    ("/title.js", "text/javascript", web!("tab/title.js")),
     ("/trial.js", "text/javascript", web!("traces/trial.js")),
 ];
+/// Shiki and its languages, as web/shiki/pack.sh packs them: a line of JSON with the name
+/// and the length of each file, and then the files, each compressed with gzip.
+static SHIKI: &[u8] = include_bytes!("../../web/shiki.pack");
+
+/// A file of [`SHIKI`], compressed.
+fn packed(name: &str) -> Option<&'static [u8]> {
+    static FILES: LazyLock<BTreeMap<String, &'static [u8]>> = LazyLock::new(|| {
+        let end = SHIKI.iter().position(|it| *it == b'\n').unwrap_or_default();
+        let (list, rest) = SHIKI.split_at(end);
+        let list: Vec<(String, usize)> = serde_json::from_slice(list).unwrap_or_default();
+        let mut rest = rest.get(1..).unwrap_or_default();
+        let files = list.into_iter().map_while(|(name, length)| {
+            let (file, after) = rest.split_at_checked(length)?;
+            rest = after;
+            Some((name, file))
+        });
+        files.collect()
+    });
+    FILES.get(name).copied()
+}
 /// The letters of the tab and of every version of the page.
 const FONTS: [(&str, &[u8]); 2] = [
     (
@@ -668,6 +689,17 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
         );
         return alone(reply(kind, &policy, *text));
     }
+    let file = path.strip_prefix('/').and_then(packed);
+    if let (&Method::GET, Some(file)) = (&head.method, file) {
+        // A worker has the policy that it comes with.
+        let policy = "default-src 'none'; script-src 'self'";
+        let mut response = reply("text/javascript", policy, file);
+        let zipped = header::HeaderValue::from_static("gzip");
+        response
+            .headers_mut()
+            .insert(header::CONTENT_ENCODING, zipped);
+        return alone(response);
+    }
     let font = FONTS
         .iter()
         .find(|(it, _)| path.strip_prefix('/') == Some(*it));
@@ -690,6 +722,10 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
         return desktop::picture(&tab, &head.headers, &body).await;
     }
     let answer = match path.as_str() {
+        "/call" => match call(&tab, &head.headers, &body).await {
+            Ok(answer) => Some(answer),
+            Err(status) => return no(status, "Not taken"),
+        },
         "/session" => match session(&tab, &head.headers, &body).await {
             Ok(answer) => Some(answer),
             Err(status) => return no(status, "Not taken"),
@@ -716,6 +752,61 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
     )
 }
 
+/// What a page asks the node for: `request` for the agent `target`, or for this machine.
+/// The same `id` is the same call, and `page` is the version that asks.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Called {
+    id: String,
+    page: String,
+    target: Option<String>,
+    request: Value,
+}
+
+/// How long a call can be.
+const CALL: usize = 64 * 1024;
+
+/// The answer to a call: `ok`, or `error` with a sentence for the person. Who may do what is
+/// decided where it is done.
+async fn call(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, StatusCode> {
+    if body.len() > CALL {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let Called {
+        id,
+        page,
+        target,
+        request,
+    } = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let (router, target) = {
+        let inner = tab.lock();
+        if !allowed(&inner, headers) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let target = match target {
+            Some(key) => match inner.page.listing(&key) {
+                Some(target) => Some(target),
+                None => {
+                    let gone = "That agent is not there any more.";
+                    return Ok(json!({"error": {"text": gone, "why": "gone"}}));
+                }
+            },
+            None => None,
+        };
+        (inner.choice.clone(), target)
+    };
+    let answer = router.invoke(target, id, page, request).await;
+    tab.stirred.notify_one();
+    match answer {
+        Ok(answer) => Ok(answer),
+        Err(Lost::Unsent) => Err(StatusCode::SERVICE_UNAVAILABLE),
+        Err(Lost::Unknown) => {
+            let text = "It is not known whether that was done.";
+            Ok(json!({"error": {"text": text, "why": "uncertain"}}))
+        }
+    }
+}
+
 /// What the person wants of sessions. The page in a frame cannot ask for it.
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -734,12 +825,17 @@ enum Wanted {
         node: String,
         id: String,
     },
-    /// The session of the agent `target` is to end. Unless the person is `sure`, not
-    /// while something in it works.
+    /// The session of the agent `target` is to end, with all its agents. Unless the
+    /// person is `sure`, it only says what there is to lose.
     End {
         target: String,
         id: String,
         sure: bool,
+    },
+    /// The agent `target` is to be closed, and its session goes on.
+    Close {
+        target: String,
+        id: String,
     },
     /// An agent like `target`, without its conversation. Unless the person is `sure`,
     /// not while that one works.
@@ -766,6 +862,20 @@ async fn works(router: &Router, target: &Target) -> bool {
         let works = matches!(row.state, AgentState::Working | AgentState::Asking);
         works && (agent.is_empty() || row.agent == agent)
     })
+}
+
+/// How many agents the session of `target` has, and how many of them work or ask; nothing
+/// if it does not say.
+async fn losing(router: &Router, target: &Target) -> Option<Value> {
+    let (target, op) = (target.clone(), Op::List);
+    let listed = router.ask(rig_nodes::Request { target, op }).await;
+    let Ok(Reply::Agents { agents, .. }) = listed else {
+        return None;
+    };
+    let works =
+        |row: &&rig_nodes::AgentRow| matches!(row.state, AgentState::Working | AgentState::Asking);
+    let busy = agents.iter().filter(works).count();
+    Some(json!({"agents": agents.len(), "work": busy}))
 }
 
 /// Does it, and says what came of it: `failed` with a reason, `busy`, `unknown`, or what was
@@ -821,6 +931,16 @@ async fn session(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, S
                     rig_nodes::Request { target, op }
                 })
             }
+            Wanted::Close { target, id } => {
+                if inner.page.has_draft(&target) {
+                    let why =
+                        "There is a message for it that was not sent. Send or clear it first.";
+                    return Ok(json!({"failed": why}));
+                }
+                let listing = inner.page.listing(&target);
+                let op = Op::CloseAgent { id };
+                listing.map(|(target, _)| rig_nodes::Request { target, op })
+            }
             Wanted::Fresh { target, id, .. } => {
                 let listing = inner.page.listing(&target);
                 let op = Op::NewAgent { id, birth: None };
@@ -832,6 +952,9 @@ async fn session(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, S
     let Some(request) = request else {
         return Ok(json!({"failed": "It is not there any more."}));
     };
+    if !sure && matches!(request.op, Op::Stop { .. }) {
+        return Ok(json!({"asks": losing(&router, &request.target).await}));
+    }
     if !sure && works(&router, &request.target).await {
         return Ok(json!({"busy": true}));
     }

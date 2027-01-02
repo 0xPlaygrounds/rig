@@ -34,6 +34,7 @@ impl Plugin for MultiplexerPlugin {
 /// What follows the selection, for any front.
 pub(crate) fn install(app: &mut App) {
     app.init_resource::<Visited>()
+        .insert_resource(rig_harness::roster::Closes(close_agent))
         .add_observer(mark_unseen)
         .add_systems(PostUpdate, track_selection);
 }
@@ -344,6 +345,17 @@ pub fn close(world: &mut World, number: usize) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// [`close`] by the agent itself. A sub-agent is closed with the one that it works for.
+fn close_agent(world: &mut World, agent: Entity) -> Result<(), String> {
+    let number = world
+        .get::<AgentId>(agent)
+        .and_then(|id| world.resource::<Seats>().number(id));
+    let number = number
+        .filter(|_| root(world, agent) == Some(agent))
+        .ok_or("A sub-agent is closed with the agent that it works for.")?;
+    close(world, number)
 }
 
 /// Send the person's literal work without changing the view or interpreting

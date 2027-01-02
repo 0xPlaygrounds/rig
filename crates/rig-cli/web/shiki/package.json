@@ -1,0 +1,6 @@
+{
+  "private": true,
+  "type": "module",
+  "dependencies": { "shiki": "4.8.3" },
+  "devDependencies": { "esbuild": "0.28.2" }
+}
