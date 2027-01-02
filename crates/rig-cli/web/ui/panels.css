@@ -1,0 +1,114 @@
+/* Settings, plugins and pickers, in the terminal's order and Ink's look. The warm color marks what the person changed or has to decide. */
+.panel { position: absolute; z-index: 3; background: #000000; color: #ffffff; display: flex; flex-direction: column; outline: 0; box-sizing: border-box; font-variant-ligatures: none; }
+.panel * { box-sizing: border-box; }
+.panel button, .panel input, .panel select { font: inherit; color: inherit; background: none; border: 0; border-radius: 0; padding: 0; margin: 0; }
+.panel button, .panel select { cursor: pointer; }
+.panel p, .panel h3 { margin: 0; font: inherit; }
+.panel small { font-size: 1em; color: #7d818c; }
+.panel mark { background: none; color: #ffffff; text-decoration: underline; text-underline-offset: .2em; }
+.panel footer { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 2ch; padding: 0 1ch; background: #101114; color: #7d818c; white-space: nowrap; overflow: hidden; }
+.panel footer .path { color: #a3a7b1; }
+.panel .rows { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; scrollbar-width: thin; scrollbar-color: #2c2e35 #000000; }
+.panel .why { color: #ff9a86; }
+.panel .nothing { padding: 1.36rem 2ch; color: #a3a7b1; }
+
+/* --- over all: settings and plugins */
+:is(.settings, .plugins) { inset: 0; }
+.panel header { flex: none; display: flex; align-items: center; gap: 2ch; padding: 0 1ch; background: #1b1c21; }
+.panel header input { flex: 1; min-width: 0; padding: 0 1ch; outline: 0; }
+.panel header input::before { content: "/"; }
+.panel header button { color: #a3a7b1; }
+.settings .body { flex: 1; min-height: 0; display: flex; }
+.settings nav { flex: none; width: 30ch; overflow-y: auto; padding: 1.36rem 0; border-right: 1px solid #2c2e35; }
+.settings nav button { display: flex; align-items: center; white-space: nowrap; justify-content: space-between; width: 100%; padding: 0 1ch; text-align: left; }
+.settings nav button:hover { background: #1b1c21; }
+.settings nav .none { color: #5d6069; }
+.settings nav .count { color: #7d818c; }
+.settings nav [aria-current=true] { background: #ffffff; color: #000000; font-weight: 700; }
+.settings nav [aria-current=true] .count { color: #4a4d55; font-weight: 400; }
+.settings .rows, .plugins .rows { padding: 0 0 1.36rem; }
+.panel h3 { padding: 1.36rem 2ch 0; color: #7d818c; }
+.panel h3 .note { margin-left: 2ch; }
+.panel .row { display: flex; gap: 2ch; padding: .68rem 2ch; border-left: 3px solid transparent; }
+.panel .row[aria-selected=true] { background: #15161a; border-left-color: #ffffff; }
+.panel .what { flex: 1; min-width: 0; }
+.panel .what p { max-width: 92ch; color: #a3a7b1; }
+.panel .what p.why { color: #ff9a86; }
+.settings .how { flex: none; width: 44ch; display: flex; flex-direction: column; align-items: flex-start; }
+.settings .changed > .what > b::after { content: " *"; color: #f08a4b; }
+.panel small button { text-align: left; }
+.panel small button:is(:hover, :focus-visible) { color: #ffffff; outline: 0; text-decoration: underline; text-underline-offset: .2em; }
+/* On a wide window a value stays near its name; only the ground of the row goes on. */
+:is(.settings, .plugins) .row { padding-right: max(2ch, calc(100% - 116ch)); }
+.plugins .what .details { color: #7d818c; }
+.settings nav .count { flex: none; }
+.settings nav .changed::after { content: " changed"; }
+.panel .field { display: flex; gap: 1ch; max-width: 100%; }
+.panel :is(.field input, .how select, .its select) { min-width: 0; width: 24ch; padding: 0 1ch; background: #1b1c21; border-bottom: 1px solid #7d818c; }
+.panel :is(.field input, .how select, .its select):focus { outline: 0; border-bottom-color: #f08a4b; }
+.settings .field:is(.text, .list) input { width: 36ch; }
+.settings .field.number input { width: 12ch; }
+.panel .wrong .field input { border-bottom-color: #ff9a86; color: #ff9a86; }
+.panel .unit { color: #7d818c; }
+.panel select option { background: #1b1c21; color: #ffffff; }
+.panel .switch { min-width: 9ch; padding: 0 1ch; border: 1px solid #7d818c; color: #a3a7b1; text-align: left; }
+.panel .switch::after { content: "○"; float: right; }
+.panel .switch.on { color: #000000; background: #ffffff; border-color: #ffffff; text-align: right; font-weight: 700; }
+.panel .switch.on::after { content: "●"; float: left; }
+.panel .switch:focus-visible { outline: 1px solid #f08a4b; }
+
+/* --- plugins */
+.plugins .box { align-self: flex-start; font-weight: 700; }
+.plugins .row:not(.on) > .what > b { color: #a3a7b1; }
+.plugins .says { flex: none; width: 14ch; text-align: right; color: #a3a7b1; }
+.plugins .waits .says, .plugins .waits .box { color: #f08a4b; }
+.plugins .failed .says { color: #ff9a86; }
+.plugins .building .says { color: #ffffff; }
+.plugins .needs { color: #ffffff !important; }
+.plugins pre.why { margin: .3rem 0; padding: 0 1ch; font: inherit; border-left: 1px solid #ff9a86; white-space: pre-wrap; overflow-wrap: anywhere; }
+.plugins .its { display: grid; gap: 2px; margin-top: .4rem; }
+.plugins .its label { display: grid; grid-template-columns: 24ch 26ch 1fr; gap: 1ch; align-items: center; }
+.plugins .its .switch { justify-self: start; }
+.plugins .state { flex: none; display: flex; align-items: center; gap: 2ch; padding: .4rem 2ch; border-bottom: 1px solid #2c2e35; white-space: nowrap; }
+.plugins .state .much { flex: 1; color: #a3a7b1; overflow: hidden; text-overflow: ellipsis; }
+.plugins .state button { border: 1px solid #7d818c; padding: 0 1ch; }
+.plugins progress { width: 30ch; height: .7rem; appearance: none; border: 1px solid #7d818c; background: #000000; }
+.plugins progress::-webkit-progress-bar { background: #000000; }
+.plugins progress::-webkit-progress-value { background: #ffffff; }
+.plugins progress::-moz-progress-bar { background: #ffffff; }
+.plugins .apply { color: #000000; background: #f08a4b; padding: 0 2ch; font-weight: 700; }
+
+/* --- the picker, over the line to write in */
+.picker { left: 0; right: 0; bottom: 0; max-height: 80vh; border-top: 1px solid #7d818c; }
+.picker .body { min-height: 0; display: flex; }
+.picker .row { align-items: baseline; gap: 1ch; padding: 0 1ch; border: 0; cursor: pointer; white-space: nowrap; }
+.picker .row b { flex: none; }
+.picker .row .note { flex: 1; min-width: 0; color: #a3a7b1; overflow: hidden; text-overflow: ellipsis; margin-left: 1ch; }
+.picker .row .right { flex: none; color: #a3a7b1; }
+.picker .row .sign { flex: none; width: 1ch; }
+.picker .row[aria-selected=true] { background: #ffffff; color: #000000; }
+.picker .row[aria-selected=true] :is(.note, .right) { color: #3a3d45; }
+.picker .row[aria-selected=true] mark { color: #000000; }
+.picker .row.off b { color: #7d818c; font-weight: 400; }
+.picker h3 { padding: 0 1ch; }
+.picker h3:not(:first-child) { padding-top: .68rem; }
+.picker .more { flex: none; width: 52ch; padding: 0 2ch; border-left: 1px solid #2c2e35; }
+.picker .more .line { display: grid; grid-template-columns: 11ch 1fr; gap: 1ch; }
+.picker .more .name { color: #7d818c; }
+.picker .more .why { margin-top: .68rem; }
+.picker > label { flex: none; display: flex; gap: 1ch; padding: 0 1ch; background: #1b1c21; }
+.picker > label .sign { color: #f08a4b; font-weight: 700; }
+.picker > label .command { font-weight: 700; }
+.picker > label input { flex: 1; min-width: 0; outline: 0; caret-color: #f08a4b; }
+
+/* A finger needs more room than a mouse, and a narrow window has none for two columns. */
+@media (any-pointer: coarse) {
+  .panel :is(header button, .switch, .field input, select, nav button, .state button, .apply) { min-height: 40px; }
+  .picker .row { padding-block: 9px; }
+  .plugins .box { min-width: 44px; min-height: 44px; margin: -8px 0; }
+}
+@media (max-width: 1100px) { .settings nav { width: 24ch; } .settings nav .changed::after { content: " *"; } .settings .how { width: 34ch; } .settings footer > :first-child { overflow: hidden; text-overflow: ellipsis; } .settings footer .path { flex: none; } .settings .field:is(.text, .list) input { width: 30ch; } .settings .how select { width: 20ch; } .picker .more { width: 40ch; } .plugins .its label { grid-template-columns: 20ch 22ch 1fr; } }
+@media (max-width: 700px) { .settings nav { display: none; } .settings .row { flex-direction: column; } .settings .how { align-items: flex-start; } .picker .more { display: none; } }
+.picker .more, .picker > p { white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
+.picker > p { padding: 0 1ch; }
+.picker .body:has(.rows:empty) { display: none; }
