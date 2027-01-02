@@ -1,5 +1,6 @@
-"""An editor and a calculator for the tests: windows of a common toolkit that hold what they are
-given, and write where on them things are. `programs.py editor FILE` or `programs.py calculator FILE`.
+"""An editor, a calculator and pads for the tests: windows of a common toolkit that hold what they are
+given, and write where on them things are. `programs.py editor FILE`, `programs.py calculator FILE` or
+`programs.py red FILE`: a pad is all of a screen in its colour, and writes down what is done to it.
 """
 
 import json
@@ -59,6 +60,23 @@ if kind == "editor":
     inside.set_kinetic_scrolling(False)
     parts["text"] = inside
     inside.add(text)
+elif kind in ("red", "green"):
+    colours.load_from_data(b"* { background: %s; }" % kind.encode())
+    inside = Gtk.EventBox(can_focus=True)
+    inside.add_events(Gdk.EventMask.ALL_EVENTS_MASK)
+    window.fullscreen()
+
+    def note(*what):
+        with open(file, "a") as notes:
+            print(*what, file=notes)
+
+    def at(event):
+        return round(event.x), round(event.y)
+
+    inside.connect("button-press-event", lambda _, it: note("down", *at(it)))
+    inside.connect("button-release-event", lambda _, it: note("up", *at(it)))
+    inside.connect("scroll-event", lambda _, it: note("scroll", *at(it)))
+    window.connect("key-press-event", lambda _, it: note("key", it.string))
 else:
     shown = Gtk.Label(label="")
     inside = Gtk.Grid(column_homogeneous=True, row_homogeneous=True)

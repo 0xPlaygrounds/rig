@@ -2,6 +2,8 @@
 //! fails without them, as CI's window job does, and `RIG_DESKTOP_SEEN` is a folder for pictures of
 //! each step on what stands in for the person's computer.
 
+mod screens;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -328,6 +330,11 @@ pub struct Program<'a> {
 impl<'a> Program<'a> {
     pub fn new(desktop: &'a Desktop, kind: &str, file: &Path) -> Self {
         assert!(fs::write(file, "").is_ok());
+        Self::at(desktop, kind, file)
+    }
+
+    /// One that may run already.
+    fn at(desktop: &'a Desktop, kind: &str, file: &Path) -> Self {
         let name = file.file_name().unwrap_or_default().to_string_lossy();
         Self {
             desktop,
