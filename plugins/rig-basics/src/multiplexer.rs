@@ -450,33 +450,57 @@ use rig_tui::{
 
 /// `[multiplexer]` in `settings.toml`: a key sequence for each action, `""`
 /// for none, and whether the terminal is asked to notify.
-#[derive(Resource, Default, serde::Deserialize, Clone)]
+#[derive(rig_harness::rig_core::schemars::JsonSchema, Resource, serde::Deserialize, Clone)]
+#[schemars(crate = "rig_harness::rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Keys {
-    next: Option<String>,
-    prev: Option<String>,
-    close: Option<String>,
-    attention: Option<String>,
-    last: Option<String>,
-    sub_next: Option<String>,
-    sub_prev: Option<String>,
+    /// Show the next agent.
+    next: String,
+    /// Show the previous agent.
+    prev: String,
+    /// Close the shown agent.
+    close: String,
+    /// Go to the next agent needing attention.
+    attention: String,
+    /// Return to the last agent.
+    last: String,
+    /// Show the next sub-agent.
+    sub_next: String,
+    /// Show the previous sub-agent.
+    sub_prev: String,
     /// The key that opens the list of commands; `ctrl+b` unless set.
-    prefix: Option<String>,
+    prefix: String,
     /// Ask the terminal for a desktop notification when an agent that
     /// is not on screen asks a question or finishes. On unless `false`.
-    notify: Option<bool>,
+    notify: bool,
+}
+
+impl Default for Keys {
+    fn default() -> Self {
+        Self {
+            prev: "f6".into(),
+            next: "f7".into(),
+            attention: "f8".into(),
+            last: "shift+f8".into(),
+            sub_prev: "shift+f6".into(),
+            sub_next: "shift+f7".into(),
+            close: "f9".into(),
+            prefix: "ctrl+b".into(),
+            notify: true,
+        }
+    }
 }
 
 pub(crate) fn install_bar(app: &mut App) {
     let keys = app.world().resource::<Keys>().clone();
     for (action, key) in [
-        ("prev", keys.prev.as_deref().unwrap_or("f6")),
-        ("next", keys.next.as_deref().unwrap_or("f7")),
-        ("attention", keys.attention.as_deref().unwrap_or("f8")),
-        ("last", keys.last.as_deref().unwrap_or("shift+f8")),
-        ("sub-prev", keys.sub_prev.as_deref().unwrap_or("shift+f6")),
-        ("sub-next", keys.sub_next.as_deref().unwrap_or("shift+f7")),
-        ("close", keys.close.as_deref().unwrap_or("f9")),
+        ("prev", keys.prev.as_str()),
+        ("next", keys.next.as_str()),
+        ("attention", keys.attention.as_str()),
+        ("last", keys.last.as_str()),
+        ("sub-prev", keys.sub_prev.as_str()),
+        ("sub-next", keys.sub_next.as_str()),
+        ("close", keys.close.as_str()),
     ] {
         if key.is_empty() {
             continue;
@@ -496,7 +520,7 @@ pub(crate) fn install_bar(app: &mut App) {
         }
     }
     // The one key to know: it lists the rest.
-    let prefix = keys.prefix.as_deref().unwrap_or("ctrl+b");
+    let prefix = keys.prefix.as_str();
     let parsed = match prefix.is_empty() {
         true => None,
         // One key: the next one is the command.
@@ -529,7 +553,7 @@ pub(crate) fn install_bar(app: &mut App) {
                 (draw_bar, menu::draw).in_set(TuiSystems::Draw),
             ),
         );
-    if keys.notify != Some(false) {
+    if keys.notify {
         app.init_resource::<Notified>()
             .add_systems(PostUpdate, notify.after(track_selection));
     }
@@ -874,3 +898,6 @@ fn notify(world: &mut World) {
         world.write_message(notification(&text));
     }
 }
+
+#[cfg(test)]
+mod tests;

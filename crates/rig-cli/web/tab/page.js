@@ -1,6 +1,7 @@
 // A version of the interface in a frame of its own, which reaches neither the
 // tab nor the network. frame.js is on the other side.
 import { sleep, within } from './play.js'
+import { title } from './title.js'
 
 const [START, ANSWER] = [5000, 3000]
 
@@ -15,7 +16,10 @@ export async function open(src, use) {
     fault() { if (faults.length) throw new Error(faults[0]) },
     call: message => within(ANSWER, new Promise((resolve, reject) => { waits.set(++count, { resolve, reject }); port.postMessage({ ...message, n: count }) }), 'The page did not answer').catch(error => { throw Object.assign(error, { silent: error.message.startsWith('The page did not answer') }) }),
     ask: (what, value) => page.call({ t: 'ask', what, value }),
-    tell: messages => page.call({ t: 'tell', messages }),
+    tell(messages) {
+      if (use) for (const message of messages) if (message.t === 'world') title(message.agents)
+      return page.call({ t: 'tell', messages })
+    },
     count: word => page.ask('count', word),
     settle: () => page.ask('drawn'),
     async box() { return (await page.find()).text },

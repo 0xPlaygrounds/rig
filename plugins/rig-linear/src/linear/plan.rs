@@ -10,7 +10,10 @@ use serde_json::{Value, json};
 mod tests;
 
 /// One step of the plan, as `[[linear.plan]]` or the plan file lists it.
-#[derive(Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(
+    rig_harness::rig_core::schemars::JsonSchema, Deserialize, Clone, Debug, Default, PartialEq, Eq,
+)]
+#[schemars(crate = "rig_harness::rig_core::schemars")]
 #[serde(deny_unknown_fields)]
 pub struct PlanStep {
     /// What the step is, as Linear shows it.

@@ -21,7 +21,17 @@ use rig_tools::{Edit, Read, Search, Shell, Write};
 /// bench = ["koh", "exec", "bench", "--sh"]
 /// box = ["ssh", "-o", "BatchMode=yes", "dev@box"]
 /// ```
-#[derive(Resource, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(
+    rig_harness::rig_core::schemars::JsonSchema,
+    Resource,
+    Deserialize,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+)]
+#[schemars(crate = "rig_harness::rig_core::schemars")]
 #[serde(crate = "rig_harness::rig_core::serde", default, deny_unknown_fields)]
 pub struct RemoteSettings {
     /// Each host's transport, by the name paths call it: a command that

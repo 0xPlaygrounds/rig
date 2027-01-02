@@ -171,7 +171,8 @@ pub struct RunPlugin;
 
 /// `[retry]` in `settings.toml`, the kernel's [`RetryPolicy`]: four
 /// retries and a minute's asked wait unless set.
-#[derive(Resource, serde::Deserialize, Clone, Copy)]
+#[derive(rig_core::schemars::JsonSchema, Resource, serde::Deserialize, Clone, Copy)]
+#[schemars(crate = "rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default, deny_unknown_fields)]
 struct RetrySettings {
     /// Retries of a failed model call in a row before its turn fails.
@@ -192,7 +193,8 @@ impl Default for RetrySettings {
 
 /// `[tools]` in `settings.toml`: the kernel's [`UnavailableCalls`], three
 /// unless set; 0 does not read.
-#[derive(Resource, serde::Deserialize, Clone, Copy)]
+#[derive(rig_core::schemars::JsonSchema, Resource, serde::Deserialize, Clone, Copy)]
+#[schemars(crate = "rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default, deny_unknown_fields)]
 struct ToolsSettings {
     /// Calls of one unavailable tool name in a turn that fail the turn.

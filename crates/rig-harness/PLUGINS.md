@@ -197,7 +197,18 @@ idle agent).
 # Settings and saved state
 
 `app.add_setting::<T>("section")` in `build` reads `[section]` of
-`RIG_HOME/settings.toml` into the resource `T`. A component that derives
+`RIG_HOME/settings.toml` into the resource `T`. Derive `JsonSchema` with
+`Deserialize` and `Default` on `T`. The field comments explain the settings.
+`rig_harness::rig_core::schemars` re-exports the derive; use
+`#[schemars(crate = "rig_harness::rig_core::schemars")]` with it. By default
+only whether a value was set is public. Use
+`#[schemars(extend("x-rig-public" = true))]` on a safe field or table and
+`#[schemars(extend("x-rig-secret" = true))]` for private exceptions.
+Never put a credential in a doc comment. Changing a setting takes a reload
+unless the plugin applies it immediately. The table's reader, not the form,
+decides whether a value is valid.
+
+A component that derives
 `Reflect` and says `#[reflect(Component, Saved)]` is kept with the session,
 across a restart, `/reload` and `/resume`; a resource says
 `#[reflect(Resource, Saved)]`.

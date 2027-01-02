@@ -145,7 +145,9 @@ impl Running {
                     else {
                         break;
                     };
-                    if !knows && request.op == Op::ListAbout {
+                    if (!knows && request.op == Op::ListAbout)
+                        || matches!(request.op, Op::Settings { .. })
+                    {
                         break;
                     }
                     let reply = client.request(peer, request).await;

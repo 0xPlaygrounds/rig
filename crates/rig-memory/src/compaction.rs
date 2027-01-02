@@ -39,7 +39,10 @@ const UPDATE_PROMPT: &str = "Update <previous-summary> with the NEW messages int
 checkpoint. Carry forward open obligations, apply user corrections, and drop superseded plans.";
 
 /// Settings under `[compaction]` controlling automatic threshold compaction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    rig_core::schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[schemars(crate = "rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default, deny_unknown_fields)]
 pub struct CompactionSettings {
     /// Whether automatic threshold and overflow compaction runs. `/compact` works either way.

@@ -54,7 +54,17 @@ const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
 /// `[workspaces]` in `settings.toml`.
-#[derive(Resource, Default, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(
+    rig_harness::rig_core::schemars::JsonSchema,
+    Resource,
+    Default,
+    Deserialize,
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+)]
+#[schemars(crate = "rig_harness::rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkspaceSettings {
     /// Additional local prefix. Defaults to `ctrl+b` only without a command menu.

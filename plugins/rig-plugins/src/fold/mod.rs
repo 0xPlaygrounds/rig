@@ -45,7 +45,10 @@ const LABEL: &str = "Show the selected tool call whole, or every call";
 pub struct FoldPlugin;
 
 /// `[fold]` in `settings.toml`.
-#[derive(Resource, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(
+    rig_harness::rig_core::schemars::JsonSchema, Resource, Deserialize, Clone, Debug, PartialEq, Eq,
+)]
+#[schemars(crate = "rig_harness::rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default, deny_unknown_fields)]
 pub struct FoldSettings {
     /// The lines kept after the header.
@@ -54,6 +57,7 @@ pub struct FoldSettings {
     pub tail: usize,
     /// The key that shows the selected call, or every call, whole.
     #[serde(deserialize_with = "keys")]
+    #[schemars(with = "String")]
     pub key: Keys,
 }
 

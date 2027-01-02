@@ -276,7 +276,8 @@ pub enum ConfigError {
 /// `[db_sessions]` in `settings.toml`, as written: every value is read as
 /// it is, a table or not, so no parse error repeats one, and checked by
 /// [`resolve`]. Its `Debug` names the keys set, never their values.
-#[derive(Resource, Deserialize, Default)]
+#[derive(rig_harness::rig_core::schemars::JsonSchema, Resource, Deserialize, Default)]
+#[schemars(crate = "rig_harness::rig_core::schemars", with = "Table")]
 #[serde(transparent)]
 pub struct DbSessionsSettings(Shape);
 
@@ -295,13 +296,18 @@ impl Default for Shape {
 }
 
 /// The `[db_sessions]` table, each value as written.
-#[derive(Deserialize, Default)]
+#[derive(rig_harness::rig_core::schemars::JsonSchema, Deserialize, Default)]
+#[schemars(crate = "rig_harness::rig_core::schemars")]
 #[serde(default)]
 struct Table {
+    #[schemars(with = "Option<String>")]
     sqlite: Option<Raw>,
+    #[schemars(with = "Option<String>")]
     postgres: Option<Raw>,
+    #[schemars(with = "Option<String>")]
     url_secret: Option<Raw>,
     #[serde(flatten)]
+    #[schemars(skip)]
     other: BTreeMap<String, IgnoredAny>,
 }
 

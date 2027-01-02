@@ -28,18 +28,22 @@ function next(text, what) {
 
 /** `code`, **weight**, *stress* and [links](https://a.b), each on one line but for the words of a link. Code ends with as many marks as it began with. */
 function inline(text, weighs = true) {
-  const [line, weight, close, stop, stress] = [/\n/g, /\*\*/g, /\]/g, /[\s)]/g, /(?<=[^\s*])\*(?![\w*])/g].map(what => next(text, what))
+  const [strike, line, weight, close, stop, stress] = [/~~/g, /\n/g, /\*\*/g, /\]/g, /[\s)]/g, /(?<=[^\s*])\*(?![\w*])/g].map(what => next(text, what))
   /** The places of the marks of code, by how many there are in a row. */
   const marks = new Map()
   for (const { 0: { length }, index } of text.matchAll(/`+/g)) { if (!marks.has(length)) marks.set(length, { passed: 0, places: [] }); marks.get(length).places.push(index) }
   const nodes = []
   let at = 0
   const put = (from, to, node) => { nodes.push(text.slice(at, from), node); at = to }
-  const begins = /`+|\*\*|(?<![\w*])\*(?=[^\s*])|\[/g
+  const begins = /~~|<br *(?:\/ *)?>|`+|\*\*|(?<![\w*])\*(?=[^\s*])|\[/g
   for (let match; (match = begins.exec(text));) {
     const { 0: mark, index } = match
     const from = index + mark.length
-    if (mark[0] === '`') {
+    if (mark === '~~') {
+      const end = strike(from + 1)
+      if (end < line(index)) put(index, end + 2, element('del', {}, ...inline(text.slice(from, end), weighs)))
+    } else if (mark.startsWith('<')) put(index, from, element('br'))
+    else if (mark[0] === '`') {
       const same = marks.get(mark.length)
       while (same.places[same.passed] <= index) same.passed++
       const end = same.places[same.passed] ?? Infinity
@@ -63,50 +67,97 @@ function inline(text, weighs = true) {
   return nodes
 }
 
-/** The source cut into blocks: a fence with all in it, or lines up to an empty one. */
-function blocks(source) {
-  const found = []
-  let block = []
-  let fence = null
-  const end = () => { if (block.length) found.push(block.join('\n')); block = [] }
-  for (const line of source.split('\n')) {
-    const mark = /^ *(```+|~~~+)/.exec(line)?.[1]
-    if (fence) {
-      block.push(line)
-      if (mark?.startsWith(fence)) { fence = null; end() }
-    } else if (mark) {
-      end()
-      fence = mark
-      block.push(line)
-    } else if (line.trim()) block.push(line)
-    else end()
+const fence = /^ *(```+|~~~+)/
+const heading = /^ {0,3}(#{1,6})(?: +|$)/
+const quote = /^ {0,3}> ?/
+const item = /^( {0,3})([-*+]|\d{1,9}[.)]) +/
+const rule = /^ {0,3}([-*_]) *(?:\1 *){2,}$/
+const starts = line => [fence, heading, quote, rule, item].some(pattern => pattern.test(line))
+const cells = line => line.trim().replace(/^\||(?<!\\)\|$/g, '').split(/(?<!\\)\|/).map(cell => cell.trim().replaceAll('\\|', '|'))
+
+function table(lines, at) {
+  if (!lines[at].includes('|') || !/^ *\|? *:?-/.test(lines[at + 1])) return
+  const head = cells(lines[at])
+  const widths = cells(lines[at + 1])
+  if (head.length !== widths.length || !widths.every(cell => /^:?-+:?$/.test(cell))) return
+  const align = widths.map(cell => cell.endsWith(':') ? cell.startsWith(':') ? 'center' : 'right' : 'left')
+  const row = (tag, values) => {
+    const tr = element('tr')
+    for (const [i, value] of values.entries()) tr.append(element(tag, { className: align[i] ?? 'left' }, ...inline(value)))
+    return tr
   }
-  end()
+  const body = element('tbody')
+  at += 2
+  while (lines[at]?.includes('|') && !starts(lines[at])) body.append(row('td', cells(lines[at++])))
+  return [element('table', {}, element('thead', {}, row('th', head)), body), at]
+}
+
+/** Strip one container at a time. Bound nesting even for an unfinished, untrusted answer. */
+function blocks(lines, depth = 0) {
+  if (depth >= 32) return [element('p', { textContent: lines.join('\n') })]
+  const found = []
+  let at = 0
+  while (at < lines.length) {
+    const line = lines[at]
+    const mark = fence.exec(line)?.[1]
+    const title = heading.exec(line)
+    const first = item.exec(line)
+    const grid = table(lines, at)
+    if (!line.trim()) at++
+    else if (mark) {
+      const start = ++at
+      const closes = new RegExp(`^ *${mark[0]}{${mark.length},} *$`)
+      while (at < lines.length && !closes.test(lines[at])) at++
+      found.push(element('pre', {}, element('code', {}, ...lined(lines.slice(start, at).join('\n')))))
+      at++
+    } else if (title) {
+      found.push(element(`h${title[1].length}`, {}, ...inline(line.slice(title[0].length).trimEnd().replace(/(?<! ) +#+$/, ''))))
+      at++
+    } else if (quote.test(line)) {
+      const inside = []
+      while (quote.test(lines[at])) inside.push(lines[at++].replace(quote, ''))
+      found.push(element('blockquote', {}, ...blocks(inside, depth + 1)))
+    } else if (rule.test(line)) {
+      found.push(element('hr'))
+      at++
+    } else if (grid) {
+      found.push(grid[0])
+      at = grid[1]
+    } else if (first) {
+      const start = parseInt(first[2], 10)
+      const list = Number.isNaN(start) ? element('ul') : element('ol', { start })
+      for (let match; (match = item.exec(lines[at])) && match[2].at(-1) === first[2].at(-1) && !rule.test(lines[at]);) {
+        const indent = match[0].length
+        const inside = [lines[at++].slice(indent)]
+        while (at < lines.length) {
+          if (lines[at].startsWith(' '.repeat(indent))) inside.push(lines[at++].slice(indent))
+          else if (lines[at].trim() && !starts(lines[at])) inside.push(lines[at++])
+          else break
+        }
+        const task = /^\[([ xX])\] +/.exec(inside[0])
+        const li = element('li')
+        if (task) {
+          li.append(element('input', { type: 'checkbox', disabled: true, checked: task[1] !== ' ' }), ' ')
+          inside[0] = inside[0].slice(task[0].length)
+        }
+        if (inside.length === 1 && !starts(inside[0])) li.append(...inline(inside[0]))
+        else li.append(...blocks(inside, depth + 1))
+        list.append(li)
+      }
+      found.push(list)
+    } else {
+      const start = at++
+      while (lines[at]?.trim() && !starts(lines[at])) at++
+      found.push(element('p', {}, ...inline(lines.slice(start, at).join('\n'))))
+    }
+  }
   return found
 }
 
-function draw(block) {
-  const lines = block.split('\n')
-  if (/^ *(```|~~~)/.test(block)) {
-    const closed = lines.length > 1 && /^ *(```|~~~)/.test(lines.at(-1))
-    const code = element('code', {}, ...lined(lines.slice(1, closed ? -1 : undefined).join('\n')))
-    const named = /^ *(?:`+|~+) *\{?\.?([^\s,}`]+)/.exec(lines[0])?.[1]
-    if (named) all(code, named)
-    return element('pre', {}, code)
-  }
-  const heading = /^(#{1,4}) +/.exec(lines[0])
-  if (heading && lines.length === 1) return element(`h${heading[1].length}`, {}, ...inline(block.slice(heading[0].length)))
-  if (/^ *([-*+]|\d+[.)]) /.test(lines[0])) {
-    const items = block.split(/\n(?= *(?:[-*+]|\d+[.)]) )/)
-    const list = element(/^ *\d/.test(lines[0]) ? 'ol' : 'ul')
-    list.append(...items.map(item => element('li', {}, ...inline(item.replace(/^ *([-*+]|\d+[.)]) +/, '')))))
-    return list
-  }
-  return element('p', {}, ...inline(block))
-}
-
 /** Shows `source` in `node`. */
-export const render = (node, source) => node.append(...blocks(source).map(draw))
+export function render(node, source) {
+  for (const block of blocks(source.split(/\r?\n/))) node.append(block)
+}
 
 /** What a tool was told to do, as a person would say it: a command as it is, else the tool and what it is for, and then the rest. `args` is JSON, unless it was shortened. */
 export function called(tool, args) {
@@ -114,19 +165,32 @@ export function called(tool, args) {
   try { given = JSON.parse(args) } catch { /* shortened, and shown as it came */ }
   if (Object(given) !== given || Array.isArray(given)) return `${tool} ${args}`.trim()
   const main = ['command', 'pattern', 'path'].find(name => typeof given[name] === 'string')
-  // An edit shows its lines, and a file its content, below.
-  const hides = name => name === 'edits' && changes(args).length || name === 'content' && typeof given.path === 'string'
+  // These are arguments, not a record of what was applied. Keep options such as replace_all.
+  const proposal = proposed(given)
   const plain = value => typeof value === 'string' ? value : JSON.stringify(value)
-  const rest = Object.entries(given).filter(([name, value]) => name !== main && value !== null && !hides(name)).map(([name, value]) => `${name}: ${plain(value)}`)
+  const rest = Object.entries(given).filter(([name, value]) => name !== main && value !== null && name !== proposal).map(([name, value]) => `${name}: ${plain(value)}`)
+  if (proposal === 'edits') given.edits.forEach(({ old_text, new_text, ...options }, i) => {
+    if (Object.keys(options).length) rest.push(`edit ${i + 1}: ${plain(options)}`)
+  })
+  if (proposal) rest.push(`proposed ${proposal}`)
   return [main === 'command' ? '' : tool, given[main], rest.length ? `(${rest.join(', ')})` : ''].filter(Boolean).join(' ')
+}
+
+function proposed(given) {
+  if (typeof given?.path !== 'string') return
+  const { edits, content } = given
+  if (Array.isArray(edits) && edits.length && edits.every(one => typeof one?.old_text === 'string' && typeof one.new_text === 'string' && (one.old_text || one.new_text))) return 'edits'
+  if (typeof content === 'string' && content) return 'content'
 }
 
 /** The lines that an edit takes out and puts in, each with its sign, or that a new file has. */
 export function changes(args) {
-  let given = null
+  let given
   try { given = JSON.parse(args) } catch { return [] }
-  const lines = (sign, text) => typeof text === 'string' && text !== '' ? text.split('\n').map(line => [sign, line]) : []
-  if (typeof given?.path !== 'string') return []
-  if (Array.isArray(given.edits)) return given.edits.flatMap(one => [...lines('-', one?.old_text), ...lines('+', one?.new_text)]).slice(0, 400)
-  return lines('+', given.content).slice(0, 400)
+  const lines = (sign, text) => text ? text.split('\n').map(line => [sign, line]) : []
+  switch (proposed(given)) {
+    case 'edits': return given.edits.flatMap(one => [...lines('-', one.old_text), ...lines('+', one.new_text)])
+    case 'content': return lines('+', given.content)
+    default: return []
+  }
 }

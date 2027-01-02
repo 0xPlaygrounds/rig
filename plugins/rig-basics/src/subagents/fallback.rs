@@ -14,7 +14,8 @@ mod tests;
 
 /// `[subagent_fallback]` maps each primary to its entire ordered list. A
 /// fallback's own list is never followed, even if it too runs out of quota.
-#[derive(Resource, Default)]
+#[derive(rig_harness::rig_core::schemars::JsonSchema, Resource, Default)]
+#[schemars(crate = "rig_harness::rig_core::schemars")]
 struct Routes(HashMap<String, Vec<String>>);
 
 impl<'de> Deserialize<'de> for Routes {

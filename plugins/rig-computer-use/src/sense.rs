@@ -237,10 +237,13 @@ impl Computer {
         let ticks = stat.lines().next().unwrap_or_default();
         let ticks = ticks.split_whitespace().skip(1).take(8);
         let ticks: Vec<u64> = ticks.filter_map(|ticks| ticks.parse().ok()).collect();
-        let idle = ticks.iter().skip(3).take(2).sum();
-        let now = [ticks.iter().sum::<u64>() - idle, idle];
-        let before = std::mem::replace(&mut self.worked, now);
-        let [worked, idle] = [0, 1].map(|at: usize| now[at].saturating_sub(before[at]));
+        let idle: u64 = ticks.iter().skip(3).take(2).sum();
+        let worked = ticks.iter().sum::<u64>() - idle;
+        let before = std::mem::replace(&mut self.worked, [worked, idle]);
+        let [worked, idle] = [
+            worked.saturating_sub(before[0]),
+            idle.saturating_sub(before[1]),
+        ];
         let cpu = (100 * worked / (worked + idle).max(1)) as u32;
         // Since the computer began, the first time.
         let cpu = if before == [0; 2] { 0 } else { cpu };

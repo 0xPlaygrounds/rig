@@ -61,6 +61,7 @@ start=$(rig node json start reports | jq -r .start)
 session=$(rig node json list | jq -r --arg s "$start" '.[] | select(.start == $s) | .id')
 receipt=$(rig node json send "$session" 'Summarize the failures')
 rig node json wait "$session" "$(echo "$receipt" | jq -r .id)" "$(echo "$receipt" | jq -r .agent)"
+printf '%s\n' '{"op":"settings"}' | rig node json call "$session"
 rig node json stop "$session" --yes
 ```
 

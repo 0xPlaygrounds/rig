@@ -1,5 +1,6 @@
 //! One identity and page per private Rig home. Owners connect back after a restart.
 mod desktop;
+mod settings;
 use super::{foxes::Foxes, tab::Tab};
 use anyhow::{Context, Result, ensure};
 use rig_harness_protocol::{
@@ -706,6 +707,7 @@ impl Desk {
         about: bool,
         continues: bool,
         closes: bool,
+        settings: bool,
     ) -> Result<()> {
         let id = row.id.clone();
         if let Some(first) = row.agents.first() {
@@ -739,6 +741,11 @@ impl Desk {
                     job=rx.recv()=>{
                         let Some((peer,req,answer))=job else {break};
                         if answer.is_closed() { continue; }
+                        // Older owners hang up on an operation they cannot decode.
+                        if !settings && matches!(req.op, Op::Settings { .. }) {
+                            let _ = answer.send(Reply::Rejected(Reject::Denied));
+                            continue;
+                        }
                         write(w,json!([peer,req])).await?;
                         let reply=serde_json::from_value(read(w).await?)?;
                         if let Reply::Agents{agents,..} = &reply {
@@ -818,6 +825,7 @@ impl Desk {
             let about = v.get("about") == Some(&Value::Bool(true));
             let continues = v.get("continues") == Some(&Value::Bool(true));
             let closes = v.get("closes") == Some(&Value::Bool(true));
+            let settings = v.get("settings") == Some(&Value::Bool(true));
             return self
                 .owner(
                     w,
@@ -825,6 +833,7 @@ impl Desk {
                     about,
                     continues,
                     closes,
+                    settings,
                 )
                 .await;
         } else if v.get("companion").is_some() {
@@ -844,6 +853,13 @@ impl Desk {
             self.turn(revision.context("revision")?, target, false)?
         } else if let Some(said) = self.foxes.answer(&v) {
             said?
+        } else if let Some(call) = v.get("invoke") {
+            let (target, id, request) = serde_json::from_value(call.clone())?;
+            let response = self
+                .invoke(Some(target), id, "script".into(), request)
+                .await
+                .map_err(|_| anyhow::anyhow!("node unavailable"))?;
+            json!({"response":response})
         } else if let Some(call) = v.get("call") {
             self.call(call.clone()).await?
         } else if let Some(open) = v.get("open") {

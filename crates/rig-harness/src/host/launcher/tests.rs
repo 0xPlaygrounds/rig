@@ -49,7 +49,10 @@ fn a_run_the_build_cannot_take_exits_with_2_after_its_first_frame() {
 /// table's defaults.
 #[test]
 fn a_settings_table_that_does_not_read_refuses_the_run() {
-    #[derive(bevy_ecs::prelude::Resource, serde::Deserialize, Default)]
+    #[derive(
+        rig_core::schemars::JsonSchema, bevy_ecs::prelude::Resource, serde::Deserialize, Default,
+    )]
+    #[schemars(crate = "rig_core::schemars", extend("x-rig-public" = true))]
     #[serde(default, deny_unknown_fields)]
     struct Limits {
         #[allow(dead_code, reason = "read only to be checked")]
@@ -342,7 +345,10 @@ fn jobs_a_reload_kept_are_taken_over_while_marked() {
 /// refuses the run all the same.
 #[test]
 fn a_settings_table_read_in_a_finish_refuses_the_run() {
-    #[derive(bevy_ecs::prelude::Resource, serde::Deserialize, Default)]
+    #[derive(
+        rig_core::schemars::JsonSchema, bevy_ecs::prelude::Resource, serde::Deserialize, Default,
+    )]
+    #[schemars(crate = "rig_core::schemars", extend("x-rig-public" = true))]
     #[serde(default, deny_unknown_fields)]
     struct Late {
         #[allow(dead_code, reason = "read only to be checked")]

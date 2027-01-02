@@ -94,7 +94,18 @@ impl Plugin for BudgetPlugin {
 /// What a budget allows: at most `usd` and at most `tokens` (input and
 /// output), each unlimited when `None`. As the `[budget]` settings table,
 /// what a new session starts with.
-#[derive(Resource, Reflect, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(
+    rig_harness::rig_core::schemars::JsonSchema,
+    Resource,
+    Reflect,
+    Deserialize,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+)]
+#[schemars(crate = "rig_harness::rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default, deny_unknown_fields)]
 pub struct Limit {
     /// The most it may cost, in USD.

@@ -38,7 +38,8 @@ const FLAG: &str = "traffic-log";
 pub struct TrafficPlugin;
 
 /// `[traffic]` in `settings.toml`.
-#[derive(Resource, Deserialize, Default, Debug)]
+#[derive(rig_harness::rig_core::schemars::JsonSchema, Resource, Deserialize, Default, Debug)]
+#[schemars(crate = "rig_harness::rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default, deny_unknown_fields)]
 pub struct TrafficSettings {
     /// Whether every session records its provider traffic.

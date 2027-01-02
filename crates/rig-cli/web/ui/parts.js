@@ -2,5 +2,10 @@
 // Each exports a function that gets `page` and gives what it hooks into; ../README.md tells
 // of both. To add one, write the file and name it here.
 
+import { selection } from './selection.js'
+import { sticky } from './sticky.js'
+
 export const parts = [
+  selection,
+  sticky,
 ]

@@ -151,7 +151,17 @@ impl Plugin for SubagentsPlugin {
 
 /// The `[subagents]` settings table: what a `task` call that names no
 /// `model` or `tools` gives its subagent.
-#[derive(Resource, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(
+    rig_harness::rig_core::schemars::JsonSchema,
+    Resource,
+    Deserialize,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+)]
+#[schemars(crate = "rig_harness::rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default, deny_unknown_fields)]
 pub struct SubagentDefaults {
     /// A catalog model as `vendor/model`; the parent's when `None`.

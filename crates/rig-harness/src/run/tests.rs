@@ -245,3 +245,33 @@ fn a_refused_run_that_waits_for_its_start_exits_once() {
     let exits = &app.world().resource::<Exits>().0;
     assert_eq!(exits.len(), 1, "{exits:?}");
 }
+
+#[test]
+fn forms_use_the_kernel_defaults_and_the_installed_readers() {
+    let mut app = App::new();
+    app.insert_resource(Settings::default()).add_plugins((
+        TaskPoolPlugin::default(),
+        AgentPlugin,
+        RunPlugin,
+    ));
+    let registered = app.world().resource::<Settings>();
+    let file = Settings::from_toml("[tools]\npatience_secs=90");
+    let sections = registered.sections(&file);
+    let fields = || sections.iter().flat_map(|s| &s.fields);
+    assert!(
+        fields().any(|f| f.path == ["retry", "max_retries"]
+            && f.default == RetryPolicy::DEFAULT.max_retries
+            && f.value.is_none()),
+        "{sections:?}"
+    );
+    assert!(
+        fields().any(|f| f.path == ["tools", "patience_secs"]
+            && f.default == ToolsSettings::default().patience_secs
+            && f.value == Some(90.into())),
+        "{sections:?}"
+    );
+    assert!(!registered.accepts(
+        &Settings::from_toml("[tools]\nmax_unavailable_calls=0"),
+        "tools"
+    ));
+}

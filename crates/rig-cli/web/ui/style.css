@@ -177,3 +177,21 @@ pre, code, .tool { font-variant-ligatures: none; }
 @media (max-width: 40rem) { #effort, #context { display: none; } }
 @media (max-height: 640px) { #fox { width: 116px; height: 108px; margin: -16px auto 8px; } #name { width: 160px; height: 76px; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+
+/* Markdown in an answer */
+.answer :is(h5, h6) { margin: var(--row) 0 0; font-size: 1em; }
+.answer blockquote { margin: var(--row) 0; border-left: 1px solid var(--rim); padding-left: 2ch; }
+.answer hr { border: none; border-top: 1px solid var(--rim); margin: var(--row) 0; }
+.answer li :is(p, ul, ol) { margin: 0; }
+.answer li:has(> input) { list-style: none; }
+.answer li > input { margin-left: -2ch; }
+.answer li > input + p { display: inline; }
+.answer table { display: block; overflow-x: auto; border-collapse: collapse; margin: var(--row) 0; }
+.answer :is(th, td) { padding: 0 1ch; border: 1px solid var(--rim); text-align: left; }
+.answer table .right { text-align: right; }
+.answer table .center { text-align: center; }
+
+/* The last prompt above the viewport */
+#stage > #pinned { position: absolute; left: var(--edge); right: var(--edge); height: var(--row); padding: 0 1ch; background: var(--band); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; user-select: none; }
+#pinned::before { content: "› "; color: var(--grey); }
+#pinned::after { content: attr(data-prompt); font-weight: 700; }

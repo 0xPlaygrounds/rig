@@ -176,7 +176,8 @@ const CONNECT_TIMEOUT: NonZeroU64 = match NonZeroU64::new(30) {
 };
 
 /// The `[mcp]` table of `settings.toml`, read from the user's file only.
-#[derive(Resource, Deserialize, Clone, Debug)]
+#[derive(rig_harness::rig_core::schemars::JsonSchema, Resource, Deserialize, Clone, Debug)]
+#[schemars(crate = "rig_harness::rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default, deny_unknown_fields)]
 pub struct McpSettings {
     /// Seconds before a lost server is connected again; the wait doubles

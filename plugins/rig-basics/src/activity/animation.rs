@@ -46,7 +46,8 @@ impl Plugin for WorkingAnimationPlugin {
 
 /// `[activity]` in `settings.toml`.
 #[cfg(feature = "tui")]
-#[derive(Resource, serde::Deserialize)]
+#[derive(rig_harness::rig_core::schemars::JsonSchema, Resource, serde::Deserialize)]
+#[schemars(crate = "rig_harness::rig_core::schemars", extend("x-rig-public" = true))]
 #[serde(default, deny_unknown_fields)]
 struct AnimationSettings {
     /// Whether the bars and rig's mark move.
