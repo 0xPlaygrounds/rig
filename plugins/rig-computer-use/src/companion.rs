@@ -24,6 +24,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::fox::{Look, Mood};
+use crate::input::{Button, Input, chord};
 use crate::toy::{Did, FoxWindow, Shown, ToySystems};
 use crate::{draws, face, system, toy};
 
@@ -296,6 +297,7 @@ struct Mind {
     busy: usize,
     /// For a test: each thing there was to see.
     log: Option<File>,
+    logged: Value,
 }
 
 impl Mind {
@@ -390,18 +392,19 @@ fn see(
         }
     }
     let look = mind.look();
-    if shown.0 != look {
-        if let Some(log) = &mut mind.log {
-            let Look {
-                mood, line, said, ..
-            } = &look;
-            let (pick, name) = (&mind.pick.target, &mind.pick.name);
-            let mood = format!("{mood:?}");
-            let seen = json!({"mood":mood,"line":line,"said":said,"pick":pick,"name":name});
+    if let Some(log) = &mut mind.log {
+        let Look {
+            mood, line, said, ..
+        } = &look;
+        let (pick, name) = (&mind.pick.target, &mind.pick.name);
+        let mood = format!("{mood:?}");
+        let seen = json!({"mood":mood,"line":line,"said":said,"pick":pick,"name":name});
+        if mind.logged != seen {
             writeln!(log, "{seen}").ok();
+            mind.logged = seen;
         }
-        shown.0 = look;
     }
+    shown.set_if_neq(Shown(look));
 }
 
 struct CompanionPlugin(PathBuf);
@@ -427,6 +430,7 @@ impl Plugin for CompanionPlugin {
             met: false,
             busy: 0,
             log: log.and_then(|path| File::options().create(true).append(true).open(path).ok()),
+            logged: Value::Null,
         };
         let resting = mind.look();
         app.insert_resource(Shown(resting))
@@ -477,4 +481,27 @@ pub fn run(home: &Path) -> Option<AppExit> {
         .disable::<PipelinedRenderingPlugin>();
     app.add_plugins((plugins, TuiSurfacePlugin, CompanionPlugin(home.to_owned())));
     Some(rig_harness::run(app))
+}
+
+/// A person's mouse and keyboard for a test, which stay plugged in. Each line it reads
+/// is a click at a place, a key or a text.
+pub fn hand() -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("hand-{}", std::process::id()));
+    fs::create_dir_all(&dir).map_err(|why| why.to_string())?;
+    let hands = system::Host::own().hands(&dir)?;
+    let mut input = Input::new(hands, [1280, 720], None);
+    for line in std::io::stdin().lines().map_while(Result::ok) {
+        match line.split_once(' ') {
+            Some(("click", at)) => {
+                let at: Vec<u32> = at.split(' ').filter_map(|it| it.parse().ok()).collect();
+                let at = <[u32; 2]>::try_from(at).map_err(|_| "no place".to_owned())?;
+                input.click(at, Button::Left, 1)?;
+            }
+            Some(("key", key)) => input.press(&chord(key)?, 50)?,
+            Some(("text", text)) => input.type_text(text, 20)?,
+            _ => return Err("no such thing".to_owned()),
+        }
+        println!("done");
+    }
+    Ok(())
 }

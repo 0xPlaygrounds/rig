@@ -17,7 +17,7 @@ jobs:
         with:
           alsa: "true"
       - run: |
-          sudo apt-get install -y --no-install-recommends sway wtype wlrctl grim dbus-daemon mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
+          sudo apt-get install -y --no-install-recommends sway grim dbus-daemon mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
           export LAB=$(mktemp -d /tmp/c.XXXXXXXX)
           echo "LAB=$LAB" >> "$GITHUB_ENV"
           bash scripts/daemon/build.sh

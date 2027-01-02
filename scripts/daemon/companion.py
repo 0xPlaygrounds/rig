@@ -100,22 +100,25 @@ class Fox:
         print('never:', what, self.seen()[-6:])
         return None
 
-    def click(self):
-        # Into the corner, and back to her middle.
-        for move in (('5000', '5000'), ('-36', '-36')):
-            sp.run(['wlrctl', 'pointer', 'move', *move], check=True)
-        sp.run(['wlrctl', 'pointer', 'click', 'left'], check=True)
+    def does(self, what):
+        if not hasattr(Fox, 'hand'):
+            Fox.hand = sp.Popen([LAB / 'companion', 'hand'], env=self.machine.env, text=True, stdin=sp.PIPE, stdout=sp.PIPE)
+            time.sleep(.5)
+        Fox.hand.stdin.write(what + '\n'); Fox.hand.stdin.flush()
+        assert Fox.hand.stdout.readline() == 'done\n'
 
     def write(self, text, send=True):
         at = len(self.seen())
         for _ in range(4):
-            self.click()
+            self.does('click 1244 684')
             if self.until('the line', lambda s: s['line'], 5, at):
                 break
         else:
             raise AssertionError('the line never opens')
-        end = ['-k', 'Return'] if send else ['-k', 'Escape']
-        sp.run(['wtype', '-s', '700', '-d', '25', text, '-s', '200', *end, '-s', '300'], check=True)
+        time.sleep(.7)
+        self.does('text ' + text)
+        time.sleep(.2)
+        self.does('key Return' if send else 'key Escape')
         check('the line closed after ' + text[:20], bool(self.until('closed', lambda s: not s['line'], 10, at + 1)))
         return at
 

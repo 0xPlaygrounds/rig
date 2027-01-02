@@ -7,6 +7,13 @@ fn main() -> rig_harness::prelude::AppExit {
         eprintln!("CI only");
         return rig_harness::prelude::AppExit::error();
     }
+    if std::env::args().nth(1).as_deref() == Some("hand") {
+        if let Err(why) = rig_computer_use::companion::hand() {
+            eprintln!("{why}");
+            return rig_harness::prelude::AppExit::error();
+        }
+        return rig_harness::prelude::AppExit::Success;
+    }
     let home = std::env::var_os("RIG_HOME").unwrap_or_default();
     let ended = rig_computer_use::companion::run(std::path::Path::new(&home));
     ended.unwrap_or_else(|| {
