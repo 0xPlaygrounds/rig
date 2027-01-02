@@ -129,7 +129,10 @@ fn invalid(text: &str) -> Reply {
 
 fn execute(world: &mut World, entity: Entity, command: &SessionCommand) -> Reply {
     match command {
-        SessionCommand::Status => Reply::Command(json!({"ok": super::status::read(world, entity)})),
+        SessionCommand::Status => {
+            let question = questions::number(world, entity);
+            Reply::Command(json!({"ok": super::status::read(world, entity, question)}))
+        }
         SessionCommand::Work => Reply::Command(json!({"ok": super::work::read(world, entity)})),
         SessionCommand::Rename { name, session } => profile::rename(world, entity, name, *session),
         SessionCommand::ModelOptions => profile::options(world, entity),

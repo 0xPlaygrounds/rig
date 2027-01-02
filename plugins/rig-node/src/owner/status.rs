@@ -3,7 +3,7 @@ use super::*;
 use rig_tui::{AppStatus, StatusItems, status::StatusSettings};
 use serde_json::{Value, json};
 
-pub(super) fn read(world: &World, agent: Entity) -> Value {
+pub(super) fn read(world: &World, agent: Entity, question: Option<u64>) -> Value {
     let app = world.get_resource::<AppStatus>().map(|status| &status.0);
     let own = world.get::<StatusItems>(agent);
     let turn = world
@@ -29,5 +29,15 @@ pub(super) fn read(world: &World, agent: Entity) -> Value {
         left -= size;
         parts.push(json!({"name": item.name, "text": item.text, "order": item.order, "keep":item.keep, "side":item.side}));
     }
-    json!({"parts":parts})
+    let directory = world
+        .get::<WorkDir>(agent)
+        .map(|dir| &dir.0)
+        .or_else(|| world.get_resource::<ProjectRoot>().map(|dir| &dir.0));
+    json!({
+        "parts": parts,
+        "hide": hide,
+        "directory": directory.map(|path| path.display().to_string()),
+        "version": rig_harness::harness_protocol::long_version(),
+        "question": question,
+    })
 }

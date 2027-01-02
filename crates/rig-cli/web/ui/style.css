@@ -227,3 +227,5 @@ pre, code, .tool { font-variant-ligatures: none; }
 /* Status items of the owner */
 #status .meter { display: flex; flex: 0 1 auto; gap: 2ch; overflow-x: auto; scrollbar-width: none; }
 #status .meter:empty { display: none; }
+#status [data-part=question] { color: var(--warm); font-weight: 700; }
+#measures { max-width: min(80ch, 90vw); max-height: 70vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--back); color: var(--text); border: 1px solid var(--rim); padding: 1ch 2ch; }

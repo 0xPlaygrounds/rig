@@ -15,6 +15,9 @@ def check(browser, machine, name):
         expect(status.locator(f'[data-part="{part}"]')).to_be_visible(timeout=5000)
     expect(status).to_contain_text('↑10 ↓5')
     expect(status).to_contain_text('this turn')
+    status.locator('#details').click(timeout=3000)
+    expect(frame.locator('#measures')).to_contain_text(name)
+    expect(frame.locator('#measures')).to_contain_text('Rig ')
     page.close()
 
 
