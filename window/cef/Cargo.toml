@@ -1,0 +1,20 @@
+[package]
+name = "rig-window-cef"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Rig's page in a window of its own, drawn by Chromium."
+
+[workspace]
+
+[features]
+# For tests alone: lets a program of this machine look into the page.
+inspect = []
+
+[dependencies]
+cef = { version = "=158.1.1", default-features = false, features = ["build-util"] }
+url = "2"
+
+[profile.release]
+opt-level = 2
+strip = "debuginfo"

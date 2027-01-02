@@ -1,0 +1,39 @@
+# Temporary: Rig's window drawn by Chromium, built and started on ARM64 and macOS.
+name: Window, Chromium
+on:
+  push:
+    branches: [nodes/window]
+permissions:
+  contents: read
+jobs:
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build libgtk-3-dev libnss3 libgbm1 libasound2t64 libxkbcommon0 libatk-bridge2.0-0 libcups2t64 binutils
+          for feature in "" inspect; do
+            cargo build --release --locked --manifest-path window/cef/Cargo.toml --features "$feature" --target-dir "target/cef$feature"
+          done
+          cargo build --release --locked -p rig --no-default-features --features cli --bin rig
+          sh window/cef/pack.sh target/cef/release pack/rig-window
+          # The same window with the door for measuring, beside the same Chromium.
+          strip -o pack/rig-window/rig-window-measure target/cefinspect/release/rig-window-cef
+          cp window/cef/smoke.sh window/demo/demo.py window/demo/measure.py window/demo/open.sh window/demo/measure.sh pack/rig-window/
+          strip -o pack/rig-window/rig target/release/rig
+          du -sh pack/rig-window
+          tar -C pack -cJf rig-window-arm64.tar.xz rig-window; ls -l rig-window-arm64.tar.xz
+          # Ubuntu takes from programs without a profile what the sandbox needs. Fedora and Arch do not.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sh pack/rig-window/smoke.sh
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: rig-window-arm64
+          path: rig-window-arm64.tar.xz
+          compression-level: 0
