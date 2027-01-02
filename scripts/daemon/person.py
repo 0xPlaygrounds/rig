@@ -71,6 +71,8 @@ def begins(folder, model=None):
 
 def looks():
     """Of a session that works and is in sight, while the tab asks something."""
+    # The page hears of it a moment after the session itself knows.
+    expect(frame().locator('#agents button[aria-current=true]')).to_have_attribute('data-state', 'Working', timeout=15000)
     edges = frame().locator('#agents button[aria-current=true]').evaluate(
         'it => [getComputedStyle(it).borderLeftColor, getComputedStyle(it).borderTopColor]')
     assert edges[0] == 'rgb(122, 162, 255)' and edges[1] != edges[0], edges
