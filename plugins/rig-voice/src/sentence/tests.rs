@@ -27,7 +27,7 @@ fn a_sentence_is_looked_at_and_then_ends() {
     let [
         (480, Cut::Look(samples)),
         (880, Cut::MayEnd),
-        (1_400, Cut::Ends),
+        (1_400, Cut::Ends(_)),
     ] = cuts.as_slice()
     else {
         panic!("{:?}", cuts.iter().map(|(at, _)| at).collect::<Vec<_>>());
@@ -86,6 +86,24 @@ fn a_door_and_a_fan_are_no_sentence() {
         assert_eq!(sound(&mut ears, 2_000, level), [], "at {level}");
     }
     assert_eq!(sound(&mut ears, 1_000, 6_000), [(240, Cut::Begins)]);
+}
+
+/// As of a fan, or of a song.
+#[test]
+fn what_never_pauses_is_cut_all_the_same() {
+    let mut ears = ears();
+    let cuts = sound(&mut ears, 70_000, 2_000);
+    let ends = cuts.iter().filter(|(_, cut)| matches!(cut, Cut::Ends(_)));
+    assert_eq!(ends.count(), 1);
+}
+
+#[test]
+fn what_was_begun_is_finished_and_noise_is_not() {
+    let mut ears = ears();
+    sound(&mut ears, 400, 2_000);
+    assert!(ears.has_begun() && ears.finish().is_some() && !ears.has_begun());
+    sound(&mut ears, 120, 2_000);
+    assert_eq!(ears.finish(), None);
 }
 
 #[test]

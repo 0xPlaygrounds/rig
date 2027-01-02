@@ -1,0 +1,21 @@
+[package]
+name = "rig-companion"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The fox as a program of its own, which hears and speaks for the agents of a person's node"
+
+# With rig-voice, so that no other build needs the sound libraries.
+
+[features]
+# It writes down what she shows, hears and says, and brings a mouse, a keyboard and
+# recordings, for its trial on CI.
+trial = ["rig-computer-use/companion-trial", "rig-voice/companion-trial"]
+
+[dependencies]
+rig-harness = "0.48.0"
+rig-reqwest = "0.48.0"
+rig-voice = { path = ".." }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rig-computer-use = { path = "../../rig-computer-use", features = ["companion"] }

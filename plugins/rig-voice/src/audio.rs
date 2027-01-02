@@ -94,7 +94,7 @@ pub struct Device {
 
 impl Device {
     /// A device with nothing behind it but what the test `shared` with it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "companion-trial"))]
     pub(crate) fn pretend(rate: u32, shared: &Arc<Mutex<Shared>>) -> Self {
         let shared = shared.clone();
         Self {
@@ -126,9 +126,24 @@ impl Device {
         Ok(())
     }
 
+    /// What it holds, for who does not have it.
+    pub(crate) fn sounds(&self) -> Sounds {
+        Sounds(self.shared.clone())
+    }
+
     /// How many samples it holds.
     pub fn held(&self) -> usize {
         self.shared().map_or(0, |shared| shared.samples.len())
+    }
+}
+
+/// Of a speaker that another one has.
+pub(crate) struct Sounds(Arc<Mutex<Shared>>);
+
+impl Sounds {
+    /// How many samples it still has to play.
+    pub(crate) fn held(&self) -> usize {
+        self.0.lock().map_or(0, |shared| shared.samples.len())
     }
 }
 

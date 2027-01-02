@@ -50,8 +50,8 @@ pub(crate) enum Cut {
     GoesOn,
     /// They were quiet for long enough if the transcript ends as a sentence does.
     MayEnd,
-    /// The sentence is over, whatever its transcript says.
-    Ends,
+    /// The sentence is over, whatever its transcript says. This is all of it.
+    Ends(Vec<i16>),
 }
 
 #[derive(Default)]
@@ -110,6 +110,10 @@ impl Sentences {
             return None;
         };
         now.samples.extend(frame);
+        let long = now.samples.len() / frame.len().max(1) * FRAME_MS as usize;
+        if now.loud >= SHORTEST && long as u32 >= LONGEST {
+            return self.finish().map(Cut::Ends);
+        }
         let Pauses { look, end, most } = self.pauses;
         if loud {
             let (quiet, was) = (std::mem::take(&mut now.quiet), now.loud);
@@ -122,7 +126,6 @@ impl Sentences {
         let was = now.quiet;
         now.quiet += FRAME_MS;
         let passes = |mark: u32| was < mark && now.quiet >= mark;
-        let long = now.samples.len() / frame.len().max(1) * FRAME_MS as usize;
         if now.loud < SHORTEST {
             let over = passes(look);
             if over {
@@ -130,14 +133,24 @@ impl Sentences {
             }
             return over.then_some(Cut::Noise);
         }
-        if passes(most) || long as u32 >= LONGEST {
-            self.now = None;
-            return Some(Cut::Ends);
+        if passes(most) {
+            return self.finish().map(Cut::Ends);
         }
         if passes(end) {
             return Some(Cut::MayEnd);
         }
         passes(look).then(|| Cut::Look(now.samples.clone()))
+    }
+
+    /// Whether a sound began that is not over.
+    pub(crate) fn has_begun(&self) -> bool {
+        self.now.is_some()
+    }
+
+    /// Ends what was begun, and gives it if it is more than noise.
+    pub(crate) fn finish(&mut self) -> Option<Vec<i16>> {
+        let now = self.now.take()?;
+        (now.loud >= SHORTEST).then_some(now.samples)
     }
 
     /// The sentence was sent after [`Cut::MayEnd`], so the next sound begins another.

@@ -1,0 +1,231 @@
+"""A call with the companion: recordings in the microphone's place, a real speech server on this
+runner, and no key at the end of a sentence."""
+from http.server import ThreadingHTTPServer
+import json, os, re, statistics, subprocess as sp, threading, time, urllib.request, uuid, wave
+from lab import LAB, Machine, wait
+import model as scripted
+
+SPEECH = 'http://127.0.0.1:18080/v1'
+STT, TTS = 'Systran/faster-distil-whisper-small.en', 'speaches-ai/Kokoro-82M-v1.0-ONNX'
+ANSWER = 'The build is done. All tests passed on the server.'
+voice = LAB / 'voice'
+voice.mkdir()
+failed = []
+
+
+class Model(scripted.Model):
+    def respond(self, body, stream=False):
+        for choice in body.get('choices', []) if isinstance(body, dict) else []:
+            said = choice.get('delta', choice.get('message', {}))
+            if (said.get('content') or '').startswith('Answered '):
+                said['content'] = ANSWER
+        super().respond(body, stream)
+
+
+def check(name, ok, *more):
+    print('PASS' if ok else 'FAIL', name, *(() if ok else more), flush=True)
+    if not ok:
+        failed.append(name)
+
+
+def speak(text, who, path):
+    body = json.dumps({'model': TTS, 'voice': who, 'input': text, 'response_format': 'pcm'}).encode()
+    ask = urllib.request.Request(SPEECH + '/audio/speech', body, {'Content-Type': 'application/json'})
+    with wave.open(str(path), 'wb') as out:
+        out.setparams((1, 2, 24000, 0, 'NONE', ''))
+        out.writeframes(urllib.request.urlopen(ask, timeout=120).read() + bytes(24000))
+    return path
+
+
+def transcribe(path):
+    mark = uuid.uuid4().hex
+    body = (f'--{mark}\r\nContent-Disposition: form-data; name="model"\r\n\r\n{STT}\r\n--{mark}\r\n'
+            f'Content-Disposition: form-data; name="file"; filename="a.wav"\r\nContent-Type: audio/wav\r\n\r\n').encode()
+    body += path.read_bytes() + f'\r\n--{mark}--\r\n'.encode()
+    ask = urllib.request.Request(SPEECH + '/audio/transcriptions', body,
+                                 {'Content-Type': 'multipart/form-data; boundary=' + mark})
+    return json.load(urllib.request.urlopen(ask, timeout=120))['text']
+
+
+def lines(path):
+    return [json.loads(l) for l in path.read_text().split('\n')[:-1]] if path.exists() else []
+
+
+def log():
+    return lines(voice / 'log')
+
+
+def until(what, since, holds=lambda e: True, seconds=30):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        hit = next((e for e in log()[since:] if e['what'] == what and holds(e)), None)
+        if hit:
+            return hit
+        time.sleep(.02)
+    print('never:', what, log()[-8:])
+    return None
+
+
+def seen():
+    return [s for s in lines(LAB / 'seen') if 'mood' in s]
+
+
+def rows(target):
+    said = a.ask({'call': {**target, 'op': {'Read': {'after': None}}}})
+    return said.get('Snapshot', {}).get('rows', []) if isinstance(said, dict) else []
+
+
+def persons(target):
+    return [r['text'] for r in rows(target) if r['kind'] in ('user', 'waiting', 'kept')]
+
+
+def pick(target):
+    return a.ask({'set_pick': {'revision': a.ask({'pick': True})['revision'], 'target': target}})
+
+
+def does(what):
+    hand.stdin.write(what + '\n'); hand.stdin.flush()
+    assert hand.stdout.readline() == 'done\n'
+
+
+def play(path):
+    at = len(log())
+    (voice / 'play.new').write_text(str(path)); (voice / 'play.new').rename(voice / 'play')
+    return at
+
+
+said_by = lambda e: re.search(r'text: "(.*)"', e['more'])
+is_said = lambda e: e['more'].startswith('Said')
+
+
+def sentence(path):
+    """Plays a recording, and how long each part of the way to the answer takes."""
+    at = play(path)
+    told = until('told', at, is_said)
+    sounds = told and until('speaker', at, lambda e: e['more'] == 'sounds')
+    if not sounds:
+        return None
+    assert until('speaker', at, lambda e: e['more'] == 'silent', 40)
+    time.sleep(1.2)
+    now = log()[at:]
+    last = next(e['at'] for e in now if e['what'] == 'last sound')
+    end = [e['at'] for e in now if e['what'] == 'cut' and e['more'].startswith('Ends')][-1]
+    look = [e['at'] for e in now if e['what'] == 'cut' and e['more'] == 'Look'][-1]
+    there = [e['at'] for e in now if e['what'] == 'transcript'][-1]
+    first = next(e['at'] for e in now if e['what'] == 'sentence')
+    return dict(text=said_by(told)[1], said=sum(e['what'] == 'told' and is_said(e) for e in now),
+                end=end - last, stt=told['at'] - end, agent=first - told['at'], sound=sounds['at'] - first,
+                all=sounds['at'] - last, stt_alone=there - look)
+
+
+def scenario():
+    for name in ('one', 'two'):
+        op = {'Start': dict(id=name, folder=name, resume=None)}
+        assert a.ask({'call': dict(node='local', session='', agent='', op=op)}) == 'Starting'
+    sessions = lambda: a.ask({'call': dict(node='local', session='', agent='', op='Sessions')}).get('Sessions', [])
+    wait(lambda: len(sessions()) == 2, 600)
+    targets = [dict(node='local', session=s['id'], agent=s['agents'][0]['agent'])
+               for s in sorted(sessions(), key=lambda s: s['start'])]
+    other, mine = targets
+    pick(mine)
+    until_seen = lambda holds, n=30: wait(lambda: any(holds(s) for s in seen()[-4:]), n)
+    until_seen(lambda s: s['pick'] == mine, 60)
+    time.sleep(1)
+    check('at rest the microphone is closed', not [e for e in log() if e['what'] == 'microphone'])
+
+    does('key f9')
+    check('the key opens it', bool(until('microphone', 0, lambda e: e['more'] == 'open')))
+    until_seen(lambda s: s['mood'] == 'Listening')
+    print('she shows', seen()[-1])
+    check('she shows that she listens, and for whom', (seen()[-1]['said'] or '').startswith('To '), seen()[-1])
+    sp.run(['grim', '-s', '2', '-g', '620,440 660x280', str(LAB / 'listening.png')])
+    time.sleep(1)
+    times, expected = [], []
+    for n, (who, text) in enumerate(SENTENCES):
+        got = sentence(clips[n])
+        check(f'heard and answered aloud: {text}', bool(got))
+        if got:
+            expected.append(got['text'])
+            print('TIMES', json.dumps(got), flush=True)
+            check('as one sentence', got['said'] == 1, got)
+            times.append(got)
+    check('each is there once, in this order', persons(mine) == expected, persons(mine), expected)
+    check('and nowhere else', persons(other) == [], persons(other))
+    pcm = (voice / 'spoken.pcm').read_bytes()
+    with wave.open(str(voice / 'spoken.wav'), 'wb') as out:
+        out.setparams((1, 2, 48000, 0, 'NONE', '')); out.writeframes(pcm[:48000 * 2 * 20])
+    spoken = transcribe(voice / 'spoken.wav')
+    print('what came from the speaker:', spoken)
+    check('the answer was spoken', 'build is done' in spoken.lower() and 'tests passed' in spoken.lower(), spoken)
+    for part in ('end', 'stt', 'agent', 'sound', 'all', 'stt_alone'):
+        all_of = sorted(t[part] for t in times)
+        print(f'PART {part}: median {statistics.median(all_of):.0f} ms, from {all_of[0]} to {all_of[-1]}, n {len(all_of)}')
+
+    # A person who pauses in the middle.
+    before = len(persons(mine))
+    at = play(LAB / 'jfk.wav')
+    until('last sound', at); until('told', at, is_said)
+    time.sleep(6)
+    wait(lambda: not any(e for e in log()[-1:] if e['what'] == 'sentence'), 20)
+    time.sleep(6)
+    pieces = [said_by(e)[1] for e in log()[at:] if e['what'] == 'told' and is_said(e)]
+    print('A RECORDING WITH PAUSES came in', len(pieces), 'pieces:', pieces)
+    check('its pieces are there once', persons(mine)[before:] == pieces, persons(mine)[before:])
+
+    # Another agent is picked before the sentence is written down.
+    before, at = persons(mine), play(clips[0])
+    until('last sound', at); pick(other)
+    check('turning away closes it', bool(until('microphone', at, lambda e: e['more'] == 'closed')))
+    wait(lambda: len(persons(mine)) == len(before) + 1, 20)
+    time.sleep(4)
+    check('the sentence went to whom it was begun for', persons(other) == [], persons(other))
+    check('and its late answer is not spoken', not [e for e in log()[at:] if e['what'] == 'sentence'], log()[at:])
+    play(clips[1]); time.sleep(3)
+    check('a closed microphone hears nothing', len(persons(mine)) == len(before) + 1 and persons(other) == [])
+    (voice / 'play').unlink()
+    does('key f9'); at = len(log())
+    wait(lambda: seen()[-1]['mood'] == 'Listening')
+    does('key f9')
+    check('the key closes it', bool(until('microphone', at - 1, lambda e: e['more'] == 'closed')))
+    wait(lambda: seen()[-1]['mood'] != 'Listening')
+
+
+SENTENCES = [('am_michael', 'Is the build on the server done?'),
+             ('bf_emma', 'Please look at the log file and tell me what went wrong.'),
+             ('am_adam', 'Stop the old session.'),
+             ('af_bella', 'How many tests failed last night?'),
+             ('bm_george', 'Open the settings and turn off the second plugin.'),
+             ('af_nicole', 'What did you change in the last commit?'),
+             ('am_michael', 'Write a short summary of this page for me.'),
+             ('bf_emma', 'Can you run it again on the laptop?'),
+             ('am_adam', 'I think the problem is in the network code.'),
+             ('af_bella', 'Thank you, that is enough for today.')]
+clips = [speak(text, who, voice / f'clip{n}.wav') for n, (who, text) in enumerate(SENTENCES)]
+print('warm:', transcribe(clips[0]))
+server = ThreadingHTTPServer(('127.0.0.1', 11434), Model)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+a = Machine('alpha')
+with open(a.home / 'settings.toml', 'a') as out:
+    out.write(f'''[voice]
+provider = "pipeline"
+[voice.stt]
+base_url = "{SPEECH}"
+model = "{STT}"
+[voice.tts]
+base_url = "{SPEECH}"
+model = "{TTS}"
+voice = "af_heart"
+''')
+a.start()
+env = {**a.env, 'COMPANION_LOG': str(LAB / 'seen'), 'VOICE_TRIAL': str(voice), 'RUST_BACKTRACE': '1',
+       'SWAYSOCK': os.environ['SWAYSOCK']}
+out = open(LAB / 'companion.log', 'w')
+fox = sp.Popen([LAB / 'rig-companion'], env=env, stdin=sp.DEVNULL, stdout=out, stderr=out)
+hand = sp.Popen([LAB / 'rig-companion', 'hand'], env=env, text=True, stdin=sp.PIPE, stdout=sp.PIPE)
+sp.run(['swaymsg', 'bindsym', 'F9', 'exec', f'env RIG_HOME={a.home} {LAB}/rig-companion talk'], check=True)
+try:
+    scenario()
+finally:
+    fox.terminate(); hand.terminate(); a.proc.terminate(); a.proc.wait(5)
+print('FAILED', failed)
+raise SystemExit(bool(failed))

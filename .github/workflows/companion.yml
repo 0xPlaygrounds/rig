@@ -2,13 +2,13 @@
 name: Companion
 on:
   push:
-    branches: [nodes/companion-real]
+    branches: [nodes/companion-real, nodes/hands-free]
 permissions:
   contents: read
 jobs:
   line:
     name: The line, without its repair and with it
-    if: ${{ !contains(github.event.head_commit.message, '[sides]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[spoken]') && !contains(github.event.head_commit.message, '[sides]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
@@ -54,11 +54,13 @@ jobs:
           cargo test --locked --no-fail-fast -p rig-harness --lib -- companion roster || result=1
           cargo test --locked -p rig-harness --doc companion || result=1
           cargo clippy $voice --no-deps --all-targets -- -D warnings || result=1
+          cargo clippy --manifest-path plugins/rig-voice/companion/Cargo.toml --target-dir target/voice --no-deps -- -D warnings || result=1
+          cargo clippy --manifest-path plugins/rig-voice/companion/Cargo.toml --target-dir target/voice --no-deps --features trial -p rig-companion -p rig-voice -- -D warnings || result=1
           cargo clippy --locked --no-deps --all-targets -p rig-computer-use -p rig-harness --features rig-computer-use/companion-trial -- -D warnings || result=1
           exit "$result"
   second:
     name: A line at once after another, on a desktop
-    if: ${{ !contains(github.event.head_commit.message, '[sides]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[spoken]') && !contains(github.event.head_commit.message, '[sides]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -71,12 +73,13 @@ jobs:
       - run: |
           sudo apt-get install -y --no-install-recommends sway foot mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
           export LAB=$(mktemp -d /tmp/c.XXXXXXXX) RUSTFLAGS='-Copt-level=1 -Cdebuginfo=0'
-          cargo build --locked -p rig-computer-use --features companion-trial --bin rig-companion
+          cp Cargo.lock plugins/rig-voice/Cargo.lock
+          cargo build --manifest-path plugins/rig-voice/companion/Cargo.toml --features trial --target-dir target
           cp target/debug/rig-companion "$LAB/"
           DRIVER=line bash scripts/daemon/companion.sh
   companion:
     name: The companion and two nodes
-    if: ${{ !contains(github.event.head_commit.message, '[sides]') }}
+    if: ${{ !contains(github.event.head_commit.message, '[spoken]') && !contains(github.event.head_commit.message, '[sides]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -97,3 +100,40 @@ jobs:
             find "$LAB/alpha" "$LAB/bravo" -name "*.log" -exec tail -n 15 {} \;
             exit 1
           }
+  spoken:
+    name: A spoken sentence and its spoken answer
+    if: ${{ github.ref == 'refs/heads/nodes/hands-free' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          alsa: "true"
+      - run: |
+          docker run -d --name speech -p 127.0.0.1:18080:8000 ghcr.io/speaches-ai/speaches:latest-cpu
+          docker image inspect ghcr.io/speaches-ai/speaches:latest-cpu --format '{{index .RepoDigests 0}}'
+          sudo apt-get install -y --no-install-recommends sway grim dbus-daemon mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
+          export LAB=$(mktemp -d /tmp/c.XXXXXXXX) COMPANION=1
+          echo "LAB=$LAB" >> "$GITHUB_ENV"
+          bash scripts/daemon/build.sh
+      - run: |
+          curl -sSfL -o "$LAB/jfk.wav" https://github.com/ggml-org/whisper.cpp/raw/v1.7.4/samples/jfk.wav
+          for model in Systran/faster-distil-whisper-small.en speaches-ai/Kokoro-82M-v1.0-ONNX; do
+            curl -sS --retry 20 --retry-all-errors --retry-delay 3 -X POST "http://127.0.0.1:18080/v1/models/$model"; echo
+          done
+          DRIVER=spoken bash scripts/daemon/companion.sh || {
+            tail -n 40 "$LAB/companion.log"; tail -n 20 "$LAB/seen"; tail -n 60 "$LAB/voice/log"
+            docker logs --tail 40 speech
+            find "$LAB/alpha" -name "*.log" -exec tail -n 15 {} \;
+            exit 1
+          }
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spoken
+          path: |
+            /tmp/c.*/voice
+            /tmp/c.*/*.png

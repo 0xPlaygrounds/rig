@@ -88,6 +88,8 @@ const MANNERS: &str = "Voice is on: the user may speak to you, and your answers 
     Answer briefly, in plain sentences, with what matters first. Code blocks, tables and links are \
     not read. What they said was transcribed, so a word may be misheard.";
 
+pub mod call;
+
 /// The [`NAME`] when `name` is it.
 pub(crate) fn named(name: &str) -> Option<&'static str> {
     name.eq_ignore_ascii_case(NAME).then_some(NAME)
@@ -776,19 +778,8 @@ impl Worker {
                             (self.tell)(Up::Heard(to, Ok(String::new())));
                             continue;
                         }
-                        let request = TranscriptionRequest::new(audio::wav(&samples, RATE))
-                            .filename("speech.wav".to_owned())
-                            .content_type("audio/wav");
-                        let (call, hears) = (self.stt.call(request), self.hears.clone());
-                        heard.push_back(async move {
-                            let heard = match tokio::time::timeout(PATIENCE, call).await {
-                                Ok(answer) => answer
-                                    .map(|answer| answer.text)
-                                    .map_err(|error| failure(&hears, &error)),
-                                Err(_) => Err(failure(&hears, &"no answer in a minute")),
-                            };
-                            Up::Heard(to, heard)
-                        }.boxed_local());
+                        let text = transcribe(&self.stt, &self.hears, &samples, RATE);
+                        heard.push_back(text.map(move |text| Up::Heard(to, text)).boxed_local());
                     },
                     Some(Down::Say(text)) => if !failed {
                         let (say, _) = speech.get_or_insert_with(|| {
@@ -825,6 +816,29 @@ impl Worker {
             }
         }
     }
+}
+
+/// What `service` hears in `samples`, or why that is not known.
+fn transcribe(
+    stt: &Model<Transcriptions>,
+    service: &str,
+    samples: &[i16],
+    rate: u32,
+) -> LocalBoxFuture<'static, Result<String, String>> {
+    let samples = audio::resample(samples, rate, RATE);
+    let request = TranscriptionRequest::new(audio::wav(&samples, RATE))
+        .filename("speech.wav".to_owned())
+        .content_type("audio/wav");
+    let (call, service) = (stt.call(request), service.to_owned());
+    async move {
+        match tokio::time::timeout(PATIENCE, call).await {
+            Ok(answer) => answer
+                .map(|answer| answer.text)
+                .map_err(|error| failure(&service, &error)),
+            Err(_) => Err(failure(&service, &"no answer in a minute")),
+        }
+    }
+    .boxed_local()
 }
 
 /// How the failure of `service` is reported.
