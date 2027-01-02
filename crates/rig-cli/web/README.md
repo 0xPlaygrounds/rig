@@ -198,6 +198,14 @@ open `question` number or null, `hide` and `parts`. Each part has `name`,
 `text`, `side`, `order` and `keep`. The owner sends up to 64 parts with at
 most 1 KiB each and 16 KiB total in names and text.
 
+## Plugin display
+
+`await rig.call(target, { op: 'presentation' })` reports `hints`, `status` and
+`animate` for the selected owner. Include `width` in columns (clamped to 20–240)
+to run the owner’s transcript render systems instead. The reply gives plain
+text `lines`, newest last, and `omitted`, the number of earlier lines outside
+the 64 KiB tail. The shipped page offers this snapshot under `/plugin transcript`.
+
 ## Running work
 
 `await rig.call(target, { op: 'work' })` reads the selected agent's `calls`,

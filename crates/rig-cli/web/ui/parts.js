@@ -16,6 +16,7 @@ import { create } from './create.js'
 import { navigation } from './navigation.js'
 import { terminal } from './terminal.js'
 import { status } from './status.js'
+import { presentation } from './presentation.js'
 
 export const parts = [
   selection,
@@ -32,4 +33,5 @@ export const parts = [
   navigation,
   terminal,
   status,
+  presentation,
 ]

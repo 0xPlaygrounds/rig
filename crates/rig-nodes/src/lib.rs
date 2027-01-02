@@ -99,6 +99,9 @@ pub enum SessionCommand {
         newest: bool,
     },
     Status,
+    Presentation {
+        width: Option<u16>,
+    },
     Run {
         line: String,
     },
@@ -148,6 +151,7 @@ impl SessionCommand {
             Self::Picker | Self::Choose { .. } | Self::Cancel { .. } => 4,
             Self::Status => 1024,
             Self::Put { .. } | Self::Image { .. } => 512,
+            Self::Presentation { .. } => 4096,
             Self::Question | Self::Answer { .. } => 8,
             Self::Rename { .. } | Self::ModelOptions | Self::Model { .. } => 16,
         }
@@ -167,6 +171,7 @@ impl SessionCommand {
                 | Self::Picker
                 | Self::Status
                 | Self::Image { .. }
+                | Self::Presentation { .. }
         )
     }
 }

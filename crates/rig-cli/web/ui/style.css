@@ -262,3 +262,11 @@ pre, code, .tool { font-variant-ligatures: none; }
 #attached button.failed { color: var(--red); }
 #attached button:hover { text-decoration: underline; }
 .thought img { display: block; max-width: 100%; max-height: 60vh; }
+
+/* Display preferences apply to status, not the buttons sitting beside it. */
+#status.no-status > :not(button), #status.no-status #details, #hints.not-shown { display: none !important; }
+@keyframes working { 50% { opacity: .65; } }
+#status:not(.still) #doing.active { animation: working 1.6s ease-in-out infinite; }
+.plugin-transcript { width: 95vw; border: 1px solid var(--rim); color: var(--grey); background: var(--back); }
+.plugin-transcript button { color: var(--text); }
+.plugin-transcript pre { font: inherit; white-space: pre; max-height: 78vh; overflow: auto; }
