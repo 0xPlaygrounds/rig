@@ -2,6 +2,7 @@
 mod background;
 mod commands;
 mod settings;
+mod status;
 mod work;
 use super::*;
 use rig_nodes::{PairedNode, SessionRow};
@@ -264,7 +265,7 @@ pub(super) fn install(app: &mut App) {
                 writeln!(
                     reader.get_mut(),
                     "{}",
-                    serde_json::json!({"owner":row,"about":true,"continues":true,"closes":true,"settings":true,"commands":1 | 8 | 16 | 64 | 128,"protocol":1})
+                    serde_json::json!({"owner":row,"about":true,"continues":true,"closes":true,"settings":true,"commands":1 | 8 | 16 | 64 | 128 | 1024,"protocol":1})
                 )?;
                 loop {
                     let mut line = String::new();

@@ -20,6 +20,7 @@ bevy_ecs = { workspace = true }
 rig-harness = { path = "../../crates/rig-harness", version = "0.48.0" }
 rig-memory = { path = "../../crates/rig-memory", version = "0.48.0", default-features = false }
 rig-nodes = { path = "../../crates/rig-nodes", version = "0.48.0", features = ["pairing"] }
+rig-tui = { path = "../rig-tui", version = "0.48.0" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }

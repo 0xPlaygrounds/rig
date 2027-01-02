@@ -223,3 +223,7 @@ pre, code, .tool { font-variant-ligatures: none; }
 .new-agent { display: flex; flex-wrap: wrap; gap: 1ch; padding: 1ch var(--edge); }
 .new-agent input { flex: 1 1 40ch; min-width: 0; background: var(--band); }
 .new-agent .error { color: var(--red); }
+
+/* Status items of the owner */
+#status .meter { display: flex; flex: 0 1 auto; gap: 2ch; overflow-x: auto; scrollbar-width: none; }
+#status .meter:empty { display: none; }

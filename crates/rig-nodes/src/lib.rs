@@ -54,6 +54,7 @@ pub struct Cursor {
 pub enum SessionCommand {
     Commands,
     Work,
+    Status,
     Run {
         line: String,
     },
@@ -82,6 +83,7 @@ impl SessionCommand {
         match self {
             Self::Commands | Self::Run { .. } => 1,
             Self::Work => 64,
+            Self::Status => 1024,
             Self::Question | Self::Answer { .. } => 8,
             Self::Rename { .. } | Self::ModelOptions | Self::Model { .. } => 16,
         }
@@ -90,7 +92,7 @@ impl SessionCommand {
     pub fn reads(&self) -> bool {
         matches!(
             self,
-            Self::Commands | Self::Work | Self::Question | Self::ModelOptions
+            Self::Commands | Self::Status | Self::Work | Self::Question | Self::ModelOptions
         )
     }
 }
