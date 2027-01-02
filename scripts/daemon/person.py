@@ -31,6 +31,24 @@ def frame():
     return page.frame_locator('iframe.shown')
 
 
+def control(name):
+    """Find session controls together, even when hidden for a check of where a key went."""
+    menu = '[role="dialog"][aria-label="Commands"]'
+    if name == 'Machine':
+        page.locator(f'{menu}, iframe.shown').first.wait_for(state='attached')
+    here = page if page.locator(menu).count() else frame()
+    form = here.locator('form[aria-label="New session"]')
+    if name == 'Commands':
+        return here.locator(menu)
+    if name == 'New session':
+        return form
+    if name == 'Find a command':
+        return here.get_by_label(name, exact=True)
+    if name == 'Confirmation':
+        return here.locator('div[role="status"]' if here is page else '[role="status"][aria-label="Session"]')
+    return form.get_by_label(re.compile(rf"^{name}\b"))
+
+
 def tabs():
     return frame().locator('#agents button .name')
 
@@ -51,7 +69,7 @@ def says(text):
 def command(key):
     """As the person does it: Ctrl+B, and then the key."""
     page.keyboard.press('Control+b')
-    expect(page.locator('#commands')).to_be_visible()
+    expect(control('Commands')).to_be_visible()
     page.keyboard.press(key)
 
 
@@ -59,7 +77,7 @@ def has_the_keys(who, after):
     """A bare key lands with `who`: the page, the form, the search of the list, or the list, which takes it and writes nothing."""
     # Long enough for a hand, and no locator, as that would put the focus where it ought to be.
     page.wait_for_timeout(150)
-    read = lambda: dict(page=box().input_value(), form=page.input_value('#folder'), find=page.input_value('#find'))
+    read = lambda: dict(page=box().input_value(), form=control('Folder').input_value(), find=control('Find a command').input_value())
     before = read()
     page.keyboard.press('q')
     page.wait_for_timeout(50)
@@ -67,7 +85,7 @@ def has_the_keys(who, after):
     assert got == ([] if who == 'list' else [who]), (after, 'wanted', who, 'got', got, page.evaluate('document.activeElement.id || document.activeElement.localName'))
     if got:
         page.keyboard.press('Backspace')
-    open_now = [page.locator(it).is_visible() for it in ('#commands', '#launch')]
+    open_now = [control(it).is_visible() for it in ('Commands', 'New session')]
     assert open_now[0] == (who in ('list', 'find')), (after, open_now)
 
 
@@ -92,7 +110,7 @@ def every_way():
         ('the list with its search, Esc', [(lambda: press('/'), 'find'), (lambda: press('Escape'), 'page')]),
         ('the list, a reload', [(lambda: press('Control+b'), 'list'), (again, 'page')]),
         ('the form, Esc', [(form, 'form'), (lambda: press('Escape'), 'page')]),
-        ('the form, a click in the page and back', [(form, 'form'), (beside, 'page'), (lambda: page.mouse.click(*middle('#folder')), 'form'), (lambda: press('Escape'), 'page')]),
+        ('the form, a click in the page and back', [(form, 'form'), (beside, 'page'), (lambda: page.mouse.click(*middle(control('Folder'))), 'form'), (lambda: press('Escape'), 'page')]),
         ('the form, the list over it', [(form, 'form'), (lambda: press('Control+b'), 'list'), (lambda: press('Escape'), 'form'), (lambda: press('Escape'), 'page')]),
         ('a click in the conversation', [(beside, 'page')]),
         ('the form, a reload', [(form, 'form'), (again, 'page')]),
@@ -148,7 +166,7 @@ def small(what, does, *given):
         print('MISSED', what, '|', ' '.join(str(why).split())[:400], flush=True)
         # Esc only where something is open: in the line it stops the turn.
         for _ in range(3):
-            if page.locator('#commands').is_visible() or page.locator('#launch').is_visible() or frame().locator('.over').count():
+            if control('Commands').is_visible() or control('New session').is_visible() or frame().locator('.over').count():
                 page.keyboard.press('Escape')
                 page.wait_for_timeout(200)
         for it in frame().locator('.over button:text-matches("Close|Cancel")').all():
@@ -170,7 +188,7 @@ def known(what, does):
 def commands_of_the_session():
     page.keyboard.press('/')
     page.keyboard.type('help')
-    expect(page.locator('#commands')).to_contain_text('help', timeout=15000)
+    expect(control('Commands')).to_contain_text('help', timeout=15000)
     page.keyboard.press('Enter')
     reply = frame().locator('.session-command .reply')
     expect(reply).to_contain_text('/model', timeout=15000)
@@ -236,11 +254,11 @@ def quits():
     """/quit in the window is the end of this session, and asks first."""
     page.keyboard.press('/')
     page.keyboard.type('quit')
-    expect(page.locator('#commands')).to_contain_text('/quit', timeout=15000)
+    expect(control('Commands')).to_contain_text('/quit', timeout=15000)
     page.keyboard.press('Enter')
-    expect(page.locator('#bar')).to_contain_text('End the session house')
-    page.click('#bar button:text("Keep it")')
-    expect(page.locator('#bar')).to_be_hidden()
+    expect(control('Confirmation')).to_contain_text('End the session house')
+    control('Confirmation').get_by_role('button', name='Keep it', exact=True).click()
+    expect(control('Confirmation')).to_be_hidden()
     assert len(roster()) == 1
     has_the_keys('page', 'after /quit was taken back')
     print('PASS /quit asks by name, and ends nothing by itself')
@@ -254,7 +272,7 @@ def refusals():
 
 
 def middle(what):
-    it = page.locator(what).bounding_box()
+    it = what.bounding_box()
     return it['x'] + it['width']/2, it['y'] + it['height']/2
 
 
@@ -269,13 +287,13 @@ def uncovered(what):
 
 
 def begins(folder, model=None):
-    if not page.locator('#launch').is_visible():
+    if not control('New session').is_visible():
         command('n')
-    expect(page.locator('#model option').first).to_have_text(USUAL)
-    page.fill('#folder', folder)
+    expect(control('Model').locator('option').first).to_have_text(USUAL)
+    control('Folder').fill(folder)
     if model:
-        page.select_option('#model', model)
-    page.click('#launch button')
+        control('Model').select_option(model)
+    control('New session').get_by_role('button', name='Start', exact=True).click()
 
 
 def looks():
@@ -297,19 +315,19 @@ def no_numbers():
 
 def person():
     page.goto(Path(a.ask({'open': 'current'})).as_uri(), wait_until='commit')
-    page.wait_for_selector('#machine option', state='attached')
+    control('Machine').locator('option').first.wait_for(state='attached')
 
     begins('huose')
-    expect(page.locator('#result')).to_contain_text('There is no folder')
-    expect(page.locator('#result')).to_contain_text('huose')
-    assert page.locator('#launch').is_visible() and page.input_value('#folder') == 'huose'
+    expect(control('New session').locator('output')).to_contain_text('There is no folder')
+    expect(control('New session').locator('output')).to_contain_text('huose')
+    assert control('New session').is_visible() and control('Folder').input_value() == 'huose'
     assert not (a.work/'huose').exists() and roster() == []
     print('PASS a wrong folder is said, makes nothing and keeps the form')
 
-    assert page.locator('#model option:checked').inner_text() == USUAL
+    assert control('Model').locator('option:checked').inner_text() == USUAL
     begins('house')
-    expect(page.locator('#result')).to_contain_text('Starting')
-    expect(page.locator('#launch')).to_be_hidden(timeout=450000)
+    expect(control('New session').locator('output')).to_contain_text('Starting')
+    expect(control('New session')).to_be_hidden(timeout=450000)
     expect(shown()).to_contain_text('house · new', timeout=15000)
     expect(box()).to_be_focused()
     no_numbers()
@@ -327,16 +345,16 @@ def person():
     wait(lambda: (a.work/'house/began').exists())
     assert models[-1] == 'qwen3', models
     command('x')
-    expect(page.locator('#bar')).to_contain_text('was not closed')
-    page.click('#bar button')
+    expect(control('Confirmation')).to_contain_text('was not closed')
+    control('Confirmation').get_by_role('button', name='All right', exact=True).click()
     command('E')
-    expect(page.locator('#bar')).to_contain_text('one still works')
+    expect(control('Confirmation')).to_contain_text('one still works')
     try:
         looks()
     except AssertionError as why:
         MISSED.append('the looks while it works')
         print('MISSED the looks while it works |', ' '.join(str(why).split())[:400], flush=True)
-    page.click('#bar button:text("Keep it")')
+    control('Confirmation').get_by_role('button', name='Keep it', exact=True).click()
     assert len(roster()) == 1
     another()
     expect(shown()).to_contain_text('new agent', timeout=15000)
@@ -357,7 +375,7 @@ def person():
     another()
     expect(tabs()).to_have_count(3, timeout=15000)
     expect(shown()).to_contain_text('new agent', timeout=15000)
-    assert page.locator('#bar').is_hidden()
+    assert control('Confirmation').is_hidden()
     no_numbers()
     print('PASS a new agent has an empty conversation, and nothing is asked while all rests')
 
@@ -365,8 +383,8 @@ def person():
     box().fill('not sent')
     page.wait_for_timeout(600)
     command('x')
-    expect(page.locator('#bar')).to_contain_text('was not sent')
-    page.click('#bar button')
+    expect(control('Confirmation')).to_contain_text('was not sent')
+    control('Confirmation').get_by_role('button', name='All right', exact=True).click()
     box().fill('')
     page.wait_for_timeout(600)
     for left in (2, 1):
@@ -374,22 +392,22 @@ def person():
         wait(lambda: len(roster()[0]['agents']) == left)
         expect(tabs()).to_have_count(left, timeout=15000)
     command('x')
-    expect(page.locator('#bar')).to_contain_text('the last agent')
-    page.click('#bar button')
+    expect(control('Confirmation')).to_contain_text('the last agent')
+    control('Confirmation').get_by_role('button', name='All right', exact=True).click()
     assert len(roster()) == 1 and len(roster()[0]['agents']) == 1
     print('PASS x and F9 close the agent in sight and never the session, not with a draft and not the last')
 
     command('n')
-    page.locator('#folder').press('Escape')
+    control('Folder').press('Escape')
     uncovered('the form was closed')
     begins(str(a.work/'house'), OTHER)
     # Somebody who writes meanwhile stays where they write.
     box().click()
     box().fill('half a tho')
-    page.locator('#bar button:text("Show it")').wait_for(timeout=90000)
+    control('Confirmation').get_by_role('button', name='Show it', exact=True).wait_for(timeout=90000)
     assert box().input_value() == 'half a tho'
-    expect(page.locator('#launch')).to_be_hidden()
-    page.click('#bar button:text("Show it")')
+    expect(control('New session')).to_be_hidden()
+    control('Confirmation').get_by_role('button', name='Show it', exact=True).click()
     expect(shown()).to_contain_text('house · new', timeout=15000)
     says('mend the fence')
     wait(lambda: asked('mend the fence') is not None)
@@ -420,10 +438,10 @@ def person():
     print('PASS the same names in status and attach, and by name')
 
     begins('house')
-    expect(page.locator('#launch')).to_be_hidden(timeout=90000)
+    expect(control('New session')).to_be_hidden(timeout=90000)
     expect(shown()).to_contain_text('house · new', timeout=15000)
     begins('house')
-    expect(page.locator('#launch')).to_be_hidden(timeout=90000)
+    expect(control('New session')).to_be_hidden(timeout=90000)
     same = [row for row in roster() if not row['first']]
     assert len(same) == 2
     for row in same:
@@ -444,8 +462,8 @@ def person():
     says('PleaseRun again')
     wait(lambda: (a.work/'house/began').exists())
     command('E')
-    expect(page.locator('#bar')).to_contain_text('one still works')
-    page.click('#bar button:text("End the session")')
+    expect(control('Confirmation')).to_contain_text('one still works')
+    control('Confirmation').get_by_role('button', name='End the session', exact=True).click()
     wait(lambda: len(roster()) == 1)
     expect(shown()).to_contain_text('PleaseRun the roof', timeout=15000)
     print('PASS a working session ends once that is confirmed')
@@ -457,12 +475,12 @@ def person():
     before = settings.read_text()
     settings.write_text('not = [toml')
     command('n')
-    page.fill('#folder', 'house')
-    page.click('#launch button')
-    expect(page.locator('#result')).to_contain_text('Not started.', timeout=15000)
-    assert page.locator('#launch').is_visible()
+    control('Folder').fill('house')
+    control('New session').get_by_role('button', name='Start', exact=True).click()
+    expect(control('New session').locator('output')).to_contain_text('Not started.', timeout=15000)
+    assert control('New session').is_visible()
     settings.write_text(before)
-    print('PASS a start that fails says why:', why, page.locator('#result').inner_text())
+    print('PASS a start that fails says why:', why, control('New session').locator('output').inner_text())
 
     picks(first)
 
@@ -473,9 +491,9 @@ def pick():
 
 def ends(left):
     command('E')
-    expect(page.locator('#bar')).to_contain_text('End the session')
+    expect(control('Confirmation')).to_contain_text('End the session')
     assert len(roster()) == left + 1
-    page.click('#bar button:text("End the session")')
+    control('Confirmation').get_by_role('button', name='End the session', exact=True).click()
     wait(lambda: len(roster()) == left)
 
 
@@ -484,18 +502,18 @@ def picks(first):
     gone = 'cannot be reached now'
     assert pick()['target']['session'] == first['id'] and pick()['revision'] == 1, pick()
     # It is open still, with what it knew while the settings were broken.
-    page.locator('#folder').press('Escape')
-    expect(page.locator('#launch')).to_be_hidden()
+    control('Folder').press('Escape')
+    expect(control('New session')).to_be_hidden()
     ends(0)
     begins('house')
-    expect(page.locator('#launch')).to_be_hidden(timeout=90000)
+    expect(control('New session')).to_be_hidden(timeout=90000)
     second, = roster()
     wait(lambda: pick()['target']['session'] == second['id'], 10)
     expect(frame().locator('#agents button').first).to_have_attribute('title', re.compile(r'\(fox\)'), timeout=15000)
     expect(frame().locator('#nodes')).not_to_contain_text(gone)
     print('PASS a pick that nobody made goes on to the next agent')
     begins('house')
-    expect(page.locator('#launch')).to_be_hidden(timeout=90000)
+    expect(control('New session')).to_be_hidden(timeout=90000)
     # An agent that is gone stays as long as it has a draft.
     expect(tabs().filter(has_text='house · new')).to_have_count(2, timeout=15000)
     third = next(row for row in roster() if row['id'] != second['id'])
@@ -533,7 +551,7 @@ try:
             small('touch', on_touch, browser)
         except BaseException:
             page.screenshot(path='page.png')
-            print('commands:', page.locator('#commands').is_visible(), '| bar:', page.locator('#bar').inner_text())
+            print('commands:', control('Commands').is_visible(), '| bar:', control('Confirmation').inner_text())
             print('agents:', tabs().all_inner_texts(), roster())
             raise
         browser.close()

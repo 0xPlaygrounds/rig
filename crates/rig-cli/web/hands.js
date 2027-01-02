@@ -31,6 +31,14 @@ const is = (what, one, other) => { if (one !== other) throw new Error(`${what}: 
 // --- versions of the page
 
 let edits = 0
+async function control(name) {
+  const read = name => {
+    const node = document.querySelector(`[role="dialog"][aria-label="${name}"], form[aria-label="${name}"]`)
+    return node && { open: !node.hidden, text: node.innerText }
+  }
+  return await tab.outer(read, name) ?? await tab.inner(read, name)
+}
+
 /** Puts a version into the folder in one step, so that none is tried half written. Each is another one. */
 async function put(files) {
   const given = { ...files, 'style.css': `${files['style.css']}\n/* ${++edits} */\n` }
@@ -296,7 +304,7 @@ await check('a part in a file of its own has a command, a key and the rows', asy
   await change('rgb(0, 50, 90)')
   await empty()
   await press('Control+B')
-  await until('the list has it', () => tab.outer(() => document.getElementById('commands').innerText.includes('say hello')))
+  await until('the list has it', async () => (await control('Commands')).text.includes('say hello'))
   await press('g')
   await until('the command was done', async () => await tab.box() === 'hello ')
   await press('F4')
@@ -309,10 +317,10 @@ await check('a part in a file of its own has a command, a key and the rows', asy
 })
 await check('the list of commands keeps the keys though the page takes them', async () => {
   await press('Control+B')
-  await until('the list is open', () => tab.outer(() => !document.getElementById('commands').hidden))
+  await until('the list is open', async () => (await control('Commands')).open)
   await tab.inner(() => document.querySelector('textarea:not([hidden])').focus())
   await press('n')
-  await until('the form is open', () => tab.outer(() => !document.getElementById('launch').hidden), 3000)
+  await until('the form is open', async () => (await control('New session')).open, 3000)
   await press('Escape')
   await until('the page has the keys again', () => tab.outer(() => document.activeElement.localName === 'iframe'), 3000)
   await types('mine')
