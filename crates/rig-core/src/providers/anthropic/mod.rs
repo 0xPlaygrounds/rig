@@ -35,5 +35,5 @@ pub use modality::{Models, Verify};
 pub use options::{claude_effort, claude_reasoning};
 pub use wire::{
     ANTHROPIC, Addressing, AnthropicConfig, Dialect, MaxTokens, Messages, Prepared, Quirks,
-    ToolInputStreaming, compatible,
+    ThinkingDisplay, ToolInputStreaming, compatible,
 };
