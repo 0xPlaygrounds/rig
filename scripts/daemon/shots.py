@@ -46,6 +46,7 @@ COMMANDS = {
     'Run all the tests, then tidy up the basket': './check.sh',
     'Make the page lighter and calmer': './lighter.sh',
 }
+STEPS = {'Fix the login page': [('shell', {'command': './tests.sh'}), ('read', {'path': 'login.js'}), ('shell', {'command': "sed -i 's/submit()/check()/' login.js"}), ('shell', {'command': './tests.sh'})]}
 DONE = {'Make the page lighter and calmer': 'The page has a light version now. It was tried, and the tab offers it to you.'}
 
 
@@ -65,6 +66,11 @@ class Model(model.Model):
         if asked in COMMANDS and last['role'] == 'user' and text_of(last['content']) == asked:
             function = {'name': 'shell', 'arguments': json.dumps({'command': COMMANDS[asked]})}
             finish, message = 'tool_calls', {'role': 'assistant', 'content': None, 'tool_calls': [{'index': 0, 'id': 'one', 'type': 'function', 'function': function}]}
+        made = sum(1 for m in req['messages'] if m['role'] == 'assistant' and m.get('tool_calls'))
+        if asked in STEPS and made < len(STEPS[asked]):
+            tool, args = STEPS[asked][made]
+            call = {'index': 0, 'id': f'step{made}', 'type': 'function', 'function': {'name': tool, 'arguments': json.dumps(args)}}
+            finish, message = 'tool_calls', {'role': 'assistant', 'content': None, 'tool_calls': [call]}
         stream = req.get('stream', False)
         choice = {'index': 0, 'delta' if stream else 'message': message, 'finish_reason': finish}
         self.respond({'id': 'c', 'object': 'chat.completion.chunk' if stream else 'chat.completion', 'created': 0, 'model': 'qwen3',
@@ -81,9 +87,13 @@ def frame():
 
 
 def shot(name):
-    page.mouse.move(640, 500)
-    page.wait_for_timeout(1200)
-    page.screenshot(path=OUT/f'{name}.png')
+    """At both sizes: a laptop's, and that of a handheld."""
+    for wide, high in ((1280, 800), (1000, 560)):
+        page.set_viewport_size({'width': wide, 'height': high})
+        page.mouse.move(wide/2, high*.6)
+        page.wait_for_timeout(1200)
+        page.screenshot(path=OUT/f'{name}-{wide}.png')
+    page.set_viewport_size({'width': 1280, 'height': 800})
     print('SHOT', name)
 
 
@@ -114,9 +124,24 @@ def look(name):
     expect(shown()).to_contain_text(name)
 
 
+STATES = [('website · Fix the login page', 'Working', 'runs shell'), ('stock list', 'Done', 'done'), ('basket', 'Waiting', 'waits for you at the machine'),
+          ('garden · new', 'Idle', 'idle'), ('mails', 'Failed', 'failed'), ('attic', 'Stopped', 'stopped'), ('boat · new', 'Starting', 'begins once its tools are ready'),
+          ('photos', 'Unknown', 'its machine is not reachable')]
+
+
+def starts(folder):
+    page.click('#new')
+    page.fill('#folder', f'~/work/{folder}')
+    page.click('#launch button')
+    expect(page.locator('#launch')).to_be_hidden(timeout=450000)
+    expect(shown()).to_contain_text(f'{folder} · new', timeout=20000)
+
+
 def pictures():
     page.goto(Path(a.ask({'open': 'current'})).as_uri(), wait_until='commit')
     page.wait_for_selector('#machine option', state='attached')
+    page.wait_for_timeout(2500)
+    shot('0-no-session')
     begins('website', 'Fix the login page', 'The eleven tests')
     begins('bookshop', 'Which books are out of stock?', 'order the other two', 'stock list')
     begins('garden', 'Plan the vegetable beds for spring', 'middle of March')
@@ -125,45 +150,37 @@ def pictures():
     expect(frame().locator('#agents')).to_contain_text('basket', timeout=15000)
     expect(frame().locator('#agents')).to_contain_text('Fix the login page', timeout=15000)
     frame().locator('.tool').first.wait_for()
-    shot('1-sessions-one-working')
+    shot('2-sessions-one-working')
+    starts('website')
+    shot('1-empty')
     look('Fix the login page')
-    shot('2-a-conversation')
-
+    shot('3-code-and-steps')
+    look('stock list')
+    shot('3b-another-session')
     page.click('#new')
     page.fill('#folder', '~/work/website')
     expect(page.locator('#model option')).to_have_count(3)
-    shot('3-new-session-form')
-    # The list is drawn by the window system and not in the page, so the screen is taken.
-    page.focus('#model')
-    page.keyboard.press('Alt+ArrowDown')
-    page.wait_for_timeout(1200)
-    x, y = page.evaluate('[Math.round(mozInnerScreenX), Math.round(mozInnerScreenY)]')
-    sp.run(['import', '-window', 'root', '-crop', f'1280x800+{x}+{y}', '+repage', OUT/'4-new-session-model-list.png'], check=True)
-    print('SHOT 4 at', x, y)
-    page.keyboard.press('Escape')
+    shot('4-new-session')
     page.fill('#folder', '~/work/webiste')
     page.click('#launch button')
     expect(page.locator('#result')).to_contain_text('There is no folder')
-    shot('5-failed-start')
     page.click('#new')
-
     look('basket')
     page.click('#end')
     expect(page.locator('#bar')).to_contain_text('still working')
-    shot('6-end-session-question')
+    shot('5-question')
     page.click('#bar button:text("Leave it")')
-
-    look('Plan the vegetable')
-    box = frame().locator('textarea:visible')
-    box.fill('Make the page lighter and calmer')
-    box.press('Enter')
-    page.locator('#bar button:text("Change to it")').wait_for(timeout=60000)
-    shot('7-changed-page-offered')
-    page.click('#bar button:text("Change to it")')
-    wait(lambda: frame().locator('body').evaluate('getComputedStyle(document.body).backgroundColor') == 'rgb(250, 247, 240)')
-    shot('8-changed-page-in-use')
-    look('Fix the login page')
-    shot('9-changed-page-conversation')
+    page.evaluate("""async states => {
+      const { open } = await import('/page.js')
+      const shown = document.querySelector('iframe.shown')
+      window.probe = await open(shown.src)
+      shown.className = ''
+      probe.frame.className = 'shown'
+      const agents = states.map(([name, state, status], i) => ({ target: `k${i}`, node: 'laptop', group: `demo ${name}`, session: name, name, state, status, busy: state === 'Working', turn: state === 'Working' ? 'r 1' : null, old: false }))
+      await probe.tell([{ t: 'world', nodes: [{ name: 'laptop', why: null }], agents, companion: 'k1' },
+        { t: 'chat', target: 'k2', place: '', first: 0, pending: [], rows: [{ id: 'a', kind: 'user', text: 'Tidy up the basket' }, { id: 'b', kind: 'agent', text: 'I have moved the sums into a file of their own.\\n\\n1. Nothing else used them.\\n2. The tests pass.\\n\\nShall I delete the old file too?' }] }])
+    }""", STATES)
+    shot('6-all-states')
 
 
 def script(path, text):
@@ -178,6 +195,8 @@ a = Machine('laptop')
 for folder in ('website', 'bookshop', 'garden'):
     (a.work/folder).mkdir()
 script(a.work/'bookshop/check.sh', 'touch began\necho "basket: 14 passed"\necho "search: 9 passed"\necho "payment: running"\nwhile ! test -f /tmp/shots-release; do sleep .2; done\n')
+script(a.work/'website/tests.sh', 'if test -f tried; then echo "login: 11 passed"; else touch tried; echo "login: 10 passed, 1 failed"; echo "  a wrong address is not told"; exit 1; fi\n')
+(a.work/'website/login.js').write_text("form.addEventListener('submit', event => {\n  event.preventDefault()\n  form.submit()\n})\n")
 script(a.work/'garden/lighter.sh', f'''set -e
 page="{a.home}/node/page"
 mkdir "$page.new"
