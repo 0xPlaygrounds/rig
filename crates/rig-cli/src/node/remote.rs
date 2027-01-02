@@ -260,6 +260,7 @@ fn screen(
                 continue;
             }
             KeyCode::Enter | KeyCode::Tab if !draft.trim().is_empty() => Op::Submit {
+                continues: None,
                 id: Uuid::new_v4().to_string(),
                 text: draft.clone(),
                 from: Origin::Person,

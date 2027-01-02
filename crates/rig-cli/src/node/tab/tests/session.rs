@@ -167,6 +167,7 @@ impl Running {
         let request = Request {
             target,
             op: Op::Submit {
+                continues: None,
                 id: "one".into(),
                 text: "go".into(),
                 from: rig_nodes::Origin::Person,

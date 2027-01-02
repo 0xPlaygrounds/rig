@@ -117,6 +117,9 @@ pub enum Op {
     /// it with `queue`, as in the terminal at the machine.
     Submit {
         id: String,
+        /// A previous submission by this peer to this agent that the person continues.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continues: Option<String>,
         text: String,
         from: Origin,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]

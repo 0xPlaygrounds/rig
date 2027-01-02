@@ -672,6 +672,7 @@ impl Page {
             let request = Request {
                 target: view.target.clone(),
                 op: Op::Submit {
+                    continues: None,
                     id: out.id.clone(),
                     text: out.text.clone(),
                     from: Origin::Person,
@@ -875,6 +876,7 @@ impl Page {
                 let request = Request {
                     target: target.unwrap_or_else(|| list("").target),
                     op: Op::Submit {
+                        continues: None,
                         id: id.clone(),
                         text: text.clone(),
                         from: Origin::Person,

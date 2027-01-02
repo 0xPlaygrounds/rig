@@ -29,6 +29,7 @@ fn cursor(at: u64) -> Cursor {
 
 fn submit(id: impl Into<String>, text: impl Into<String>) -> Op {
     Op::Submit {
+        continues: None,
         id: id.into(),
         text: text.into(),
         from: Origin::Person,

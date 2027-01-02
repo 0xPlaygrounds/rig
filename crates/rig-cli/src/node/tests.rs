@@ -71,6 +71,7 @@ fn attaching_does_not_turn_writes_into_reads() {
     );
     assert!(
         !attached(Op::Submit {
+            continues: None,
             id: "send".into(),
             text: "hello".into(),
             from: rig_nodes::Origin::Person,
