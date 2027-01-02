@@ -4,9 +4,10 @@ use bevy::asset::{AssetApp, AssetPlugin};
 use bevy::camera::visibility::VisibilityPlugin;
 use bevy::camera::{CameraUpdateSystems, RenderTargetInfo};
 use bevy::image::TextureAtlasLayout;
-use bevy::input::InputPlugin;
 use bevy::input::keyboard::{Key, KeyCode, KeyboardInput};
-use bevy::math::UVec2;
+use bevy::input::mouse::{MouseButton, MouseButtonInput};
+use bevy::input::{ButtonState, InputPlugin};
+use bevy::math::{IVec2, UVec2};
 use bevy::mesh::MeshPlugin;
 use bevy::prelude::{ComputedNode, MinimalPlugins, UiGlobalTransform};
 use bevy::text::TextPlugin;
@@ -14,11 +15,14 @@ use bevy::time::TimeUpdateStrategy;
 use bevy::ui::UiPlugin;
 use bevy::window::{Ime, PrimaryWindow, WindowEvent, WindowResolution};
 
+use rig_basics::orchestrator::CanTalk;
 use rig_tui::crossterm::event::KeyCode as code;
 use rig_tui::{InputAction, KeyBinding, KeyPress, KeyScope, RatatuiTerminal, TuiSurfacePlugin};
 
 use super::*;
-use crate::fox::{Look, picture};
+use crate::fox::Look;
+use crate::fox::Mood;
+use crate::toy::Did;
 
 mod drawn;
 
@@ -30,6 +34,8 @@ const SCREEN: u32 = 1920;
 fn look(mood: Mood) -> Look {
     Look {
         mood,
+        talk: crate::figure::Talk::None,
+        reached: true,
         hears: matches!(mood, Mood::Resting | Mood::Stopped),
         number: None,
         line: false,
@@ -103,6 +109,11 @@ fn bind(world: &mut World) {
         let binding = KeyBinding::new(KeyPress::key(key), "").in_scope(KeyScope::Input);
         world.spawn((binding, action));
     }
+}
+
+/// Where she is in her window.
+fn head() -> Rect {
+    bounds(&Figure::new(Hers::default().0, 0.0))
 }
 
 struct Fox {
@@ -246,9 +257,19 @@ impl Fox {
         drawn.count()
     }
 
+    /// Whether she asks for the next frame at once, as she does while she moves.
     fn awake(&mut self) -> bool {
         let mut awake = self.app.world_mut().query::<&KeepAwake>();
-        awake.iter(self.app.world()).next().is_some()
+        let mut awake = awake.iter(self.app.world());
+        awake.any(|awake| awake.0 <= Duration::from_millis(250))
+    }
+
+    /// Whether she comes to rest within so many frames. A blink takes some of them.
+    fn rests(&mut self, frames: u32) -> bool {
+        (0..frames).any(|_| {
+            self.app.update();
+            !self.awake()
+        })
     }
 
     fn key(&mut self, window: Entity, key: Key, code: KeyCode, state: ButtonState) {
@@ -311,8 +332,7 @@ fn a_click_calls_her_and_a_drag_carries_her() {
         fox.button(ButtonState::Released);
         assert!(fox.told().is_empty(), "a drag is no click");
         assert!(fox.awake(), "she wobbles");
-        fox.frames(60);
-        assert!(!fox.awake(), "and is still again");
+        assert!(fox.rests(150), "and is still again");
     }
 }
 
@@ -493,15 +513,16 @@ fn a_line_opened_right_after_another_stays_open() {
 fn she_is_drawn_only_when_there_is_something_new() {
     let mut fox = Fox::new(2.0);
     assert_eq!(fox.drawn_in(100), 0, "at rest");
-    assert!(!fox.awake(), "nor does she ask for a frame");
+    assert!(fox.rests(50), "nor does she ask for a frame");
     // Until after her first blink: her eyes shut, and open.
-    assert_eq!(fox.drawn_in(400), 2, "a blink");
+    assert_eq!(fox.drawn_in(350), 2, "a blink");
+    fox.frames(100);
     fox.open();
     fox.show(look(Mood::Resting));
     fox.show(line());
     assert!(fox.is_drawn());
     fox.frames(3);
-    assert_eq!(fox.drawn_in(100), 0, "an open line");
+    assert!(fox.drawn_in(100) <= 2, "an open line, and a blink");
     let hers = fox.window;
     fox.types(hers, "a");
     fox.frames(1);
@@ -509,15 +530,14 @@ fn she_is_drawn_only_when_there_is_something_new() {
     fox.show(said("Done.".to_owned()));
     assert!(fox.is_drawn());
     fox.frames(3);
-    assert_eq!(fox.drawn_in(50), 0, "an answer");
+    assert!(fox.drawn_in(50) <= 2, "an answer, and a blink");
     fox.show(look(Mood::Acting));
     assert!(fox.is_drawn() && fox.awake());
     fox.frames(3);
     let nods = fox.drawn_in(100);
-    assert!((3..=5).contains(&nods), "{nods} in a second");
+    assert!((3..=7).contains(&nods), "{nods} in a second");
     fox.show(look(Mood::Stopped));
-    fox.frames(3);
-    assert!(!fox.awake());
+    assert!(fox.rests(150));
 }
 
 #[test]
@@ -536,13 +556,28 @@ fn all_of_her_goes_with_her_window() {
 #[test]
 fn the_line_is_where_there_is_room() {
     let wide = SCREEN as f32;
-    assert_eq!(side(wide - 24.0, wide), (false, WIDEST), "lower right");
-    assert_eq!(side(wide / 2.0, wide), (false, WIDEST), "in the middle");
-    assert_eq!(side(24.0, wide), (true, WIDEST), "lower left");
-    assert_eq!(side(300.0, wide), (true, WIDEST));
-    assert_eq!(side(-10.0, wide), (true, WIDEST), "half off the screen");
-    let (right, room) = side(316.0, 600.0);
-    assert!(!right && room == 296.0, "a small screen: {room}");
+    assert_eq!(
+        side(wide - 24.0, wide, head()),
+        (false, WIDEST),
+        "lower right"
+    );
+    assert_eq!(
+        side(wide / 2.0, wide, head()),
+        (false, WIDEST),
+        "in the middle"
+    );
+    assert_eq!(side(24.0, wide, head()), (true, WIDEST), "lower left");
+    assert_eq!(side(300.0, wide, head()), (true, WIDEST));
+    assert_eq!(
+        side(-10.0, wide, head()),
+        (true, WIDEST),
+        "half off the screen"
+    );
+    let (right, room) = side(316.0, 600.0, head());
+    assert!(
+        !right && room == 316.0 - (WINDOW[0] / 2.0 - head().min.x) - GAP,
+        "a small screen: {room}"
+    );
 
     for (scale, x, right) in [(1.0, 1400, false), (1.0, -440, true), (2.0, -880, true)] {
         let mut fox = Fox::new(scale);
@@ -558,9 +593,12 @@ fn the_line_is_where_there_is_room() {
         });
         let (middle, wide) = of_line.flatten().unwrap_or_default();
         assert_eq!(wide, f32::from(columns(WIDEST)) * CELL + 2.0 * PAD);
-        let beside = head().width() / 2.0 + GAP + wide / 2.0;
-        let beside = if right { beside } else { -beside };
-        assert_eq!(middle, WINDOW[0] / 2.0 + beside);
+        let beside = if right {
+            head().max.x + GAP + wide / 2.0
+        } else {
+            head().min.x - GAP - wide / 2.0
+        };
+        assert!((middle - beside).abs() < 0.51, "{middle} {beside}");
     }
 }
 
@@ -606,36 +644,23 @@ fn an_answer_is_drawn_whole_as_far_as_there_is_room() {
 }
 
 #[test]
-fn she_looks_at_the_mouse_and_moves_with_her_mood() {
-    assert_eq!(towards(Vec2::new(5.0, 5.0)), IVec2::ZERO);
-    assert_eq!(towards(Vec2::new(-900.0, 20.0)), IVec2::new(-1, 0));
-    assert_eq!(towards(Vec2::new(300.0, -300.0)), IVec2::new(1, -1));
-    for mood in Mood::ALL {
-        let (every, steps) = steps(mood);
-        let still = steps.iter().all(|step| Some(step) == steps.first());
-        assert_eq!(still, every == 0, "{mood:?}");
-    }
+fn she_looks_at_the_mouse() {
+    assert_eq!(towards(Vec2::new(5.0, 5.0)), [0, 0]);
+    assert_eq!(towards(Vec2::new(-900.0, 20.0)), [-1, 0]);
+    assert_eq!(towards(Vec2::new(300.0, -300.0)), [1, -1]);
 }
 
 #[test]
-fn her_parts_make_up_her_head() {
-    let [wide, high] = DOTS;
-    let corner = |dots: usize| (SIDE - dots * 4) / 2;
-    for mood in Mood::ALL {
-        let whole = picture(mood);
-        let all = parts();
-        let parts = [Part::Ears, Part::Face, Part::Eyes(mood)];
-        let parts = parts.map(|part| all.get(part.row() * wide * high * 4..).unwrap_or_default());
-        for (x, y) in (0..high).flat_map(|y| (0..wide).map(move |x| (x, y))) {
-            let at = (y * wide + x) * 4;
-            let over = parts.iter().rev().filter_map(|part| part.get(at..at + 4));
-            let ours = over.into_iter().find(|pixel| pixel.last() == Some(&255));
-            let at = (corner(high) + y * 4) * SIDE + corner(wide) + x * 4;
-            let theirs = whole.get(at * 4..at * 4 + 4);
-            let theirs = theirs.filter(|pixel| pixel.last() == Some(&255));
-            let flipped = theirs.map(|pixel| pixel.iter().take(3).rev().copied().collect());
-            let ours: Option<Vec<u8>> = ours.map(|pixel| pixel.iter().take(3).copied().collect());
-            assert_eq!(ours, flipped, "{mood:?} at {x}, {y}");
-        }
-    }
+fn another_fox_comes_for_another_session() {
+    let mut fox = Fox::new(1.0);
+    let kit = rig_ink::Line::default().of("a session").genome();
+    fox.app.insert_resource(Hers(kit.clone()));
+    fox.frames(70);
+    let says = fox.app.world().resource::<Mused>().0.clone();
+    assert_eq!(says, Some(kit.name.clone()));
+    let at = fox.app.world().get::<Solid>(fox.window).cloned();
+    let hers = bounds(&Figure::new(kit, 0.0));
+    assert_eq!(at, Some(Solid(vec![hers])), "a hand finds her where she is");
+    fox.frames(400);
+    assert_eq!(fox.app.world().resource::<Mused>().0, None);
 }

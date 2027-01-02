@@ -30,6 +30,7 @@ futures.workspace = true
 getrandom = { version = "0.4", features = ["std"] }
 hmac.workspace = true
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"], optional = true }
+rig-ink = { path = "../rig-ink", version = "0.48.0" }
 rig-nodes = { path = "../rig-nodes", version = "0.48.0", features = ["pairing"] }
 rig-workspaces = { path = "../../plugins/rig-workspaces", version = "0.48.0", default-features = false }
 rustix = { workspace = true, features = ["system", "process"] }

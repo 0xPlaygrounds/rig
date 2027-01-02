@@ -29,7 +29,7 @@ use crate::tests::until;
 use crate::virtual_desktop::{Desktop, SIZE, quote};
 
 /// Her middle in the corner of the first screen, 1280 by 800.
-const CORNER: [u32; 2] = [1244, 764];
+const CORNER: [u32; 2] = [1232, 752];
 
 /// The app under test, in a process of its own.
 struct Child<'a> {
@@ -378,7 +378,7 @@ fn beside_her(desktop: &Desktop, scratch: &Path, rig: &Child) {
     assert_eq!(clicks(), before, "it is not she who is clicked");
     sums.holds("+");
     // This is just above her, where her window is and she is not.
-    rig.click([CORNER[0], CORNER[1] - 40]);
+    rig.click([CORNER[0], CORNER[1] - 50]);
     sums.holds("++");
     let came = rig.after(|| rig.click(CORNER), &["down", "up", "focused true"]);
     let [wide, high] = crate::toy::WINDOW.map(|side| side / 2.0);
@@ -518,7 +518,7 @@ fn a_compositor_that_says_nothing_holds_up_nothing() {
 /// Drags her into each corner and out of it again; where she is in the end.
 fn drags(desktop: &Desktop, rig: &Child) -> [u32; 2] {
     let mut at = CORNER;
-    let places = [[30, 30], [1250, 30], [30, 770], [1250, 770], [640, 400]];
+    let places = [[50, 50], [1230, 50], [50, 750], [1230, 750], [640, 400]];
     for (number, to) in places.into_iter().enumerate() {
         // Not by her middle.
         let [from, end] = [at, to].map(|[x, y]| [x + 10, y - 15]);
@@ -579,7 +579,7 @@ fn to_another_screen(desktop: &Desktop, rig: &Child) {
     let found = square(&rig.shot("HEADLESS-2")).unwrap_or_default();
     assert_eq!(
         [found[2], found[3]],
-        [70, 70],
+        [120, 120],
         "as many pixels as the screen has"
     );
     assert_eq!(square(&rig.shot("HEADLESS-1")), None);
@@ -628,6 +628,65 @@ fn rig_goes_on_while_its_window_is_out_of_sight() {
             assert!(seen[1] <= 190, "no more often than the screen shows it");
         }
     }
+}
+
+/// Ink and five of her kits as they are drawn on a desktop, in each mood, in a call and out of reach,
+/// kept one fox a row.
+#[test]
+fn every_fox_shows_every_mood_on_a_desktop() {
+    let Some(desktop) = desktop() else {
+        return;
+    };
+    let rig = Child::start(&desktop, "ink");
+    rig.after(|| {}, &["ready"]);
+    const LOOKS: usize = 8;
+    const TILE: [u32; 2] = [180, 150];
+    let mut sheets = Vec::new();
+    for (ground, rings) in [("#0b0b0f", false), ("#d8d2c4", false), ("#0b0b0f", true)] {
+        let rings = if rings { "rings" } else { "dots" };
+        rig.after(|| rig.order(rings), &[rings]);
+        rig.sway(&["output", "*", "bg", ground, "solid_color"]);
+        let (mut sheet, mut seen) = (Vec::new(), Vec::new());
+        for fox in 0..6 {
+            rig.after(|| rig.order(&format!("fox {fox}")), &["fox", "\n"]);
+            // Until she became that one, and said her name.
+            sleep(Duration::from_millis(1_500));
+            let mut tiles = Vec::new();
+            for look in 0..LOOKS {
+                rig.after(|| rig.order(&format!("look {look}")), &["look", "\n"]);
+                sleep(Duration::from_millis(700));
+                let shot = rig.shot("HEADLESS-1");
+                let [wide, high] = shot.size;
+                let area = [wide - TILE[0], high - TILE[1], TILE[0], TILE[1]];
+                let tile: Vec<u8> = crate::screen::rows(&shot.pixels, wide, area)
+                    .flatten()
+                    .flatten()
+                    .copied()
+                    .collect();
+                assert!(!seen.contains(&tile), "fox {fox} looks the same in {look}");
+                seen.push(tile.clone());
+                tiles.push(tile);
+            }
+            for row in 0..TILE[1] as usize {
+                let wide = TILE[0] as usize * 4;
+                for tile in &tiles {
+                    sheet.extend_from_slice(tile.get(row * wide..(row + 1) * wide).unwrap_or(&[]));
+                }
+            }
+        }
+        sheets.push(Picture::new(sheet, [TILE[0] * LOOKS as u32, TILE[1] * 6]));
+    }
+    for (name, sheet) in [
+        "50-foxes-dark.png",
+        "51-foxes-light.png",
+        "52-foxes-rings.png",
+    ]
+    .iter()
+    .zip(&sheets)
+    {
+        keep(name, sheet);
+    }
+    println!("{}", rig.log());
 }
 
 #[test]

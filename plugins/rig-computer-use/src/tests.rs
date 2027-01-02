@@ -11,7 +11,7 @@ mod settling;
 use std::time::{Duration, Instant};
 
 use crate::act::unchanged;
-use crate::fox::{Mood, picture};
+use crate::fox::{Mood, SIDE, picture};
 use crate::screen::{Picture, shown_size};
 
 /// The size of the pictures here.
@@ -118,12 +118,12 @@ fn a_large_screen_is_shown_smaller_and_looked_at_closely_as_it_is() {
 fn the_fox_is_one_size_and_solid_only_where_it_is() {
     for mood in Mood::ALL {
         let pixels = picture(mood);
-        assert_eq!(pixels.len(), 112 * 112 * 4);
+        assert_eq!(pixels.len(), SIDE * SIDE * 4);
         let pixels = pixels.as_chunks::<4>().0;
         assert_eq!(pixels.first(), Some(&[0; 4]), "nothing in the corner");
         let solid = pixels.iter().filter(|pixel| pixel[3] == 255).count();
         assert_eq!(solid % 16, 0, "whole dots");
-        assert!((2_000..3_500).contains(&solid), "{solid}");
+        assert!((6_000..24_000).contains(&solid), "{solid}");
         // Screens want no colour stronger than its alpha.
         assert!(
             pixels

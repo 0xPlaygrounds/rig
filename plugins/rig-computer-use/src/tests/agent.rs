@@ -126,11 +126,11 @@ pub fn keep(name: &str, picture: &Picture) {
     assert_eq!(kept, Ok(()), "{name}");
 }
 
-/// Where in the picture the fox is, by its fur.
+/// Where in the picture the fox is, by her lines.
 pub fn fox(picture: &Picture) -> Option<[u32; 2]> {
     let near = |a: u8, b: u8| a.abs_diff(b) < 6;
     let fur =
-        |[blue, green, red, _]: &[u8; 4]| near(*blue, 58) && near(*green, 112) && near(*red, 226);
+        |[blue, green, red, _]: &[u8; 4]| near(*blue, 255) && near(*green, 255) && near(*red, 255);
     let [width, height] = picture.size;
     // The lower right quarter; icons may have its colour elsewhere.
     let corner = [width * 3 / 4, height / 2, width / 4, height / 2];
@@ -149,14 +149,14 @@ pub fn fox(picture: &Picture) -> Option<[u32; 2]> {
     (found.len() > 100).then_some(middle)
 }
 
-/// Whether its glow, just above its head, is this mood's.
+/// Whether its light, beside its head, is this mood's.
 pub fn glows(picture: &Picture, mood: Mood) -> bool {
     let Some([x, y]) = fox(picture) else {
         return false;
     };
     let (pixels, [width, _]) = picture.shown();
-    let above = [x - 2, y - 16, 4, 2];
-    let sum = rows(&pixels, width, above)
+    let beside = [x - 44, y - 12, 12, 24];
+    let sum = rows(&pixels, width, beside)
         .flatten()
         .fold([0_u32; 2], |[blue, red], pixel| {
             [blue + u32::from(pixel[0]), red + u32::from(pixel[2])]

@@ -1,5 +1,6 @@
 //! Local clients of the per-user node. Only `serve` owns the links.
 mod daemon;
+mod foxes;
 mod held;
 mod remote;
 mod script;

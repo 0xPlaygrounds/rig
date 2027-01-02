@@ -119,6 +119,7 @@ impl Running {
             let row = SessionRow {
                 first: None,
                 folder: None,
+                fox: None,
                 name: None,
                 id: session,
                 agents,

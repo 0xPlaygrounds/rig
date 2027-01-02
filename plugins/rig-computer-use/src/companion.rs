@@ -339,6 +339,8 @@ impl Mind {
         let said = said.collect::<Vec<_>>().join("\n\n");
         Look {
             mood,
+            talk: crate::figure::Talk::None,
+            reached: true,
             hears: self.computer.is_none(),
             number: None,
             line: self.line.is_some(),
