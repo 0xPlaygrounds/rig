@@ -44,7 +44,10 @@ const CALLS = [
 /** What is wrong, or null. */
 export function wrong() {
   for (const [source, wanted] of Object.entries(MARKS)) if (drawn(source) !== wanted) return `${JSON.stringify(source)} is ${drawn(source)}, not ${wanted}`
-  for (const [tool, args, wanted] of CALLS) if (called(tool, args) !== wanted) return `${tool} ${args} is ${called(tool, args)}, not ${wanted}`
+  for (const [tool, args, wanted] of CALLS) {
+    const { label } = called(tool, args)
+    if (label !== wanted) return `${tool} ${args} is ${label}, not ${wanted}`
+  }
   const long = Array.from({ length: 1203 }, (_, i) => `line ${i}`).join('\n')
   if (drawn(`\`\`\`\n${long}\n\`\`\``).replaceAll(/<\/?(pre|code|div)? ?|>/g, '') !== long) return 'a long block of code is not what it was'
   // Each alone and after each other one, and with an end that fits none of them.

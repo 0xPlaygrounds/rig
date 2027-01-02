@@ -8,7 +8,7 @@ import * as code from './code.js'
 import { cutName, embroider } from './cloth.js'
 import { foxes } from './foxes.js'
 import { INK, fox as foxOn, head, genesOf } from './ink.js'
-import { called, changes, lined, render } from './markdown.js'
+import { called, lined, render } from './markdown.js'
 import { parts } from './parts.js'
 
 code.start(rig.send)
@@ -40,19 +40,17 @@ const draw = {
   notice: ({ text }) => long('thought', text),
   /** One line and a little of its output, until it is opened. All of it is there to be found. */
   tool({ text, call: { tool, arguments: args, status } }) {
+    const { label, given, edits } = called(tool, args)
     const node = row(`tool ${status}`, '')
     // No <button>, as what is in one cannot be selected.
-    const head = row('head', `${ENDED[status] ?? 'how it ended was not understood:'} ${called(tool, args)}`.trim())
+    const head = row('head', `${ENDED[status] ?? 'how it ended was not understood:'} ${label}`.trim())
     const toggle = () => head.setAttribute('aria-expanded', node.classList.toggle('open'))
     for (const [attribute, value] of Object.entries({ role: 'button', tabindex: 0, 'aria-expanded': false })) head.setAttribute(attribute, value)
     head.onclick = () => { if (getSelection().isCollapsed) toggle() }
     head.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle() } }
-    let given = null
-    try { given = JSON.parse(args) } catch { /* shortened */ }
     const command = given?.command
     if (typeof command === 'string' && head.textContent.includes(command)) code.paint(head, 'bash', command, [[head.firstChild, -head.textContent.indexOf(command)]])
     node.append(head)
-    const edits = changes(args)
     if (edits.length) { const box = row('output edits', ''); code.change(box, edits, given.path); node.append(box) }
     const diff = code.unified(text)
     if (diff) { const box = row('output edits', ''); code.change(box, diff); node.append(box); return node }
