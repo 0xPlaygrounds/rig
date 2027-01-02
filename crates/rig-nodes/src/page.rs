@@ -40,6 +40,15 @@ const TARGET: usize = 1024;
 /// pairing, which is shorter.
 const ID: usize = 64;
 
+/// An unfinished reply to one live question, separate from the message line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerDraft {
+    pub question: String,
+    pub text: String,
+    pub choices: Vec<String>,
+}
+
 /// What a page can ask. `target` is a key that it was told. `Companion` has the
 /// fox and the voice talk to that agent.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -76,6 +85,10 @@ pub enum Action {
         text: String,
         #[serde(default)]
         at: Option<usize>,
+    },
+    AnswerDraft {
+        target: String,
+        answer: Option<AnswerDraft>,
     },
     Show {
         target: String,
@@ -121,6 +134,8 @@ pub enum Tell {
         drafts: BTreeMap<String, String>,
         /// Where the caret was in those where it was not at the end.
         carets: BTreeMap<String, usize>,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        answers: BTreeMap<String, AnswerDraft>,
     },
     /// The conversation to show. `first` rows are above `rows`.
     Chat {
@@ -673,12 +688,22 @@ impl Page {
             .or_else(|| self.sessions.iter().find(|s| view.is_in(s))?.why.as_deref())
     }
 
-    /// Whether something was typed for the agent with this key and not sent.
-    pub fn has_draft(&self, key: &str) -> bool {
-        self.desk
-            .all
-            .get(key)
-            .is_some_and(|its| !its.draft.trim().is_empty())
+    /// Whether closing this agent or its whole session would leave a draft behind.
+    pub fn has_draft(&self, key: &str, session: bool) -> bool {
+        let Some((target, _)) = self.listing(key) else {
+            return false;
+        };
+        self.views.iter().any(|view| {
+            (view.key == key
+                || session
+                    && view.target.node == target.node
+                    && view.target.session == target.session)
+                && self
+                    .desk
+                    .all
+                    .get(&view.key)
+                    .is_some_and(|its| its.answer.is_some() || !its.draft.trim().is_empty())
+        })
     }
 
     /// Asks everything anew, as about once a second.
@@ -805,6 +830,10 @@ impl Page {
         self.world = Some(world.clone());
         self.waits = self.pending();
         let all = self.desk.all.iter();
+        let answers = all
+            .clone()
+            .filter_map(|(key, it)| Some((key.clone(), it.answer.clone()?)))
+            .collect();
         let drafts = all.filter(|(_, letters)| !letters.draft.is_empty());
         let carets = drafts
             .clone()
@@ -814,6 +843,7 @@ impl Page {
         let drafts = Tell::Drafts {
             drafts: drafts.collect(),
             carets,
+            answers,
         };
         vec![world, drafts, self.chat()]
     }
@@ -913,6 +943,7 @@ impl Page {
         | Action::Again { target, .. }
         | Action::Dismiss { target, .. }
         | Action::Draft { target, .. }
+        | Action::AnswerDraft { target, .. }
         | Action::Show { target }
         | Action::Stop { target, .. }
         | Action::Place { target, .. }
@@ -937,6 +968,9 @@ impl Page {
             Action::Show { .. } => {
                 self.show(key);
                 self.tidy();
+            }
+            Action::AnswerDraft { answer, .. } => {
+                self.desk.all.entry(key).or_default().answer = answer;
             }
             Action::Draft { text, at, .. } => {
                 let letters = self.desk.all.entry(key).or_default();

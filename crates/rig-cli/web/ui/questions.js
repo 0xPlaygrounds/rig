@@ -13,7 +13,7 @@ export function questions(page) {
       pending = timer = null
       hide()
     }
-    const check = state === 'Waiting' || state === 'Working'
+    const check = state === 'Waiting' || state === 'Working' || !!page.line?.answer
     if (check && current && page.call) {
       if (!polling || !pending && !timer) read()
     } else {
@@ -22,6 +22,10 @@ export function questions(page) {
       hide()
     }
     polling = check
+  }
+  function save(target, line, answer) {
+    line.answer = answer
+    page.send({ t: 'answer_draft', target, answer })
   }
   async function read() {
     if (!current) return
@@ -32,6 +36,8 @@ export function questions(page) {
     try {
       const { question } = await request
       if (request !== pending || target !== page.target) return
+      const line = page.line
+      if (line.answer && line.answer.question !== question?.id) save(target, line, null)
       if (question?.id === shown?.id && question?.allowed === shown?.allowed) return
       hide()
       if (question) display(target, question)
@@ -55,16 +61,24 @@ export function questions(page) {
       return
     }
     const text = document.createElement(question.multiline ? 'textarea' : 'input')
-    text.value = question.initial ?? ''
+    const line = page.line
+    text.value = line.answer?.text ?? question.initial ?? ''
     text.placeholder = 'Your answer'
     const items = []
+    const selected = () => items.filter(item => item.checked).map(item => item.value)
+    panel.oninput = () => {
+      const choices = selected()
+      const changed = text.value !== (question.initial ?? '') || items.some((item, i) => item.checked !== !!question.choices[i].checked)
+      save(target, line, changed ? { question: question.id, text: text.value, choices } : null)
+    }
     let sending = false
     async function answer() {
       if (sending || target !== page.target || shown !== question) return
       sending = true
-      const choices = items.filter(item => item.checked).map(item => item.value)
+      const choices = selected()
       try {
         await page.call(target, { op: 'answer', question: question.id, choices, text: text.value || null })
+        if (line.answer?.question === question.id) save(target, line, null)
         if (shown === question) { hide(); read() }
       } catch (error) {
         if (shown !== question) return
@@ -77,7 +91,7 @@ export function questions(page) {
       const label = document.createElement('label')
       const input = Object.assign(document.createElement('input'), {
         type: question.multiple ? 'checkbox' : 'radio', name: question.id,
-        value: choice.id, checked: choice.checked,
+        value: choice.id, checked: line.answer?.choices.includes(choice.id) ?? choice.checked,
       })
       items.push(input)
       label.append(input, ' ', choice.label)

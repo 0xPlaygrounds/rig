@@ -63,6 +63,10 @@ def check(browser, machine, name, touch=False):
     wait(lambda: any('Read these ' + name in turns[-1] and 'END PICK' in turns[-1]
                      and 'dropped data' in turns[-1] and 'pasted data' in turns[-1] for turns in model.requests))
     pick(dict(name='alone.txt', mimeType='text/plain', buffer=('alone ' + name).encode()))
+    page.keyboard.press('F9')
+    bar = frame.locator('#confirmation')
+    expect(bar).to_contain_text('was not sent')
+    bar.get_by_role('button', name='All right').click()
     expect(frame.locator('#attached button.ready')).to_have_count(1)
     box.press('Enter')
     expect(frame.locator('#attached button')).to_have_count(0)

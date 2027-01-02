@@ -11,7 +11,7 @@ export function controls(page, commands, hear, prefix) {
   let before, acts = 0, made, ending, back, later
   function send(action) {
     if (action.t === 'show') before = page.target
-    if (['show', 'prompt', 'draft'].includes(action.t)) acts++
+    if (['show', 'prompt', 'draft', 'answer_draft'].includes(action.t)) acts++
     rig.send(action)
   }
   function note(text, ...buttons) {
@@ -61,7 +61,9 @@ export function controls(page, commands, hear, prefix) {
     if (!agent) return
     const { target, group, session: name } = agent
     const since = acts
-    const answer = await ask(action, { sure }, target)
+    const fields = { sure }
+    if ((action === 'close' || action === 'end') && page.unsent(agent, action === 'end')) fields.unsent = true
+    const answer = await ask(action, fields, target)
     const again = () => act(action, agent, true)
     if (answer.asks) {
       const { agents, work } = answer.asks

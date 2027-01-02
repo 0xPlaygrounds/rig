@@ -1253,3 +1253,31 @@ fn an_agent_keeps_its_number_and_says_that_it_ended_out_of_sight() {
     assert!(target.is_some_and(|target| page.act(Action::Show { target }, "1".into())));
     assert_eq!(told(&mut page), [(2, false), (3, false), (4, false)]);
 }
+
+#[test]
+fn an_answer_belongs_to_its_question_and_guards_the_whole_session() {
+    let mut page = page();
+    let a = key(&target("a"));
+    let b = key(&target("b"));
+    let reply = AnswerDraft {
+        question: "run:1".into(),
+        text: "half".into(),
+        choices: vec!["pear".into()],
+    };
+    let edit = |answer| Action::AnswerDraft {
+        target: a.clone(),
+        answer,
+    };
+    assert!(page.act(edit(Some(reply.clone())), String::new()));
+    show(&mut page, "b");
+    assert!(page.has_draft(&a, false));
+    assert!(!page.has_draft(&b, false));
+    assert!(page.has_draft(&b, true));
+    let answers = page.all().into_iter().find_map(|tell| match tell {
+        Tell::Drafts { answers, .. } => Some(answers),
+        _ => None,
+    });
+    assert_eq!(answers.as_ref().and_then(|all| all.get(&a)), Some(&reply));
+    assert!(page.act(edit(None), String::new()));
+    assert!(!page.has_draft(&b, true));
+}

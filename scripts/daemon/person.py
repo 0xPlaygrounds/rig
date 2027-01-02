@@ -490,13 +490,13 @@ def person():
     print('PASS a new agent has an empty conversation, and nothing is asked while all rests')
 
     # One closes an agent, and never its session.
-    box().fill('not sent')
-    page.wait_for_timeout(600)
-    command('x')
-    expect(control('Confirmation')).to_contain_text('was not sent')
-    control('Confirmation').get_by_role('button', name='All right', exact=True).click()
-    box().fill('')
-    page.wait_for_timeout(600)
+    for close in ('F9', 'x'):
+        box().fill('not sent')
+        page.keyboard.press('F9') if close == 'F9' else command('x')
+        expect(control('Confirmation')).to_contain_text('was not sent')
+        control('Confirmation').get_by_role('button', name='All right', exact=True).click()
+        expect(box()).to_have_value('not sent')
+        box().fill('')
     for left in (2, 1):
         command('x') if left == 2 else page.keyboard.press('F9')
         wait(lambda: len(roster()[0]['agents']) == left)
