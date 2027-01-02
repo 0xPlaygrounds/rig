@@ -1335,7 +1335,7 @@ fn a_new_page_has_no_file_trays_and_gone_agents_do_not_block_an_end() {
     assert!(page.act(draft("first"), String::new()));
     let before = page.unsent(&a, true);
     assert!(page.act(draft("later"), String::new()));
-    page.ended(&before);
+    page.forget(&before);
     assert_eq!(drafts(&mut page), ["later"]);
     page.listed("n", Ok(listed(&["a"])));
     assert_eq!(drafts(&mut page), ["later"]);

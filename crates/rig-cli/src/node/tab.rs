@@ -950,7 +950,7 @@ async fn once(tab: &Tab, headers: &HeaderMap, called: Called) -> Result<Value, S
                         json!(drafts.iter().map(describe).collect::<Vec<_>>().join("; "));
                 } else if data.pointer("/ok/taken") == Some(&Value::Bool(true)) {
                     let mut inner = tab.lock();
-                    inner.page.ended(&drafts);
+                    inner.page.forget(&drafts);
                     inner.keep();
                 }
             }
