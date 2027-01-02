@@ -19,6 +19,7 @@ fn stream_cost() {
     for rows in [100, 10_000, 50_000] {
         for count in [1, 20] {
             let mut world = World::new();
+            world.init_resource::<files::Files>();
             let mut agents = Vec::new();
             for _ in 0..count {
                 let messages = (0..rows).map(|i| {
@@ -195,6 +196,7 @@ fn cached_rows_match_full_rendering() {
 #[test]
 fn a_streamed_piece_keeps_the_existing_history() {
     let mut world = World::new();
+    world.init_resource::<files::Files>();
     let conversation = Conversation(Saved::from_messages([Message::user("first")]));
     let agent = spawn_root(
         &mut world,
