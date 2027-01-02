@@ -228,6 +228,10 @@ fn the_kernel_alone_runs_its_own_checks() {
 /// The browser build of a wasm example runs when its package changes.
 #[test]
 fn the_browser_builds_run_for_their_packages() {
+    let nodes = planned(&["crates/rig-nodes/src/lib.rs"]);
+    assert!(nodes.contains_key("wasm-rig-nodes"));
+    assert!(nodes.contains_key("guard-each-feature"));
+    assert!(planned(&["crates/rig-ink/src/lib.rs"]).contains_key("wasm-rig-ink"));
     let candle = planned(&["examples/candle_wasm_chat/src/lib.rs"]);
     assert!(candle.contains_key("wasm-candle_wasm_chat"));
     assert!(
