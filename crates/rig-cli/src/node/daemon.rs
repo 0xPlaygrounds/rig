@@ -351,6 +351,24 @@ impl Desk {
             }
             req.op = *op;
         }
+        // Attribute scripted input at the receiver using the authenticated pairing.
+        if let Op::Submit {
+            from: rig_nodes::Origin::Program { name },
+            ..
+        } = &mut req.op
+            && name == "rig node json"
+        {
+            let source = if peer == self.node.id() {
+                self.node.name()
+            } else {
+                let Some((_, source)) = self.node.peers().into_iter().find(|(id, _)| *id == peer)
+                else {
+                    return Ok(Reply::Rejected(Reject::Denied));
+                };
+                source
+            };
+            *name = format!("rig node json from {source}");
+        }
         let (tx, rx) = oneshot::channel();
         if queue.try_send((peer, req, tx)).is_err() {
             return Ok(Reply::Rejected(Reject::Busy));
