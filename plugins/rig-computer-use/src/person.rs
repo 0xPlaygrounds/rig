@@ -71,11 +71,13 @@ impl Person {
     }
 
     /// Has `asks` ask the system for an answer, which [`answer`](Self::answer) is then told.
+    #[cfg(any(test, target_os = "linux"))]
     pub fn ask_by(&self, asks: impl Fn() + Send + Sync + 'static) {
         self.asks.set(Box::new(asks)).ok();
     }
 
     /// The system answered.
+    #[cfg(any(test, target_os = "linux"))]
     pub fn answer(&self) {
         let mut heard = lock(&self.heard);
         heard.answers = heard.answers.wrapping_add(1);
