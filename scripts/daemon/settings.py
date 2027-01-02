@@ -42,6 +42,24 @@ def scenario():
     assert fields(changed)['retry','max_retries']['value']==6
     assert form['revision']!=changed['revision']
     print('PASS paired settings:',len(form['sections']),'tables,',len(data),'fields; revision and redaction')
+    key=['retry','max_retries']
+    update=lambda revision,value:call('set',path=key,revision=revision,value=value)
+    assert update(form['revision'],5)['error']['why']=='conflict'
+    assert update(changed['revision'],-1)['error']['why']=='invalid'
+    assert call('set',path=['page','tool_approvals'],value=True,revision=changed['revision'])['error']['why']=='invalid'
+    assert path.read_text()==before.replace('max_retries=7','max_retries=6')
+    edited=update(changed['revision'],3)['ok']
+    assert path.read_text()==before.replace('max_retries=7','max_retries=3')
+    assert edited['undo'] and edited['history'][-1]['path']==key
+    restored=call('undo',revision=edited['revision'])['ok']
+    assert fields(restored)[tuple(key)]['value']==6
+    assert path.read_text()==before.replace('max_retries=7','max_retries=6')
+    reset=call('reset',revision=restored['revision'],path=key)['ok']
+    assert 'value' not in fields(reset)[tuple(key)] and fields(reset)[tuple(key)]['default']==4
+    path.write_text(before)
+    assert call('undo',revision=reset['revision'])['error']['why']=='conflict'
+    assert path.read_text()==before
+    print('PASS validated edit, comments, stale edit, undo, reset and external conflict')
     run('stop',session['id'],'--yes')
     wait(lambda:not run('list'))
 

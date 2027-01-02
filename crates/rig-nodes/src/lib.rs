@@ -180,6 +180,27 @@ pub struct Birth {
     pub folder: String,
 }
 
+/// One settings change against the revision returned by this session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SettingsEdit {
+    Set {
+        revision: String,
+        path: Vec<String>,
+        value: serde_json::Value,
+    },
+    Reset {
+        revision: String,
+        path: Vec<String>,
+    },
+    Undo {
+        revision: String,
+    },
+}
+
+/// The owner can apply a revision-checked edit outside the agent loop.
+pub const SETTINGS_EDIT: u64 = 8192;
+
 /// Retry a command with the same ID and identical arguments. It is done once
 /// for each peer and target.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +212,12 @@ pub enum Op {
         incarnation: String,
         id: String,
         command: SessionCommand,
+    },
+    EditSettings {
+        incarnation: String,
+        id: String,
+        page: String,
+        edit: SettingsEdit,
     },
     /// The running plugins' settings. A known revision asks only for a change.
     Settings {
@@ -304,6 +331,7 @@ impl Op {
         !matches!(
             self,
             Self::Submit { .. }
+                | Self::EditSettings { .. }
                 | Self::Cancel { .. }
                 | Self::Start { .. }
                 | Self::Stop { .. }
