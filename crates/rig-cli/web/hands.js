@@ -427,7 +427,11 @@ await check('another page of the same browser reaches nothing', async () => {
 })
 
 await rig('long')
-await check('a long chat begins at its end', () => until('the last answer is in sight', () => sees('mark499e')))
+await check('a long chat begins at its end', () => until('the last answer is at the lower edge', () => tab.inner(() => {
+  const [log, last] = [document.getElementById('log'), document.querySelector('.chat:not([hidden])').lastElementChild]
+  const [edge, { top, bottom }] = [log.getBoundingClientRect(), last.getBoundingClientRect()]
+  return last.textContent.includes('mark499e') && top < edge.bottom && bottom <= edge.bottom + 1 && bottom > edge.bottom - 60
+})))
 await check('two long answers are shown whole, both asked for at once', async () => {
   const buttons = () => tab.inner(() => document.querySelectorAll('.whole').length)
   await until('both are there', async () => await buttons() === 2)
