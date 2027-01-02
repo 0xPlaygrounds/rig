@@ -612,8 +612,12 @@ fn pick_survives_a_missing_target() {
         session: "gone".into(),
         agent: "gone".into(),
     };
-    choice.pick(gone.clone());
-    assert_eq!(choice.now(), Some(gone));
+    choice.pick(gone.clone(), "gone".into());
+    let mut page = Page::default();
+    choice.tell_page(&mut page);
+    assert!(page.all().iter().any(
+        |tell| matches!(tell, Tell::World{companion: Some(it),..} if *it == Page::key_of(&gone))
+    ));
 }
 
 /// Lets a tab in, and gives its token.
