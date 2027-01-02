@@ -194,7 +194,7 @@ fn measure() {
         ("rs", "src/node/daemon.rs"),
         ("js", "web/ui/app.js"),
         ("css", "web/ui/style.css"),
-        ("lock", "../../Cargo.lock"),
+        ("Cargo.lock", "../../Cargo.lock"),
         ("py", "../../scripts/daemon/person.py"),
     ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
