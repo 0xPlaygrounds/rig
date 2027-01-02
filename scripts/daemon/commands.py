@@ -203,7 +203,7 @@ def types(machine, run, session, agent):
             tab = frame.locator(f'#agents button[title^="{machine.name} /"]').filter(has_text='billing api')
             tab.click(timeout=20000)
             line = frame.locator('#line textarea:visible')
-            files = frame.locator('#files > div')
+            files = frame.locator('#paths > div')
             line.press_sequentially('see @ink')
             expect(files).to_have_text(['src/ink.rs'], timeout=10000)
             page.keyboard.press('Enter')

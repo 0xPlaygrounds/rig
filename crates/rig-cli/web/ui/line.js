@@ -25,7 +25,7 @@ export const line = page => {
   const ask = (request, whose = page.target) => (page.call ?? rig.call)(whose, request)
 
   // --- files after @
-  const list = Object.assign(document.createElement('div'), { id: 'files' })
+  const list = Object.assign(document.createElement('div'), { id: 'paths' })
   list.setAttribute('role', 'listbox')
   list.setAttribute('aria-label', 'Files')
   let [items, chosen, shut, asked, start] = [[], 0, null, 0, 0]
@@ -69,27 +69,41 @@ export const line = page => {
   page.$('composer').addEventListener('focusout', () => setTimeout(() => { if (items.length && document.activeElement !== page.line) close() }))
 
   // --- what was written before, and the keys
-  let [keys, before, known] = [{}, [], null]
-  /** By agent, as those of another machine have another project. */
-  async function learn() {
+  /** By agent, as those of another machine have another project: what was told, and when it was asked. */
+  const known = new Map()
+  /** The keys that were told last. They are the same person's until the next agent's are known. */
+  let keys = {}
+  const before = () => known.get(page.target)?.before ?? []
+  /** Asks what this agent's session knows, unless that was done a moment ago. */
+  function learn() {
     const { target } = page
-    if (target === null || target === known) return
-    known = target
-    ;[keys, before, walk] = [{}, [], null]
-    try {
-      const told = await ask({ op: 'writing' }, target)
-      if (page.target === target) [keys, before] = [told.keys ?? {}, told.before ?? []]
-    } catch { /* A session of an older build. What was said in this conversation is there all the same. */ }
+    const its = known.get(target)
+    if (target === null || its && Date.now() - its.asked < 30_000) return its?.comes
+    const now = { before: its?.before, keys: its?.keys, asked: Date.now() }
+    known.set(target, now)
+    now.comes = ask({ op: 'writing' }, target).then(
+      told => { [now.before, now.keys] = [told.before ?? [], told.keys ?? {}]; if (page.target === target) keys = now.keys },
+      // A session of an older build. What was said in this conversation is there all the same.
+      () => { now.before ??= [] })
+    if (now.keys) keys = now.keys
+    return now.comes
   }
   /** Where the person is in it, and what they had written. */
   let walk = null
   const written = () => {
     const here = page.rows.filter(({ kind, by }) => kind === 'user' && !by).map(({ text }) => text)
-    const all = [...before, ...here]
+    const all = [...before(), ...here]
     return all.filter((text, i) => all.lastIndexOf(text) === i)
   }
   function go(by) {
     const box = page.line
+    const { target } = page
+    // One who is quicker than the answer gets it as it comes, unless they wrote something meanwhile.
+    if (!known.get(target)?.before) {
+      const text = box.value
+      Promise.resolve(learn()).then(() => { if (page.target === target && page.line.value === text) go(by) })
+      return
+    }
     const all = walk && walk.shows === box.value ? walk.all : written()
     if (!walk || walk.shows !== box.value) walk = { all, at: 0, own: box.value, shows: box.value }
     const at = back(all, walk.at, by)
@@ -141,7 +155,7 @@ export const line = page => {
     mark() {
       // Where the caret is matters when the person comes back.
       if (page.target !== last[0]) leave()
-      if (page.target !== last[0]) { last = [page.target, last[0]]; close() }
+      if (page.target !== last[0]) { last = [page.target, last[0]]; walk = null; close(); keys = known.get(page.target)?.keys ?? keys }
       learn()
     },
     key(event, box) {

@@ -47,7 +47,10 @@ class Model(BaseHTTPRequestHandler):
         finish = 'stop'
         message = {'role': 'assistant', 'content': 'Answered ' + turns[-1]}
         tool = None
-        if 'PleaseRun' in turns[-1]:
+        if turns[-1].endswith('PleaseHelp'):
+            # A helper that runs the held command.
+            tool = ('task', {'description': 'reads the roof plan', 'prompt': 'PleaseRun this'})
+        elif 'PleaseRun' in turns[-1]:
             tool = ('shell', {'command':COMMAND})
         elif turns[-1] in desktops:
             tool = ('virtual_desktop',desktops[turns[-1]])
