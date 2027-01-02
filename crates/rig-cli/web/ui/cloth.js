@@ -22,6 +22,7 @@ const THREADS = {
 }
 const LOOK = document.documentElement.dataset.look === 'ink' ? 'ink' : 'cloth'
 const [BONE, GOLD, COPPER, SHADE, BLACK] = THREADS[LOOK];
+const [DIM, MID] = LOOK === 'ink' ? ['#2c2e35', '#6a6e79'] : ['#443627', '#79684e'];
 const SIGNS = [-1, 1];
 
 // Work a symmetric motif from one quadrant. Return no ink to expose the ground.
@@ -88,7 +89,7 @@ function plait(put, length, s) {
 
 function fret(put, length, s) {
   hem(put, length, s, (dot, d, middle, kind) => {
-    dot(1, '#443627');
+    dot(1, DIM);
     if (d === 0) dot(3, BONE);
     if (d === 1) dot(2, s.a);
     if (middle) { dot(3, s.b); dot(4, SHADE); }
@@ -176,7 +177,7 @@ function vine(put, length, s) {
 function wave(put, length, s) {
   hem(put, length, s, (dot, d, middle, kind) => {
     const step = Math.min(s.finish === 1 ? 3 : 2, d);
-    dot(2 + step, '#79684e');
+    dot(2 + step, MID);
     if (!d) dot(4, GOLD);
     if (middle) dot(2, COPPER);
     if (kind === 0 && d === 1) dot(2, BONE);
@@ -249,9 +250,9 @@ function lozenges(put, length, s) {
 
 function teeth(put, length, s) {
   hem(put, length, s, (dot, d, middle, kind, x) => {
-    if (x % 2 === 0) dot(1, '#443b30');
+    if (x % 2 === 0) dot(1, DIM);
     if (!d) { dot(2, s.a); dot(3, BONE); }
-    if (d === 1) dot(2, '#7c6952');
+    if (d === 1) dot(2, MID);
     if (middle) dot(3, s.b);
     if (s.finish === 1 && middle) dot(2, SHADE);
     if (s.finish === 2 && d === 1) dot(4, s.b);
