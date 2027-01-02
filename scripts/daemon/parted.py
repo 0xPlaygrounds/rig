@@ -75,6 +75,7 @@ try:
     check('its session ends, and she says so', says('Cedar on bravo has ended. Tap me to talk to', 90), seen()[-3:])
     check('and who the next one is', 'talk to agent in ' in seen()[-1]['said'] and seen()[-1]['said'].endswith(' here.'), seen()[-1])
     check('the pick is as it was', a.ask({'pick': True})['target'] == old, a.ask({'pick': True}))
+    time.sleep(3)
     sp.run(['grim', '-s', '2', '-g', '700,420 580x300', 'target/parted.png'], check=True)
     tap()
     check('a tap turns to the one here', until(lambda: a.ask({'pick': True})['target']['session'] == here['id']), a.ask({'pick': True}))
