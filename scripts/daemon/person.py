@@ -261,7 +261,7 @@ def picks(first):
     frame().locator('#talk').click()
     wait(lambda: pick()['target']['session'] == third['id'], 10)
     ends(1)
-    expect(frame().locator('#nodes')).to_contain_text(gone, timeout=15000)
+    expect(frame().locator('#agents [data-state=Unknown]').filter(has_text='(fox)')).to_contain_text('no longer there', timeout=15000)
     page.wait_for_timeout(5000)
     assert pick()['target']['session'] == third['id'], pick()
     print('PASS a pick that the person made stays')
