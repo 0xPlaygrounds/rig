@@ -195,7 +195,7 @@ impl Desk {
         .await
     }
 
-    async fn dispatch(&self, peer: String, req: Request) -> Result<Reply> {
+    async fn dispatch(&self, peer: String, mut req: Request) -> Result<Reply> {
         ensure!(req.target.node == self.node.id(), "wrong node");
         if matches!(req.op, Op::Start { .. } | Op::Sessions)
             && (!req.target.session.is_empty() || !req.target.agent.is_empty())
@@ -213,10 +213,26 @@ impl Desk {
             .lock()
             .await
             .get(&req.target.session)
-            .map(|o| o.queue.clone());
-        let Some(queue) = queue else {
+            .map(|o| (o.row.incarnation.clone(), o.queue.clone()));
+        let Some((current, queue)) = queue else {
             return Ok(Reply::Rejected(Reject::Missing));
         };
+        if let Op::Attached { incarnation, op } = req.op {
+            if incarnation != current {
+                return Ok(Reply::Rejected(Reject::Stale));
+            }
+            if !matches!(
+                *op,
+                Op::Read { .. }
+                    | Op::Older { .. }
+                    | Op::Whole { .. }
+                    | Op::Submit { .. }
+                    | Op::Cancel { .. }
+            ) {
+                return Ok(Reply::Rejected(Reject::Invalid));
+            }
+            req.op = *op;
+        }
         let (tx, rx) = oneshot::channel();
         if queue.try_send((peer, req, tx)).is_err() {
             return Ok(Reply::Rejected(Reject::Busy));

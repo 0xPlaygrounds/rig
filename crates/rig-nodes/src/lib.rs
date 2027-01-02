@@ -54,6 +54,11 @@ pub struct Cursor {
 #[serde(deny_unknown_fields)]
 pub enum Op {
     Sessions,
+    /// Route a conversation operation only to this live session incarnation.
+    Attached {
+        incarnation: String,
+        op: Box<Op>,
+    },
     Start {
         id: String,
         folder: String,
@@ -108,6 +113,12 @@ pub enum Op {
 impl Op {
     /// Whether it only asks, and changes nothing.
     pub fn reads(&self) -> bool {
+        if let Self::Attached { op, .. } = self {
+            return matches!(
+                **op,
+                Self::Read { .. } | Self::Older { .. } | Self::Whole { .. }
+            );
+        }
         !matches!(
             self,
             Self::Submit { .. }

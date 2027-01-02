@@ -51,6 +51,14 @@ Turn the plugin on there too. Pairing works even before the first session:
 command, change your files and use your logins, without asking. Pair only machines
 that are yours.
 
+`rig node attach --node MACHINE` lists that machine's live sessions. Choose a
+number or append a session ID or quoted name and, optionally, an agent ID.
+With no agent ID the first agent opens. This is a conversation view, not a
+remote shell. Enter sends a message, Tab queues it, Ctrl-X with an empty draft
+cancels the displayed turn and Esc detaches. PgUp and PgDn scroll the received
+rows. Reattach to see work completed while away. A lost receipt is not retried.
+If the owner changed or the machines paired anew, attach again.
+
 `rig node status` lists them. `rig node unpair <name>` takes one out, also while no
 Rig runs. From then on neither reaches the other. What an agent has begun for it
 goes on. What still waited is dropped at once, or when Rig starts again. What you

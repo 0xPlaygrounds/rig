@@ -113,12 +113,22 @@ def crossing():
             box.fill(label)
             box.press('Enter')
             continue
+        if target[0]==peer:
+            (b.home/'sessions'/s['id']/'name').write_text('project bravo')
+            stale={'Attached':dict(incarnation='not-current',op={'Submit':dict(id='stale',text='wrong',queue=False,**{'from':'person'})})}
+            assert cli(stale,*target)=={'Rejected':'Stale'}
+            remote_view=Terminal(a,a.work,'node','attach','--node','bravo','project bravo',target[2])
+            remote_view.until(b'Connected')
+            remote_view.send(label.encode()+b'\r')
+            remote_view.until(b'Saved')
+            continue
         else:
             answer=cli({'Submit':dict(id='turn',text=label,queue=False,**{'from':'person'})},*target)
         print(label,answer)
         assert 'Accepted' in answer
     wait(lambda:all((w/'began').exists() for *_,w in owners))
     print('PASS four shell calls in progress')
+    assert remote_view.close()
     b.proc.kill()
     assert b.proc.wait(5)==-9
     b.start()
@@ -170,6 +180,10 @@ def crossing():
         rows=cli({'Read':{'after':None}},*target)['Snapshot']['rows']
         assert [r['text'] for r in rows if r['kind']=='agent']==['Answered '+label]
     print('PASS changed UDP port, same pairing and remote owners')
+    remote_view=Terminal(a,a.work,'node','attach','--node','bravo','project bravo')
+    remote_view.until(b'Answered PleaseRun-bravo-terminal')
+    assert remote_view.close()
+    print('PASS paired terminal sent by name, detached during shell, returned after restart and UDP change')
     initial=a.ask({'pick':True})
     assert initial['revision']==1 and initial['target']['node']=='local'
     remote=next(target for _,target,*_ in owners if target[0]==peer)
