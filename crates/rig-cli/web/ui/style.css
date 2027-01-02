@@ -296,12 +296,16 @@ pre, code, .tool { font-variant-ligatures: none; }
   #line { align-items: flex-end; padding-right: 0; gap: 0; }
   #line > span { padding: var(--inside) 1ch var(--inside) 0; align-self: flex-start; }
   #line textarea { box-sizing: border-box; padding: var(--inside) 0; }
-  #line button { min-width: 48px; height: var(--thumb); }
+  #line button { min-width: 48px; height: var(--thumb); font-size: 1.3em; }
   #send { display: block; color: var(--warm); font-weight: 700; }
   #status { height: var(--thumb); align-items: center; padding-right: 0; }
   #status button { height: var(--thumb); padding: 0 1ch; margin: 0 -1ch; }
-  #status #menu { width: 48px; margin: 0; text-decoration: none; }
+  #status #menu { width: 48px; margin: 0; text-decoration: none; font-size: 1.3em; }
   #kin button { height: 36px; }
+  .session-question { display: flex; flex-wrap: wrap; }
+  .session-question > * { flex: 1 0 100%; }
+  .session-question > :is(input, textarea) { flex: 1; width: auto; }
+  .session-question > button { flex: none; }
   #agents, #kin { max-height: calc(2 * var(--thumb)); }
   #agents button { height: var(--thumb); }
   #paths { max-height: min(calc(6 * var(--thumb)), 45vh); }
@@ -312,5 +316,8 @@ pre, code, .tool { font-variant-ligatures: none; }
   #list div { padding-block: 10px; }
   #corner button, #corner select, #launch input { min-height: var(--thumb); }
 }
-/* With a keyboard over the other half. Whom one writes to stays in sight, and the helpers only if one of them is that. */
-@media (any-pointer: coarse) and (max-height: 360px) { #kin:has(> :first-child[aria-current=true]) { display: none; } }
+/* With a keyboard over the other half. Whom one writes to stays in sight, and the helpers only if one of them is that.
+   Who writes in a field above the line needs no line. */
+@media (any-pointer: coarse) and (max-height: 360px) {
+  #kin:has(> :first-child[aria-current=true]), #composer:has(.over :focus) #line { display: none; }
+}

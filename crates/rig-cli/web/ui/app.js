@@ -485,6 +485,8 @@ $('send').onclick = () => {
 }
 $('talk').onclick = () => rig.send({ t: 'companion', target })
 /** Chromium lets no frame take the keys before the window gave them to it. Then they are for the message box, unless something else has them. */
+// The keyboard on the screen takes half of the page. Where one writes stays in sight.
+addEventListener('resize', () => { const has = document.activeElement; if (has?.matches('input, textarea')) has.scrollIntoView({ block: 'nearest' }) })
 addEventListener('focus', () => { if (document.activeElement === document.body) toLine() })
 // A click in the conversation takes the keys from the box, so that one can select and copy, and so does a finger on a name. What is typed or pasted next is a message again.
 addEventListener('keydown', event => {

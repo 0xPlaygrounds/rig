@@ -83,14 +83,30 @@ def asked(what):
     return opens
 
 
+def answers(page):
+    """The keyboard comes as the field is tapped, and the page is half as high only then."""
+    high = page.viewport_size['height']
+    page.set_viewport_size({'width': 1000, 'height': 560})
+    asked('asks')(page)
+    page.locator('.session-question input:not([type])').tap()
+    page.set_viewport_size({'width': 1000, 'height': high})
+    page.wait_for_timeout(200)
+    for what in (page.locator('.session-question input:not([type])'), page.locator('.session-question button')):
+        box = what.bounding_box()
+        seen = page.evaluate('([x, y]) => document.elementFromPoint(x, y)?.closest(".session-question") !== null', [box['x'] + box['width'] / 2, box['y'] + box['height'] / 2])
+        assert seen, 'what one answers with is out of sight'
+
+
 def attached(page):
-    page.locator('#line input[type=file], input[type=file]').first.set_input_files([{'name': name, 'mimeType': 'text/plain', 'buffer': b'x'} for name in ('plan.txt', 'seeds.txt')])
+    with page.expect_file_chooser() as chooser:
+        page.get_by_role('button', name='Attach files').tap()
+    chooser.value.set_files([{'name': name, 'mimeType': 'text/plain', 'buffer': b'x'} for name in ('plan.txt', 'seeds.txt')])
 
 
 VIEWS = {
     'talk': lambda page: None, 'long': types('A long thought that goes on. ' * 12), 'slash': types('/'), 'files': types('see @part'), 'help': types('/help\n'), 'attached': attached,
     'menu': menu(None), 'start': menu('new session'), 'agent': menu('new agent'), 'choose': menu('choose an agent'), 'rename': menu('rename'), 'model': menu('choose the model'), 'end': menu('end the whole'),
-    'foxes': menu('foxes'), 'settings': menu('settings'), 'question': asked('asks'), 'picker': asked('picks'),
+    'foxes': menu('foxes'), 'settings': menu('settings'), 'question': asked('asks'), 'answer': answers, 'picker': asked('picks'),
 }
 serve = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(UI))
 http.server.SimpleHTTPRequestHandler.log_message = lambda *_: None
