@@ -1,5 +1,8 @@
 //! One outgoing connection from the session. Losing it never ends the app.
+mod background;
+mod commands;
 mod settings;
+mod work;
 use super::*;
 use rig_nodes::{PairedNode, SessionRow};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -163,6 +166,8 @@ pub(super) fn install(app: &mut App) {
             commands.trigger(Exit(ExitReason::Quit));
         }
     });
+    background::install(app);
+    let actions = commands::install(app);
     let (wish, wishes) = std::sync::mpsc::channel::<Wish>();
     let wishes = Mutex::new(wishes);
     let (closing, closes) = std::sync::mpsc::channel::<Close>();
@@ -227,7 +232,7 @@ pub(super) fn install(app: &mut App) {
                 writeln!(
                     reader.get_mut(),
                     "{}",
-                    serde_json::json!({"owner":row,"about":true,"continues":true,"closes":true,"settings":true,"protocol":1})
+                    serde_json::json!({"owner":row,"about":true,"continues":true,"closes":true,"settings":true,"commands":1 | 64,"protocol":1})
                 )?;
                 loop {
                     let mut line = String::new();
@@ -244,7 +249,21 @@ pub(super) fn install(app: &mut App) {
                             .flatten()
                             .is_some_and(|v| v.contains(&sender))
                     };
-                    let reply = if let Op::Settings {
+                    let reply = if let Op::Command {
+                        incarnation: expected,
+                        id,
+                        command,
+                    } = request.op
+                    {
+                        if expected != incarnation
+                            || request.target.session != session
+                            || request.target.node != node
+                        {
+                            Reply::Rejected(Reject::Stale)
+                        } else {
+                            actions.ask(&wake, peer, request.target.agent, id, command)
+                        }
+                    } else if let Op::Settings {
                         incarnation: expected,
                         revision,
                     } = &request.op

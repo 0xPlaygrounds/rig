@@ -195,3 +195,13 @@ pre, code, .tool { font-variant-ligatures: none; }
 #stage > #pinned { position: absolute; left: var(--edge); right: var(--edge); height: var(--row); padding: 0 1ch; background: var(--band); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; user-select: none; }
 #pinned::before { content: "› "; color: var(--grey); }
 #pinned::after { content: attr(data-prompt); font-weight: 700; }
+
+.session-command { display: grid; grid-template-columns: 1fr auto auto; gap: 1ch; padding: 1ch var(--edge); }
+.session-command input { min-width: 0; color: var(--warm); }
+.session-command .reply { grid-column: 1 / -1; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Running work */
+.tool .progress, .tool .ended { color: var(--text); }
+.tool .printing { max-height: calc(6 * var(--row)); overflow: auto; white-space: pre-wrap; display: flex; flex-direction: column-reverse; }
+.tool.open .printing { max-height: none; }
+.background { white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto; color: var(--grey); max-height: calc(5 * var(--row)); }
