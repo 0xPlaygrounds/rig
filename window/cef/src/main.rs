@@ -365,11 +365,29 @@ wrap_window_delegate! {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
             Size { width: 1280, height: 800 }
         }
+
+        fn minimum_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 360, height: 240 }
+        }
     }
 
     impl PanelDelegate {}
 
     impl WindowDelegate {
+        // The binding answers no for what is left out, and a desktop that tiles lets a window
+        // of a fixed size float.
+        fn can_resize(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+
+        fn can_maximize(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+
+        fn can_minimize(&self, _window: Option<&mut Window>) -> i32 {
+            1
+        }
+
         fn on_window_created(&self, window: Option<&mut Window>) {
             let view = self.view.borrow();
             let (Some(window), Some(view)) = (window, view.as_ref()) else { return };
