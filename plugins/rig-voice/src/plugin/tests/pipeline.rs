@@ -554,6 +554,8 @@ fn configured_speed_is_sent_to_the_speech_service() {
         let body: Value = serde_json::from_str(body).expect("a body");
         let got = body.get("speed").and_then(Value::as_f64).expect("a speed");
         assert!((got - sent).abs() < 1e-6, "{name}: {got}");
+        let rate = body.get("sample_rate").and_then(Value::as_u64);
+        assert_eq!(rate, Some(24_000), "Piper has another of its own");
     }
 }
 

@@ -325,10 +325,11 @@ pub(crate) fn open(world: &mut World, me: Entity, settings: &VoiceSettings) -> R
         tts: speaks
             .client
             .audio_generation(speaks.or("model", &tts.model, GPT_4O_MINI_TTS)?),
-        voice: (
-            speaks.or("voice", &tts.voice, voice)?,
-            tts.speed.unwrap_or(1.0),
-        ),
+        voice: Manner {
+            voice: speaks.or("voice", &tts.voice, voice)?,
+            speed: tts.speed.unwrap_or(1.0),
+            own: !speaks.openai,
+        },
         hears: hears.named("speech to text"),
         speaks: speaks.named("text to speech"),
         devices: world.resource::<Devices>().clone(),
@@ -687,8 +688,7 @@ struct Worker {
     wanted: Arc<Mutex<Option<u32>>>,
     stt: Model<Transcriptions>,
     tts: Model<Speech>,
-    /// By name, and how fast.
-    voice: (String, f32),
+    voice: Manner,
     /// The two services, for a failure.
     hears: String,
     speaks: String,
@@ -849,6 +849,27 @@ fn transcribe(
     .boxed_local()
 }
 
+/// How a text is spoken.
+#[derive(Clone)]
+struct Manner {
+    voice: String,
+    speed: f32,
+    /// On another server than OpenAI's.
+    own: bool,
+}
+
+impl Manner {
+    /// Raw audio does not say its rate, and a model of somebody's own can have another than
+    /// [`RATE`], so that server is asked for this one. Who does not know the wish ignores it.
+    fn says(&self, text: impl Into<String>) -> AudioGenerationRequest {
+        let rate = self.own.then(|| serde_json::json!({ "sample_rate": RATE }));
+        AudioGenerationRequest::new(text, &self.voice)
+            .speed(self.speed)
+            .format(AudioEncoding::Pcm)
+            .additional_params(rate)
+    }
+}
+
 /// How the failure of `service` is reported.
 fn failure(service: &str, why: &dyn std::fmt::Display) -> String {
     format!("{service} failed: {why}. Check that table and that its server runs")
@@ -859,7 +880,7 @@ fn failure(service: &str, why: &dyn std::fmt::Display) -> String {
 /// while it still plays. Dropping this silences it.
 async fn speak<D: Borrow<Device>>(
     tts: Model<Speech>,
-    (voice, speed): (String, f32),
+    manner: Manner,
     service: String,
     open: impl FnOnce() -> Result<D, String>,
     mut texts: UnboundedReceiver<String>,
@@ -876,9 +897,7 @@ async fn speak<D: Borrow<Device>>(
     loop {
         if let Some(Some(text)) = texts.next().now_or_never() {
             silent = false;
-            let request = AudioGenerationRequest::new(text, &voice)
-                .speed(speed)
-                .format(AudioEncoding::Pcm);
+            let request = manner.says(text);
             let mut audio = tts.stream(request).map_err(|error| failed(&error))?;
             let mut held = VecDeque::<u8>::new();
             loop {
