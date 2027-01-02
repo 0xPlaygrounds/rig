@@ -1,4 +1,4 @@
-// The needlework: a border of its own for each session, the name, and the fox. The
+// The needlework: a border of its own for each session, the name. The
 // borders and the strokes of the letters come from szczja (MIT), whose files
 // these were. Everything is counted in stitches, and drawn once.
 
@@ -15,7 +15,8 @@ function stream(seed) {
 
 // --- borders. Each pattern works one straight edge; v counts inwards from the selvedge.
 
-const BONE = '#e8e2d2', GOLD = '#dcba67', COPPER = '#c5824f', SHADE = '#69503a', BLACK = '#050404';
+/** The threads, from the lightest: the border is hers too, and has no color. */
+const [BONE, GOLD, COPPER, SHADE, MID, DIM, BLACK] = ['#ffffff', '#c9ccd4', '#7d818c', '#3a3d45', '#6a6e79', '#2c2e35', '#000000'];
 const SIGNS = [-1, 1];
 
 // Work a symmetric motif from one quadrant. Return no ink to expose the ground.
@@ -82,7 +83,7 @@ function plait(put, length, s) {
 
 function fret(put, length, s) {
   hem(put, length, s, (dot, d, middle, kind) => {
-    dot(1, '#443627');
+    dot(1, DIM);
     if (d === 0) dot(3, BONE);
     if (d === 1) dot(2, s.a);
     if (middle) { dot(3, s.b); dot(4, SHADE); }
@@ -170,7 +171,7 @@ function vine(put, length, s) {
 function wave(put, length, s) {
   hem(put, length, s, (dot, d, middle, kind) => {
     const step = Math.min(s.finish === 1 ? 3 : 2, d);
-    dot(2 + step, '#79684e');
+    dot(2 + step, MID);
     if (!d) dot(4, GOLD);
     if (middle) dot(2, COPPER);
     if (kind === 0 && d === 1) dot(2, BONE);
@@ -243,9 +244,9 @@ function lozenges(put, length, s) {
 
 function teeth(put, length, s) {
   hem(put, length, s, (dot, d, middle, kind, x) => {
-    if (x % 2 === 0) dot(1, '#443b30');
+    if (x % 2 === 0) dot(1, DIM);
     if (!d) { dot(2, s.a); dot(3, BONE); }
-    if (d === 1) dot(2, '#7c6952');
+    if (d === 1) dot(2, MID);
     if (middle) dot(3, s.b);
     if (s.finish === 1 && middle) dot(2, SHADE);
     if (s.finish === 2 && d === 1) dot(4, s.b);
@@ -294,9 +295,7 @@ const patterns = [
 /** Draws the trim (1 to 10) at the size that the canvas has on the page. */
 function border(canvas, seed, family) {
   const [work, depth, device, pitches] = patterns[family - 1] ?? patterns[0];
-  // Use a finer border on phones so the outer stitches don't crowd the controls.
-  const compact = Math.min(canvas.clientWidth, canvas.clientHeight) < 600;
-  const scale = (depth === 7 ? 2 : 1) * (compact ? 1 : 2);
+  const scale = depth === 7 ? 2 : 1;
   // In pixels of the screen, so that it need not be stretched, which would lose stitches.
   const stitch = Math.max(1, Math.round(scale * devicePixelRatio));
   canvas.width = Math.round(canvas.clientWidth * devicePixelRatio);
@@ -339,7 +338,7 @@ function border(canvas, seed, family) {
 export function cutName(canvas) {
   [canvas.width, canvas.height] = [40, 19]
   const pen = canvas.getContext('2d')
-  let ink = GOLD
+  const ink = BONE
   const box = (x, y, w, h) => { pen.fillStyle = ink; pen.fillRect(x, y, w, h) }
   const stroke = (x, y, X, Y, w = 2, h = 2) => {
     const length = Math.max(Math.abs(X - x), Math.abs(Y - y), 1)
@@ -355,37 +354,17 @@ export function cutName(canvas) {
     box(x, 5, 3, 10); stroke(x, 5, x + 6, 1); stroke(x + 6, 1, x + 10, 4); box(x + 9, 4, 3, 2)
     stroke(x, 13, x + 5, 17); stroke(x + 5, 17, x + 10, 14); stem(x + 9, 11, 14); box(x + 4, 6, 1, 8)
   }
-  r(1); ink = BONE; i(19); g(26)
-}
-
-// --- the fox of Rig, as she sits in the corner of the screen
-
-const FOX = `
-.K............K.
-.KRK........KRK.
-.KRPK......KPRK.
-.KRPRKKKKKKRPRK.
-.KRRRRRRRRRRRRK.
-KRRRRRRRRRRRRRRK
-KRRReeRRRReeRRRK
-KRRReeRRRReeRRRK
-KRWWRRRRRRRRWWRK
-.KWWWWRRRRWWWWK.
-..KWWWWnnWWWWK..
-...KKWWWWWWKK...
-.....KKKKKK.....`.trim().split('\n')
-const FUR = { K: '#3a1d10', R: '#e2703a', P: '#ffb096', W: '#fff1dc', n: '#1e100c', e: '#1e100c' }
-
-/** Draws her into `canvas`, one pixel for each of hers. */
-export function drawFox(canvas) {
-  [canvas.width, canvas.height] = [16, FOX.length]
-  const pen = canvas.getContext('2d')
-  const dot = (x, y, ink) => { pen.fillStyle = ink; pen.fillRect(x, y, 1, 1) }
-  FOX.forEach((row, y) => [...row].forEach((part, x) => { if (FUR[part]) dot(x, y, FUR[part]) }))
-  for (const x of [4, 10]) dot(x, 6, '#fff')
+  r(1); i(19); g(26)
+  // An outline, as she is.
+  const { data } = pen.getImageData(0, 0, 40, 19)
+  const is = (x, y) => x >= 0 && y >= 0 && x < 40 && y < 19 && data[(y * 40 + x) * 4 + 3] > 0
+  for (let y = 0; y < 19; y++) for (let x = 0; x < 40; x++) if (is(x, y) && is(x - 1, y) && is(x + 1, y) && is(x, y - 1) && is(x, y + 1)) pen.clearRect(x, y, 1, 1)
 }
 
 // --- the border of a session
+
+/** The number that a session's border and its kit are made from. */
+export const seedOf = id => [...id].reduce((sum, letter) => Math.imul(sum ^ letter.codePointAt(0), 16777619) >>> 0, 2166136261)
 
 /** Embroiders `canvas` for whatever `id` names, always the same. It is drawn once, and again when its size changes. Gives what changes the id. */
 export function embroider(canvas) {
@@ -394,9 +373,11 @@ export function embroider(canvas) {
     const now = `${id} ${canvas.clientWidth} ${canvas.clientHeight} ${devicePixelRatio}`
     if (id === null || now === drawn || !canvas.clientWidth) return
     drawn = now
-    const seed = [...id].reduce((sum, letter) => Math.imul(sum ^ letter.codePointAt(0), 16777619) >>> 0, 2166136261)
+    const seed = seedOf(id)
     border(canvas, seed, seed % 10 + 1)
   }
   new ResizeObserver(sew).observe(canvas)
   return next => { id = next; sew() }
 }
+
+export { stream }

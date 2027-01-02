@@ -368,6 +368,7 @@ impl<'a> World<'a> {
                 state: AgentState::Done,
                 kept: false,
                 tool: None,
+                about: None,
             });
             return Ok(Some(Reply::Agents {
                 session: "session".to_owned(),

@@ -7,19 +7,17 @@
 <script type="module" src="tab.js"></script>
 </head>
 <body>
-<header id="top">
-<b id="here"></b>
-<button id="fresh" type="button" title="Another agent in this session, with the same model and nothing of the conversation" hidden>New agent</button>
-<button id="end" type="button" hidden>End session</button>
-<button id="new" type="button" aria-expanded="false" aria-controls="launch">New session</button>
-<button id="back" type="button" title="Use another page" hidden>⟲</button>
-<form id="launch" hidden>
+<div id="left"></div>
+<div id="corner">
+<div id="bar" role="status" hidden></div>
+<form id="launch" aria-label="New session" hidden>
+<b>New session</b>
 <label>Machine <select id="machine" required></select></label>
 <label>Folder <input id="folder" required placeholder="~/project" autocomplete="off" spellcheck="false"></label>
 <label>Model <select id="model"></select></label>
-<button>Start</button>
+<p><button>Start</button><small>Enter starts · Esc closes</small></p>
 <output id="result"></output>
 </form>
-</header>
-<div id="bar" role="status" hidden></div><div id="left"></div></body>
+<div id="commands" role="dialog" aria-label="Commands" hidden><input id="find" aria-label="Find a command" placeholder="/" autocomplete="off" spellcheck="false"><div id="list" role="listbox"></div><small id="why"></small></div>
+</div></body>
 </html>

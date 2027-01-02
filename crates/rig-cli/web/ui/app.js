@@ -3,7 +3,9 @@
 // that the person did is told to Rig at once, and a replacement is told everything
 // again. ../README.md lists the messages.
 import { boxes } from './boxes.js'
-import { cutName, drawFox, embroider } from './cloth.js'
+import { cutName, embroider, seedOf, stream } from './cloth.js'
+import { foxes } from './foxes.js'
+import { INK, fox as foxOn, head, kitOf } from './ink.js'
 import { called, lined, render } from './markdown.js'
 
 const $ = id => document.getElementById(id)
@@ -203,12 +205,13 @@ sizes.observe(log)
 function grow(node) {
   node.style.height = ''
   if (node.scrollHeight > node.clientHeight) node.style.height = `${node.scrollHeight}px`
+  document.body.classList.toggle('writes', node.value !== '')
 }
 const box = boxes(whose => {
-  const node = Object.assign(document.createElement('textarea'), { rows: 2, ariaLabel: 'Message', hidden: true })
-  node.oninput = () => { box.typed(whose); grow(node) }
+  const node = Object.assign(document.createElement('textarea'), { rows: 1, ariaLabel: 'Message', hidden: true })
+  node.oninput = () => { box.typed(whose); grow(node); recalled = -1 }
   node.onkeydown = event => press(event, whose)
-  $('composer').insertBefore(node, $('acts'))
+  $('line').insertBefore(node, $('send'))
   return node
 }, rig.send)
 /** Has the conversation and the box of the agent in sight take the place of the others. */
@@ -243,25 +246,78 @@ let sewn = null
 function dress() {
   const { group } = agents.find(agent => agent.target === target) ?? {}
   if (group && group !== sewn || sewn === null) sew(sewn = group || 'rig')
+  if (group || !agents.length) largeOne(group)
   const empty = agents.length || target !== null ? target !== null && !opening && !view.first && !view.seen.length && !$('pending').firstChild : told
   document.body.classList.toggle('home', empty)
   $('none').hidden = agents.length > 0 || target !== null
+  $('status').hidden = target === null
   $('composer').hidden = target === null
 }
+/** The colors of a fox: of her line, and of the rest. Which pair it is her genes say. */
+const TONES = [['#ffffff', '#7d818c'], ['#ffffff', '#f08a4b'], ['#c9ccd4', '#7d818c']]
+/** The fox of each session, by its group: bred from its id, or given to it. */
+const given = new Map()
+const bred = new Map()
+const genesFor = group => { if (given.has(group)) return given.get(group); if (!bred.has(group)) bred.set(group, kitOf(INK, stream(seedOf(group) ^ 0x1f0c))); return bred.get(group) }
+/** The one of the session in sight, large where nothing was said yet. */
+let [her, hers] = [null, null]
+function largeOne(group) {
+  const g = group ? genesFor(group) : INK
+  if (g !== hers) { hers = g; her = foxOn($('fox'), g, TONES) }
+}
+$('fox').onpointerdown = () => her?.love()
+/** Her head in the row: awake while her agent works or asks, and in the colors of its place. */
+const heads = new WeakMap()
+function kit(button, { group, state, target: whose }) {
+  const g = group ? genesFor(group) : INK
+  const [awake, here] = [['Working', 'Waiting', 'Starting'].includes(state), whose === target]
+  const now = [g, awake, here]
+  if (heads.get(button)?.every((it, i) => it === now[i])) return
+  heads.set(button, now)
+  head(button.firstChild, g, here ? '#000000' : awake ? '#ffffff' : '#a3a7b1', here ? '#ffffff' : '#101114', awake)
+}
+addEventListener('pointermove', event => { if (document.body.classList.contains('home')) her?.sees(event.clientX, event.clientY) }, { passive: true })
+addEventListener('keydown', event => { if (document.body.classList.contains('home') && $('composer').contains(event.target)) { const at = event.target.getBoundingClientRect(); her?.sees(at.x + at.width / 2, at.y) } })
+const family = foxes($('foxes'), TONES, chosen => {
+  const { group } = agents.find(agent => agent.target === target) ?? {}
+  if (!group) return
+  given.set(group, chosen)
+  for (const agent of agents) if (agent.group === group) kit(buttons.get(agent.target), agent)
+  largeOne(group)
+  her.love()
+}, shown => document.body.classList.toggle('foxes', shown))
 /** Whether Rig said which agents there are. */
 let told = false
 
 /** Says which agent is shown, and offers to stop it while it works. */
 let [busy, runs] = [false, null]
 function mark() {
-  for (const [key, button] of buttons) button.setAttribute('aria-current', key === target)
-  const { state, ...agent } = agents.find(agent => agent.target === target) ?? {}
+  for (const [key, button] of buttons) { button.setAttribute('aria-current', key === target); const its = agents.find(agent => agent.target === key); if (its) kit(button, its) }
+  const agent = agents.find(agent => agent.target === target) ?? {}
   ;[busy, runs] = [agent.busy, agent.turn ?? null]
-  $('talk').hidden = target === null || target === fox || state === 'Unknown'
+  $('talk').hidden = target === null || target === fox || agent.state === 'Unknown'
   $('stop').hidden = runs === null
-  $('send').hidden = target === null
-  if (target !== null) box.of(target).placeholder = busy ? 'Enter: say it now. Tab: after this turn.' : 'Write to this agent'
+  $('hints').textContent = busy ? 'Enter steers · Tab sends after the turn · Esc stops · Shift+Enter new line · / commands · Ctrl+B commands' : 'Enter sends · Shift+Enter new line · Up earlier words · / commands · Ctrl+B commands'
+  says(agent)
 }
+/** The line of status: the model, what the agent does and since when, who else works, and how full the context is. */
+function says({ about, status = '', state }) {
+  const text = (id, now) => { if ($(id).textContent !== now) $(id).textContent = now }
+  const [works, asks] = [state === 'Working', state === 'Waiting']
+  text('model', about?.model?.split('/').at(-1) ?? '')
+  text('effort', about?.effort ?? '')
+  const seconds = about && works ? Math.max(0, Math.floor((Date.now() - about.since) / 1000)) : 0
+  const long = seconds >= 60 ? ` ${Math.floor(seconds / 60)}m ${seconds % 60}s` : seconds > 2 ? ` ${seconds}s` : ''
+  text('doing', works && about ? `● ${about.doing}…${long}` : asks ? `? ${status}` : status)
+  $('doing').classList.toggle('asks', asks)
+  const others = agents.filter(agent => agent.target !== target)
+  const [busy, asking] = [others.filter(agent => agent.state === 'Working').length, others.filter(agent => agent.state === 'Waiting').length]
+  text('others', [asking && `${asking} asks you`, busy && `${busy} other${busy > 1 ? 's' : ''} working`].filter(Boolean).join(' · '))
+  text('context', about?.context != null ? `${about.context}% context` : '')
+}
+setInterval(() => { if (busy && document.visibilityState === 'visible') says(agents.find(agent => agent.target === target) ?? {}) }, 1000)
+/** As in the terminal: works, asks, ended since the person looked. */
+const SIGN = { Working: '●', Starting: '○', Waiting: '?', Failed: '✗', Uncertain: '✗', Unknown: '–' }
 
 /** By agent. A button is of one agent for good, so that a list that changes under a finger picks nobody else. */
 const buttons = new Map()
@@ -283,17 +339,17 @@ const hear = {
     for (const [i, agent] of agents.entries()) {
       if (!buttons.has(agent.target)) {
         const button = Object.assign(document.createElement('button'), { type: 'button' })
-        button.append(row('name', ''), row('status', ''))
+        button.append(Object.assign(document.createElement('canvas'), { ariaHidden: true }), row('name', ''), row('mark', ''))
         buttons.set(agent.target, button)
       }
-      const name = `${agent.name}${agent.target === fox ? ' (fox)' : ''}`
-      const full = `${agent.node} / ${name}`
+      const full = `${agent.node} / ${agent.name}${agent.target === fox ? ' (fox)' : ''}`
       // With one machine its name tells nobody anything.
-      const words = [nodes.length === 1 && nodes[0].name === agent.node ? name : full, agent.status]
+      const words = [`${agent.number ? `${agent.number}:` : ''}${nodes.length === 1 && nodes[0].name === agent.node ? '' : `${agent.node} / `}${agent.name}`, SIGN[agent.state] ?? (agent.unseen ? '*' : '')]
       const button = buttons.get(agent.target)
       if (bar.children[i] !== button) bar.insertBefore(button, bar.children[i] ?? null)
-      for (const [j, text] of words.entries()) if (button.children[j].textContent !== text) button.children[j].textContent = text
+      for (const [j, text] of words.entries()) if (button.children[j + 1].textContent !== text) button.children[j + 1].textContent = text
       button.title = `${full}, ${agent.status}`
+      button.ariaLabel = button.title
       button.dataset.state = agent.state
       button.classList.toggle('old', !!agent.old)
       button.onclick = () => show(agent)
@@ -304,6 +360,8 @@ const hear = {
   },
   /** The person is taken to an agent that they had made, or from one that they ended. */
   turn({ target: next }) { show(agents.find(({ target }) => target === next)) },
+  /** The person wants to see the foxes. */
+  foxes() { family.open(hers ?? INK) },
   drafts({ drafts }) { box.drafts(drafts) },
   chat(chat) {
     // Else it is of one that was in sight before.
@@ -344,7 +402,26 @@ const hear = {
 
 // --- what the person does
 
+/** How far back the words in the box are of those the person sent here, or -1 for their own. */
+let recalled = -1
+const sent = () => view.seen.map(told => JSON.parse(told)).filter(({ kind, by }) => kind === 'user' && !by).map(({ text }) => text).reverse()
+function recall(step, whose) {
+  const [all, node] = [sent(), box.of(whose)]
+  if (recalled < 0 && node.value !== '' || recalled < 0 && step < 0) return false
+  const next = Math.min(recalled + step, all.length - 1)
+  if (next === recalled) return true
+  node.value = next < 0 ? '' : all[next]
+  node.dispatchEvent(new InputEvent('input', { bubbles: true }))
+  recalled = next
+  node.setSelectionRange(node.value.length, node.value.length)
+  return true
+}
 function press(event, whose) {
+  const plain = !event.isComposing && !event.ctrlKey && !event.altKey && !event.metaKey
+  if (plain && event.key === 'Escape') { event.preventDefault(); if (runs !== null) rig.send({ t: 'stop', target, turn: runs }); return }
+  if (plain && event.key === '/' && box.of(whose).value === '') { event.preventDefault(); return rig.send({ t: 'menu', find: true }) }
+  const edge = { ArrowUp: 1, ArrowDown: -1 }[event.key]
+  if (plain && edge && !event.shiftKey && recall(edge, whose)) return event.preventDefault()
   // As in the terminal: Enter says it now, and Tab once the turn is over. Without a turn, Tab goes on to the next control.
   const later = event.key === 'Tab' && box.of(whose).value.trim() !== '' && busy
   if (event.key !== 'Enter' && !later || event.shiftKey || event.isComposing) return
@@ -361,6 +438,7 @@ $('composer').onsubmit = event => {
   if (box.enter(target, {})) { grow(box.of(target)); place = ''; keep(); go() }
   box.of(target).focus()
 }
+$('menu').onclick = () => rig.send({ t: 'menu' })
 $('talk').onclick = () => rig.send({ t: 'companion', target })
 /** Chromium lets no frame take the keys before the window gave them to it. Then they are for the message box, unless something else has them. */
 addEventListener('focus', () => { if (target !== null && document.activeElement === document.body) box.of(target).focus() })
@@ -380,7 +458,6 @@ addEventListener('keydown', event => {
 })
 
 cutName($('name'))
-drawFox($('fox'))
 rig.listen(messages => {
   look() // or go() would undo a scroll that was not told of yet
   for (const message of messages) hear[message.t]?.(message)

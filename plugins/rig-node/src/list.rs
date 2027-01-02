@@ -92,5 +92,6 @@ pub(crate) fn listed(
         kept: state != AgentState::Working && (waits || keeps(conversation)),
         state,
         tool: coming.or(tool.map(|tool| tool.name.as_str())).map(short),
+        about: None,
     }
 }
