@@ -1,0 +1,26 @@
+name: Node companion trial
+on:
+  pull_request:
+    paths:
+      - .github/workflows/nodes-companion.yml
+      - crates/rig-node-companion/**
+      - experiments/nodes/companion/**
+permissions:
+  contents: read
+jobs:
+  companion:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: clippy, rustfmt
+      - name: The crossing on the frozen protocol
+        working-directory: experiments/nodes/companion
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test

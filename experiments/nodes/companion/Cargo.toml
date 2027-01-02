@@ -1,0 +1,17 @@
+[package]
+name = "rig-nodes-companion"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lints.clippy]
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+unwrap_used = "deny"
+
+[dependencies]
+rig-node-companion = { path = "../../../crates/rig-node-companion" }
+rig-nodes-transport = { path = "../transport" }

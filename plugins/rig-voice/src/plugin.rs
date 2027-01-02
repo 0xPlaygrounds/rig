@@ -14,6 +14,7 @@ use rig_harness::rig_core::conversation::unattached;
 use rig_harness::rig_ecs::prompt::system_prompt;
 use rig_harness::rig_ecs::session_log::ReflectSaved;
 use rig_harness::rig_ecs::stage::passed;
+use rig_harness::roster::ORCHESTRATOR_ID;
 use rig_tui::{AppStatus, AppStatusPartsExt, FRONT, Side, StatusItem, StatusSystems, Tone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -411,7 +412,7 @@ fn reconcile(world: &mut World) {
     if let (Err(why), false) = (&provider, piped) {
         return refuse(world, why);
     }
-    let Some(me) = orchestrator::find(world) else {
+    let Some(me) = callee(world) else {
         return refuse(world, "agent 33, the orchestrator, is not running");
     };
     // Only the pipeline is none of the live providers here.
@@ -509,6 +510,26 @@ pub(crate) fn report(world: &mut World, why: &str) {
     world.write_message(Notice::error(agent, format!("Voice: {why}.")));
 }
 
+/// Whom the call is with, by id: 33 when none is set. The smallest change that
+/// lets the integrated voice speak to another agent, to compare it by.
+#[derive(Resource, Clone, Debug, Default)]
+pub struct VoiceTarget(pub Option<AgentId>);
+
+/// The live agent the call is with.
+fn callee(world: &mut World) -> Option<Entity> {
+    let target = world.get_resource::<VoiceTarget>();
+    let id = target.and_then(|target| target.0.clone());
+    let id = id.unwrap_or_else(|| ORCHESTRATOR_ID.clone());
+    let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
+    id.find_in(agents.iter(world))
+}
+
+/// Ends the call and has the next one be with `target`.
+pub fn retarget(world: &mut World, target: AgentId) {
+    hang_up(world);
+    world.insert_resource(VoiceTarget(Some(target)));
+}
+
 /// Ends the session here. What it was told and did not answer, 33's own model
 /// answers.
 fn hang_up(world: &mut World) {
@@ -517,7 +538,7 @@ fn hang_up(world: &mut World) {
     if !std::mem::take(&mut live.owes) {
         return;
     }
-    if let Some(me) = orchestrator::find(world) {
+    if let Some(me) = callee(world) {
         let text =
             "The call ended before you answered what you were last told above. Answer it now.";
         let owed = Deliver::new(me, text, DeliveryMode::Steer);
@@ -563,7 +584,7 @@ fn write_down(world: &mut World) {
     if world.resource::<Unwritten>().0.is_empty() {
         return;
     }
-    let me = orchestrator::find(world);
+    let me = callee(world);
     let Some(me) = me.filter(|me| world.get::<ActiveTurn>(*me).is_none()) else {
         return;
     };
@@ -603,7 +624,7 @@ fn take_over(world: &mut World) {
     if world.resource::<Live>().phase != Phase::Listening {
         return;
     }
-    let me = orchestrator::find(world);
+    let me = callee(world);
     let Some(me) = me.filter(|me| world.get::<ActiveTurn>(*me).is_none()) else {
         return;
     };
@@ -724,7 +745,7 @@ fn pump(world: &mut World) {
                 tell_changes(world);
                 world.resource_mut::<Live>().owes = false;
                 let began = std::time::Instant::now();
-                let output = match orchestrator::find(world) {
+                let output = match callee(world) {
                     Some(me) => orchestrator::call(world, me, &name, &arguments),
                     None => "Agent 33 is gone.".to_owned(),
                 };
