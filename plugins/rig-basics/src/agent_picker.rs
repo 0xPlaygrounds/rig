@@ -32,7 +32,7 @@ use rig_harness::prelude::{
     Activity, AppPluginExt, CurrentAgentPlugin, CurrentAgentSystems, MainAgentQuery, ShownAgent,
     WorkDir, main_agent,
 };
-use rig_harness::roster::{ORCHESTRATOR_SEAT, Seats};
+use rig_harness::roster::Seats;
 
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
@@ -175,10 +175,7 @@ impl Agents<'_, '_> {
             .collect();
         // In the agent bar's order, where they have numbers.
         let number = |id| self.seats.as_ref().and_then(|seats| seats.number(id));
-        let place = |id| match number(id) {
-            Some(ORCHESTRATOR_SEAT) => 0,
-            number => number.unwrap_or(usize::MAX),
-        };
+        let place = |id| number(id).unwrap_or(usize::MAX);
         roots.sort_by(|a, b| (place(a.id), &a.id.0).cmp(&(place(b.id), &b.id.0)));
         let mut branches = std::collections::HashMap::new();
         // Walk up from live work rather than scanning every subtree for every row.

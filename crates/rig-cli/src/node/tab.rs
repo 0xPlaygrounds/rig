@@ -823,8 +823,7 @@ async fn session(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Result<Value, S
     let made = |target: &Target| json!({"made": Page::key_of(target)});
     Ok(match reply {
         Ok(Reply::Started(row)) => {
-            let first = row.agents.iter().find(|it| it.agent != "orchestrator");
-            let first = first.or_else(|| row.agents.first());
+            let first = row.agents.first();
             target.agent = first.map(|it| it.agent.clone()).unwrap_or_default();
             target.session = row.id;
             made(&target)

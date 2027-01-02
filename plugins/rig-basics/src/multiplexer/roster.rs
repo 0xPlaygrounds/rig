@@ -4,7 +4,7 @@ pub use crate::multiplexer::selected;
 use crate::multiplexer::{self, root, roots};
 use rig_harness::prelude::*;
 use rig_harness::roster::RosterPlugin;
-pub(crate) use rig_harness::roster::{ORCHESTRATOR_ID, ORCHESTRATOR_SEAT, Seats};
+pub(crate) use rig_harness::roster::Seats;
 
 use crate::orchestrator::tools::{head, question, tail};
 
@@ -320,7 +320,7 @@ pub fn status(world: &mut World, agent: Entity) -> String {
     if let Some(log) = world.get::<Conversation>(agent) {
         let task = log.entries().rev().find_map(|entry| {
             let sent = crate::orchestrator::tools::non_user_author(entry);
-            if sent.is_some_and(|author| author.from.as_ref() != Some(&ORCHESTRATOR_ID.0)) {
+            if sent.is_some_and(|author| author.kind != AuthorKind::Agent) {
                 return None;
             }
             let message::Message::User { content } = entry.message else {
@@ -331,7 +331,7 @@ pub fn status(world: &mut World, agent: Entity) -> String {
                 .filter_map(UserContent::as_text)
                 .collect::<Vec<_>>()
                 .join(" ");
-            // What the orchestrator sent has a line above it that names it.
+            // What another agent sent has a line above it that names it.
             let work = sent.and_then(|_| text.split_once('\n'));
             let work = work.map(|(_, work)| work.to_owned());
             let text = work.unwrap_or(text);

@@ -270,6 +270,15 @@ impl Desk {
         });
         Ok(Reply::Starting)
     }
+    /// `row` with what this home knows of the session by now.
+    fn known(&self, mut row: SessionRow) -> SessionRow {
+        if let Ok(id) = row.id.parse() {
+            let session = self.launcher.home().session(&id);
+            row.name = session.name().ok().flatten();
+            row.first = meta(&session).title;
+        }
+        row
+    }
     /// Refresh live agent lists concurrently. A stalled session must not hide
     /// the others or make the page throw away its drafts.
     async fn sessions(&self, peer: &str) -> Vec<SessionRow> {
@@ -309,7 +318,7 @@ impl Desk {
         .await
     }
 
-    async fn dispatch(&self, peer: String, req: Request) -> Result<Reply> {
+    async fn dispatch(&self, peer: String, mut req: Request) -> Result<Reply> {
         ensure!(req.target.node == self.node.id(), "wrong node");
         if matches!(
             req.op,
@@ -331,10 +340,26 @@ impl Desk {
             .lock()
             .await
             .get(&req.target.session)
-            .map(|o| o.queue.clone());
-        let Some(queue) = queue else {
+            .map(|o| (o.row.incarnation.clone(), o.queue.clone()));
+        let Some((current, queue)) = queue else {
             return Ok(Reply::Rejected(Reject::Missing));
         };
+        if let Op::Attached { incarnation, op } = req.op {
+            if incarnation != current {
+                return Ok(Reply::Rejected(Reject::Stale));
+            }
+            if !matches!(
+                *op,
+                Op::Read { .. }
+                    | Op::Older { .. }
+                    | Op::Whole { .. }
+                    | Op::Submit { .. }
+                    | Op::Cancel { .. }
+            ) {
+                return Ok(Reply::Rejected(Reject::Invalid));
+            }
+            req.op = *op;
+        }
         let (tx, rx) = oneshot::channel();
         if queue.try_send((peer, req, tx)).is_err() {
             return Ok(Reply::Rejected(Reject::Busy));
@@ -519,9 +544,7 @@ impl Desk {
     }
     pub(super) async fn owner(&self, w: &mut Wire, row: SessionRow) -> Result<()> {
         let id = row.id.clone();
-        let first = row.agents.iter().find(|it| it.agent != "orchestrator");
-        // The first ordinary agent, where nobody ever picked one.
-        if let Some(first) = first {
+        if let Some(first) = row.agents.first() {
             let target = Target {
                 node: "local".into(),
                 session: id.clone(),

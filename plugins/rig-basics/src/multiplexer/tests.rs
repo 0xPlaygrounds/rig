@@ -15,13 +15,12 @@ use rig_harness::rig_core::Model;
 use rig_harness::rig_core::message::{self, AssistantContent, AssistantMessage};
 use rig_harness::settings::Settings;
 use rig_harness_test_support::{MemoryStore, app_on, reply, run_until, scripted_models};
-use roster::ORCHESTRATOR_ID;
 use serde_json::{Value, json};
 use std::sync::mpsc::Receiver;
 
-/// A call of a 33 that is there for it alone.
+/// The sender exists only for this call.
 fn call(world: &mut World, name: &str, arguments: &Value) -> String {
-    let me = world.spawn(ORCHESTRATOR_ID.clone()).id();
+    let me = world.spawn(AgentId("sender".into())).id();
     let output = tools::call(world, me, name, arguments);
     world.despawn(me);
     output

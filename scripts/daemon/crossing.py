@@ -27,18 +27,54 @@ def roster(node):
 
 
 def name(session):
-    """Names it after its id, as /name does, so that it can be found on the page."""
-    for m in (a,b):
-        saved=m.home/'sessions'/session['id']
-        if saved.exists():
-            (saved/'name').write_text(session['id'])
+    """Its name, which is its id if nobody named it, so that it can be found on the page."""
+    saved=next(it for m in (a,b) if (it:=m.home/'sessions'/session['id']).exists())/'name'
+    if not saved.exists():
+        saved.write_text(session['id'])
+    return saved.read_text()
 
 
 def select(session):
-    name(session)
     ui=page.frame_locator('iframe.shown')
-    ui.locator('#agents button').filter(has_text=session['id']).first.click()
+    ui.locator('#agents button').filter(has_text=name(session)).first.click()
     return ui
+
+
+def scripts():
+    def run(node, *args):
+        command = [a.env['CROSS_RIG'], 'node', 'json', *node, *args]
+        return json.loads(sp.check_output(command, env=a.env, timeout=60))
+
+    def start(node):
+        token = run(node, 'start', 'automation')['start']
+        return wait(lambda: next((s['id'] for s in run(node, 'list') if s['start']==token), None))
+
+    def answer(node, receipt):
+        row = run(node, 'wait', receipt['session'], receipt['id'], receipt['agent'])
+        assert row['kind']=='agent' and not row.get('cut')
+        return row['text']
+
+    here, there = [], ['--node', 'bravo']
+    left, right = start(here), start(there)
+    literal = '/quit\nλ & $(false)'
+    first = run(there, 'send', right, literal)
+    text = answer(there, first)
+    assert text.endswith(literal) and 'rig node json' in text
+    print('PASS script sent multiline slash text as program input, not a command')
+    relay = run(here, 'send', left, text)
+    slow = run(there, 'send', right, 'PleaseRunAutomated')
+    work = b.work/'automation'
+    wait(lambda:(work/'began').exists())
+    assert answer(here, relay).endswith(text)
+    print('PASS remote answer fed to local session during independent remote shell')
+    (work/'release').touch()
+    assert answer(there, slow).endswith('PleaseRunAutomated')
+    assert answer(there, first)==text
+    assert (work/'effects').read_text().splitlines()==['done']
+    print('PASS late receipt lookup after a later tool turn, no replay')
+    for node, session in [(here,left),(there,right)]:
+        assert run(node, 'stop', session, '--yes')=={'stopping':session}
+        wait(lambda:not run(node, 'list'))
 
 
 def crossing():
@@ -50,7 +86,7 @@ def crossing():
         wait(lambda: cli('Sessions',node)=={'Sessions':[]})
         print('PASS paired with no sessions', m.name)
     for node,m in nodes:
-        for folder in ('page','terminal'):
+        for folder in ('page','terminal','automation'):
             (m.work/folder).mkdir()
         page.click('#new')
         page.select_option('#machine',node)
@@ -78,12 +114,22 @@ def crossing():
             box.fill(label)
             box.press('Enter')
             continue
+        if target[0]==peer:
+            (b.home/'sessions'/s['id']/'name').write_text('project bravo')
+            stale={'Attached':dict(incarnation='not-current',op={'Submit':dict(id='stale',text='wrong',queue=False,**{'from':'person'})})}
+            assert cli(stale,*target)=={'Rejected':'Stale'}
+            remote_view=Terminal(a,a.work,'node','attach','--node','bravo','project bravo',target[2])
+            remote_view.displayed('Connected')
+            remote_view.send(label.encode()+b'\r')
+            remote_view.displayed('Saved')
+            continue
         else:
             answer=cli({'Submit':dict(id='turn',text=label,queue=False,**{'from':'person'})},*target)
         print(label,answer)
         assert 'Accepted' in answer
     wait(lambda:all((w/'began').exists() for *_,w in owners))
     print('PASS four shell calls in progress')
+    assert remote_view.close()
     b.proc.kill()
     assert b.proc.wait(5)==-9
     b.start()
@@ -135,6 +181,10 @@ def crossing():
         rows=cli({'Read':{'after':None}},*target)['Snapshot']['rows']
         assert [r['text'] for r in rows if r['kind']=='agent']==['Answered '+label]
     print('PASS changed UDP port, same pairing and remote owners')
+    remote_view=Terminal(a,a.work,'node','attach','--node','bravo','project bravo')
+    remote_view.displayed('Answered PleaseRun-bravo-terminal')
+    assert remote_view.close()
+    print('PASS paired terminal sent by name, detached during shell, returned after restart and UDP change')
     initial=a.ask({'pick':True})
     assert initial['revision']==1 and initial['target']['node']=='local'
     remote=next(target for _,target,*_ in owners if target[0]==peer)
@@ -172,6 +222,7 @@ def crossing():
         wait(lambda:cli('Sessions',node)=={'Sessions':[]})
     assert a.ask({'pick':True})==dict(revision=2,target=chosen)
     print('PASS stopped all four, no fallback from a missing pick')
+    scripts()
     from wake import wake
     wake(a,b,lambda:cli('Sessions',peer)=={'Sessions':[]})
     sp.run([a.env['CROSS_RIG'],'node','shutdown'],env=a.env,check=True)

@@ -1,6 +1,8 @@
 //! Local clients of the per-user node. Only `serve` owns the links.
 mod daemon;
 mod held;
+mod remote;
+mod script;
 pub(crate) use held::{UNATTENDED, channel, enable_input, launch, view_control};
 mod tab;
 #[cfg(test)]
@@ -25,6 +27,9 @@ pub(crate) const USAGE: &str =
     "Usage: rig node serve | shutdown | status | attach [ID|NAME] | stop ID|NAME [--yes] | open [--built-in] | invite | pair | unpair <name>
   serve     Run this user's node in the foreground. Sessions reconnect on restart.
   attach    Return to a local session by id, name or numbered list.
+  attach --node MACHINE [SESSION [AGENT]]  Open a paired conversation here.
+  json [--node MACHINE] list | start FOLDER | send SESSION TEXT [AGENT]
+                        | wait SESSION MESSAGE_ID [AGENT] | stop SESSION --yes
   status    Show the node, sessions and pairings.
   stop      Stop just that session after confirmation.
   shutdown  Disconnect the node without stopping its sessions.
@@ -115,6 +120,10 @@ pub(super) fn ensure(launch: &Launch) -> io::Result<()> {
 pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn Error>> {
     let home = launch.home();
     match words {
+        ["json", args @ ..] => println!("{}", script::run(launch, args)?),
+        ["attach", "--node", machine, rest @ ..] if rest.len() <= 2 => {
+            return remote::attach(launch, machine, rest);
+        }
         ["attach"] | ["attach", _] => return held::choose(launch, words.get(1).copied()),
         ["serve"] => {
             tokio::runtime::Builder::new_multi_thread()
@@ -250,10 +259,15 @@ fn local(home: &Home, session: &str, op: rig_nodes::Op) -> io::Result<rig_nodes:
 
 /// The one of `rows` with this id, or that is shown by this name.
 fn find<'a>(rows: &'a [SessionRow], wanted: &str) -> Option<&'a SessionRow> {
-    let names = SessionRow::names(rows);
-    let named = rows.iter().zip(names).find(|(_, name)| name == wanted);
-    let by_id = rows.iter().find(|row| row.id == wanted);
-    by_id.or_else(|| named.map(|(row, _)| row))
+    if let Some(row) = rows.iter().find(|row| row.id == wanted) {
+        return Some(row);
+    }
+    let mut matches = rows
+        .iter()
+        .zip(SessionRow::names(rows))
+        .filter(|(_, name)| name == wanted);
+    let (row, _) = matches.next()?;
+    matches.next().is_none().then_some(row)
 }
 
 /// Keeps why a session that the node started ended, for whoever asked for it.

@@ -23,6 +23,8 @@ rig-harness-protocol = { path = "../rig-harness-protocol", version = "0.48.0" }
 libc = { workspace = true }
 anyhow.workspace = true
 axum.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
 futures.workspace = true
 getrandom = { version = "0.4", features = ["std"] }
 hmac.workspace = true
@@ -36,6 +38,7 @@ sha2.workspace = true
 subtle = "2"
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time"] }
+unicode-width.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

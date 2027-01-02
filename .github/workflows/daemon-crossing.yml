@@ -17,7 +17,7 @@ jobs:
           export LAB=$(mktemp -d /tmp/c.XXXXXXXX)
           bash scripts/daemon/build.sh
           python3 -m venv "$LAB/python"
-          "$LAB/python/bin/pip" install -q playwright
+          "$LAB/python/bin/pip" install -q playwright pyte==0.8.2
           timeout 720 "$LAB/python/bin/python" -u scripts/daemon/crossing.py || {
             find "$LAB" -name "*.log" -exec tail -30 {} \;
             exit 1
@@ -95,12 +95,40 @@ jobs:
       - run: |
           export RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
           cargo nextest run --locked --no-fail-fast --retries 0 -p rig-workspaces -p rig-tui --lib
+          cargo nextest run --locked --no-fail-fast --retries 0 -p rig-basics -p rig-harness --lib -E 'test(/orchestrator::|multiplexer::|roster::|agent_picker::/)'
       - if: ${{ !cancelled() }}
         run: cargo test --manifest-path plugins/rig-voice/Cargo.toml --lib
       - if: ${{ !cancelled() }}
         run: cargo clippy --locked -p rig-tui --features window --lib --no-deps -- -D warnings
       - if: ${{ !cancelled() }}
         run: cargo test --locked -p xtask holder_process_tests_run_on_macos_beside_the_normal_linux_suite
+  live-update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: d948c41a8d72d8ea1db8b96fed304304a8c72d88
+          path: before
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - name: Install the previous launcher and agent, then update while two sessions run
+        run: |
+          export LAB=$(mktemp -d /tmp/u.XXXXXXXX) RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
+          export RIG_SOURCE="$PWD/before" RIG_HOME="$LAB/home"
+          export CARGO_PROFILE_RELEASE_OPT_LEVEL=0 CARGO_PROFILE_RELEASE_LTO=false
+          export CARGO_TARGET_DIR="$LAB/install"
+          mkdir -p "$RIG_HOME" "$LAB/work"
+          printf '[model]\ndefault = "ollama/qwen3"\n[tools]\npatience_secs = 1200\n[plugins]\nenable = ["rig_node::RigNodePlugin", "rig_basics::orchestrator::OrchestratorPlugin"]\n' >"$RIG_HOME/settings.toml"
+          cargo install --locked --path before --root "$LAB"
+          "$LAB/bin/rig" build || { tail -50 "$RIG_HOME/build.log"; exit 1; }
+          timeout 1200 python3 -u scripts/daemon/update.py || {
+            find "$RIG_HOME" -name '*.log' -exec tail -16 {} \;
+            exit 1
+          }
   native-window:
     runs-on: ubuntu-24.04
     timeout-minutes: 45

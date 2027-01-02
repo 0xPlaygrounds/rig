@@ -143,29 +143,7 @@ pub(super) fn choose(launch: &Launch, name: Option<&str>) -> Result<ExitCode, Bo
     super::ensure(launch)?;
     let home = launch.home();
     let rows = super::sessions(&home)?;
-    if rows.is_empty() {
-        return Err("no live sessions; run rig to start one".into());
-    }
-    let row = if let Some(name) = name {
-        match super::find(&rows, name) {
-            Some(row) => row,
-            None => {
-                let id = home.find(name)?.to_string();
-                let row = rows.iter().find(|row| row.id == id);
-                row.ok_or("session is not running")?
-            }
-        }
-    } else {
-        for (i, name) in rig_nodes::SessionRow::names(&rows).iter().enumerate() {
-            eprintln!("{}: {name}", i + 1);
-        }
-        eprint!("Session number: ");
-        std::io::stderr().flush()?;
-        let mut line = String::new();
-        std::io::stdin().read_line(&mut line)?;
-        rows.get(line.trim().parse::<usize>()?.wrapping_sub(1))
-            .ok_or("no such session")?
-    };
+    let row = select(&rows, name)?;
     let layout = HoldLayout::new(home.root()).launcher();
     let held = Held::contact(&layout, &row.incarnation)?.ok_or("session has no held view")?;
     if let Some(display) = &held.desktop {
@@ -201,4 +179,27 @@ fn show(
         }
         Err(why) => Err(why.into()),
     }
+}
+
+pub(super) fn select<'a>(
+    rows: &'a [rig_nodes::SessionRow],
+    name: Option<&str>,
+) -> Result<&'a rig_nodes::SessionRow, Box<dyn Error>> {
+    if rows.is_empty() {
+        return Err("no live sessions; run rig to start one".into());
+    }
+    let row = if let Some(name) = name {
+        super::find(rows, name).ok_or("no unique session by that name; use an ID")?
+    } else {
+        for (i, name) in rig_nodes::SessionRow::names(rows).iter().enumerate() {
+            eprintln!("{}: {name}", i + 1);
+        }
+        eprint!("Session number: ");
+        std::io::stderr().flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        rows.get(line.trim().parse::<usize>()?.wrapping_sub(1))
+            .ok_or("no such session")?
+    };
+    Ok(row)
 }

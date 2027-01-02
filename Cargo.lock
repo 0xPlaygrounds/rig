@@ -14848,12 +14848,14 @@ version = "0.48.0"
 dependencies = [
  "anyhow",
  "axum",
+ "crossterm",
  "ctrlc",
  "futures",
  "getrandom 0.4.2",
  "hmac 0.13.0",
  "iroh",
  "libc",
+ "ratatui",
  "rig-harness",
  "rig-harness-protocol",
  "rig-harness-test-support",
@@ -14869,6 +14871,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
+ "unicode-width",
  "uuid",
 ]
 

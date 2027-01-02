@@ -39,6 +39,25 @@ class Terminal:
                     return
         raise RuntimeError((marker, data[:480], data[-680:]))
 
+    def displayed(self, text):
+        # Ratatui writes only cells that changed, even within the status word.
+        import pyte
+        screen=pyte.Screen(120,32)
+        stream=pyte.ByteStream(screen)
+        stream.feed(self.data)
+        end=time.monotonic()+35
+        while time.monotonic()<end:
+            if text in '\n'.join(screen.display):
+                return
+            if select.select([self.fd],[],[],.25)[0]:
+                try:
+                    chunk=os.read(self.fd,65536)
+                except OSError:
+                    break
+                self.data+=chunk
+                stream.feed(chunk)
+        raise RuntimeError((text,screen.display))
+
     def close(self):
         if self.fd is not None:
             os.close(self.fd)

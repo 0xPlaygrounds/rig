@@ -117,14 +117,14 @@ impl Running {
                 return;
             };
             let row = SessionRow {
+                first: None,
+                folder: None,
+                name: None,
                 id: session,
                 agents,
                 pid: 1,
                 incarnation: "first".into(),
                 start: "first".into(),
-                name: None,
-                first: None,
-                folder: None,
             };
             let mut wire = BufReader::new(a);
             let service = owner.owner(&mut wire, row);

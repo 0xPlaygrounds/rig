@@ -1,10 +1,11 @@
-"""A model that answers what it is told, and runs one shell command when asked."""
+"""Loopback model with a shell call held until its working directory is released."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
 
 requests=[]
 models=[]
+offers={}
 
 
 class Model(BaseHTTPRequestHandler):
@@ -35,6 +36,7 @@ class Model(BaseHTTPRequestHandler):
         print('model turns:', turns)
         requests.append(turns)
         models.append(req['model'])
+        offers[turns[-1]] = {t['function']['name'] for t in req.get('tools', [])}
         finish = 'stop'
         message = {'role': 'assistant', 'content': 'Answered ' + turns[-1]}
         if 'PleaseRun' in turns[-1] and messages[-1]['role'] == 'user':

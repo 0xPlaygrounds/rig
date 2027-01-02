@@ -10,7 +10,7 @@ use rig_harness::rig_ecs::session_log::SessionLog;
 use rig_harness::rig_ecs::spawn::spawn;
 use rig_harness::rig_ecs::turn::BackgroundWork;
 use rig_tui::{AgentPositions, Editor, MainEditor, ShowAgent};
-use roster::{ORCHESTRATOR_SEAT, Seats};
+use roster::Seats;
 
 /// The bar, the list of commands and their keys, and `/agent`.
 #[derive(Default)]
@@ -75,10 +75,7 @@ pub fn create(
     name: &str,
     model: &str,
 ) -> Result<Entity, String> {
-    // The orchestrator's settings are its own, unless it is the only agent.
-    let live = roots(world);
-    let main = live.iter().find(|(number, _)| *number != ORCHESTRATOR_SEAT);
-    let Some(&(_, main)) = main.or(live.first()) else {
+    let Some(main) = rig_harness::roster::first_ordinary(world) else {
         return Err("No agent to copy.".into());
     };
     let dir = if directory.is_empty() {
@@ -310,9 +307,6 @@ pub fn cycle_sub(world: &mut World, forward: bool) -> Result<Entity, String> {
 /// Retire an idle numbered root, including its completed descendants. The
 /// address remains reserved; history stays in the session's agent logs.
 pub fn close(world: &mut World, number: usize) -> Result<(), String> {
-    if number == ORCHESTRATOR_SEAT {
-        return Err("The orchestrator stays open.".into());
-    }
     let live = roots(world);
     let at = live.iter().position(|(n, _)| *n == number);
     let at = at.ok_or_else(|| roster::unknown(world, number))?;
