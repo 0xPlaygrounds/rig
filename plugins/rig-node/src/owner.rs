@@ -91,7 +91,11 @@ pub(super) fn install(app: &mut App) {
     let rt = world.resource::<TokioRuntime>().0.clone();
     let client = join(app, node.clone(), id.to_string(), vec![]);
     let_in(app, Senders::Saved(path.clone()));
-    if app.runs_front("node-owner") {
+    if app
+        .world()
+        .get_resource::<Invoked>()
+        .is_some_and(|run| run.args.has_flag("node-owner"))
+    {
         wait_for_tools(app);
     }
     // A new agent's initial components alone do not start its log. Persist its
@@ -112,6 +116,8 @@ pub(super) fn install(app: &mut App) {
         },
     );
     app.insert_resource(ResumeWithoutMessages);
+    let folder = std::env::current_dir().ok();
+    let folder = folder.map(|folder| folder.to_string_lossy().into_owned());
     let stop = Arc::new(AtomicBool::new(false));
     let quit = stop.clone();
     let wake = app.world().resource::<Wake>().clone();
@@ -170,6 +176,10 @@ pub(super) fn install(app: &mut App) {
                     incarnation: incarnation.clone(),
                     pid: std::process::id(),
                     agents,
+                    // The node reads those anew each time.
+                    name: None,
+                    first: None,
+                    folder: folder.clone(),
                 };
                 writeln!(
                     reader.get_mut(),

@@ -1,16 +1,16 @@
 use super::*;
 use std::path::Path;
 
-fn endpoint(input: &Path, output: &Path) -> Result<Io, String> {
-    let io = Io::open(&Config {
+fn config(source: Source) -> Config {
+    Config {
         provider: Provider::OpenAi,
         model: String::new(),
         voice: None,
         key: String::new(),
         instructions: String::new(),
         tools: Vec::new(),
-        source: Source::Wire(input.into()),
-        wire_out: Some(output.into()),
+        source,
+        wire_out: None,
         speaker: false,
         barge_in: false,
         echo_cancel: false,
@@ -20,7 +20,13 @@ fn endpoint(input: &Path, output: &Path) -> Result<Io, String> {
         idle_close: None,
         trace: Trace::default(),
         record: None,
-    })?;
+    }
+}
+
+fn endpoint(input: &Path, output: &Path) -> Result<Io, String> {
+    let mut config = config(Source::Wire(input.into()));
+    config.wire_out = Some(output.into());
+    let io = Io::open(&config)?;
     assert!(io.microphone.is_none() && io.speaker.is_none());
     Ok(io)
 }
@@ -413,4 +419,99 @@ fn microphone_frames_join_without_a_seam_and_without_what_their_rate_cannot_hold
     let whistle = heard(11_000.0)?;
     assert!(whistle.iter().all(|sample| sample.abs() < 10));
     Ok(())
+}
+
+#[test]
+fn stop_before_open_never_attempts_the_device() {
+    let (started, wait) = std::sync::mpsc::channel();
+    let (resume, opening) = std::sync::mpsc::channel();
+    let mut first = true;
+    let gate = std::sync::Mutex::new(move || {
+        if std::mem::take(&mut first) {
+            started.send(()).expect("notify");
+            opening.recv().expect("resume");
+        }
+    });
+    // A missing clip makes an attempt to open the input observable without hardware.
+    let call = spawn(
+        config(Source::Clip("missing-input.wav".into())),
+        move || {
+            gate.lock().expect("gate")();
+        },
+    )
+    .expect("start call");
+    wait.recv_timeout(Duration::from_secs(3)).expect("opening");
+    call.send(Down::Stop);
+    resume.send(()).expect("resume");
+    assert!(matches!(call.up.recv(), Ok(Up::Connecting)));
+    let ended = call.up.recv_timeout(Duration::from_secs(3));
+    assert!(matches!(ended, Ok(Up::Ended(Ok(())))));
+}
+
+/// Accept TCP but never answer the WebSocket handshake. The microphone has
+/// already opened, but the first audio tick is not scheduled yet.
+async fn stop_during_setup<T>(
+    stop: impl FnOnce(Handle) -> T,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let request = Request::get(format!("ws://{}/", listener.local_addr()?)).body(NoBody)?;
+    let (handle, _up, downs, token) = Handle::channels();
+    let shared = Arc::default();
+    let microphone = Device::pretend(48_000, &shared);
+    let held = Arc::downgrade(&shared);
+    drop(shared);
+    let call = async move {
+        let mut io = Io {
+            microphone: Some(microphone),
+            speaker: None,
+            wire: None,
+            echo: None,
+            clip: None,
+            low_pass: None,
+        };
+        let machine = Realtime::new(LiveSetup::default());
+        converse(
+            machine,
+            request,
+            &config(Source::Microphone),
+            &mut io,
+            &downs,
+            &|_| {},
+        )
+        .await
+    };
+    let mut call = Box::pin(Abortable::new(call, token));
+    let _peer = tokio::select! {
+        accepted = listener.accept() => accepted?,
+        _ = &mut call => return Err("call ended before the handshake".into()),
+        () = tokio::time::sleep(Duration::from_secs(3)) => return Err("no handshake".into()),
+    };
+    assert!(held.upgrade().is_some());
+    let began = Instant::now();
+    let _keep = stop(handle);
+    let result = call.await;
+    let elapsed = began.elapsed();
+    assert!(held.upgrade().is_none());
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "microphone retained for {elapsed:?}"
+    );
+    assert!(result.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropping_a_connecting_call_releases_the_microphone()
+-> Result<(), Box<dyn std::error::Error>> {
+    stop_during_setup(drop).await
+}
+
+#[tokio::test]
+async fn stopping_a_connecting_call_releases_the_microphone()
+-> Result<(), Box<dyn std::error::Error>> {
+    stop_during_setup(|handle| {
+        handle.send(Down::Stop);
+        handle
+    })
+    .await
 }

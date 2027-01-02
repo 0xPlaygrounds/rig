@@ -4,6 +4,7 @@ use super::*;
 use rig_harness::ask::AskPlugin;
 use rig_harness::rig_core::Model;
 use rig_harness::rig_core::test_utils::MockStreamEvent;
+use rig_harness::rig_ecs::spawn::spawn;
 use rig_harness_test_support::{
     MemoryStore, ToolOutputs, app_on, calls, log_tool_outputs, reply, run_until, scripted_models,
     start_call,
@@ -18,7 +19,7 @@ struct Offered(std::collections::HashMap<Entity, Vec<String>>);
 #[derive(Resource, Default)]
 struct Reloads(usize);
 
-/// A session whose 33 answers with `boss` and first agent with `coder`.
+/// A session whose second agent answers with `boss` and first agent with `coder`.
 fn session(
     store: &MemoryStore,
     start: StartReason,
@@ -33,9 +34,6 @@ fn session(
     let models = scripted_models([("test/boss", &boss), ("test/coder", &coder)]);
     app.insert_resource(models)
         .insert_resource(AppStart(start))
-        .insert_resource(OrchestratorSettings {
-            model: Some("test/boss".into()),
-        })
         .init_resource::<Offered>()
         .init_resource::<Reloads>()
         .add_plugins((
@@ -50,7 +48,6 @@ fn session(
             "test",
             |_: In<CommandArgs>, mut reloads: ResMut<Reloads>| reloads.0 += 1,
         )
-        .add_systems(Startup, seat.after(StartupSystems::FirstAgent))
         .add_systems(
             AgentPass,
             (|requests: Query<(&ForAgent, &ModelRequest), Added<Admitted>>,
@@ -71,6 +68,19 @@ fn session(
             app.world_mut(),
             (Name::new("main"), ModelChoice("test/coder".into())),
         );
+        spawn_root(
+            app.world_mut(),
+            (
+                Name::new("lead"),
+                AgentId("lead".into()),
+                ModelChoice("test/boss".into()),
+                Controls {
+                    agents: true,
+                    rig: true,
+                    screen: false,
+                },
+            ),
+        );
     }
     app.finish();
     app.update();
@@ -78,7 +88,7 @@ fn session(
 }
 
 fn boss(world: &mut World) -> Result<Entity, String> {
-    find(world).ok_or_else(|| "no orchestrator".to_owned())
+    roster::resolve(world, Some(2))
 }
 
 /// What was said to and by `agent`, joined.
@@ -92,29 +102,57 @@ fn said(world: &World, agent: Entity) -> String {
 }
 
 #[test]
-fn it_comes_first_is_shown_and_stays() -> Result<(), String> {
+fn controls_are_independent_and_a_granted_agent_can_close() -> Result<(), String> {
     let (mut app, _) = session(&MemoryStore::default(), StartReason::New, vec![], vec![]);
     let world = app.world_mut();
     let me = boss(world)?;
-    assert_eq!(world.resource::<ShownAgent>().0, Some(me));
-    assert_eq!(multiplexer::bar(world), "[33:orchestrator] 1:main");
-    let model = |world: &World, agent| world.get::<ModelChoice>(agent).map(|model| model.0.clone());
-    assert_eq!(model(world, me).as_deref(), Some("test/boss"));
-
-    // A new agent is like the first one, not like 33.
+    assert!(find(world).is_none());
     let api = multiplexer::create(world, "", "api", "")?;
-    assert_eq!(multiplexer::number(world, api), Some(2));
-    assert_eq!(model(world, api).as_deref(), Some("test/coder"));
-
-    // It stays open, and the agent beside a closed one is shown.
-    let refused = tools::call(world, me, "close_agent", &json!({"agent": 33}));
-    assert!(refused.contains("stays open"), "{refused}");
-    multiplexer::select(world, 1);
-    multiplexer::close(world, 1)?;
-    assert_eq!(roster::selected(world), Some(api));
+    assert!(!allowed(world, api, "send_prompt"));
+    let apply = |world: &mut World, args: &str| {
+        controls(
+            In(CommandArgs {
+                agent: api,
+                args: args.into(),
+                mode: DeliveryMode::Steer,
+            }),
+            world,
+        )
+    };
+    apply(world, "agents on");
+    assert!(allowed(world, api, "send_prompt"));
+    assert!(!allowed(world, api, "run_command"));
+    apply(world, "screen on");
+    assert!(!allowed(world, api, "look"));
+    world.insert_resource(Screen);
+    assert!(allowed(world, api, "look"));
+    apply(world, "agents off");
+    assert!(!allowed(world, api, "send_prompt"));
+    assert!(allowed(world, api, "look"));
     multiplexer::close(world, 2)?;
-    assert_eq!(roster::selected(world), Some(me));
+    assert_ne!(roster::selected(world), Some(me));
     Ok(())
+}
+
+#[test]
+fn legacy_grants_are_not_repeated_after_revocation() {
+    let mut world = World::new();
+    world.insert_resource(AppStart(StartReason::Resumed));
+    world.init_resource::<Resuming>();
+    let old = spawn_root(&mut world, AgentId("orchestrator".into())).id();
+    resume(&mut world);
+    assert!(
+        world
+            .get::<Controls>(old)
+            .is_some_and(|s| s.agents && s.rig && s.screen)
+    );
+    world.entity_mut(old).insert(Controls::default());
+    resume(&mut world);
+    assert!(
+        world
+            .get::<Controls>(old)
+            .is_some_and(|s| !s.agents && !s.rig && !s.screen)
+    );
 }
 
 #[test]
@@ -139,17 +177,16 @@ fn it_gives_work_and_is_told_how_it_ends() -> Result<(), String> {
     let news = said(world, me);
     assert!(news.contains("Agent 1 (main) finished its turn"), "{news}");
     let work = said(world, main);
-    assert!(work.starts_with("agent orchestrator"), "{work}");
+    assert!(work.starts_with("agent lead"), "{work}");
     assert!(work.contains("build it"), "{work}");
     let status = roster::status(world, main);
     assert!(status.contains("Last task: build it"), "{status}");
 
-    // The coding agent is told that 33 speaks for the user.
     let mut sections = world.query::<(&PromptSection, &SectionOf)>();
     let told = sections
         .iter(world)
-        .filter(|(section, of)| of.0 == main && section.text == FOR_THE_USER);
-    assert_eq!(told.count(), 1);
+        .filter(|(section, of)| of.0 == main && section.tag == NAME);
+    assert_eq!(told.count(), 0);
 
     let offered = &world.resource::<Offered>().0;
     let has = |agent, tool: &str| {
@@ -164,7 +201,7 @@ fn it_gives_work_and_is_told_how_it_ends() -> Result<(), String> {
 
 #[test]
 fn it_can_write_to_itself() -> Result<(), String> {
-    let order = calls("a", "send_prompt", json!({"agent": 33, "text": "a riddle"}));
+    let order = calls("a", "send_prompt", json!({"agent": 2, "text": "a riddle"}));
     let (mut app, wakes) = session(
         &MemoryStore::default(),
         StartReason::New,
@@ -180,7 +217,7 @@ fn it_can_write_to_itself() -> Result<(), String> {
     app.update();
     let world = app.world_mut();
     let all = said(world, me);
-    assert!(all.contains("agent orchestrator"), "{all}");
+    assert!(all.contains("agent lead"), "{all}");
     assert!(all.contains("a riddle"), "{all}");
     // The end of its own turn is no news to it.
     assert!(!all.contains("finished its turn"), "{all}");
@@ -200,7 +237,7 @@ fn no_other_agent_can_use_its_tools() -> Result<(), String> {
         !world.resource::<ToolOutputs>().0.is_empty()
     });
     let outputs = &app.world().resource::<ToolOutputs>().0;
-    let refused = |output: &String| output.contains("Only the orchestrator");
+    let refused = |output: &String| output.contains("does not have this tool");
     assert!(outputs.values().all(refused), "{outputs:?}");
     assert_eq!(app.world().resource::<Reloads>().0, 0);
     Ok(())
@@ -259,7 +296,7 @@ fn it_is_woken_when_its_rebuild_fails() -> Result<(), String> {
         vec![],
     );
     let me = boss(app.world_mut())?;
-    app.world_mut().resource_mut::<Resuming>().0 = true;
+    app.world_mut().resource_mut::<Resuming>().0 = Some(AgentId("lead".into()));
     let failure = Deliver::new(me, "error: no such type", DeliveryMode::Inform);
     app.world_mut()
         .trigger(failure.with_author(Author::plugin(launcher::BUILD_ORIGIN)));
@@ -272,7 +309,7 @@ fn it_is_woken_when_its_rebuild_fails() -> Result<(), String> {
         news.find("rebuild you asked for failed"),
     );
     assert!(error.zip(woken).is_some_and(|(a, b)| a < b), "{news}");
-    assert!(!app.world().resource::<Resuming>().0);
+    assert!(app.world().resource::<Resuming>().0.is_none());
     Ok(())
 }
 
@@ -295,7 +332,7 @@ fn a_rebuild_is_its_own_whatever_agent_it_names() -> Result<(), String> {
         let named = json!({"line": "/update", "agent": agent});
         call(world, me, "run_command", &named);
         assert_eq!(world.resource::<For>().0, Some(me));
-        assert!(world.resource::<Resuming>().0);
+        assert!(world.resource::<Resuming>().0.is_some());
     }
     Ok(())
 }
@@ -349,7 +386,7 @@ fn it_reaches_sub_agents_and_hears_their_questions_once() -> Result<(), String> 
     }
     assert!(status(world, "nobody").contains("Fix the parser (id "));
 
-    world.entity_mut(main).insert(Directed);
+    world.entity_mut(main).insert(Directed(vec![me]));
     world.spawn((Ask::yes_no("rewrite it?"), ForAgent(child)));
     run_until(&mut app, &wakes, |world| {
         said(world, me).contains("I will ask")
@@ -366,7 +403,7 @@ fn it_reaches_sub_agents_and_hears_their_questions_once() -> Result<(), String> 
 }
 
 #[test]
-fn a_command_runs_for_33_unless_an_agent_is_named() -> Result<(), String> {
+fn a_command_runs_for_the_caller_unless_an_agent_is_named() -> Result<(), String> {
     #[derive(Resource, Default)]
     struct Ran(Vec<Entity>);
     let (mut app, _) = session(&MemoryStore::default(), StartReason::New, vec![], vec![]);
@@ -381,10 +418,10 @@ fn a_command_runs_for_33_unless_an_agent_is_named() -> Result<(), String> {
     // The agent on screen is not taken for the one meant.
     multiplexer::select(world, 1);
     let mine = tools::call(world, me, "run_command", &json!({"line": "mark"}));
-    assert!(mine.contains("for agent 33 ("), "{mine}");
-    let named = json!({"line": "mark", "agent": 2});
+    assert!(mine.contains("for agent 2 ("), "{mine}");
+    let named = json!({"line": "mark", "agent": 3});
     let named = tools::call(world, me, "run_command", &named);
-    assert!(named.contains("for agent 2 (api)"), "{named}");
+    assert!(named.contains("for agent 3 (api)"), "{named}");
     assert_eq!(world.resource::<Ran>().0, [me, api]);
     Ok(())
 }

@@ -224,3 +224,63 @@ fn taking_the_screen_asks_for_the_mouse_but_not_its_motion() {
     assert!(written.contains("\x1b[?1006h"), "{written:?}");
     assert!(!written.contains("\x1b[?1003h"), "{written:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_resize_restores_the_active_input_modes_without_pushing_again() {
+    let path = scratch("resize-modes").join("screen");
+    let mut tui = need!(tui_on(&path));
+    for releases in [false, true, true, false] {
+        tui.releases = releases;
+        tui.refresh_input();
+    }
+    let written = need_ok!(std::fs::read_to_string(path));
+    for mode in ["?2004h", "?1004h", "?1002h", "?1006h"] {
+        assert_eq!(written.matches(mode).count(), 4);
+    }
+    assert_eq!(written.matches("\x1b[=1;1u").count(), 2);
+    assert_eq!(written.matches("\x1b[=3;1u").count(), 2);
+    assert!(!written.contains("\x1b[>"));
+}
+
+#[cfg(unix)]
+#[test]
+fn held_terminal_starts_closed_and_closes_again_on_control_loss() {
+    use crate::WindowPresence;
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    let path = scratch("view").join("v");
+    let listener = need_ok!(UnixListener::bind(&path));
+    let (send, wakes) = std::sync::mpsc::channel();
+    let mut app = App::new();
+    app.insert_resource(Wake::new(move || {
+        let _ = send.send(());
+    }))
+    .add_observer(|presence: On<WindowPresence>, mut commands: Commands| {
+        commands.insert_resource(*presence.event());
+    });
+    track_view(&mut app, path);
+    app.update();
+    let shown = |app: &App| {
+        matches!(
+            app.world().resource::<WindowPresence>(),
+            WindowPresence::Shown(_)
+        )
+    };
+    assert!(!shown(&app));
+    let (mut link, _) = need_ok!(listener.accept());
+    let mut request = [0];
+    need_ok!(link.read_exact(&mut request));
+    assert_eq!(request, *b"V");
+    for (byte, visible) in [(b'+', true), (b'-', false), (b'+', true)] {
+        need_ok!(link.write_all(&[byte]));
+        need_ok!(wakes.recv_timeout(Duration::from_secs(3)));
+        app.update();
+        assert_eq!(shown(&app), visible);
+    }
+    drop(link);
+    need_ok!(wakes.recv_timeout(Duration::from_secs(3)));
+    app.update();
+    assert!(!shown(&app));
+}

@@ -36,6 +36,26 @@ fn picker_labels(world: &mut World) -> Vec<String> {
 }
 
 #[test]
+fn the_picker_keeps_seat_order_past_thirty_two_roots() {
+    let mut app = picker_app();
+    app.add_plugins((
+        bevy_app::TaskPoolPlugin::default(),
+        rig_harness::roster::RosterPlugin,
+    ));
+    let first = spawn_root(app.world_mut(), Name::new("first")).id();
+    for n in 2..=34 {
+        spawn_root(app.world_mut(), Name::new(format!("root-{n}")));
+    }
+    app.update();
+    run_cmd(app.world_mut(), first, "agents");
+    let labels = picker_labels(app.world_mut());
+    assert_eq!(labels.len(), 34);
+    for (index, label) in labels.iter().enumerate() {
+        assert!(label.starts_with(&format!("{}:", index + 1)), "{label}");
+    }
+}
+
+#[test]
 fn agents_shows_the_columns_other_plugins_add_to_an_agents_line() {
     let mut app = picker_app();
     let world = app.world_mut();

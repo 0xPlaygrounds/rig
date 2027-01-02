@@ -93,8 +93,8 @@ stdin; `rig help-agents` says how.
                          built in a rig checkout.
   rig --window           With the window view on (rig_tui::WindowPlugin, off by
                          default): the same view in a window, with or
-                         without a terminal. A bare `rig` on a terminal of a
-                         graphical desktop opens it too.
+                         without a terminal. Without the node plugin, a bare `rig`
+                         on a graphical desktop opens it too.
   rig --terminal         Keep the view in the terminal, whatever is built;
                          it goes wherever an option goes.
   rig --safe [options…]  Start with rig's default plugins alone, ignoring
@@ -134,6 +134,13 @@ const AGENTS: &str = include_str!("help-agents.txt");
 /// Runs the `rig` command on this process's arguments and environment, and
 /// returns its exit code; every failure is printed to stderr first.
 pub fn main() -> ExitCode {
+    #[cfg(unix)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|word| word == rig_workspaces::hold::holder::READY_FLAG)
+    {
+        return rig_workspaces::hold::cli::launcher();
+    }
     let mut launch = match Launch::from_process() {
         Ok(launch) => launch,
         Err(failure) => {
@@ -164,6 +171,23 @@ pub fn main() -> ExitCode {
             None => return run::refused("`rig update` takes `main`, `rc` or nothing"),
         },
         ["plugin", command @ ..] => plugin::run(&launch, command),
+        #[cfg(unix)]
+        [node::UNATTENDED, rest @ ..] => {
+            launch.args.push(node::UNATTENDED.into());
+            run::run(launch, rest, safe)
+        }
+        #[cfg(unix)]
+        [] | ["--terminal"] | ["--window"] | ["-r" | "--resume", _]
+            if !safe
+                && launch.carry.reason.is_none()
+                && (launch.terminal || args == ["--window"]) =>
+        {
+            match node::enabled(&home) {
+                Ok(true) => node::launch(&launch, args == ["--window"], args.get(1).copied()),
+                Ok(false) => run::run(launch, &args, safe),
+                Err(error) => Err(error),
+            }
+        }
         #[cfg(unix)]
         ["node", command @ ..] => node::run(&launch, command),
         #[cfg(not(unix))]

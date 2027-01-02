@@ -386,7 +386,7 @@ fn orchestrator(agents: &Query<(Entity, &AgentId), With<Agent>>) -> Option<Entit
 fn come_and_go(
     agents: Query<(Entity, &AgentId), With<Agent>>,
     windows: Query<(Entity, Has<RawHandleWrapper>), With<FoxWindow>>,
-    primary: Query<(), With<PrimaryWindow>>,
+    front: Option<Res<rig_tui::WindowFront>>,
     draws: Option<Res<RenderDevice>>,
     wake: Res<Wake>,
     mut face: ResMut<Face>,
@@ -412,7 +412,7 @@ fn come_and_go(
         if windows.is_empty() {
             let mut window = commands.spawn((FoxWindow, surface()));
             // Bevy hands on keys only where there is one.
-            if primary.is_empty() {
+            if front.is_none() {
                 window.insert(PrimaryWindow);
             }
             // Winit makes a window for whatever has these, and its kind takes the keys. This way it
@@ -449,6 +449,8 @@ pub(crate) fn surface() -> Surface {
     let [wide, high] = WINDOW.map(|side| side as u32);
     Surface {
         title: "fox".to_owned(),
+        // The Linux surface is not winit's. Never wait for its redraw event.
+        visible: !cfg!(target_os = "linux"),
         name: Some("rig-computer".to_owned()),
         resolution: (wide, high).into(),
         // A screen that sleeps must not hold up the agents.

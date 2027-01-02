@@ -1,5 +1,9 @@
 //! Local clients of the per-user node. Only `serve` owns the links.
 mod daemon;
+mod held;
+mod remote;
+mod script;
+pub(crate) use held::{UNATTENDED, channel, enable_input, launch, view_control};
 mod tab;
 #[cfg(test)]
 mod tests;
@@ -9,7 +13,7 @@ use rig_harness_protocol::{
     DescribedSecret, Home, config,
     launch::{Launch, Purpose},
 };
-use rig_nodes::{PAIRING_DEFAULT, PairedNode};
+use rig_nodes::{PAIRING_DEFAULT, PairedNode, SessionRow};
 use serde_json::{Value, json};
 use std::{
     error::Error,
@@ -20,8 +24,12 @@ use std::{
 };
 
 pub(crate) const USAGE: &str =
-    "Usage: rig node serve | shutdown | status | stop ID [--yes] | open [--built-in] | invite | pair | unpair <name>
+    "Usage: rig node serve | shutdown | status | attach [ID|NAME] | stop ID [--yes] | open [--built-in] | invite | pair | unpair <name>
   serve     Run this user's node in the foreground. Sessions reconnect on restart.
+  attach    Return to a local session by id, name or numbered list.
+  attach --node MACHINE [SESSION [AGENT]]  Open a paired conversation here.
+  json [--node MACHINE] list | start FOLDER | send SESSION TEXT [AGENT]
+                        | wait SESSION MESSAGE_ID [AGENT] | stop SESSION --yes
   status    Show the node, sessions and pairings.
   stop ID   Stop just the named session after confirmation.
   shutdown  Disconnect the node without stopping its sessions.
@@ -112,6 +120,11 @@ pub(super) fn ensure(launch: &Launch) -> io::Result<()> {
 pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn Error>> {
     let home = launch.home();
     match words {
+        ["json", args @ ..] => println!("{}", script::run(launch, args)?),
+        ["attach", "--node", machine, rest @ ..] if rest.len() <= 2 => {
+            return remote::attach(launch, machine, rest);
+        }
+        ["attach"] | ["attach", _] => return held::choose(launch, words.get(1).copied()),
         ["serve"] => {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -243,6 +256,19 @@ fn local(home: &Home, session: &str, op: rig_nodes::Op) -> io::Result<rig_nodes:
         json!({"call":{"node":"local","session":session,"agent":"","op":op}}),
     )?;
     Ok(serde_json::from_value(v)?)
+}
+
+/// The one of `rows` with this id, or that is shown by this name.
+fn find<'a>(rows: &'a [SessionRow], wanted: &str) -> Option<&'a SessionRow> {
+    if let Some(row) = rows.iter().find(|row| row.id == wanted) {
+        return Some(row);
+    }
+    let mut matches = rows
+        .iter()
+        .zip(SessionRow::names(rows))
+        .filter(|(_, name)| name == wanted);
+    let (row, _) = matches.next()?;
+    matches.next().is_none().then_some(row)
 }
 
 fn sessions(home: &Home) -> io::Result<Vec<rig_nodes::SessionRow>> {

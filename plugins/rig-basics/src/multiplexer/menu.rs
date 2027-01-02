@@ -177,7 +177,6 @@ pub(crate) fn unavailable(world: &mut World, action: &Action) -> Option<String> 
         Does::Close if multiplexer::roots(world).len() < 2 => {
             Some("The last agent stays open.".into())
         }
-        Does::Close if on_orchestrator(world) => Some("The orchestrator stays open.".into()),
         Does::Last if !multiplexer::has_earlier(world) => {
             Some("No earlier agent to return to.".into())
         }
@@ -187,13 +186,6 @@ pub(crate) fn unavailable(world: &mut World, action: &Action) -> Option<String> 
         }
         _ => None,
     }
-}
-
-/// Whether the agent on screen is the orchestrator or below it.
-fn on_orchestrator(world: &World) -> bool {
-    let current = multiplexer::selected(world);
-    let number = current.and_then(|agent| multiplexer::number(world, agent));
-    number == Some(roster::ORCHESTRATOR_SEAT)
 }
 
 /// Whether rig has the slash command `line` starts with.

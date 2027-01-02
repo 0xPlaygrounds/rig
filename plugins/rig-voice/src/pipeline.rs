@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use futures::future::LocalBoxFuture;
+use futures::future::{AbortHandle, Abortable, LocalBoxFuture};
 use futures::stream::FuturesOrdered;
 use futures::{FutureExt, StreamExt};
 use rig_harness::companion::{Companion, Reply, Words};
@@ -142,7 +142,7 @@ pub(crate) struct Devices {
 impl Default for Devices {
     fn default() -> Self {
         Self {
-            microphone: Arc::new(audio::microphone),
+            microphone: Arc::new(audio::prepare_microphone),
             speaker: Arc::new(audio::speaker),
         }
     }
@@ -183,10 +183,19 @@ pub(crate) struct Pipeline {
 }
 
 struct Line {
+    interrupt: AbortHandle,
+    recording: Arc<Mutex<Option<u32>>>,
     down: UnboundedSender<Down>,
     up: Mutex<mpsc::Receiver<Up>>,
     /// What 33 is told while voice is on.
     section: Entity,
+}
+
+impl Drop for Line {
+    fn drop(&mut self) {
+        self.interrupt.abort();
+        *self.recording.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 impl Pipeline {
@@ -251,6 +260,15 @@ impl Pipeline {
 
     fn send(&self, down: Down) {
         if let Some(line) = &self.line {
+            match &down {
+                Down::Record(number, _) => {
+                    *line.recording.lock().unwrap_or_else(|e| e.into_inner()) = Some(*number)
+                }
+                Down::Transcribe => {
+                    *line.recording.lock().unwrap_or_else(|e| e.into_inner()) = None
+                }
+                _ => {}
+            }
             let _ = line.down.unbounded_send(down);
         }
     }
@@ -292,7 +310,9 @@ pub(crate) fn open(world: &mut World, me: Entity, settings: &VoiceSettings) -> R
     let voice = Provider::OpenAi.default_voice();
     let (up, ups) = mpsc::channel();
     let wake = world.resource::<Wake>().clone();
+    let recording = Arc::new(Mutex::new(None));
     let worker = Worker {
+        wanted: recording.clone(),
         stt: hears
             .client
             .transcription(hears.or("model", &stt.model, TRANSCRIBER)?),
@@ -310,15 +330,20 @@ pub(crate) fn open(world: &mut World, me: Entity, settings: &VoiceSettings) -> R
     };
     let runtime = rig_http::runtime::handle().map_err(|error| error.to_string())?;
     let (down, downs) = unbounded();
+    let (interrupt, stop) = AbortHandle::new_pair();
     std::thread::Builder::new()
         .name("rig-voice".to_owned())
-        .spawn(move || runtime.block_on(worker.run(downs)))
+        .spawn(move || {
+            let _ = runtime.block_on(Abortable::new(worker.run(downs), stop));
+        })
         .map_err(|error| error.to_string())?;
     let section = PromptSection::new(PromptSection::ORDER_ENVIRONMENT, "voice", MANNERS);
     let section = world.spawn((section, SectionOf(me))).id();
     let mut pipeline = world.resource_mut::<Pipeline>();
     pipeline.mute = settings.mute;
     pipeline.line = Some(Line {
+        interrupt,
+        recording,
         down,
         up: Mutex::new(ups),
         section,
@@ -641,6 +666,7 @@ fn say(pipeline: &mut Pipeline, done: bool) {
 }
 
 struct Worker {
+    wanted: Arc<Mutex<Option<u32>>>,
     stt: Model<Transcriptions>,
     tts: Model<Speech>,
     voice: String,
@@ -707,7 +733,20 @@ impl Worker {
                     None => return,
                     Some(Down::Record(number, to)) => {
                         (speech, failed) = (None, false);
-                        match (self.devices.microphone)() {
+                        if *self.wanted.lock().unwrap_or_else(|e| e.into_inner()) != Some(number) {
+                            (self.tell)(Up::Heard(to, Ok(String::new())));
+                            continue;
+                        }
+                        // A key release, a new recording or voice off can overtake device discovery.
+                        let microphone = (self.devices.microphone)();
+                        let wanted = self.wanted.lock().unwrap_or_else(|e| e.into_inner());
+                        if *wanted != Some(number) {
+                            (self.tell)(Up::Heard(to, Ok(String::new())));
+                            continue;
+                        }
+                        let started = microphone.and_then(|mic| mic.start().map(|()| mic));
+                        drop(wanted);
+                        match started {
                             Ok(microphone) => recording = Some(Recording {
                                 number,
                                 to,

@@ -470,3 +470,41 @@ fn a_list_a_reload_cannot_read_is_set_aside_and_ended_with_the_new_one() {
         assert_eq!(lists_left, 0, "{mode:o}: lists are left");
     }
 }
+
+#[test]
+fn the_launcher_marks_are_retried_after_a_transient_write_failure() {
+    use crate::host::cli::{AppCliExt, Front};
+    let home = Home::at(std::env::temp_dir().join(format!("rig-retry-{}", std::process::id())));
+    let run = home.run(1);
+    std::fs::remove_dir_all(run.path()).ok();
+    std::fs::create_dir_all(run.path()).ok();
+    let lock = std::fs::File::create(run.lock());
+    let _held = lock.as_ref().map(std::fs::File::try_lock);
+    let mut app = App::new();
+    app.add_message::<AppExit>()
+        .add_message::<Notice>()
+        .insert_resource(Invoked {
+            args: Invocation::default(),
+            terminal: true,
+        })
+        .insert_resource(LauncherRun(run.clone()))
+        .add_plugins((
+            TaskPoolPlugin::default(),
+            AgentPlugin,
+            LauncherPlugin,
+            ExitPlugin,
+        ))
+        .add_front(Front::new("view").on_terminal());
+    app.finish();
+    for mark in ["screen", "ready"] {
+        assert!(std::fs::create_dir(run.path().join(mark)).is_ok());
+    }
+    app.cleanup();
+    app.update();
+    for mark in ["screen", "ready"] {
+        assert!(std::fs::remove_dir(run.path().join(mark)).is_ok());
+    }
+    app.update();
+    assert_eq!((run.heard_ready(), run.took_screen()), (true, true));
+    std::fs::remove_dir_all(home.root()).ok();
+}
