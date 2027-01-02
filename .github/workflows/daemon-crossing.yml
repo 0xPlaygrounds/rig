@@ -55,6 +55,7 @@ jobs:
       - run: |
           export RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
           cargo nextest run --locked --no-fail-fast --retries 0 -p rig-workspaces -p rig-tui --lib
+          cargo nextest run --locked --no-fail-fast --retries 0 -p rig-basics -p rig-harness --lib -E 'test(/orchestrator::|multiplexer::|roster::/)'
       - if: ${{ !cancelled() }}
         run: cargo test --manifest-path plugins/rig-voice/Cargo.toml --lib
       - if: ${{ !cancelled() }}

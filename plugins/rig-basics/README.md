@@ -22,6 +22,14 @@ rig-harness's public API. Each plugin is its own name in `[plugins]` of
 - `session_picker`: the session and conversation lists of `/resume` and
   `/fork at` (`SessionPickerPlugin`, which the plugins of those commands
   add, so it is not listed on its own);
+- `orchestrator`: `/controls` shows the current agent's tool sets. Enable
+  `rig_basics::orchestrator::OrchestratorPlugin` for this command. Each set
+  starts off. `/controls agents on` allows directing agents and reading their
+  conversations. The sender hears about questions and results. `/controls rig on`
+  allows running slash commands, including reload and settings changes.
+  `/controls screen on` allows reading and operating the terminal view when
+  present. Use `off` to revoke a set. Only grant these to trusted agents.
+  A restored legacy orchestrator gets all three once and keeps its history;
 - `agent_picker`: `/agents` for orchestrators and active workers, `/agents --all`
   to include idle and finished workers
   (`AgentPickerPlugin`, off by default; forks and subagents add it);

@@ -250,10 +250,8 @@ every call is drawn whole.";
                 "Several agents side by side: the bar that numbers them, Ctrl+B for what can be \
 done with them, and /agent.";
             off rig_basics::orchestrator::OrchestratorPlugin, "rig-basics",
-                "Agent 33", [], None,
-                "Agent 33, the orchestrator: sees and directs every other agent, and runs any \
-command for you; [orchestrator] model in settings.toml is its model. Adds the agent bar. \
-The fox and voice add it.";
+                "Agent controls", [], None,
+                "Give an agent tools with /controls agents|rig|screen on|off. Each set starts off. Adds the agent bar.";
             off rig_basics::fast::FastPlugin, "rig-basics", "Fast mode", [], None,
                 "/fast: faster answers at a higher price for one agent, on models that offer \
 them.";
@@ -316,9 +314,9 @@ their screen and uses their mouse, keyboard, windows and sign-ins, until they to
 keyboard. A small fox in the corner shows it.";
             off rig_computer_use::FoxPlugin,
                 "rig-computer-use", "The fox", ["linux", "macos"], None,
-                "A small fox on your desktop for agent 33, the orchestrator: click her in any application to \
+                "A small fox on your desktop for your companion: click her in any application to \
 write it one line, sent with the window you were in, and its answer shows beside her. Needs \
-the terminal view, and draws with the GPU. Adds agent 33.";
+the terminal view, and draws with the GPU.";
             off rig_node::RigNodePlugin, "rig-node", "Your other machines",
                 ["linux", "macos"], None,
                 "Your other machines: pair them with `rig node invite` and `rig node pair`, and read, \

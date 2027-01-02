@@ -432,9 +432,7 @@ impl Desk {
     }
     pub(super) async fn owner(&self, w: &mut Wire, row: SessionRow) -> Result<()> {
         let id = row.id.clone();
-        let first = row.agents.iter().find(|it| it.agent != "orchestrator");
-        // The first ordinary agent, where nobody ever picked one.
-        if let Some(first) = first {
+        if let Some(first) = row.agents.first() {
             let target = Target {
                 node: "local".into(),
                 session: id.clone(),

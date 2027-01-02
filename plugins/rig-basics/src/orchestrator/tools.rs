@@ -1,4 +1,4 @@
-//! 33's own tools, spoken or typed to: what each is, and what it does in rig.
+//! Tools to direct agents, run commands and work the terminal view.
 
 use crate::multiplexer::{self, roster};
 use rig_harness::pick::Picker;
@@ -52,7 +52,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
             "Run a requested Rig slash command. Quit, new, resume, update and logout require explicit requests, never goodbyes.",
             json!({
                 "line": text("The command line without its slash, such as `reload`, `plugins`, `model xai/grok-4`."),
-                "agent": {"type": "integer", "description": "The agent it runs for; left out, you, agent 33. A command about an agent, such as `compact` or `model`, needs its number: the one on screen when the user says “this”."},
+                "agent": {"type": "integer", "description": "The agent it runs for; left out, you. A command about an agent, such as `compact` or `model`, needs its number: the one on screen when the user says “this”."},
             }),
             &["line"],
         ),
