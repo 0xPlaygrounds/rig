@@ -4,12 +4,13 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import signal
 import socket
 import subprocess as sp
 import time
 from urllib.request import urlopen
-from playwright.sync_api import sync_playwright, expect
+from playwright.sync_api import Error as PlaywrightError, sync_playwright
 from lab import LAB, Machine, wait
 from model import serve
 
@@ -35,17 +36,18 @@ def opened(pw, number):
         except OSError:
             return False
     wait(arrived, 20)
-    browser = pw.chromium.connect_over_cdp(f'http://127.0.0.1:{port}')
-    page = next(page for page in browser.contexts[0].pages if page.url.startswith('http'))
-    line = page.frame_locator('iframe.shown').locator('textarea:visible')
-    try:
-        line.wait_for(timeout=20000)
-    except Exception:
-        page.screenshot(path=f'crash-{number}.png')
-        print('NO LINE', number, page.url, page.evaluate("[document.querySelector('#bar')?.innerText, document.visibilityState, [...document.querySelectorAll('iframe')].map(it => it.className + ' ' + it.src)]"),
-              [frame.evaluate("[document.body.innerText.slice(0, 300), document.querySelectorAll('textarea').length]") for frame in page.frames[1:]],
-              call('Sessions'), json.loads((a.home/'node/tab').read_text()).get('desk', {}).keys(), flush=True)
-        raise
+    # Nor is a frame of it that comes then, so the trial takes hold of it anew.
+    for _ in range(8):
+        browser = pw.chromium.connect_over_cdp(f'http://127.0.0.1:{port}')
+        page = next(page for page in browser.contexts[0].pages if page.url.startswith('http'))
+        line = page.frame_locator('iframe.shown').locator('textarea:visible')
+        try:
+            line.wait_for(timeout=3000)
+            break
+        except PlaywrightError:
+            browser.close()
+    else:
+        raise TimeoutError('The window has no line to write in')
     return child, page, line
 
 
@@ -59,7 +61,8 @@ try:
     assert call({'Start': dict(id='keys', folder='keys', resume=None)}) == 'Starting'
     wait(lambda: call('Sessions').get('Sessions'), 450)
     random.seed(43)
-    lost, ages = [], []
+    lost, ages, wrote, typing = [], [], 0, 0
+    written = lambda: int(re.search(r'^write_bytes: (\d+)', Path(f'/proc/{a.proc.pid}/io').read_text(), re.M)[1])
     with sync_playwright() as pw:
         child, page, line = opened(pw, 0)
         if LONG:
@@ -68,7 +71,8 @@ try:
         for number in range(1, ROUNDS + 1):
             line.focus()
             before, typed = line.input_value(), []
-            until = time.monotonic() + random.uniform(1, 2.5)
+            began, disk = time.monotonic(), written()
+            until = began + random.uniform(1, 2.5)
             while time.monotonic() < until:
                 letter = LETTERS[len(typed) % len(LETTERS)]
                 page.keyboard.press('Space' if letter == ' ' else letter)
@@ -76,6 +80,7 @@ try:
                 time.sleep(max(0, min(random.uniform(.5, 1.5) * PACE, until - time.monotonic())))
             os.killpg(child.pid, signal.SIGKILL)
             killed = time.monotonic()
+            wrote, typing = wrote + written() - disk, typing + killed - began
             child.wait(5)
             child, page, line = opened(pw, number)
             whole, kept = before + ''.join(letter for letter, _ in typed), line.input_value()
@@ -91,6 +96,7 @@ try:
         os.killpg(child.pid, signal.SIGKILL)
     middle = lambda all: sorted(all)[len(all) // 2]
     print(f'letters lost: middle {middle(lost)}, most {max(lost)}; time lost: middle {middle(ages) * 1000:.0f} ms, most {max(ages) * 1000:.0f} ms', flush=True)
+    print(f'written while typing: {wrote / typing / 1024:.0f} KiB a second', flush=True)
     assert max(ages) <= MOST, f'more than {MOST} s of typing is gone'
     print('PASS a crash in the middle of typing takes no more than the last moment')
 finally:
