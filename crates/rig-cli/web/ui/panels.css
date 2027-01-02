@@ -98,8 +98,10 @@
 
 /* A finger needs more room than a mouse, and a narrow window has none for two columns. */
 @media (any-pointer: coarse) {
-  .panel :is(header button, .switch, .field input, select, nav button, .state button, .apply) { min-height: 40px; }
-  .picker .row { padding-block: 9px; }
+  .panel :is(header button, header input, .switch, .field input, select, nav button, .state button, .apply) { min-height: 40px; }
+  .panel header button { min-width: 48px; }
+  .picker .row { padding-block: 10px; }
+  .picker > label { min-height: 40px; align-items: center; }
   .plugins .box { min-width: 44px; min-height: 44px; margin: -8px 0; }
 }
 @media (max-width: 1100px) { .settings nav { width: 24ch; } .settings nav .changed::after { content: " *"; } .settings .how { width: 34ch; } .settings footer > :first-child { overflow: hidden; text-overflow: ellipsis; } .settings footer .path { flex: none; } .settings .field:is(.text, .list) input { width: 30ch; } .settings .how select { width: 20ch; } .picker .more { width: 40ch; } }

@@ -20,10 +20,10 @@ export function create(page) {
     const error = page.row('error', '')
     panel.append(`New agent on ${page.agent.node}`, name, folder, submit, cancel, error)
     const plain = 'This session runs an older Rig, where a new agent gets no name or directory.'
-    if (page.older.has(target)) error.textContent = `${plain} Enter starts one.`
+    if (page.lacks(target)) error.textContent = `${plain} Enter starts one.`
     submit.onclick = async () => {
       if (active !== opened || target !== page.target || submit.disabled) return
-      if (page.older.has(target)) {
+      if (page.lacks(target)) {
         if (name.value.trim() || folder.value.trim()) { error.textContent = `${plain} Leave both empty.`; return }
         close()
         return page.fresh()

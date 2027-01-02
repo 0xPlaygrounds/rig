@@ -33,6 +33,7 @@ fn a_different_protocol_never_starts_another_daemon() {
 #[test]
 fn attachment_prefers_an_id_and_never_guesses_between_matching_names() {
     let named = |id: &str, name: &str| rig_nodes::SessionRow {
+        commands: None,
         first: None,
         folder: None,
         fox: None,

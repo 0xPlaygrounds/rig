@@ -200,7 +200,7 @@ export function controls(page, commands, hear, prefix) {
     menu.hidden = true
     field = !launch.hidden && launch.contains(to) ? to : null
     if (to?.getClientRects().length && to !== document.body && to !== $('menu')) to.focus()
-    else page.line?.focus()
+    else page.toLine()
   }
   addEventListener('focusin', event => {
     if (field && !(menu.hidden ? launch : menu).contains(event.target)) field.focus()

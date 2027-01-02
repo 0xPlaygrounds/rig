@@ -183,6 +183,10 @@ def touches(browser, url):
     page.wait_for_function('() => !!globalThis.hear')
     page.evaluate('messages => hear(messages)', ALONE)
     line, rows = page.locator('#line textarea:visible'), page.locator('#paths > div')
+    check('where there are fingers the line has no keys as the window opens', page.evaluate('document.activeElement.tagName') == 'BODY')
+    page.keyboard.type('hi')
+    check('and a keyboard writes there all the same', line.input_value() == 'hi', line.input_value())
+    line.fill('')
     for words, taken in (('see @many', 'see @many/3 '), ('/', None)):
         line.press_sequentially(words)
         page.wait_for_selector('#paths > div')
@@ -204,6 +208,28 @@ def touches(browser, url):
             rows.nth(3).tap()
             check('a tap takes what it is on, and the line has the keys', (line.input_value(), page.evaluate('document.activeElement.tagName')) == (taken, 'TEXTAREA'), line.input_value())
             page.keyboard.press('Control+c')
+    # Who only reads wants no keyboard over half of the screen: after a finger the line has the keys once it is tapped.
+    page.keyboard.press('Escape')
+    line.fill('')
+    page.evaluate('message => hear([message])', {'t': 'world', 'nodes': [], 'agents': [agent('a', 'main', 1), agent('b', 'second', 2), agent('b1', 'helps', of='b')], 'companion': None})
+    names, has = page.locator('#agents button:visible'), lambda: page.evaluate('document.activeElement.tagName')
+    line.tap()
+    check('a finger on the line gives it the keys', has() == 'TEXTAREA', has())
+    for what, press in (('another agent', names.nth(1).tap), ('a helper', page.locator('#kin button:visible').nth(1).tap), ('the first again', names.first.tap)):
+        press()
+        check(f'a finger on {what} gives the line no keys', has() != 'TEXTAREA', has())
+    page.keyboard.type('hi')
+    check('but a keyboard writes there at once', (line.input_value(), has()) == ('hi', 'TEXTAREA'), (line.input_value(), has()))
+    page.locator('#send').tap()
+    check('a finger that sends leaves the keys in the line', (line.input_value(), has()) == ('', 'TEXTAREA'), (line.input_value(), has()))
+    page.locator('#log').tap()
+    page.locator('#menu').tap()
+    page.locator('#list [role=option]').filter(has_text='rename').first.tap()
+    check('a form that was asked for has them', has() == 'INPUT', has())
+    page.locator('.agent-profile button').filter(has_text='Cancel').tap()
+    check('and the line has none as it closes', has() != 'TEXTAREA', has())
+    names.nth(1).click()
+    check('with a mouse the line has the keys at once', has() == 'TEXTAREA', has())
     context.close()
 
 
@@ -239,8 +265,11 @@ def oldest(browser, url):
     page.goto(url)
     page.wait_for_function('() => !!globalThis.hear')
     page.evaluate('messages => hear(messages)', ALONE)
-    page.evaluate('message => hear([message])', {'t': 'world', 'nodes': [], 'agents': [agent('a', 'main', 1), agent('b', 'second', 2)], 'companion': None})
+    knows = lambda commands: page.evaluate('message => hear([message])', {'t': 'world', 'nodes': [], 'agents': [agent('a', 'main', 1, **commands), agent('b', 'second', 2, commands=0)], 'companion': None})
+    page.evaluate('asked.length = 0')
+    knows({'commands': 0})
     page.wait_for_timeout(200)
+    check('a session that has no commands is not asked for them', not page.evaluate("asked.some(([, it]) => it.op === 'commands')"))
     line, key = page.locator('#line textarea:visible'), page.keyboard.press
     said = lambda: page.evaluate("sent.filter(it => it.t === 'prompt').map(it => it.text)")
     line.press_sequentially('hold my draft: ')
@@ -277,6 +306,20 @@ def oldest(browser, url):
     page.locator('#agents button:visible').first.click()
     key('Control+p')
     check('but at its own', line.input_value() == 'OnlyHere', line.input_value())
+    # It refuses once all the same, or nobody tells what it knows.
+    for what, commands in (('all', {'commands': 65535}), ('what nobody tells', {})):
+        line.fill('')
+        knows(commands)
+        page.wait_for_timeout(100)
+        key('Control+b')
+        key('r')
+        check(f'one that knows {what} and refuses its commands still has its form', page.locator('.agent-profile').count() == 1 and page.locator('.too-old').count() == 0)
+        key('Escape')
+        line.click()
+        line.press_sequentially('/model')
+        key('Enter')
+        page.wait_for_timeout(100)
+        check('and /model is kept there', (line.input_value(), said()) == ('/model', []) and 'not known' in page.locator('#notices').inner_text(), (line.input_value(), said(), page.locator('#notices').inner_text()))
     page.close()
 
 

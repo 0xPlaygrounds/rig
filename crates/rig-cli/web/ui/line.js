@@ -296,14 +296,14 @@ export const line = page => {
       if (one) { run(one); return true }
       const why = refusal(page.commands(), text)
       if (!why || refused === text) return false
+      const says = why => { refused = text; page.notice(`${why} Enter sends it to the model as it is.`) }
       const comes = page.commandsCome()
       if (!comes) {
-        refused = text
-        page.notice(`${page.older.has(target) ? 'This session runs an older Rig, which takes no commands here.' : why} Enter sends it to the model as it is.`)
+        says(page.lacks(target) ? 'This session runs an older Rig, which takes no commands here.' : why)
         return true
       }
       // One who is quicker than the list of commands waits for it, as /quit is not for the model.
-      comes.then(() => { if (page.target === target && box.value === text) page.submit() }, error => page.notice(`Not sent, as the commands of this session are not known: ${error.text}`))
+      comes.then(() => { if (page.target === target && box.value === text) page.submit() }, error => { if (page.target === target && box.value === text) says(`Not sent, as the commands of this session are not known: ${error.text}`) })
       return true
     },
     key(event, box) {

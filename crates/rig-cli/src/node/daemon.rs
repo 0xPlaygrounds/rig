@@ -43,8 +43,6 @@ struct Owner {
     about: bool,
     /// Whether it knows [`Op::CloseAgent`].
     closes: bool,
-    /// The bits of the [`rig_nodes::SessionCommand`]s that it knows.
-    commands: u64,
     queue: mpsc::Sender<Work>,
 }
 impl Owner {
@@ -242,7 +240,9 @@ impl Desk {
         {
             let owners = self.owners.lock().await;
             let Some((owner, first)) = owners.values().rev().find_map(|owner| {
-                if owner.commands & command.capability() == 0 || owner.queue.capacity() <= 1 {
+                if owner.row.commands.unwrap_or_default() & command.capability() == 0
+                    || owner.queue.capacity() <= 1
+                {
                     return None;
                 }
                 Some((owner, owner.row.agents.first()?))
@@ -403,12 +403,12 @@ impl Desk {
             .await
             .values()
             .map(|owner| {
-                let knows = (owner.about, owner.commands, owner.tree_known);
+                let knows = (owner.about, owner.tree_known);
                 (owner.row.clone(), knows, owner.queue.clone())
             })
             .collect();
         futures::future::join_all(owners.into_iter().map(
-            |(row, (knows, commands, tree_known), queue)| async move {
+            |(row, (knows, tree_known), queue)| async move {
                 let target = Target {
                     node: self.node.id(),
                     session: row.id.clone(),
@@ -440,14 +440,15 @@ impl Desk {
                         .iter()
                         .map(|it| &it.agent)
                         .eq(agents.iter().map(|it| &it.agent));
-                    let tree =
-                        if agents.len() < 2 || commands & SessionCommand::Tree.capability() == 0 {
-                            BTreeMap::new()
-                        } else if tree_known && same {
-                            row.tree.clone()
-                        } else {
-                            self.tree(peer, &row, &agents, &queue).await?
-                        };
+                    let tree = if agents.len() < 2
+                        || row.commands.unwrap_or_default() & SessionCommand::Tree.capability() == 0
+                    {
+                        BTreeMap::new()
+                    } else if tree_known && same {
+                        row.tree.clone()
+                    } else {
+                        self.tree(peer, &row, &agents, &queue).await?
+                    };
                     Some((agents, tree))
                 }
                 .await;
@@ -954,13 +955,14 @@ impl Desk {
     pub(super) async fn owner(
         &self,
         w: &mut Wire,
-        row: SessionRow,
+        mut row: SessionRow,
         about: bool,
         continues: bool,
         closes: bool,
         settings: bool,
         commands: u64,
     ) -> Result<()> {
+        row.commands = Some(commands);
         let id = row.id.clone();
         if let Some(first) = row.agents.first() {
             let target = Target {
@@ -984,7 +986,6 @@ impl Desk {
                 tree_known: false,
                 queue,
                 about,
-                commands,
                 continues,
                 closes,
             },

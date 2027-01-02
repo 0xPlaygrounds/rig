@@ -44,7 +44,9 @@ def check():
     wait(lambda:sessions(b))
     def listing():
         return a.ask({'call':dict(node=peer,session=there['id'],agent='',op='ListAbout')})
-    wait(lambda:listing().get('Sessions'),55)
+    remote,=wait(lambda:listing().get('Sessions'),55)
+    assert remote['commands']==there['commands'] and remote['commands'] & 1
+    print('PASS paired listing carries the registered command mask after reconnect')
     print('PASS partner node reconnected with its existing session')
     stop(b,there)
     with (b.home/'sessions'/there['id']/'launcher.lock').open('a') as lock:

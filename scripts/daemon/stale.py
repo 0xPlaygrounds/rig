@@ -12,7 +12,7 @@ def stale(home):
     requests=[]
     held=threading.Event()
     with connect(home) as owner:
-        send(owner,dict(protocol=1,owner=row,commands=2,closes=True))
+        send(owner,dict(protocol=1,owner=row,commands=3,closes=True))
         def serve():
             for line in owner.makefile('rb'):
                 _,request=json.loads(line)
@@ -22,6 +22,9 @@ def stale(home):
                     if mode=='held': held.wait(10)
                     send(owner,dict(Agents=dict(session='stalled',agents=agents)))
                 elif 'Command' in op:
+                    if op['Command']['command']['op']=='commands':
+                        send(owner,dict(Rejected='Denied'))
+                        continue
                     if mode=='tree': time.sleep(.6)
                     tree=[dict(agent='main',of=None),dict(agent='helper',of='main')]
                     send(owner,dict(Command=dict(ok=dict(agents=tree))))
@@ -39,17 +42,21 @@ def stale(home):
         attached={'Attached':dict(incarnation='test',op=close)}
         for mode in ('list','tree'):
             before=listed()
-            assert 'why' not in before, (mode,before)
+            assert 'why' not in before and before['commands']==3, (mode,before)
             assert call(attached,'stalled','main')=={'Failed':'Still working.'}
             assert call(stop,'stalled')=='Stopping'
         mode='answered'
         live=listed()
         assert 'why' not in live and live['tree']=={'helper':'main'},live
+        command=dict(incarnation='test',id='refuse',command=dict(op='commands'))
+        assert call({'Command':command},'stalled','main')=={'Rejected':'Denied'}
+        assert listed()['commands']==3
+        print('PASS one refused call does not change the owner command mask')
         mode='held'
         start=time.monotonic()
         while True:
             old=listed()
-            assert old['tree']==live['tree']
+            assert old['tree']==live['tree'] and old['commands']==3
             if 'why' in old: break
             assert time.monotonic()-start<7
         assert time.monotonic()-start>=3.9 and 'not answering since' in old['why'],old

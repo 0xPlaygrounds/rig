@@ -163,17 +163,6 @@ pre, code, .tool { font-variant-ligatures: none; }
 #foxes article small { color: var(--grey); font-size: .85em; }
 #foxes article button { justify-self: start; }
 
-/* A finger hits more than what is seen of a line, and has no Enter at hand. */
-@media (any-pointer: coarse) {
-  /* Above the extended hit areas of the status buttons below. */
-  #line button { position: relative; z-index: 1; padding: 0 1ch; }
-  #send { display: block; color: var(--warm); font-weight: 700; }
-  #agents { --high: calc(var(--row) + 14px); max-height: calc(2 * var(--high)); }
-  #agents button { height: var(--high); }
-  #status { overflow: visible; }
-  #status button { position: relative; }
-  #status button::after { content: ""; position: absolute; inset: -10px -1ch -6px; }
-}
 /* What a part puts over the line to write in, such as a list to choose from. */
 .over { max-height: 60vh; overflow-y: auto; background: var(--back); border-top: 1px solid var(--rim); }
 /* As the terminal does, what matters least goes first. */
@@ -219,7 +208,6 @@ pre, code, .tool { font-variant-ligatures: none; }
 #paths > div { padding: 0 1ch 0 3ch; line-height: var(--row); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--grey); cursor: pointer; }
 #paths > div > span { margin-left: 2ch; opacity: .7; }
 #paths > [aria-selected=true] { background: var(--band); color: var(--text); }
-@media (any-pointer: coarse) { #paths > div { line-height: calc(1.6 * var(--row)); } #kin button { height: calc(1.4 * var(--row)); } }
 /* Running work */
 .tool .progress, .tool .ended { color: var(--text); }
 .tool .printing { max-height: calc(6 * var(--row)); overflow: auto; white-space: pre-wrap; display: flex; flex-direction: column-reverse; }
@@ -294,7 +282,6 @@ pre, code, .tool { font-variant-ligatures: none; }
 #list [aria-disabled=true] { color: #5d6069; }
 #list [aria-disabled=true][aria-selected=true] { background: #2c2e35; }
 #why { padding: 0 1ch; }
-@media (any-pointer: coarse) { #list div { padding-block: 7px; } #corner button, #corner select, #launch input { min-height: 40px; } }
 
 /* Display preferences apply to status, not the buttons sitting beside it. */
 #status.no-status > :not(button), #status.no-status #details, #hints.not-shown { display: none !important; }
@@ -303,3 +290,39 @@ pre, code, .tool { font-variant-ligatures: none; }
 .plugin-transcript { width: 95vw; border: 1px solid var(--rim); color: var(--grey); background: var(--back); }
 .plugin-transcript button { color: var(--text); }
 .plugin-transcript pre { font: inherit; white-space: pre; max-height: 78vh; overflow: auto; }
+
+/* A finger needs about 5 mm, which are 40px on a handheld, and has no Enter at hand. The line to write in
+   takes the place of the hints, which are about keys. */
+@media (any-pointer: coarse) {
+  :root { --thumb: 40px; --inside: calc((var(--thumb) - var(--row)) / 2); }
+  #hints { display: none; }
+  #line { align-items: flex-end; padding-right: 0; gap: 0; }
+  #line > span { padding: var(--inside) 1ch var(--inside) 0; align-self: flex-start; }
+  #line textarea { box-sizing: border-box; padding: var(--inside) 0; }
+  #line button { min-width: 48px; height: var(--thumb); font-size: 1.3em; }
+  #send { display: block; color: var(--warm); font-weight: 700; }
+  #status { height: var(--thumb); align-items: center; padding-right: 0; }
+  #status button { height: var(--thumb); padding: 0 1ch; margin: 0 -1ch; }
+  #status #menu { width: 48px; margin: 0; text-decoration: none; font-size: 1.3em; }
+  #kin button { height: 36px; }
+  .session-question { display: flex; flex-wrap: wrap; }
+  .session-question > * { flex: 1 0 100%; }
+  .session-question > :is(input, textarea) { flex: 1; width: auto; }
+  .session-question > button { flex: none; }
+  #agents, #kin { max-height: calc(2 * var(--thumb)); }
+  #agents button { height: var(--thumb); }
+  #paths { max-height: min(calc(6 * var(--thumb)), 45vh); }
+  #paths > div { line-height: var(--thumb); }
+  #attached button, #older, .whole, #pending button, #foxes :is(button, label, input) { min-height: var(--thumb); }
+  #foxes label { display: flex; align-items: center; gap: 1ch; }
+  .over :is(button, select, textarea, input:not([type=radio], [type=checkbox])) { min-height: var(--thumb); padding-inline: 1ch; }
+  .over > label { display: flex; align-items: center; gap: 1ch; min-height: var(--thumb); }
+  #list div { padding-block: 10px; }
+  #corner button, #corner select, #launch input { min-height: var(--thumb); }
+}
+/* With a keyboard over the other half. Whom one writes to stays in sight, and the helpers only if one of them is that.
+   Who writes in a field above the line needs no line. */
+@media (any-pointer: coarse) and (max-height: 360px) {
+  .over { max-height: calc(100vh - 3.5 * var(--thumb)); }
+  #kin:has(> :first-child[aria-current=true]), #composer:has(.over :focus) #line { display: none; }
+}

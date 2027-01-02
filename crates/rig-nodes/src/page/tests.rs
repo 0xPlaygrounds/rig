@@ -1000,6 +1000,7 @@ fn a_second_session_with_the_same_agent_id_does_not_replace_the_first() {
     let mut page = Page::default();
     page.machines(machine("n"));
     let session = |name: &str| crate::SessionRow {
+        commands: None,
         first: None,
         folder: None,
         fox: None,
@@ -1037,6 +1038,7 @@ fn a_sessions_fox_follows_every_agent_even_when_it_changes() {
     };
     for fox in [None, Some(ink), None] {
         let session = SessionRow {
+            commands: None,
             id: "s".into(),
             start: "s".into(),
             incarnation: "s".into(),
@@ -1060,6 +1062,7 @@ fn a_helper_says_whose_it_is_and_takes_no_number() {
     let mut page = Page::default();
     page.machines(machine("n"));
     let session = |name: &str, agents: &[&str], tree: &[(&str, &str)]| crate::SessionRow {
+        commands: None,
         first: None,
         folder: None,
         fox: None,
@@ -1120,6 +1123,7 @@ fn a_helper_says_whose_it_is_and_takes_no_number() {
 fn a_session_goes_by_its_name_or_its_folder_and_first_words() {
     let row = |id: &str, name: Option<&str>, folder: Option<&str>, first: Option<&str>| {
         crate::SessionRow {
+            commands: None,
             id: id.into(),
             start: id.into(),
             incarnation: format!("run {id}"),
@@ -1340,4 +1344,30 @@ fn a_new_page_has_no_file_trays_and_gone_agents_do_not_block_an_end() {
     page.listed("n", Ok(listed(&["a"])));
     assert_eq!(drafts(&mut page), ["later"]);
     assert!(page.unsent(&a, true).is_empty());
+}
+
+#[test]
+fn the_owners_command_bits_follow_every_agent_across_reconnects() {
+    let mut page = Page::default();
+    page.machines(machine("n"));
+    let row = serde_json::json!({
+        "id":"s", "start":"test", "incarnation":"run", "pid":1,
+        "agents":[agent_row("main"),agent_row("child")], "tree":{"child":"main"}
+    });
+    for commands in [None, Some(0), Some(32769), Some(2), None] {
+        let Ok(mut session) = serde_json::from_value::<SessionRow>(row.clone()) else {
+            return assert!(serde_json::from_value::<SessionRow>(row).is_ok());
+        };
+        assert_eq!(session.commands, None);
+        session.commands = commands;
+        page.listed("n", Ok(Reply::Sessions(vec![session])));
+        let world = serde_json::to_value(page.world()).unwrap_or_default();
+        let agents = world.get("agents").and_then(serde_json::Value::as_array);
+        assert!(agents.is_some_and(|rows| {
+            rows.len() == 2
+                && rows
+                    .iter()
+                    .all(|agent| agent.get("commands").map(|v| v.as_u64()) == commands.map(Some))
+        }));
+    }
 }

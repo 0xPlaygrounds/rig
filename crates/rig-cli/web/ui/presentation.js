@@ -41,7 +41,7 @@ export function presentation(page) {
     root.append('Plugin transcript · ', refresh, ' · ', close, output)
     root.onclose = () => {
       root.remove()
-      if (dialog === root) { dialog = null; page.line?.focus() }
+      if (dialog === root) { dialog = null; page.toLine() }
     }
     document.body.append(root)
     root.showModal()

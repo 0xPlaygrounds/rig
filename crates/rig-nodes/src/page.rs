@@ -209,6 +209,9 @@ pub struct Agent {
     /// Its session: a name for the program, and what the person calls it. Empty of an
     /// agent that is in no list.
     pub group: String,
+    /// The session's advertised command bits, omitted when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commands: Option<u64>,
     /// The same fox as on the desktop, when the session reports one.
     pub fox: Option<FoxRow>,
     pub session: String,
@@ -350,6 +353,7 @@ struct View {
     key: String,
     target: Target,
     row: AgentRow,
+    commands: Option<u64>,
     stale: Option<String>,
     fox: Option<FoxRow>,
     /// What the person calls its session, and which run of it that is.
@@ -376,6 +380,7 @@ impl View {
             reader: Reader::new(target.clone()),
             target,
             row,
+            commands: None,
             stale: None,
             fox: None,
             session: String::new(),
@@ -427,6 +432,7 @@ impl View {
             node: session.map_or_else(|| "not there".to_owned(), |it| it.name.clone()),
             group: format!("{:016x}", hash(&[&self.target.node, &self.target.session])),
             session: self.session.clone(),
+            commands: self.commands,
             fox: self.fox.clone(),
             name: self.row.title.clone(),
             status: stale.cloned().unwrap_or_else(|| {
@@ -1003,6 +1009,7 @@ impl Page {
             Some(Agent {
                 node: session.map_or("not there", |it| &it.name).to_owned(),
                 group: String::new(),
+                commands: None,
                 fox: None,
                 session: String::new(),
                 name: name.to_owned(),
@@ -1285,7 +1292,15 @@ impl Page {
                 let named = named.map(|(row, name)| {
                     // The id of the only one tells nobody anything.
                     let says = !alone || name != row.id;
-                    let called = (name, row.incarnation, says, row.fox, row.tree, row.why);
+                    let called = (
+                        name,
+                        row.incarnation,
+                        says,
+                        row.fox,
+                        row.tree,
+                        row.why,
+                        row.commands,
+                    );
                     (row.id, row.agents, Some(called))
                 });
                 named.collect()
@@ -1317,7 +1332,7 @@ impl Page {
                 })
         });
         for (session, rows, called) in groups {
-            let (name, incarnation, says, fox, tree, stale) = called.unwrap_or_default();
+            let (name, incarnation, says, fox, tree, stale, commands) = called.unwrap_or_default();
             // One whose agent is not listed is as any other.
             let above = |agent: &str| {
                 let of = tree.get(agent).filter(|of| of.as_str() != agent)?;
@@ -1373,6 +1388,7 @@ impl Page {
                             matches!(row.state, AgentState::Working | AgentState::Asking)
                         };
                         view.unseen |= works(&view.row) && !works(&row) && !shown;
+                        view.commands = commands;
                         view.stale.clone_from(&stale);
                         view.fox.clone_from(&fox);
                         if view.of != of {
@@ -1385,6 +1401,7 @@ impl Page {
                         read: shown,
                         of,
                         number: next,
+                        commands,
                         stale: stale.clone(),
                         fox: fox.clone(),
                         session: name,
