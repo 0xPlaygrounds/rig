@@ -50,11 +50,27 @@ pub struct Cursor {
     pub at: u64,
 }
 
+/// A plugin type or branch and its own switch in settings.toml.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginSwitch {
+    pub id: String,
+    pub on: bool,
+}
+
 /// Operations provided by the live session's plugins.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionCommand {
     Commands,
+    Plugins,
+    Turn {
+        revision: String,
+        changes: Vec<PluginSwitch>,
+    },
+    Build {
+        revision: String,
+    },
     /// One base64 chunk. `at` counts decoded bytes. The last chunk returns a sealed ID.
     Put {
         id: String,
@@ -99,6 +115,9 @@ pub enum SessionCommand {
         newest: bool,
     },
     Status,
+    Presentation {
+        width: Option<u16>,
+    },
     Run {
         line: String,
     },
@@ -138,6 +157,7 @@ impl SessionCommand {
     pub fn capability(&self) -> u64 {
         match self {
             Self::Commands | Self::Run { .. } => 1,
+            Self::Plugins | Self::Turn { .. } | Self::Build { .. } => 16384,
             Self::Terminal
             | Self::TerminalKey { .. }
             | Self::TerminalPaste { .. }
@@ -148,6 +168,7 @@ impl SessionCommand {
             Self::Picker | Self::Choose { .. } | Self::Cancel { .. } => 4,
             Self::Status => 1024,
             Self::Put { .. } | Self::Image { .. } => 512,
+            Self::Presentation { .. } => 4096,
             Self::Question | Self::Answer { .. } => 8,
             Self::Rename { .. } | Self::ModelOptions | Self::Model { .. } => 16,
         }
@@ -157,6 +178,7 @@ impl SessionCommand {
         matches!(
             self,
             Self::Commands
+                | Self::Plugins
                 | Self::Work
                 | Self::Question
                 | Self::ModelOptions
@@ -167,6 +189,7 @@ impl SessionCommand {
                 | Self::Picker
                 | Self::Status
                 | Self::Image { .. }
+                | Self::Presentation { .. }
         )
     }
 }

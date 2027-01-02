@@ -162,7 +162,9 @@ pre, code, .tool { font-variant-ligatures: none; }
 
 /* A finger hits more than what is seen of a line, and has no Enter at hand. */
 @media (any-pointer: coarse) {
-  #send { display: block; padding: 0 1ch; color: var(--warm); font-weight: 700; }
+  /* Above the extended hit areas of the status buttons below. */
+  #line button { position: relative; z-index: 1; padding: 0 1ch; }
+  #send { display: block; color: var(--warm); font-weight: 700; }
   #agents { overflow: visible; padding-bottom: 6px; }
   #agents button::after { content: ""; position: absolute; inset: -8px 0 -10px; }
   #status { overflow: visible; }
@@ -290,3 +292,11 @@ pre, code, .tool { font-variant-ligatures: none; }
 #list [aria-disabled=true][aria-selected=true] { background: #2c2e35; }
 #why { padding: 0 1ch; }
 @media (any-pointer: coarse) { #list div { padding-block: 7px; } #corner button, #corner select, #launch input { min-height: 40px; } }
+
+/* Display preferences apply to status, not the buttons sitting beside it. */
+#status.no-status > :not(button), #status.no-status #details, #hints.not-shown { display: none !important; }
+@keyframes working { 50% { opacity: .65; } }
+#status:not(.still) #doing.active { animation: working 1.6s ease-in-out infinite; }
+.plugin-transcript { width: 95vw; border: 1px solid var(--rim); color: var(--grey); background: var(--back); }
+.plugin-transcript button { color: var(--text); }
+.plugin-transcript pre { font: inherit; white-space: pre; max-height: 78vh; overflow: auto; }

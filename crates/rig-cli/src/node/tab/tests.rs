@@ -818,3 +818,42 @@ fn a_continuation_is_refused_before_it_can_disconnect_an_older_owner() {
     }
     assert_eq!(shown(&mut seat), key);
 }
+
+#[test]
+fn closing_from_an_earlier_listing_cannot_reach_the_replacement_owner() {
+    let mut seat = seat();
+    let token = enter(&seat);
+    let _news = listen(&seat);
+    let key = shown(&mut seat);
+    let (target, run) = need(seat.tab.lock().page.listing(&key), "no session");
+    assert_eq!(run, "first");
+    // The daemon has the current owner. The last listing the tab saw still names the earlier one.
+    let mut page = Page::default();
+    page.machines(vec![(target.node.clone(), "here".into())]);
+    let asked = need(page.asks().pop(), "no list request");
+    let row = need(
+        serde_json::from_value(json!({
+            "id":target.session, "incarnation":"previous", "start":"previous", "pid":1,
+            "agents":[{"agent":target.agent,"title":"agent","state":"idle"}]
+        }))
+        .ok(),
+        "no row",
+    );
+    page.take(&asked, Ok(Reply::Sessions(vec![row])));
+    assert_eq!(page.listing(&key), Some((target, "previous".into())));
+    {
+        let mut inner = seat.tab.lock();
+        inner.news = None;
+        inner.page = page;
+    }
+    let close = json!({
+        "target":key, "id":"close", "page":"test",
+        "request":{"op":"session", "action":"close"}
+    });
+    let (status, answer) = seat.own("/call", Some(&token), &close);
+    assert_eq!(status, 200);
+    assert_eq!(
+        answer,
+        json!({"ok":{"failed":"The session restarted. Choose the agent again."}})
+    );
+}

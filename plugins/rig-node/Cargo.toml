@@ -17,6 +17,7 @@ test-utils = []
 
 [dependencies]
 base64 = { workspace = true }
+rig-basics = { path = "../rig-basics", version = "0.48.0", default-features = false }
 bevy_ecs = { workspace = true }
 rig-harness = { path = "../../crates/rig-harness", version = "0.48.0" }
 rig-memory = { path = "../../crates/rig-memory", version = "0.48.0", default-features = false }
@@ -30,7 +31,6 @@ uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 anyhow = { workspace = true }
-rig-basics = { path = "../rig-basics", default-features = false }
 rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }
 rig-memory = { path = "../../crates/rig-memory" }
 rig-node = { path = ".", features = ["test-utils"] }

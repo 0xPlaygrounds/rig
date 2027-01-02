@@ -137,13 +137,22 @@ def on_touch(browser):
         for where in (its.locator('html'), inner.locator('html')):
             moved = where.evaluate('it => { const view = it.ownerDocument.defaultView; view.scrollTo(0, 99); it.scrollTop = 99; it.ownerDocument.body.scrollTop = 99; return [view.scrollY, it.scrollTop, it.ownerDocument.body.scrollTop, view.innerWidth - it.clientWidth] }')
             assert moved == [0, 0, 0, 0], (high, moved)
-        words = f'/srv/touched/{high}'
-        inner.locator('textarea:visible').fill(words)
-        inner.locator('#send').tap()
-        expect(inner.locator('textarea:visible')).to_have_value('', timeout=3000)
-        expect(inner.locator('#log')).to_contain_text(words)
+        line, send, reply = inner.locator('textarea:visible'), inner.locator('#send'), inner.locator('.session-command .reply')
+        for words in (f'a finger says {high}', f'/srv/touched/{high}'):
+            line.fill(words)
+            send.tap()
+            expect(line).to_have_value('', timeout=3000)
+            wait(lambda: any(words in turn[-1] for turn in requests), 15)
+        for begun, button in (('/hel', inner.locator('#paths > div').filter(has_text='/help').first), ('/help', send)):
+            line.fill(begun)
+            button.tap()
+            expect(reply).to_contain_text('/model', timeout=15000)
+            expect(line).to_have_value('')
+            inner.locator('.session-command').get_by_text('Close', exact=True).tap()
+            expect(reply).to_have_count(0)
+        assert not any('/hel' in turn[-1] for turn in requests), requests
         context.close()
-    print('PASS with touch too the page is as high as its window, never scrolls as a whole, and its button sends')
+    print('PASS with touch too the page is as high as its window, never scrolls as a whole, and a finger sends words, a path and a command')
 
 
 def another():
@@ -176,16 +185,6 @@ def small(what, does, *given):
             it.click()
         box().click()
         box().fill('')
-
-
-def known(what, does):
-    """A fault that is known and named. It does not make the run red, and says so once it is gone."""
-    try:
-        does()
-    except Exception as why:
-        print('KNOWN', what, '|', ' '.join(str(why).split())[:300], flush=True)
-    else:
-        print('REPAIRED', what, '| make it a step like the others', flush=True)
 
 
 def commands_of_the_session():
@@ -236,14 +235,15 @@ def renames():
 
 
 def rename_without_a_pause():
-    """What is typed at once after a command that opens a field belongs to the field. Known to miss until
-    the keys live in one document: it lands in the message box, and Enter sends it."""
+    """What is typed at once after a command that opens a field is for the field, and never a message."""
+    asked = len(requests)
     command('r')
     page.keyboard.type('thatcher')
     page.keyboard.press('Enter')
     expect(tabs().filter(has_text='thatcher').first).to_be_visible(timeout=6000)
     expect(frame().locator('.over')).to_have_count(0, timeout=6000)
     assert any(row.get('name') == 'thatcher' for row in roster()), roster()
+    assert len(requests) == asked and box().input_value() == '', (requests[asked:], box().input_value())
     print('PASS a name typed without a pause is the name')
 
 
@@ -339,6 +339,7 @@ def person():
     small('a command of the session', commands_of_the_session)
     small('a command typed fast', fast)
     small('a rename', renames)
+    small('a name typed without a pause after Ctrl+B r', rename_without_a_pause)
     no_name()
     small('refusals', refusals)
     small('/quit', quits)
@@ -548,8 +549,6 @@ try:
         page.on('pageerror', lambda why: print('browser error', why))
         try:
             person()
-            # Last, as a miss sends what was typed to an agent.
-            known('a name typed without a pause after Ctrl+B r', rename_without_a_pause)
             # It opens the page anew, which takes the place of this one.
             small('touch', on_touch, browser)
         except BaseException:

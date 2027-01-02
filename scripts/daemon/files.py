@@ -6,8 +6,8 @@ from lab import Machine, pair, wait
 import model
 
 
-def check(browser, machine, name):
-    page = browser.new_page()
+def check(browser, machine, name, touch=False):
+    page = browser.new_page(has_touch=touch)
     page.set_default_timeout(6000)
     page.on('pageerror', lambda e: print('PAGE ERROR', e))
     page.goto(Path(machine.ask({'open': 'current'})).as_uri(), wait_until='commit')
@@ -15,11 +15,20 @@ def check(browser, machine, name):
     frame.locator('#agents button').filter(has_text=name).first.click(timeout=20000)
     box = frame.locator('textarea:visible')
     name += ' ' + browser.browser_type.name
-    box.fill('Read these ' + name)
     def pick(data):
         with page.expect_file_chooser() as chooser:
             frame.get_by_role('button', name='Attach files').click()
         chooser.value.set_files(data)
+    if touch:
+        pick(dict(name='tap.txt', mimeType='text/plain', buffer=('tap ' + name).encode()))
+        expect(frame.locator('#attached button.ready')).to_have_count(1)
+        expect(box).to_have_value('')
+        frame.locator('#send').tap()
+        expect(frame.locator('#attached button')).to_have_count(0)
+        wait(lambda: any('tap ' + name in turns[-1] for turns in model.requests))
+        page.close()
+        return
+    box.fill('Read these ' + name)
     pick(dict(name='picked.txt', mimeType='text/plain', buffer=b'x' * 70000 + b' END PICK'))
     box.evaluate('''n => {
         for (const [type, name] of [['drop', 'dropped'], ['paste', 'pasted']]) {
@@ -83,7 +92,8 @@ try:
                 with engine.launch() as browser:
                     try:
                         check(browser, a, name)
-                        print('PASS', machine.name, engine.name)
+                        check(browser, a, name, touch=True)
+                        print('PASS', machine.name, engine.name, 'including touch Send')
                     except Exception as error:
                         failures.append((machine.name, engine.name, repr(error)))
     assert not failures, failures

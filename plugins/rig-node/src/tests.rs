@@ -25,6 +25,7 @@ mod faults;
 mod killed;
 mod load;
 pub(crate) mod ordinary;
+mod stream;
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct Args {
@@ -1340,7 +1341,7 @@ fn a_tool_without_a_result_or_live_work_is_uncertain() {
     });
     let agent = running.entity();
     let conversation = need(running.app.world().get::<Conversation>(agent), "no agent");
-    let history = rows(conversation, &BTreeMap::new(), &Live::default(), None);
+    let (history, _) = rows(conversation, &BTreeMap::new(), &Live::default(), None);
     assert_eq!(statuses(&history), [CallStatus::Uncertain]);
 }
 

@@ -276,7 +276,10 @@ async fn session(
                     target.agent.clear();
                     Op::Stop { id, incarnation }
                 }
-                Wanted::Close => Op::CloseAgent { id },
+                Wanted::Close => Op::Attached {
+                    incarnation,
+                    op: Box::new(Op::CloseAgent { id }),
+                },
                 Wanted::Fresh { .. } => Op::NewAgent { id, birth: None },
                 _ => return json!({"failed":"Invalid session action."}),
             };
@@ -306,6 +309,7 @@ async fn session(
             Reject::Denied => "That machine does not allow it.",
             Reject::Busy => "It has too much to do. Try again.",
             Reject::Missing => "It is not there, so nothing was done.",
+            Reject::Stale => "The session restarted. Choose the agent again.",
             _ => "It was not understood there. Is Rig on that machine up to date?",
         }}),
         Err(Lost::Unsent) => json!({"failed": "That machine cannot be reached. Nothing was done."}),

@@ -87,7 +87,7 @@ def opens():
 
 def closes():
     """Nothing is open any more. Esc only where something is, as in the line it stops a turn."""
-    for button in frame.locator('#confirmation button').all()[-1:]:
+    for button in frame.locator('#confirmation button:visible').all()[-1:]:
         button.click()
     for _ in range(5):
         if not (frame.locator('#commands').is_visible() or frame.locator('#launch').is_visible() or frame.locator('.over, dialog[open], .panel, #foxes:not([hidden])').count()):

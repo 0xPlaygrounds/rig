@@ -1,5 +1,6 @@
 //! Session commands run on the owning app's thread, against its current plugins.
 mod pick;
+mod plugins;
 mod profile;
 mod questions;
 use super::*;
@@ -137,6 +138,9 @@ fn invalid(text: &str) -> Reply {
 
 fn execute(world: &mut World, entity: Entity, command: &SessionCommand) -> Reply {
     match command {
+        SessionCommand::Plugins | SessionCommand::Turn { .. } | SessionCommand::Build { .. } => {
+            plugins::apply(world, entity, command)
+        }
         SessionCommand::Terminal => {
             let Some(viewer) = world.get_resource::<HeldTerminal>() else {
                 return Reply::Rejected(Reject::Denied);
@@ -175,6 +179,7 @@ fn execute(world: &mut World, entity: Entity, command: &SessionCommand) -> Reply
             crate::files::image(world, entity, row, *at).unwrap_or(Reply::Rejected(Reject::Missing))
         }
         SessionCommand::Put { .. } => Reply::Rejected(Reject::Invalid),
+        SessionCommand::Presentation { width } => super::presentation::read(world, entity, *width),
         SessionCommand::Work => Reply::Command(json!({"ok": super::work::read(world, entity)})),
         SessionCommand::Rename { name, session } => profile::rename(world, entity, name, *session),
         SessionCommand::Picker => pick::show(world, entity),

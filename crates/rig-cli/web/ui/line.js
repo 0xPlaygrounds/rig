@@ -232,7 +232,7 @@ export const line = page => {
       const comes = /^\/[^\s/]+(?: [^\n]*)?$/.test(text) && page.commandsCome()
       if (!comes) return false
       // One who is quicker than the list of commands waits for it, as /quit is not for the model.
-      comes.then(() => { if (page.target === target && box.value === text) page.enter() }, error => page.notice(`Not sent, as the commands of this session are not known: ${error.text}`))
+      comes.then(() => { if (page.target === target && box.value === text) page.submit() }, error => page.notice(`Not sent, as the commands of this session are not known: ${error.text}`))
       return true
     },
     key(event, box) {

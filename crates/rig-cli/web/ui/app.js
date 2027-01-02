@@ -458,21 +458,21 @@ function press(event, whose) {
   const later = event.key === 'Tab' && box.of(whose).value.trim() !== '' && busy
   if (event.key !== 'Enter' && !later || event.shiftKey || event.isComposing) return
   event.preventDefault()
-  enter(whose, later ? { queue: true } : {})
+  submit(whose, later)
 }
 /** Says what is in the line, unless a part takes it, such as a command. */
-function enter(whose, more = {}) {
-  if (hooks.some(part => part.takes?.(box.of(whose))) || !box.enter(whose, more)) return
+function submit(whose, later) {
+  if (hooks.some(part => part.takes?.(box.of(whose))) || !box.enter(whose, later ? { queue: true } : {})) return
   grow(box.of(whose))
   place = ''
   keep()
   go()
 }
-$('composer').onsubmit = event => {
-  event.preventDefault()
+$('send').onclick = () => {
   if (target === null) return
+  // First, as a command may open something that takes the keys.
   box.of(target).focus()
-  enter(target)
+  submit(target)
 }
 $('talk').onclick = () => rig.send({ t: 'companion', target })
 /** Chromium lets no frame take the keys before the window gave them to it. Then they are for the message box, unless something else has them. */
@@ -517,7 +517,7 @@ const page = {
   write(text, from = this.line.selectionStart, to = this.line.selectionEnd) { const { line } = this; line.focus(); line.setRangeText(text, from, to, 'end'); line.dispatchEvent(new InputEvent('input', { bubbles: true })) },
   notice: text => hear.notice({ text }),
   /** Sends what is in the line, as Enter does. */
-  enter: () => enter(target),
+  submit: () => submit(target),
   /** The agents whose sessions run a Rig from before `call`, as their first answer shows. */
   older: new Set(),
   /** Whether the agent in sight is such a one. Then it says so, and what asked opens nothing. */
