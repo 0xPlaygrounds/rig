@@ -1,0 +1,46 @@
+# Temporary: does the old Servo shell still build, and start, on each system.
+name: Window, Servo builds
+on:
+  push:
+    branches: [nodes/window-servo]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake gperf libdbus-1-dev libegl1-mesa-dev libfreetype6-dev libgl1-mesa-dri \
+            libgles2-mesa-dev libglib2.0-dev libharfbuzz-dev liblzma-dev libudev-dev libunwind-dev \
+            libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-0 \
+            libxmu-dev llvm-dev m4 xorg-dev fonts-dejavu-core
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+      - run: |
+          started=$SECONDS
+          cargo build --release --locked --manifest-path plugins/rig-servo/shell/Cargo.toml --target-dir target/servo
+          echo "MEASURED build seconds: $((SECONDS - started))"
+          mkdir out && cp target/servo/release/rig-servo-shell out/
+          ls -l out; tar -czf shell.tgz -C out . ; ls -l shell.tgz
+      - if: runner.os == 'Linux'
+        run: readelf -lW out/rig-servo-shell | grep LOAD; ldd out/rig-servo-shell
+      - name: It loads its page and answers
+        run: |
+          perl -e 'alarm 90; exec @ARGV' ./out/rig-servo-shell --rehearse plugins/rig-servo/ui
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: servo-shell-${{ matrix.os }}
+          path: shell.tgz
+          compression-level: 0
