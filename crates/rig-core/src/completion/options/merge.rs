@@ -184,7 +184,12 @@ pub enum Rewrite {
     ///
     /// For rig's own crates; not covered by semver.
     #[doc(hidden)]
-    CodexStore,
+    NoStore,
+    /// Strip unsupported SIWC fields and namespace local tools.
+    ///
+    /// For rig's own crates; not covered by semver.
+    #[doc(hidden)]
+    Siwc,
     /// The Chat Completions dialect's own rewrite.
     ///
     /// For rig's own crates; not covered by semver.
@@ -844,9 +849,10 @@ fn apply(
                 crate::providers::openai::responses_api::include_ciphertext(body);
             }
         }
-        Rewrite::CodexStore => {
+        Rewrite::NoStore => {
             body.insert("store".to_owned(), Value::Bool(false));
         }
+        Rewrite::Siwc => crate::providers::chatgpt::siwc::rewrite(body)?,
         Rewrite::ChatDialect(kind) => {
             crate::providers::openai::wire::chat::rewrite_body(*kind, body)?;
         }

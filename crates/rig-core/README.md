@@ -48,6 +48,11 @@ disable defaults and enable `tungstenite,native-tls`. To supply your own
 backend, use `connect_with` and a `rig_core::ws_client::WebSocketClientExt`
 implementation, such as `rig_http::tungstenite::TungsteniteClient`.
 
+For Sign in with ChatGPT inference, use
+`rig_core::providers::chatgpt::siwc::from_env()` with `CHATGPT_SIWC_ACCESS_TOKEN`.
+Your application must obtain and refresh the token through
+[OpenAI's sign-in flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in).
+
 `rig-core` no longer forces serde_json's `preserve_order` or
 `float_roundtrip` features. Without them, JSON object keys sort by name,
 including schema properties and JSON text embedded in prompts, embeddings
