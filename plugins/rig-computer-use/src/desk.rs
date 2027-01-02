@@ -136,6 +136,8 @@ pub struct Desk {
     windows: Mutex<Windows>,
     /// The screen in use, where it can be another one: on the person's own computer.
     monitor: Option<Mutex<Monitor>>,
+    /// The window in front as of the last answer.
+    pub front: Mutex<Option<u64>>,
     programs: AtomicU32,
 }
 
@@ -154,6 +156,7 @@ impl Desk {
             input: Mutex::new(Input::new(hands, shown_size(size), person)),
             windows: Mutex::new(host.windows()?),
             monitor: None,
+            front: Mutex::default(),
             host,
             dir,
             screen,
@@ -260,14 +263,15 @@ impl Desk {
             .then(|| format!("; {name} is gone, this is {}", left.name)))
     }
 
-    /// Goes to the screen with the window in front, if it has come there since `before` was, or if what was
-    /// done goes to that window wherever it is, as keys do.
-    pub fn follow_front(&self, before: Option<u64>, goes_there: bool) -> Result<(), String> {
+    /// Goes to the screen with the window in front, if that came there since the last answer, whoever
+    /// brought it, or if what was done goes to it wherever it is, as keys do.
+    pub fn follow_front(&self, goes_there: bool) -> Result<(), String> {
         let (all, on) = self.monitors()?;
         if all.len() < 2 {
             return Ok(());
         }
         let front = || Ok::<_, String>(self.windows()?.into_iter().find(|window| window.focused));
+        let before = *lock(&self.front);
         let Some(window) = front()?.filter(|it| goes_there || Some(it.id) != before) else {
             return Ok(());
         };

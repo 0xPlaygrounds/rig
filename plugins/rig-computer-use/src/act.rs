@@ -217,7 +217,6 @@ pub fn answer(
     let program = args.argv.as_ref().filter(|argv| !argv.is_empty());
     let mut note = desk.stay()?.unwrap_or_default();
     let mut since = desk.screen.picture()?.count;
-    let before = in_front(desk)?;
     match args.action {
         Act::Open => {
             if let Some(argv) = program
@@ -251,8 +250,8 @@ pub fn answer(
         _ => perform(desk, &args.step(), lock(seen).as_ref())?,
     }
     wait(args.wait_ms)?;
-    if args.action != Act::Look {
-        desk.follow_front(before, args.action.goes_to_front())?;
+    if args.screen.is_none() {
+        desk.follow_front(args.action.goes_to_front())?;
     }
     desk.catch_up()?;
     // Only looked at, the screen need not change first.
@@ -298,6 +297,7 @@ pub fn answer(
     let tool = place.tool_name();
     let windows = desk.windows()?;
     let front = windows.iter().find(|window| window.focused);
+    *lock(&desk.front) = front.map(|window| window.id);
     let (here, others) = desk.screens(front)?;
     let mut said = format!("{tool}: {width}x{height}{here}{by}{note}{others}. Windows:");
     if windows.is_empty() {
@@ -383,7 +383,7 @@ fn follow(desk: &Desk, steps: &[Step], seen: Option<&Seen>) -> Result<(String, u
         }
         if step.action == Act::Focus {
             front = in_front(desk)?;
-            desk.follow_front(None, true)?;
+            desk.follow_front(true)?;
         }
     }
     Ok((format!("; did all {} steps", steps.len()), since))

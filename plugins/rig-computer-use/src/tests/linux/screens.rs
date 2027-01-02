@@ -182,10 +182,16 @@ fn the_picture_is_of_the_screen_that_is_worked_on() {
     agent.type_text("here");
     assert_eq!(two.notes("red", 4).concat(), "key hkey ekey rkey e");
 
-    // The other one by its name, for a look.
+    // Whoever brings a window to the front, the next look shows it.
+    two.sway("focus output HEADLESS-2");
+    says(&agent.done(json!({"action": "look"})), HIGH);
+    agent.done(json!({"action": "focus", "window": red}));
+
+    // The other one by its name, for a look, and it stays until something comes to the front.
     let looked = agent.done(json!({"action": "look", "screen": HIGH.0}));
     says(&looked, HIGH);
     assert_eq!(colour(&agent), GREEN);
+    says(&agent.done(json!({"action": "look"})), HIGH);
     let none = agent.does(json!({"action": "look", "screen": "DP-9"}));
     let none = none.err().unwrap_or_default();
     assert!(none.contains(LOW.0) && none.contains(HIGH.0), "{none}");
