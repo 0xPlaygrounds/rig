@@ -74,7 +74,8 @@ export function controls(page, commands, hear, prefix) {
     const { target, group, session: name } = agent
     const still = asked()
     const fields = { sure }
-    if ((action === 'close' || action === 'end') && page.unsent(agent, action === 'end')) fields.unsent = true
+    const holds = (action === 'close' || action === 'end') && page.unsent(agent, action === 'end')
+    if (holds) fields.unsent = true
     const answer = await ask(action, fields, target)
     const again = () => act(action, agent, true)
     if (answer.asks) {
@@ -82,7 +83,7 @@ export function controls(page, commands, hear, prefix) {
       const busy = work ? `, and ${work === 1 ? 'one still works' : `${work} still work`}` : ''
       note(`End the session ${name}? ${agents === 1 ? 'Its one agent' : `All ${agents} agents of it`} will stop${busy}. What was said stays saved.`, ['End the session', again], ['Keep it'])
     } else if (action === 'end') {
-      if (answer.failed) return tell(`${name} was not ended. ${answer.failed}`)
+      if (answer.failed) return holds ? tell(`${name} was not ended. ${answer.failed} It is with ${holds.name}.`, ...holds.target === page.target ? [] : [['Show it', () => show(holds)]]) : tell(`${name} was not ended. ${answer.failed}`)
       tell(answer.unknown ? `It is not known whether ${name} ends. If it does, it goes from the list.` : `${name} is ending.`)
       ending.set(group, { name, still })
     } else if (action === 'close') {

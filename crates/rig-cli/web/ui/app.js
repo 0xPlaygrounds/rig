@@ -517,10 +517,10 @@ const page = {
   /** The rows of the conversation in sight, as Rig told them. */
   get rows() { return view?.seen.map(told => JSON.parse(told)) ?? [] },
   unsent(agent, session) {
-    return agents.some(({ target, group }) => {
+    return agents.find(({ target, group }) => {
       if (session ? group !== agent.group : target !== agent.target) return false
-      const line = box.all.get(target)
-      return line?.value.trim() || line?.uploads?.length || line?.answer
+      const line = box.of(target)
+      return line.value.trim() || line.uploads?.length || line.answer
     })
   },
   /** The line to write in, and a way to write there as the person would. */

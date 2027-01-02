@@ -531,6 +531,16 @@ def person():
         control('Confirmation').get_by_role('button', name='All right', exact=True).click()
         expect(box()).to_have_value('not sent')
         box().fill('')
+    # What stands in the way of ending the session is named, and can be gone to.
+    frame().locator('#agents button').first.click()
+    box().fill('left behind')
+    frame().locator('#agents button').last.click()
+    command('E')
+    expect(control('Confirmation')).to_contain_text('It is with house · PleaseRun the roof')
+    control('Confirmation').get_by_role('button', name='Show it', exact=True).click()
+    expect(box()).to_have_value('left behind')
+    box().fill('')
+    frame().locator('#agents button').last.click()
     for left in (2, 1):
         command('x') if left == 2 else page.keyboard.press('F9')
         wait(lambda: len(roster()[0]['agents']) == left)
@@ -659,7 +669,7 @@ def picks(first):
     # What was written to it long ago and never sent is in its way.
     expect(box()).to_have_value('half a tho')
     command('E')
-    expect(control('Confirmation')).to_contain_text('was not sent')
+    expect(control('Confirmation')).to_contain_text('It is with house · PleaseRun the roof')
     assert len(roster()) == 1
     box().fill('')
     ends(0)
