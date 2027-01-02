@@ -45,7 +45,7 @@ export function keyed(root, search, draws, keys, leaves) {
     const { key } = event
     const moves = { ArrowUp: -1, ArrowDown: 1, PageUp: -8, PageDown: 8 }[key]
     if (key === 'Escape') { if (editing) { its.draw(); root.focus() } else if (search?.value) { search.value = ''; at = 0; its.draw() } else leaves() }
-    else if (editing) return
+    else if (editing || event.target.closest('button') && (key === 'Enter' || key === ' ')) return
     else if (moves) its.move(moves)
     else if (key === '/' && search && event.target !== search) search.focus()
     else if (event.target === search && key.length === 1 && key !== ' ') return
@@ -58,11 +58,25 @@ export function keyed(root, search, draws, keys, leaves) {
 
 /** One setting's way to be changed, where its value is shown. */
 export function control(one, act) {
+  if (one.kind === 'unsupported') return text('note', 'Edit in settings.toml')
   const now = one.value ?? one.default
   if (one.kind === 'switch') return element('button', { type: 'button', className: `switch ${now ? 'on' : ''}`, aria: { role: 'switch', 'aria-checked': !!now, 'aria-label': one.title }, onclick: () => act('set', one, !now) }, text('', now ? 'on' : 'off'))
   if (one.kind === 'choice') return element('select', { aria: { 'aria-label': one.title }, onchange() { act('set', one, this.value) } }, ...one.choices.map(([value, name]) => new Option(name ?? value, value, false, value === now)))
-  const shown = Array.isArray(now) ? now.join(', ') : now ?? ''
-  const field = element('input', { value: one.typed ?? shown, placeholder: one.none ?? '', inputMode: one.kind === 'number' ? 'numeric' : 'text', spellcheck: false, autocomplete: 'off', aria: { 'aria-label': one.title, 'aria-invalid': !!one.wrong } })
-  field.onchange = () => act('set', one, field.value)
-  return element('span', { className: `field ${one.kind}` }, field, one.unit ? text('unit', one.unit) : null)
+  const shown = Array.isArray(now) ? JSON.stringify(now) : now ?? ''
+  const field = element('input', {
+    type: one.secret ? 'password' : 'text', value: one.secret ? '' : one.typed ?? shown,
+    placeholder: one.secret ? one.set ? 'Set · type to replace' : 'Not set' : one.none ?? '',
+    inputMode: one.kind === 'number' ? 'numeric' : 'text', spellcheck: false, autocomplete: 'off',
+    aria: { 'aria-label': one.title, 'aria-invalid': !!one.wrong },
+  })
+  const save = element('button', { type: 'button', textContent: 'Save', hidden: !one.wrong, onclick() {
+    const value = field.value
+    if (one.secret) field.value = ''
+    act('set', one, value)
+  } })
+  field.oninput = () => { save.hidden = false }
+  field.onkeydown = event => {
+    if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); save.hidden = false; save.click() }
+  }
+  return element('span', { className: `field ${one.kind}` }, field, save)
 }

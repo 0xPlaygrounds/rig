@@ -112,3 +112,6 @@
 .picker .more, .picker > p { white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
 .picker > p { padding: 0 1ch; }
 .picker .body:has(.rows:empty) { display: none; }
+dialog.panel { padding: 0; margin: 0; border: 0; max-width: none; width: 100%; max-height: none; height: 100%; }
+.panel .field button { color: var(--warm); margin-left: 1ch; }
+.panel .problem { padding: .2em 1ch; color: var(--red); }
