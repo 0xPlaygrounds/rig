@@ -17,9 +17,11 @@ globalThis.rig = { send: message => sent.push(structuredClone(message)), listen:
   if (request.op === 'complete') {
     if (request.text.endsWith('@slow')) { globalThis.slow = (globalThis.slow ?? 0) + 1; if (slow < 3) return { items: [], more: true, start: request.text.length - 5 } }
     const all = [['src/', '@src/', true], ['src/ink.rs', '@src/ink.rs', false], ['two words.md', '@"two words.md"', false]]
+    if (request.text.endsWith('@many')) return { more: false, start: request.text.length - 5, items: [...Array(18).keys()].map(n => ({ path: `many/${n}`, text: `@many/${n}`, folder: false })) }
     const word = /@"?([^@]*)$/.exec(request.text)[1]
     return { more: false, start: request.text.lastIndexOf('@'), items: all.filter(([path]) => path.includes(word === 'slow' ? '' : word)).map(([path, text, folder]) => ({ path, text, folder })) }
   }
+  if (globalThis.old && ['commands', 'keep', 'create_agent', 'rename', 'writing'].includes(request.op)) throw { why: 'refused', text: 'This session runs an older Rig.' }
   if (request.op === 'commands' && globalThis.slowly) await new Promise(resolve => setTimeout(resolve, slowly))
   if (request.op === 'commands') return { commands: [['/help', 'Shows what there is', false], ['/model', 'Another model', true], ['/models', 'All of them', false], ['/cd', 'Goes to another home', true]].map(([name, help, args]) => ({ name, help, args })) }
   if (request.op === 'session' && request.action === 'end') return request.sure ? {} : { asks: { agents: 1, work: 0 } }
@@ -165,6 +167,72 @@ def words(page, line):
     for _ in range(3):
         key('Control+n')
     check('and the line is empty again', value() == '', value())
+
+
+
+ALONE = [{'t': 'world', 'nodes': [], 'agents': [agent('a', 'main', 1)], 'companion': None}, {'t': 'chat', 'target': 'a', 'rows': [], 'first': 0, 'place': '', 'pending': []}]
+
+
+def touches(browser, url):
+    """A finger takes what it is lifted from, and one that moves only scrolls."""
+    context = browser.new_context(viewport={'width': 1000, 'height': 560}, has_touch=True)
+    page = context.new_page()
+    page.add_init_script(RIG)
+    page.goto(url)
+    page.wait_for_function('() => !!globalThis.hear')
+    page.evaluate('messages => hear(messages)', ALONE)
+    line, rows = page.locator('#line textarea:visible'), page.locator('#paths > div')
+    for words, taken in (('see @many', 'see @many/3 '), ('/', None)):
+        line.press_sequentially(words)
+        page.wait_for_selector('#paths > div')
+        before = rows.count()
+        # Only Chromium lets a trial move a finger.
+        if browser.browser_type.name == 'chromium':
+            cdp = context.new_cdp_session(page)
+            box = rows.nth(3).bounding_box()
+            at = lambda dy: [{'x': box['x'] + 50, 'y': box['y'] + 8 - dy}]
+            cdp.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': at(0)})
+            for dy in (10, 25, 40, 55, 70, 85):
+                page.wait_for_timeout(30)
+                cdp.send('Input.dispatchTouchEvent', {'type': 'touchMove', 'touchPoints': at(dy)})
+            cdp.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+            page.wait_for_timeout(300)
+            scrolled = page.evaluate("document.querySelector('#paths')?.scrollTop")
+            check(f'a finger scrolls the list after {words}, and takes nothing', line.input_value() == words and rows.count() == before and scrolled, (line.input_value(), rows.count(), scrolled))
+        if taken:
+            rows.nth(3).tap()
+            check('a tap takes what it is on, and the line has the keys', (line.input_value(), page.evaluate('document.activeElement.tagName')) == (taken, 'TEXTAREA'), line.input_value())
+            page.keyboard.press('Control+c')
+    context.close()
+
+
+def oldest(browser, url):
+    """A session of an older Rig: what somebody types for a form that it has not is for no model."""
+    page = browser.new_page()
+    page.add_init_script(RIG + 'globalThis.old = true')
+    page.goto(url)
+    page.wait_for_function('() => !!globalThis.hear')
+    page.evaluate('messages => hear(messages)', ALONE)
+    page.wait_for_timeout(200)
+    line, key = page.locator('#line textarea:visible'), page.keyboard.press
+    said = lambda: page.evaluate("sent.filter(it => it.t === 'prompt').map(it => it.text)")
+    line.press_sequentially('hold my draft: ')
+    for command in 'rmTt':
+        key('Control+b')
+        key(command)
+        page.keyboard.type('SprintReview')
+        key('Enter')
+        if command != 'T':
+            over = page.locator('.over')
+            check(f'{command} says that the session is too old', 'older Rig' in over.inner_text(), over.inner_text())
+            check(f'{command} keeps what was typed on', over.locator('input').first.input_value() == 'SprintReview')
+        key('Escape')
+        check(f'after {command} the draft is as it was, and nothing was said', (line.input_value(), said()) == ('hold my draft: ', []), (line.input_value(), said()))
+    key('Control+c')
+    line.press_sequentially('/model')
+    key('Enter')
+    check('/model is not said to it, and stays', (line.input_value(), said()) == ('/model', []) and 'older Rig' in page.locator('#notices').inner_text(), (line.input_value(), said()))
+    page.close()
 
 
 def ends(page):
@@ -411,6 +479,8 @@ with sync_playwright() as play:
         check('not who comes back to the window', not waits(lambda: tells("dispatchEvent(new FocusEvent('blur')), dispatchEvent(new FocusEvent('focus'))")))
         check('and no focus within the page counts', waits(lambda: tells("document.querySelector('#menu').focus()")))
         many.close()
+        touches(open_, page.url)
+        oldest(open_, page.url)
         quick = open_.new_page()
         quick.add_init_script(RIG + 'globalThis.slowly = 700')
         quick.goto(page.url)

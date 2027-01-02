@@ -116,16 +116,26 @@ def does(at, name):
     print('DOES', name, '| notices', notices, '| bar', ' '.join(bar.split())[:200], '| over', over[:300], '| form', frame.locator('#launch').is_visible(), flush=True)
     if name.startswith('x '):
         assert 'older Rig' in bar, f'x says {bar!r}'
-    # It takes no name or folder, so one like this agent is made at once, and is in sight.
+    # It takes no name or folder. A name that is typed all the same stays there, and is for no model.
     if name.startswith('t '):
-        assert not notices and not over and not bar, f'it says {notices} {bar!r} and opens {over!r}'
+        assert 'older Rig' in over and not notices and not bar, f'it says {notices} {bar!r} and opens {over!r}'
+        page.keyboard.type('ProposedName')
+        page.keyboard.press('Enter')
+        expect(frame.locator('.new-agent .error')).to_contain_text('Leave both empty')
+        expect(frame.get_by_label('New agent name')).to_have_value('ProposedName')
+        frame.get_by_label('New agent name').fill('')
+        page.keyboard.press('Enter')
         expect(frame.locator('#agents button')).to_have_count(before + 1, timeout=10000)
         turn('the new one')
         print('PASS a new agent in an older session answers', flush=True)
-    # What an older session cannot do says so at once, and opens nothing.
+    # What an older session cannot do says so at once, and takes what is typed on.
     if name.startswith(NEWER):
-        assert any('older Rig' in notice for notice in notices), f'it says {notices}'
-        assert len(notices) == 1 and not over, f'it says {notices} and opens {over!r}'
+        assert 'older Rig' in over and not notices, f'it says {notices} and opens {over!r}'
+        page.keyboard.type('SprintReview')
+        page.keyboard.press('Enter')
+        expect(frame.get_by_label('Not sent')).to_have_value('SprintReview')
+        page.keyboard.press('Escape')
+        expect(frame.locator('textarea:visible')).to_have_value('')
 
 
 def turn(text='still here'):

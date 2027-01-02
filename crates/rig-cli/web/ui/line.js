@@ -79,8 +79,9 @@ export const line = page => {
     list.replaceChildren(...all.map(one => {
       const node = row(one)
       node.setAttribute('role', 'option')
-      // Before the line loses the keys.
-      node.onpointerdown = event => { event.preventDefault(); takes(one) }
+      // The line keeps the keys. A finger that scrolls the list is no click.
+      node.onmousedown = event => event.preventDefault()
+      node.onclick = () => takes(one)
       return node
     }))
     if (!shut) { const over = page.over(list); shut = () => { const box = document.activeElement; over(); if (box !== document.body) box?.focus() } }
@@ -198,6 +199,7 @@ export const line = page => {
     page.write(text, 0, box.value.length)
     close()
   }
+  page.keep = text => keep(text, page.target)
   /** Empties the line. What was in it can be had back with Up. */
   function empty() {
     const text = page.line.value

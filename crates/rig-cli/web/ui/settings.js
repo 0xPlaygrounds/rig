@@ -23,7 +23,7 @@ export function settings(root, data, act, leaves) {
     list.replaceChildren(...found.flatMap(([one, items]) => [search.value || one.note ? element('h3', {}, one.name, text('note', one.note ?? '')) : null, ...items.map(it => {
       const mine = n++
       const changed = it.value !== undefined || it.set
-      return element('div', { className: `row ${changed ? 'changed' : ''} ${it.wrong ? 'wrong' : ''}`, aria: { role: 'option', 'aria-selected': mine === at }, onpointerdown: event => { if (keys.at !== mine && !event.target.closest('input, select, button')) { keys.at = mine; keys.draw() } } },
+      return element('div', { className: `row ${changed ? 'changed' : ''} ${it.wrong ? 'wrong' : ''}`, aria: { role: 'option', 'aria-selected': mine === at }, onclick: event => { if (keys.at !== mine && !event.target.closest('input, select, button')) { keys.at = mine; keys.draw() } } },
         element('div', { className: 'what' }, element('b', {}, ...marked(it.title, search.value)), element('p', {}, ...marked(it.help, search.value)),
           it.wrong ? element('p', { className: 'why', role: 'alert', textContent: it.wrong }) : null),
         element('div', { className: 'how' }, control(it, act),

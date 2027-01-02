@@ -529,12 +529,6 @@ const page = {
   submit: () => submit(target),
   /** The agents whose sessions run a Rig from before `call`, as their first answer shows. */
   older: new Set(),
-  /** Whether the agent in sight is such a one. Then it says so, and what asked opens nothing. */
-  tooOld() {
-    if (!page.older.has(target)) return false
-    hear.notice({ text: 'This session runs an older Rig, which cannot do that here. One that you start now can.' })
-    return true
-  },
   /** Puts `node` over the line to write in, until the function that it gives is called. */
   over(node) {
     node.classList.add('over')
