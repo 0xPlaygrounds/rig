@@ -33,7 +33,6 @@ fn look(mood: Mood) -> Look {
         hears: matches!(mood, Mood::Resting | Mood::Stopped),
         number: None,
         line: false,
-        other: false,
         said: None,
     }
 }

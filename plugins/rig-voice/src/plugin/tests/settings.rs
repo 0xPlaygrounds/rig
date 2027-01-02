@@ -55,7 +55,7 @@ fn an_unknown_provider_opens_nothing_and_is_named() {
         std::fs::write(file, r#"{"key":"none"}"#).expect("a key");
     }
     let boss = |app: &mut App| {
-        spawn_root(app.world_mut(), ORCHESTRATOR_ID.clone());
+        spawn_root(app.world_mut(), AgentId("orchestrator".into()));
     };
     let (mut app, _) = started(clip(Some("gemni")));
     app.world_mut().resource_mut::<VoiceWanted>().open = true;

@@ -20,9 +20,9 @@ use bevy::window::{
 use bevy_tasks::futures::check_ready;
 use bevy_tasks::{IoTaskPool, Task};
 use rig_basics::orchestrator::{Listening, Spoken};
-use rig_harness::companion::{Companion, Reply, Words};
+use rig_harness::companion::{Companion, Reply, Words, add_near};
 use rig_harness::prelude::*;
-use rig_harness::roster::{ORCHESTRATOR_ID, ORCHESTRATOR_SEAT, Seats};
+use rig_harness::roster::Seats;
 
 use crate::computer::{Control, lock_out};
 use crate::desk::Window;
@@ -87,7 +87,7 @@ impl Fox {
         let begun = Instant::now();
         let turn = loop {
             if stopped() {
-                return Err("the agent was stopped while the user wrote to agent 33".to_owned());
+                return Err("the agent was stopped while the user wrote to the fox".to_owned());
             }
             let mut asked = lock(&self.0.asked);
             if !asked.writing {
@@ -97,7 +97,7 @@ impl Fox {
             }
             drop(asked);
             if begun.elapsed() > WRITING {
-                return Err("the user is writing to agent 33; try again in a moment".to_owned());
+                return Err("the user is writing to the fox; try again in a moment".to_owned());
             }
             self.until(Duration::from_millis(100), |asked| !asked.writing);
         };
@@ -281,7 +281,6 @@ impl Face {
             hears: hears(mood),
             number: self.number.filter(|_| worn.is_some()),
             line,
-            other: line && !self.to.is_33(),
             // Nothing in the way of an agent that has the computer.
             said: said.filter(|_| line || mood.is_none() || names),
         }
@@ -314,7 +313,7 @@ fn one_line(said: &str) -> String {
 }
 
 /// What she says of a question of agent 33 while another agent is picked.
-const WAITS: &str = "Agent 33 has a question for you. Pick it again to answer.";
+const WAITS: &str = "The agent of this session has a question for you. Pick it again to answer.";
 
 /// What agent 33 is told of how its answer shows, which it does not see.
 const SHOWS: &str = "Your answer shows beside the fox on their screen, with its markdown, as far as \
@@ -342,17 +341,16 @@ struct WrittenHere;
 
 /// Shows agent 33's fox on the computer `host`.
 pub fn add(app: &mut App, host: Host) {
+    add_near(app);
     let resting = Look {
         mood: Mood::Resting,
         hears: true,
         number: None,
         line: false,
-        other: false,
         said: None,
     };
     app.insert_resource(Face::new(host))
         .insert_resource(Shown(resting))
-        .init_resource::<Companion>()
         .add_message::<Did>()
         .configure_sets(Update, ToySystems::Face)
         .configure_sets(PostUpdate, ToySystems::Body)
@@ -377,11 +375,6 @@ pub fn add(app: &mut App, host: Host) {
         );
 }
 
-/// Agent 33, if there is one.
-fn orchestrator(agents: &Query<(Entity, &AgentId), With<Agent>>) -> Option<Entity> {
-    ORCHESTRATOR_ID.find_in(agents.iter())
-}
-
 /// She is there as long as agent 33 is, where Rig draws windows. Of several Rigs, one has her.
 fn come_and_go(
     agents: Query<(Entity, &AgentId), With<Agent>>,
@@ -392,7 +385,7 @@ fn come_and_go(
     mut face: ResMut<Face>,
     mut commands: Commands,
 ) {
-    let wanted = draws.is_some() && orchestrator(&agents).is_some();
+    let wanted = draws.is_some() && !agents.is_empty();
     if !wanted {
         for (window, _) in &windows {
             commands.entity(window).despawn();
@@ -473,8 +466,11 @@ pub(crate) fn surface() -> Surface {
 
 /// Turns to the agent the person picked. What the one before says is not shown any more.
 fn turn(companion: Res<Companion>, mut face: ResMut<Face>) {
+    let turned = !face.picked.is_still(&companion);
     if face.picked != *companion {
         face.picked = companion.clone();
+    }
+    if turned {
         (face.said, face.read, face.here) = (None, false, false);
     }
 }
@@ -547,10 +543,10 @@ fn hand_on(
         commands.spawn(words);
         return;
     }
-    let Some(agent) = orchestrator(&agents) else {
+    let Some(agent) = to.near(&agents) else {
         return;
     };
-    face.here = face.picked.is_33();
+    face.here = face.picked.is_still(&to);
     let message = Incoming::new(text, DeliveryMode::Steer);
     if message.command().is_none() {
         let about = Incoming::new(about(window.as_ref()), DeliveryMode::Inform)
@@ -570,7 +566,7 @@ fn said_elsewhere(
     if let Ok((message, to, spoken)) = messages.get(delivered.entity)
         && message.author.kind == AuthorKind::User
         && face.picked.is_33()
-        && orchestrator(&agents) == Some(to.0)
+        && face.picked.near(&agents) == Some(to.0)
     {
         face.here = spoken;
         face.said = None;
@@ -590,7 +586,7 @@ fn say_answer(
         return;
     }
     let answer = match outcome {
-        _ if orchestrator(&agents) != Some(of.0) => None,
+        _ if face.picked.near(&agents) != Some(of.0) => None,
         TurnOutcome::Answered(message) => message.final_answer(),
         TurnOutcome::Failed(failure) => Some(failure.why().to_owned()),
         TurnOutcome::Stopped(_) => None,
@@ -608,7 +604,7 @@ fn say_questions(
     agents: Query<(Entity, &AgentId), With<Agent>>,
     mut face: ResMut<Face>,
 ) {
-    let me = orchestrator(&agents);
+    let me = face.picked.near(&agents);
     let mut open = asks.iter().filter(|(_, _, of, _)| Some(of.0) == me);
     let open = open.find(|(.., decision)| !decision.is_decided());
     let asks = open.map(|(id, ask, ..)| (id, format!("{}\n\n{}", ask.title, ask.body)));
@@ -623,6 +619,12 @@ fn say_who(
     mut face: ResMut<Face>,
 ) {
     let mut at = control.and_then(|control| control.holder());
+    // Her own agent needs no number.
+    let own = at.and_then(|agent| agents.get(agent).ok());
+    if own.is_some_and(|(id, _)| face.picked.is_near(id)) {
+        face.number = None;
+        return;
+    }
     let mut number = None;
     while let (Some(agent), None) = (at, number) {
         let known = agents.get(agent).ok();
@@ -630,23 +632,24 @@ fn say_who(
         number = known.and_then(|(id, _)| seats?.number(id));
         at = known.and_then(|(_, by)| Some(by?.parent()));
     }
-    face.number = number.filter(|number| *number != ORCHESTRATOR_SEAT);
+    face.number = number;
 }
 
 /// Sets what there is to see of her.
 fn show(
-    agents: Query<(&AgentId, &Activity), With<Agent>>,
+    agents: Query<(Entity, &AgentId), With<Agent>>,
+    activities: Query<&Activity>,
     listening: Res<Listening>,
     words: Query<(&Words, &Reply)>,
     mut face: ResMut<Face>,
     mut shown: ResMut<Shown>,
 ) {
     face.listening = listening.0.clone();
-    let works =
-        |(id, activity): (&AgentId, &Activity)| *id == *ORCHESTRATOR_ID && activity.status.works();
+    let near = face.picked.near(&agents);
+    let activity = near.and_then(|agent| activities.get(agent).ok());
     let waits = |(words, reply): (&Words, &Reply)| face.picked.has_begun(words) && !reply.is_over();
     let busy = match face.picked.is_33() {
-        true => agents.iter().any(works),
+        true => activity.is_some_and(|activity| activity.status.works()),
         false => words.iter().any(waits),
     };
     face.busy = face.sending.is_some() || busy;

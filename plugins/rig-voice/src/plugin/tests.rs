@@ -10,7 +10,6 @@ use rig_basics::multiplexer::MultiplexerPlugin;
 use rig_basics::orchestrator::OrchestratorPlugin;
 use rig_harness::ask::AskPlugin;
 use rig_harness::rig_core::Model;
-use rig_harness::roster::ORCHESTRATOR_ID;
 use rig_harness_test_support::{MemoryStore, app_on, reply, run_until, scripted_models};
 use serde_json::json;
 use std::sync::mpsc::{Receiver, Sender};
@@ -34,7 +33,7 @@ fn notes(world: &World) -> Vec<String> {
 /// A call of 33, which not every session here has.
 fn call(world: &mut World, name: &str, arguments: &Value) -> String {
     let seated = orchestrator::find(world);
-    let me = seated.unwrap_or_else(|| world.spawn(ORCHESTRATOR_ID.clone()).id());
+    let me = seated.unwrap_or_else(|| world.spawn(AgentId("orchestrator".into())).id());
     let output = tools::call(world, me, name, arguments);
     if seated.is_none() {
         world.despawn(me);
@@ -44,6 +43,15 @@ fn call(world: &mut World, name: &str, arguments: &Value) -> String {
 
 fn session(store: &MemoryStore, fresh: bool) -> (App, Receiver<()>) {
     open(store, fresh, false)
+}
+
+/// Gives `agent` every set of tools, as its person does.
+fn give_controls(app: &mut App, agent: Entity) {
+    for set in ["agents", "rig", "screen"] {
+        let line = format!("controls {set} on");
+        app.world_mut().trigger(RunCommand::new(agent, line));
+        app.update();
+    }
 }
 
 /// A session on a call, with agent 33 when `seated`.
@@ -86,11 +94,14 @@ fn open(store: &MemoryStore, fresh: bool, seated: bool) -> (App, Receiver<()>) {
         );
         if seated {
             let boss = ModelChoice("test/boss".into());
-            spawn_root(app.world_mut(), (ORCHESTRATOR_ID.clone(), boss));
+            spawn_root(app.world_mut(), (AgentId("orchestrator".into()), boss));
         }
     }
     app.finish();
     app.update();
+    if seated && let Some(me) = orchestrator::find(app.world_mut()) {
+        give_controls(&mut app, me);
+    }
     let current = roster::selected(app.world());
     let (handle, ups, downs, _) = Handle::channels();
     app.insert_resource(Line(ups, Mutex::new(downs)));

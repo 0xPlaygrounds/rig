@@ -17,7 +17,7 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::future::{AbortHandle, Abortable, LocalBoxFuture};
 use futures::stream::FuturesOrdered;
 use futures::{FutureExt, StreamExt};
-use rig_harness::companion::{Companion, Reply, Words};
+use rig_harness::companion::{Companion, Reply, Words, add_near};
 use rig_harness::prelude::*;
 use rig_harness::rig_core::Model;
 use rig_harness::rig_core::audio_generation::{AudioEncoding, AudioGenerationRequest};
@@ -32,7 +32,7 @@ use crate::audio::{self, Device, LowPass};
 use crate::engine::Provider;
 use crate::plugin::{VoiceSettings, VoiceWanted, api_key, report};
 use crate::sentences::sentences;
-use rig_basics::orchestrator::{self, Spoken, TalkKey};
+use rig_basics::orchestrator::{Spoken, TalkKey};
 
 /// Its name among the providers.
 const NAME: &str = "pipeline";
@@ -275,12 +275,12 @@ impl Pipeline {
 }
 
 pub(crate) fn install(app: &mut App) {
+    add_near(app);
     app.init_resource::<Pipeline>()
         .init_resource::<Devices>()
         .add_observer(on_delivered)
         .add_observer(on_stop)
         .add_observer(on_retry)
-        .init_resource::<Companion>()
         .add_systems(
             Update,
             (
@@ -492,7 +492,11 @@ pub(crate) fn turn(
     mut pipeline: ResMut<Pipeline>,
     mut commands: Commands,
 ) {
-    if pipeline.picked == *companion {
+    if pipeline.picked.is_still(&companion) {
+        // Who is near can be known only now.
+        if pipeline.picked != *companion {
+            pipeline.picked = companion.clone();
+        }
         return;
     }
     // What 33 has not begun with is answered without the voice.
@@ -532,11 +536,11 @@ fn hear(world: &mut World, to: Companion, heard: Result<String, String>) {
         world.write_message(Notice::info(agent, "Voice: heard nothing."));
     } else if let Some(words) = to.words(text) {
         world.spawn((words, Spoken));
-    } else if let Some(me) = orchestrator::find(world) {
+    } else if let Some(me) = near(world, &to) {
         // Not a slash command, whatever was heard.
         let mut message = Incoming::new(text, DeliveryMode::Steer);
         message.literal = true;
-        let aloud = world.resource::<Pipeline>().picked == to;
+        let aloud = world.resource::<Pipeline>().picked.is_still(&to);
         let message = world.spawn((message, ForAgent(me))).id();
         // Not if they turned away since they said it.
         if aloud {
@@ -545,30 +549,34 @@ fn hear(world: &mut World, to: Companion, heard: Result<String, String>) {
     }
 }
 
-/// Whether `agent` is 33.
-fn is_33(ids: &Query<&AgentId>, agent: Entity) -> bool {
-    ids.get(agent)
-        .is_ok_and(|id| *id == *rig_harness::roster::ORCHESTRATOR_ID)
+/// The agent of this session that `to` is, where nobody of another is picked.
+pub(crate) fn near(world: &mut World, to: &Companion) -> Option<Entity> {
+    let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
+    to.near(agents.iter(world))
 }
 
 /// 33's answers are spoken from a message the user spoke to one they typed.
 fn on_delivered(
     delivered: On<Add<DeliveredIn>>,
     messages: Query<(&Incoming, &ForAgent, Has<Spoken>)>,
-    ids: Query<&AgentId>,
+    agents: Query<(Entity, &AgentId), With<Agent>>,
     mut pipeline: ResMut<Pipeline>,
 ) {
     if let Ok((message, to, spoken)) = messages.get(delivered.entity)
         && message.author.kind == AuthorKind::User
-        && is_33(&ids, to.0)
+        && pipeline.picked.near(&agents) == Some(to.0)
     {
         pipeline.aloud = spoken;
     }
 }
 
 /// Stopping 33 stops the speech, which may outlast its turn.
-fn on_stop(stop: On<StopTurn>, ids: Query<&AgentId>, mut pipeline: ResMut<Pipeline>) {
-    if is_33(&ids, stop.event_target()) {
+fn on_stop(
+    stop: On<StopTurn>,
+    agents: Query<(Entity, &AgentId), With<Agent>>,
+    mut pipeline: ResMut<Pipeline>,
+) {
+    if pipeline.picked.near(&agents) == Some(stop.event_target()) {
         pipeline.hush();
     }
 }
@@ -585,14 +593,15 @@ fn on_retry(retried: On<Add<SupersededBy>>, mut pipeline: ResMut<Pipeline>) {
 fn read_aloud(
     mut deltas: MessageReader<StreamDelta>,
     calls: Query<(&ForAgent, Has<Settled>), (With<TurnCall>, Without<SupersededBy>)>,
-    ids: Query<&AgentId>,
+    agents: Query<(Entity, &AgentId), With<Agent>>,
     mut pipeline: ResMut<Pipeline>,
 ) {
     if !pipeline.picked.is_33() {
         return deltas.clear();
     }
+    let near = pipeline.picked.near(&agents);
     for StreamDelta { effect, event, .. } in deltas.read() {
-        let ours = calls.get(*effect).is_ok_and(|(of, _)| is_33(&ids, of.0));
+        let ours = calls.get(*effect).is_ok_and(|(of, _)| near == Some(of.0));
         if !ours || !pipeline.is_open() {
             continue;
         }

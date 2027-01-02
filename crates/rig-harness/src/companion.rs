@@ -45,10 +45,87 @@ pub struct Companion {
     /// again is told from before.
     #[reflect(ignore)]
     changes: u64,
+    /// The agent of this session that it is where nobody is picked, once known.
+    #[reflect(ignore)]
+    near: Option<AgentId>,
+}
+
+/// Finds whom the person talks to in this session where nobody of another one is
+/// picked, before anything of a frame needs it: the agent that the node of this machine
+/// has as picked, if it is one of this session. Else the one of a session from when it
+/// was always the agent "orchestrator". Else the first ordinary agent. It is never the one
+/// on the screen, which may be watched without talking to it.
+pub fn add_near(app: &mut App) {
+    if !app.world().contains_resource::<Kept>() {
+        app.init_resource::<Companion>()
+            .init_resource::<Kept>()
+            .add_systems(First, find_near);
+    }
+}
+
+/// What the node had as picked, and when that was written.
+#[derive(Resource, Default)]
+struct Kept(Option<(std::time::SystemTime, Option<AgentId>)>);
+
+/// The agent of this session in the file of the node's pick.
+fn kept(world: &mut World) -> Option<AgentId> {
+    let home = world.get_resource::<RigHome>()?.0.node().join("pick");
+    let written = std::fs::metadata(&home).and_then(|it| it.modified()).ok()?;
+    if let Some((when, agent)) = &world.resource::<Kept>().0
+        && *when == written
+    {
+        return agent.clone();
+    }
+    let own = world.get_resource::<SessionPaths>().and_then(|it| it.id());
+    let own = own.map(|id| id.to_string());
+    let pick: Option<serde_json::Value> =
+        (std::fs::read(home).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let target = pick.as_ref().and_then(|pick| pick.get("target"));
+    let part = |name: &str| target?.get(name)?.as_str();
+    let here = part("node") == Some("local") && own.is_some() && part("session") == own.as_deref();
+    let agent = part("agent").filter(|_| here);
+    let agent = agent.map(|id| AgentId(id.to_owned()));
+    world.resource_mut::<Kept>().0 = Some((written, agent.clone()));
+    agent
+}
+
+fn find_near(world: &mut World) {
+    let picked = kept(world);
+    let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
+    let before = AgentId("orchestrator".to_owned());
+    let mut known = [picked, Some(before)].into_iter().flatten();
+    let known = known.find_map(|id| id.find_in(agents.iter(world)));
+    let near = known.or_else(|| crate::roster::first_ordinary(world));
+    let near = near.and_then(|agent| world.get::<AgentId>(agent).cloned());
+    let mut companion = world.resource_mut::<Companion>();
+    if companion.near != near {
+        // The first time nobody turned to anybody.
+        let turns = companion.near.is_some() && companion.partner.is_none();
+        companion.changes += u64::from(turns);
+        companion.near = near;
+    }
 }
 
 impl Companion {
-    /// The agent they picked. None is 33.
+    /// The agent of this session that it is, where they picked none of another.
+    pub fn near<'a>(
+        &self,
+        agents: impl IntoIterator<Item = (Entity, &'a AgentId)>,
+    ) -> Option<Entity> {
+        self.near.as_ref()?.find_in(agents)
+    }
+
+    /// Whether `agent` is the near one.
+    pub fn is_near(&self, agent: &AgentId) -> bool {
+        self.near.as_ref() == Some(agent)
+    }
+
+    /// Whether the person turned to nobody else since `other`.
+    pub fn is_still(&self, other: &Self) -> bool {
+        self.changes == other.changes && self.partner == other.partner
+    }
+
+    /// The agent they picked. None is the near one.
     pub fn partner(&self) -> Option<&Partner> {
         self.partner.as_ref()
     }
@@ -114,3 +191,6 @@ impl Reply {
         matches!(self, Self::Said(_) | Self::Failed(_))
     }
 }
+
+#[cfg(test)]
+mod tests;
