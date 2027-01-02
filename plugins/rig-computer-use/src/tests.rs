@@ -114,6 +114,57 @@ fn a_large_screen_is_shown_smaller_and_looked_at_closely_as_it_is() {
     assert_eq!(row, bars);
 }
 
+/// The tests of a desktop tell her moods by her light: each is seen as itself and as no other, also
+/// before a window with white letters, and without her there is none.
+#[test]
+fn a_mood_is_told_from_a_picture_of_the_screen() {
+    use crate::fox::SCALE;
+    use crate::screen::Picture;
+    use agent::{fox, glows};
+
+    let [wide, high] = [1280_usize, 800];
+    let side = SIDE / SCALE;
+    for ground in [[0x1a; 3], [0xd4, 0xd2, 0xc8], [0x4a, 0x30, 0x20]] {
+        let mut screen: Vec<[u8; 4]> = (0..wide * high)
+            .map(
+                |at| match at % wide % 7 == 0 && at / wide % 20 < 12 && at / wide < 700 {
+                    // Letters.
+                    true => [255; 4],
+                    false => [ground[0], ground[1], ground[2], 255],
+                },
+            )
+            .collect();
+        let show = |screen: &[[u8; 4]]| {
+            Picture::new(screen.as_flattened().to_vec(), [wide as u32, high as u32])
+        };
+        let bare = show(&screen);
+        assert_eq!(fox(&bare), None, "{ground:?}");
+        for shown in Mood::ALL {
+            let pixels = picture(shown);
+            let pixels = pixels.as_chunks::<4>().0;
+            for (y, x) in (0..side).flat_map(|y| (0..side).map(move |x| (y, x))) {
+                let of = pixels.get(y * SCALE * SIDE + x * SCALE).copied();
+                let at = (high - side + y) * wide + wide - side + x;
+                let under = bare.pixels.as_chunks::<4>().0.get(at).copied();
+                if let (Some(to), Some(of), Some(under)) = (screen.get_mut(at), of, under) {
+                    *to = if of[3] == 255 { of } else { under };
+                }
+            }
+            let seen = show(&screen);
+            let told: Vec<_> = Mood::ALL
+                .into_iter()
+                .filter(|mood| glows(&seen, *mood))
+                .collect();
+            let lit = shown.light().map(|_| shown);
+            assert_eq!(
+                told,
+                lit.into_iter().collect::<Vec<_>>(),
+                "{shown:?} on {ground:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_fox_is_one_size_and_solid_only_where_it_is() {
     for mood in Mood::ALL {

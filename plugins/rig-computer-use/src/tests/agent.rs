@@ -23,7 +23,8 @@ use crate::act::ActArgs;
 use crate::call::Hold;
 use crate::computer::{self, Computer};
 use crate::desk::Place;
-use crate::fox::Mood;
+use crate::figure::CELL;
+use crate::fox::{Mood, SCALE, SIDE};
 use crate::person::QUIET;
 use crate::screen::{Picture, Wait, first, folder, make, png, rows, shown_size};
 use crate::system::Host;
@@ -126,22 +127,35 @@ pub fn keep(name: &str, picture: &Picture) {
     assert_eq!(kept, Ok(()), "{name}");
 }
 
-/// Where in the picture the fox is, by her lines.
+/// Where in the picture the fox is, by her lines: white, and pure black beside them. What a program
+/// writes in white is on another ground.
 pub fn fox(picture: &Picture) -> Option<[u32; 2]> {
-    let near = |a: u8, b: u8| a.abs_diff(b) < 6;
-    let fur =
-        |[blue, green, red, _]: &[u8; 4]| near(*blue, 255) && near(*green, 255) && near(*red, 255);
     let [width, height] = picture.size;
-    // The lower right quarter; icons may have its colour elsewhere.
-    let corner = [width * 3 / 4, height / 2, width / 4, height / 2];
-    let mut found = Vec::new();
-    for (row, y) in rows(&picture.pixels, width, corner).zip(corner[1]..) {
-        let row = row.iter().zip(corner[0]..);
-        found.extend(row.filter(|(pixel, _)| fur(pixel)).map(|(_, x)| [x, y]));
-    }
-    let scale = picture.size[0] / shown_size(picture.size)[0];
+    let scale = width / shown_size(picture.size)[0];
+    let pixels = picture.pixels.as_chunks::<4>().0;
+    let is = |x: u32, y: u32, colour: u8| {
+        let pixel = (x < width).then(|| pixels.get((y * width + x) as usize));
+        pixel.flatten().is_some_and(|[blue, green, red, _]| {
+            [blue, green, red]
+                .iter()
+                .all(|part| part.abs_diff(colour) < 3)
+        })
+    };
+    let step = CELL as u32 * scale;
+    let hers = |[x, y]: &[u32; 2]| {
+        let beside = [
+            (x.saturating_sub(step), *y),
+            (x + step, *y),
+            (*x, y.saturating_sub(step)),
+            (*x, y + step),
+        ];
+        is(*x, *y, 255) && beside.iter().filter(|(x, y)| is(*x, *y, 0)).count() >= 2
+    };
+    // The lower right quarter; icons may have such lines elsewhere.
+    let corner = (height / 2..height).flat_map(|y| (width * 3 / 4..width).map(move |x| [x, y]));
+    let found: Vec<[u32; 2]> = corner.filter(hers).collect();
     let middle = |side: usize| {
-        let sides = found.iter().map(|at| if side == 0 { at[0] } else { at[1] });
+        let sides = found.iter().filter_map(|at| at.get(side));
         let (least, most) = (sides.clone().min()?, sides.max()?);
         Some((least + most) / 2 / scale)
     };
@@ -149,24 +163,41 @@ pub fn fox(picture: &Picture) -> Option<[u32; 2]> {
     (found.len() > 100).then_some(middle)
 }
 
-/// Whether its light, beside its head, is this mood's.
-pub fn glows(picture: &Picture, mood: Mood) -> bool {
+/// How many dots of the light of each mood are around her, in the order of [`Mood::ALL`].
+pub fn lights(picture: &Picture) -> [usize; 6] {
+    let (pixels, [width, height]) = picture.shown();
     let Some([x, y]) = fox(picture) else {
-        return false;
+        return [0; 6];
     };
-    let (pixels, [width, _]) = picture.shown();
-    let beside = [x - 44, y - 12, 12, 24];
-    let sum = rows(&pixels, width, beside)
-        .flatten()
-        .fold([0_u32; 2], |[blue, red], pixel| {
-            [blue + u32::from(pixel[0]), red + u32::from(pixel[2])]
-        });
-    let [blue, red] = sum;
-    match mood {
-        Mood::Stopped | Mood::Acting => red > blue * 3 / 2,
-        Mood::Looking | Mood::Thinking => blue > red * 5 / 4,
-        Mood::Resting | Mood::Listening => false,
+    // All of her light is in the square that she has on the screen.
+    let half = (SIDE / SCALE / 2) as u32;
+    let [left, top] = [x.saturating_sub(half), y.saturating_sub(half)];
+    let around = [
+        left,
+        top,
+        (2 * half).min(width - left),
+        (2 * half).min(height - top),
+    ];
+    let near = |a: u8, b: u8| a.abs_diff(b) < 6;
+    Mood::ALL.map(|mood| {
+        let Some([red, green, blue]) = mood.light() else {
+            return 0;
+        };
+        let of = |[b, g, r, _]: &&[u8; 4]| near(*b, blue) && near(*g, green) && near(*r, red);
+        let lit = rows(&pixels, width, around).flatten().filter(of).count();
+        // Each of her own pixels is so many of the screen's.
+        lit / CELL.pow(2)
+    })
+}
+
+/// Whether her light is this mood's, and plain to see, and no other's.
+pub fn glows(picture: &Picture, mood: Mood) -> bool {
+    if mood.light().is_none() {
+        return false;
     }
+    let lit = Mood::ALL.into_iter().zip(lights(picture));
+    let (own, others): (Vec<_>, Vec<_>) = lit.partition(|(one, _)| *one == mood);
+    own.iter().all(|(_, dots)| *dots > 80) && others.iter().all(|(_, dots)| *dots < 8)
 }
 
 /// Runs a command to its end on `host`, and gives what it wrote.
