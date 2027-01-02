@@ -537,7 +537,10 @@ impl Tab {
         round.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                _ = round.tick() => self.round(),
+                _ = round.tick() => {
+                    reach.settle().await;
+                    self.round();
+                }
                 () = self.stirred.notified() => {}
             }
             let asks = {
