@@ -240,6 +240,7 @@ def oldest(browser, url):
     page.goto(url)
     page.wait_for_function('() => !!globalThis.hear')
     page.evaluate('messages => hear(messages)', ALONE)
+    page.evaluate('message => hear([message])', {'t': 'world', 'nodes': [], 'agents': [agent('a', 'main', 1), agent('b', 'second', 2)], 'companion': None})
     page.wait_for_timeout(200)
     line, key = page.locator('#line textarea:visible'), page.keyboard.press
     said = lambda: page.evaluate("sent.filter(it => it.t === 'prompt').map(it => it.text)")
@@ -259,6 +260,24 @@ def oldest(browser, url):
     line.press_sequentially('/model')
     key('Enter')
     check('/model is not said to it, and stays', (line.input_value(), said()) == ('/model', []) and 'older Rig' in page.locator('#notices').inner_text(), (line.input_value(), said()))
+    # What was typed there is for this agent alone, also when it is left by going to another one.
+    line.fill('')
+    key('Control+b')
+    key('r')
+    page.keyboard.type('OnlyHere')
+    page.evaluate('asked.length = 0')
+    page.locator('#agents button:visible').nth(1).click()
+    kept = page.evaluate("asked.filter(([, it]) => it.op === 'keep')")
+    check('what the refusal caught is kept for the agent it was typed at', kept == [['a', {'op': 'keep', 'text': 'OnlyHere'}]], kept)
+    found = []
+    for _ in range(4):
+        key('Control+p')
+        found.append(line.input_value())
+    check('and does not come up at another', 'OnlyHere' not in found, found)
+    line.fill('')
+    page.locator('#agents button:visible').first.click()
+    key('Control+p')
+    check('but at its own', line.input_value() == 'OnlyHere', line.input_value())
     page.close()
 
 
