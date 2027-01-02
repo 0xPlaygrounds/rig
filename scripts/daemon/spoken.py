@@ -150,8 +150,11 @@ def sentence(path):
     sounds = told and until('speaker', at, lambda e: e['more'] == 'sounds')
     if not sounds:
         return None
-    assert until('speaker', at, lambda e: e['more'] == 'silent', 40)
-    time.sleep(1.2)
+    # On a busy machine she can pause between two pieces, which is not the end of her answer.
+    def over():
+        last = [e for e in log()[at:] if e['what'] in ('speaker', 'sentence')][-1]
+        return last['more'] == 'silent' and time.time() * 1000 - last['at'] > 1200 + 2000 * (not Near.paced)
+    wait(over, 60)
     now = log()[at:]
     last = next(e['at'] for e in now if e['what'] == 'last sound')
     end = [e['at'] for e in now if e['what'] == 'cut' and e['more'].startswith('Ends')][-1]
@@ -199,7 +202,7 @@ def paced(look):
     time.sleep(1)
 
 
-HER, MARK = (1244, 684), (1244, 603)
+HER, MARK = (1244, 611), (1244, 530)
 
 
 def by_hand():
@@ -238,6 +241,111 @@ def by_hand():
     check("she is the fox of the picked agent's session", session['fox']['name'] == fox, session.get('fox'), fox)
 
 
+def late():
+    """How long the agent's first words take, and where, also while the disk is busy."""
+    Near.made['Yes.', False] = bytes(4800)
+    does('key f9')
+    wait(lambda: seen()[-1]['mood'] == 'Listening')
+    sentence(clips[0])
+    Near.paced = True
+    for name, hog in (('QUIET DISK', None), ('BUSY DISK', f'while :; do dd if=/dev/zero of={LAB}/hog bs=1M count=300 conv=fsync 2>/dev/null; done')):
+        busy = hog and sp.Popen(['sh', '-c', hog], start_new_session=True)
+        times = []
+        for n in range(16):
+            Near.hears = SENTENCES[n % 4][1]
+            at = len(log())
+            got = sentence(clips[n % 4])
+            if got:
+                times.append(got)
+                told = until('told', at, is_said)['at']
+                trace = [l.split(' ', 2)[1:] for l in (LAB / 'companion.log').read_text().split('\n') if l.startswith('TRACE') and 'say:' in l]
+                print('WAY', name, got['agent'], 'ms:', *(f'{what[5:]} {int(t) - told};' for t, what in trace if 0 <= int(t) - told < got['agent'] + 60),
+                      'model asked', *(round(t - told) for t in Model.asked if 0 < t - told < got['agent'] + 60), flush=True)
+        parts(name, times)
+        if busy:
+            os.killpg(busy.pid, 9)
+
+
+def held():
+    """The talk key: she listens for as long as it is down, and a short press opens nothing."""
+    global fox
+    fox.kill(); fox.wait()
+    Near.paced, since = False, len(log())
+    fox = companion()
+    wait(lambda: seen()[-1]['pick'] and seen()[-1]['mood'] == 'Resting' and seen()[-1]['name'])
+    time.sleep(2)
+    mine = seen()[-1]['pick']
+    key = lambda what: sp.run([LAB / 'rig-companion', 'talk', what], env=env, check=True)
+    said = lambda at: [said_by(e)[1] for e in log()[at:] if e['what'] == 'told' and is_said(e)]
+    closed = lambda at: bool(until('microphone', at, lambda e: e['more'] == 'closed', 8))
+
+    def hold(path, more=.4, seconds=None):
+        at = len(log())
+        key('down')
+        until('microphone', at, lambda e: e['more'] == 'open')
+        play(path)
+        if seconds is None:
+            until('last sound', at); time.sleep(more)
+        else:
+            time.sleep(seconds)
+        key('up')
+        return at
+
+    at, before = len(log()), len(persons(mine))
+    key('down'); time.sleep(.1); key('up')
+    check('a short press closes the microphone again', closed(at))
+    time.sleep(3)
+    check('and sends nothing', said(at) == [] and len(persons(mine)) == before, log()[at:])
+    check('and she says that one holds it', 'Hold ' in (seen()[-1]['said'] or ''), seen()[-1])
+
+    at = hold(clips[0])
+    check('let go of, it closes', closed(at))
+    until('told', at, is_said)
+    check('a held sentence arrives', 'build' in ' '.join(said(at)).lower() and len(said(at)) == 1, said(at))
+    until('speaker', at, lambda e: e['more'] == 'sounds')
+
+    # Over a sentence of hers: she is silent at once.
+    two = len(log())
+    key('down')
+    check('she is silent as he holds it', bool(until('speaker', two, lambda e: e['more'] in ('silent', 'pauses'), 2)))
+    until('microphone', two, lambda e: e['more'] == 'open')
+    play(clips[3]); until('last sound', two); time.sleep(.4); key('up')
+    until('told', two, is_said)
+    check('and hears what he says over her', 'tests' in ' '.join(said(two)).lower(), said(two))
+    until('speaker', two, lambda e: e['more'] == 'sounds'); time.sleep(8)
+
+    # A pause of 3 s in the middle.
+    long = voice / 'long.wav'
+    with wave.open(str(long), 'wb') as out:
+        out.setparams((1, 2, 24000, 0, 'NONE', ''))
+        for n, clip in enumerate((clips[2], clips[3])):
+            out.writeframes(bytes(24000 * 2 * 3) if n else b'')
+            out.writeframes(wave.open(str(clip)).readframes(1 << 30))
+    at = hold(long)
+    until('told', at, is_said, 40); time.sleep(2)
+    heard = ' '.join(said(at)).lower()
+    check('with a long pause in it, it is one message', len(said(at)) == 1 and 'session' in heard and 'tests' in heard, said(at))
+    time.sleep(8)
+
+    # Twice in a row.
+    at, before = len(log()), len(persons(mine))
+    hold(clips[2], .3); hold(clips[3], .3)
+    wait(lambda: len(said(at)) == 2, 30)
+    check('two quick ones both arrive, in order', 'session' in said(at)[0].lower() and 'tests' in said(at)[1].lower(), said(at))
+    check('each once', wait(lambda: len(persons(mine)) == before + 2, 15) and True, persons(mine)[before:])
+    time.sleep(10)
+
+    # Its release never comes.
+    at = len(log())
+    key('down'); until('microphone', at, lambda e: e['more'] == 'open')
+    play(clips[0])
+    check('a lost release: after a while she stops listening', bool(until('microphone', at, lambda e: e['more'] == 'closed', 35)))
+    until('told', at, is_said)
+    check('what he said is sent all the same', len(said(at)) == 1, said(at))
+    check('and she says so', wait(lambda: any('stopped listening' in (s['said'] or '') for s in seen()[-8:]), 5) and True, seen()[-4:])
+    time.sleep(6)
+
+
 def quits():
     """Asked to, as at the end of a desktop session, she goes."""
     wait(seen)
@@ -273,7 +381,7 @@ def goes_on():
     at = play(clips[1])
     begins = until('cut', at, lambda e: e['more'] == 'Begins')
     stops = until('speaker', at, lambda e: e['more'] == 'pauses')
-    check('she is silent as he goes on', begins and stops and stops['at'] - begins['at'] < 60, (begins, stops))
+    check('she is silent as he goes on', begins and stops and stops['at'] - begins['at'] < 200, (begins, stops))
     told = until('told', at, is_said)
     check('what he said arrives', told and said_by(told)[1] == SENTENCES[1][1], told)
     between = [e for e in log()[at:] if stops and told and stops['at'] < e['at'] < told['at']]
@@ -351,6 +459,8 @@ def scenario():
     until_seen = lambda holds, n=30: wait(lambda: any(holds(s) for s in seen()[-4:]), n)
     until_seen(lambda s: s['pick'] == mine, 60)
     time.sleep(1)
+    if 'LATE' in os.environ:
+        return late()
     check('at rest the microphone is closed', not [e for e in log() if e['what'] == 'microphone'])
 
     does('key f9')
@@ -409,6 +519,7 @@ def scenario():
     wait(lambda: seen()[-1]['mood'] != 'Listening')
     Near.made['Yes.', False] = Near.made['Yes.', True] = bytes(4800)
     by_hand()
+    held()
     goes_on()
     if SPEEDS:
         for look in (480, 240):

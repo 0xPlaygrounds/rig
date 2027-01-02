@@ -7,6 +7,12 @@
 mod kwin;
 mod layer;
 mod listen;
+#[cfg(feature = "companion")]
+mod locks;
+mod places;
+
+#[cfg(feature = "companion")]
+pub use locks::follow as tell_locks;
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
@@ -36,9 +42,11 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::
 
 use self::layer::{Asks, Layers, Probe, Screen, Sheet, Typing};
 use self::listen::Told;
-use crate::fox::{MARGIN, SCALE, SIDE};
+pub use self::places::KeptIn;
+use self::places::Places;
+use crate::fox::{SCALE, SIDE};
 use crate::screen::lock;
-use crate::toy::{Did, FoxWindow, Mouse, Shown, Solid, ToySystems, WINDOW};
+use crate::toy::{Did, FoxWindow, KeyName, Mouse, Shown, Solid, ToySystems, WINDOW};
 
 /// How long until she looks for a place again when the compositor took hers.
 const AGAIN: Duration = Duration::from_secs(1);
@@ -83,6 +91,9 @@ struct Toy {
     coming: Option<Coming>,
     /// Not before this is she put on a screen.
     again: Option<Instant>,
+    /// Where she lives, and where her middle was among all screens when this was last looked at.
+    places: Places,
+    at: DVec2,
     /// Let go of after a press, so she may be over another screen.
     dropped: bool,
     /// The mouse is on her.
@@ -155,7 +166,11 @@ impl Toy {
         let most = free - (window + side) / 2.0;
         let place = match place {
             Some(place) => (place - origin).min(most).max((side - window) / 2.0),
-            None => most - MARGIN as f64,
+            None => {
+                let at = self.places.on(screen.name.as_deref(), screen.size);
+                let at = at + screen.at.as_dvec2() - origin - window / 2.0;
+                at.min(most).max((side - window) / 2.0)
+            }
         };
         let sheet = self.layers.sheet(screen, origin, place);
         self.coming = Some(Coming::Placing(Arc::new(sheet), place));
@@ -220,7 +235,7 @@ fn begin(her: Query<(), Added<FoxWindow>>, wake: Res<Wake>, mut commands: Comman
 }
 
 /// Goes on once the compositor answered.
-fn meet(reaching: Res<Reaching>, mut commands: Commands) {
+fn meet(reaching: Res<Reaching>, kept: Option<Res<KeptIn>>, mut commands: Commands) {
     let Ok(reached) = lock(&reaching.0).try_recv() else {
         return;
     };
@@ -233,6 +248,8 @@ fn meet(reaching: Res<Reaching>, mut commands: Commands) {
             sheet: None,
             coming: None,
             again: None,
+            places: Places::open(kept.as_ref().map(|kept| kept.0.as_path())),
+            at: DVec2::ZERO,
             dropped: false,
             over: false,
             cursor: None,
@@ -308,6 +325,10 @@ fn hear(world: &mut World) {
                 }
                 Told::Talk(key) => {
                     world.write_message(key);
+                    continue;
+                }
+                Told::TalkIs(name) => {
+                    world.insert_resource(KeyName(Some(name)));
                     continue;
                 }
                 Told::LetGo => {
@@ -458,6 +479,7 @@ fn hear_one(world: &mut World, toy: &mut Toy, window: Entity, told: Told) {
         | Told::Reads(_)
         | Told::Called
         | Told::Talk(_)
+        | Told::TalkIs(_)
         | Told::LetGo => {}
     }
 }
@@ -498,6 +520,7 @@ fn place_her(world: &mut World, toy: &mut Toy, window: Entity, sheet: Arc<Sheet>
     let Ok(handle) = RawHandleWrapper::new(&WindowWrapper::new(sheet.clone())) else {
         return;
     };
+    toy.at = sheet.origin + place + Vec2::from(WINDOW).as_dvec2() / 2.0;
     let scale = sheet.screen.scale;
     let [width, height] = WINDOW;
     let size = (Vec2::new(width, height) * scale).round().as_uvec2();
@@ -589,10 +612,7 @@ fn screens_are(world: &mut World, toy: &mut Toy, screens: Vec<Screen>, her: Opti
     let mut screens = toy.screens.iter();
     let now = screens.find(|screen| screen.number == sheet.screen.number);
     if let Some(now) = now.filter(|now| !now.is_as(&sheet.screen)).cloned() {
-        let place = her.and_then(|her| place_of(world, her));
-        let moved = sheet.origin + (now.at - sheet.screen.at).as_dvec2();
-        let place = place.map(|(scale, place)| moved + place / scale);
-        toy.probe(Some(&now), place);
+        toy.probe(Some(&now), None);
     }
 }
 
@@ -622,6 +642,14 @@ fn tend(
             let middle = place + Vec2::from(WINDOW).as_dvec2() / 2.0;
             let mut screens = toy.screens.iter();
             let on = screens.find(|screen| screen.has(middle)).cloned();
+            // A tap, and a finger that only petted her, leave her where she was.
+            if middle.distance(toy.at) > 2.0
+                && let Some(on) = &on
+                && let Some(name) = &on.name
+            {
+                toy.at = middle;
+                toy.places.keep(name, on.size, middle - on.at.as_dvec2());
+            }
             if let Some(on) = on.filter(|on| on.number != sheet.screen.number) {
                 toy.probe(Some(&on), Some(place));
             }
@@ -652,7 +680,12 @@ fn tend(
         && !toy.screens.is_empty()
         && toy.again.is_none_or(|again| again <= Instant::now())
     {
-        toy.probe(None, None);
+        let last = toy.places.last();
+        let last = last.and_then(|last| {
+            let mut screens = toy.screens.iter();
+            screens.find(|screen| screen.name.as_deref() == Some(last))
+        });
+        toy.probe(last.cloned().as_ref(), None);
     }
     toy.layers.flush();
 }

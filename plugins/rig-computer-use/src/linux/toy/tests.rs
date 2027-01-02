@@ -28,7 +28,7 @@ use crate::tests::linux::{Program, installed};
 use crate::tests::until;
 use crate::virtual_desktop::{Desktop, SIZE, quote};
 
-/// Her middle in the corner of the first screen, 1280 by 800.
+/// Her middle where a person put her on the first screen, 1280 by 800.
 const CORNER: [u32; 2] = [1232, 752];
 
 /// The app under test, in a process of its own.
@@ -43,11 +43,22 @@ impl<'a> Child<'a> {
         let child = Self { desktop, dir };
         let test = std::env::current_exe().unwrap_or_default();
         let said = child.dir.join("said");
+        // She begins in the corner, but for where it is tried whether she comes back.
+        let places = match kind {
+            "ink-home" => desktop.desk().dir.join("places"),
+            _ => child.dir.join("places"),
+        };
+        if kind != "ink-home" {
+            let [x, y] = [f64::from(CORNER[0]) / 1280.0, f64::from(CORNER[1]) / 800.0];
+            let put = serde_json::json!({"at":{"HEADLESS-1":[x, y]}});
+            assert!(fs::write(&places, put.to_string()).is_ok());
+        }
         let line = format!(
-            "exec env RIG_TOY={kind} RIG_TOY_DIR={0} RIG_HOME={0}/home RUST_BACKTRACE=1 {1} >{2} 2>&1",
+            "exec env RIG_TOY_PLACES={3} RIG_TOY={kind} RIG_TOY_DIR={0} RIG_HOME={0}/home RUST_BACKTRACE=1 {1} >{2} 2>&1",
             quote(&child.dir.to_string_lossy()),
             quote(&test.to_string_lossy()),
             quote(&said.to_string_lossy()),
+            quote(&places.to_string_lossy()),
         );
         let script = child.dir.join("start.sh");
         assert!(fs::write(&script, line).is_ok());
@@ -679,6 +690,85 @@ fn every_fox_shows_every_mood_on_a_desktop() {
         keep(name, sheet);
     }
     println!("{}", rig.log());
+}
+
+/// What she costs a minute awake and asleep, alone in an app. In CI she does not get to sleep.
+#[test]
+#[ignore = "takes seven minutes"]
+fn she_costs_next_to_nothing_asleep() {
+    let Some(desktop) = desktop() else {
+        return;
+    };
+    let rig = Child::start(&desktop, "ink");
+    rig.after(|| {}, &["ready"]);
+    let ask = || {
+        let came = rig.after(|| rig.order("cost"), &["cost", "\n"]);
+        let cost = came.split_once("cost ").map(|(_, cost)| cost.to_owned());
+        let cost = cost.unwrap_or_default();
+        let all = cost.split(' ').filter_map(|word| word.parse().ok());
+        <[u64; 3]>::try_from(all.take(3).collect::<Vec<_>>()).unwrap_or_default()
+    };
+    let minute = |what: &str| {
+        let [before, _, frames] = ask();
+        sleep(Duration::from_secs(60));
+        let [after, _, then] = ask();
+        let (ticks, frames) = (after - before, then - frames);
+        println!(
+            "{what}: {ticks} hundredths of a second of processor and {frames} frames a minute"
+        );
+        (ticks, frames)
+    };
+    sleep(Duration::from_secs(5));
+    minute("awake");
+    // Ink sleeps after some four and a half minutes in which nothing happened.
+    sleep(Duration::from_secs(230));
+    let (ticks, frames) = minute("asleep");
+    // Each time it is asked takes a few frames too.
+    assert!(ticks < 45 && frames < 25, "{ticks} {frames}");
+    keep("52-asleep.png", &rig.shot("HEADLESS-1"));
+}
+
+#[test]
+fn she_comes_back_where_the_person_put_her() {
+    let Some(desktop) = desktop() else {
+        return;
+    };
+    let (usual, put) = ([1232, 670], [400, 300]);
+    let drag = |from, to| {
+        assert_eq!(lock(&desktop.desk().input).drag(from, to), Ok(()));
+        // She wobbles, and is still again.
+        sleep(Duration::from_secs(2));
+    };
+    let shape = |rig: &Child| {
+        let shot = rig.shot("HEADLESS-1");
+        let [wide, _] = shot.size;
+        let pixels = shot.pixels.as_chunks::<4>().0.iter().enumerate();
+        let lines = pixels.filter(|(_, pixel)| pixel[..3] == [255; 3]);
+        let all = lines.map(|(at, _)| [at as u32 % wide, at as u32 / wide]);
+        all.reduce(|[x, y], [other_x, other_y]| [x.min(other_x), y.min(other_y)])
+    };
+    let rig = Child::start(&desktop, "ink-home");
+    rig.after(|| {}, &["ready"]);
+    sleep(Duration::from_secs(3));
+    let first = shape(&rig);
+    drag(usual, put);
+    let then = shape(&rig);
+    assert!(
+        first.is_some() && then.is_some() && first != then,
+        "{first:?} {then:?}"
+    );
+    rig.after(|| rig.order("exit"), &["ended"]);
+
+    let rig = Child::start(&desktop, "ink-home");
+    rig.after(|| {}, &["ready"]);
+    sleep(Duration::from_secs(3));
+    let near = |one: Option<[u32; 2]>, other: Option<[u32; 2]>| {
+        one.zip(other)
+            .is_some_and(|([x, y], [to_x, to_y])| x.abs_diff(to_x) <= 3 && y.abs_diff(to_y) <= 3)
+    };
+    let again = shape(&rig);
+    assert!(near(again, then), "{again:?} {then:?}");
+    rig.after(|| rig.order("exit"), &["ended"]);
 }
 
 #[test]

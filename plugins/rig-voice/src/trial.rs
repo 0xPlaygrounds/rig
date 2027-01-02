@@ -73,7 +73,8 @@ mod pretended {
             .append(true)
             .open(dir().join("log"));
         if let Ok(mut file) = file {
-            let _ = writeln!(file, "{line}");
+            // In one piece, as others write too.
+            let _ = file.write_all(format!("{line}\n").as_bytes());
         }
     }
 

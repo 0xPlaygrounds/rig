@@ -199,8 +199,8 @@ impl Layers {
         let shortcuts = globals.bind::<HyprlandGlobalShortcutsManagerV1, _, _>(&handle, 1..=1, ());
         if let Ok(shortcuts) = shortcuts {
             for (id, about, what) in [
-                ("33", "Write a line to agent 33", Shortcut::Line),
-                ("talk", "Talk to agent 33", Shortcut::Talk),
+                ("33", "Write a line to your agent", Shortcut::Line),
+                ("talk", "Hold to talk to your agent", Shortcut::Talk),
             ] {
                 let [id, app, about] = [id, "rig", about].map(str::to_owned);
                 shortcuts.register_shortcut(id, app, about, String::new(), &handle, what);

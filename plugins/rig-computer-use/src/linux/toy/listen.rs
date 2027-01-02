@@ -106,6 +106,8 @@ pub enum Told {
     Called,
     /// The key to talk went down or up.
     Talk(TalkKey),
+    /// What the person calls that key.
+    TalkIs(String),
     /// The compositor is gone.
     Over,
 }
@@ -229,7 +231,10 @@ impl Listener {
     fn follow_kwin(&self, wake: Wake) {
         let tell = self.tell.clone();
         let follow = move || {
-            let said = kwin::follow(|key| {
+            let called = |name| {
+                tell.send(Told::TalkIs(name)).ok();
+            };
+            let said = kwin::follow(called, |key| {
                 let heard = tell.send(Told::Talk(key)).is_ok();
                 wake.wake();
                 heard

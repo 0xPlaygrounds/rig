@@ -48,7 +48,7 @@ def until(holds, since, seconds=6):
 
 def write(text, types=.7):
     at = len(seen())
-    does('click 1244 684')
+    does('click 1244 611')
     assert until(lambda s: s.get('line') is True, at), 'no line'
     time.sleep(types)
     does('text ' + text); does('key Return')

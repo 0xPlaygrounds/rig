@@ -19,6 +19,11 @@ use crate::fox::{Look, SCALE, SIDE};
 /// either side of her, above and below. It never changes, so her surface is made once.
 pub const WINDOW: [f32; 2] = [1240.0, 696.0];
 
+/// How long an app that has nothing but her can sleep while she rests.
+#[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "for her own process and the tests")]
+pub const REST: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The square she is in, at the middle of her window.
 pub fn her() -> Rect {
     Rect::from_center_size(Vec2::from(WINDOW) / 2.0, Vec2::splat((SIDE / SCALE) as f32))
@@ -66,6 +71,10 @@ pub struct Shown(pub Look);
 /// There for who can keep a call open once she is let go of.
 #[derive(Resource, Debug, Default)]
 pub struct CanCall;
+
+/// What the person calls the key to talk, where the desktop tells it.
+#[derive(Resource, Debug, Clone, PartialEq, Eq, Default)]
+pub struct KeyName(pub Option<String>);
 
 /// Where her window takes the mouse, in logical pixels from its top left. Clicks elsewhere reach what
 /// is under it. Set by `toy::body` alone.
