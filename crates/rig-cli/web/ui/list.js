@@ -11,10 +11,12 @@ export const text = (className, textContent) => element('span', { className, tex
 /** In the sandbox forms can't submit. Enter in a field and a click do the same thing. */
 export function form(node, field, accept, close) {
   node.hidden = false
+  node.oncancel = close
   node.onkeydown = event => {
     if (event.isComposing) return
-    if (event.key === 'Escape') { event.preventDefault(); close() }
+    if (event.key === 'Escape') { event.preventDefault(); node.oncancel() }
     else if (event.key === 'Enter' && (event.target === field || event.target.matches('input'))) {
+      if (event.shiftKey && event.target.matches('textarea')) return
       event.preventDefault()
       accept()
     }

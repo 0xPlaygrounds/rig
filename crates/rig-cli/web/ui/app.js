@@ -448,6 +448,10 @@ function recall(step, whose) {
   return true
 }
 function press(event, whose) {
+  if (!event.isComposing && event.key === 'Escape') {
+    const close = $('composer').querySelector('.over')?.oncancel
+    if (close) { close(); return event.preventDefault() }
+  }
   // A part may take a key of the line, such as one that moves in a list over it.
   if (!event.isComposing && hooks.some(part => part.key?.(event, box.of(whose)))) return event.preventDefault()
   const plain = !event.isComposing && !event.ctrlKey && !event.altKey && !event.metaKey
